@@ -372,12 +372,12 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
     }
 }
 
-/// A routing key on an `epd` binding stays refused beside a match on the
-/// request, by its path and in words that name the `epd` plan, as a
-/// pair's is in the pair's: an encode request's pass decides its pair by
-/// the pair's own decision. The key is refused in the plan's words under
-/// a host that keys a request by the request's own binding, and in the
-/// words of every plan over the stock catalog.
+/// A routing key on an `epd` binding stands beside a match on the request
+/// under a host that keys a request by the request's own binding, as a
+/// pair's does: on the binding that asks, and on one that asks nothing.
+/// Over the stock catalog it stays refused, by its path and in the words
+/// of every plan. A target source in a key that stands is refused by the
+/// source's own path.
 ///
 /// A shadow on an `epd` binding stands there by side, over both catalogs:
 /// on the binding that asks, and on one that asks nothing. Two stay
@@ -386,12 +386,13 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
 /// prompt, and one whose profile reads a hash ring. An `epd` binding
 /// states a key and a shadow under no match, as before.
 #[test]
-fn an_epd_bindings_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side() {
-    const KEYED: &str = "a routing key on a binding of the epd plan in a document that matches by a fact of the request";
+fn an_epd_bindings_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
     const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+    const TARGET: &str = "a target source in a document that matches by a fact of the request";
     const HELD: &str = "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#","routing_key":{"sources":[{"rid":true}]}"#;
+    const NUMBERED: &str = r#","routing_key":{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
     const SHADOW: &str = r#","shadow":{"prefill":"third"}"#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -407,15 +408,22 @@ fn an_epd_bindings_routing_key_beside_a_match_is_refused_and_its_shadows_stand_b
         ]
     };
     for (at, bindings) in on_each(KEY).iter().enumerate() {
+        let validated = document(bindings).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &by_binding)),
-            (path.clone(), KEYED),
-            "{bindings}"
-        );
         assert_eq!(
             lacks(refusal(bindings, &stock)),
             (path, EVERY_PLAN),
+            "{bindings}"
+        );
+    }
+    // A key that stands names no target: the source is refused by its own
+    // path.
+    for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
+        let path = format!("bindings[{at}].routing_key.sources[1].target");
+        assert_eq!(
+            lacks(refusal(bindings, &by_binding)),
+            (path, TARGET),
             "{bindings}"
         );
     }

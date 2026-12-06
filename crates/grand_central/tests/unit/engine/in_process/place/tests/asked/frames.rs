@@ -646,18 +646,12 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
 }
 
-/// Each of a pair's two frames states the key of the binding that takes
-/// its request, under a document whose pair bindings state a routing key
-/// each beside a match by a prompt's size. A long prompt's key is the
-/// value of `x-talk`, and a short prompt's the value of `x-chat`. The
-/// pair's first frame states the key of its own binding's header, and the
-/// controller's placement names that key. The frame of its decode call
-/// is made of the request that call is handed, and states the key of that
-/// request's binding: a call that states a prompt of the other binding
-/// states that binding's key.
-#[tokio::test(start_paused = true)]
-async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request() {
-    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+/// A host's engine over `document`, a plan's stock presets, stated by two
+/// bindings with a routing key each beside a match by a prompt's size. A
+/// prompt of eight token ids or more is keyed by the header `x-talk`, and
+/// every other request by `x-chat`. A pair's decode is picked after its
+/// prefill, and the host asks by the placing calls alone.
+fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
@@ -671,7 +665,44 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-    let engine = InProcess::new(spec.expect("the document validates"));
+    InProcess::new(spec.expect("the document validates"))
+}
+
+/// The key a frame states.
+fn key_of(sent: proto::DecideRequest) -> Option<impl PartialEq + fmt::Debug> {
+    let key = sent.facts.expect("the request's facts").session_key;
+    key.and_then(|key| key.form)
+}
+
+/// Holds the keys that the two frames of three requests state, each a
+/// first frame's and a decode call's: a long request, a short one, and a
+/// long one whose decode call states a short prompt. Each binding reads
+/// its own header. A decode call that states its first call's request
+/// states its key, and one that states a short prompt states the short
+/// prompts' key.
+fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Option<K>; 2]]) {
+    let [long, short, cut] = keys else {
+        panic!("three requests");
+    };
+    assert!(long[0].is_some() && short[0].is_some());
+    assert_ne!(long[0], short[0], "each binding reads its own header");
+    assert_eq!((&long[1], &short[1]), (&long[0], &short[0]));
+    assert_eq!((&cut[0], &cut[1]), (&long[0], &short[0]));
+}
+
+/// Each of a pair's two frames states the key of the binding that takes
+/// its request, under a document whose pair bindings state a routing key
+/// each beside a match by a prompt's size. A long prompt's key is the
+/// value of `x-talk`, and a short prompt's the value of `x-chat`. The
+/// pair's first frame states the key of its own binding's header, and the
+/// controller's placement names that key. The frame of its decode call
+/// is made of the request that call is handed, and states the key of that
+/// request's binding: a call that states a prompt of the other binding
+/// states that binding's key.
+#[tokio::test(start_paused = true)]
+async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let engine = keyed_by_size(presets.expect("presets"));
     // A window of six: three pairs ask twice each.
     let mut peer = Peer::speaking(6, 2);
     peer.read_hello().await;
@@ -688,10 +719,6 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
         headers: &stated,
         decode_again: true,
         ..PairHost::request(id, pair.lists(&Open))
-    };
-    let key_of = |sent: proto::DecideRequest| {
-        let key = sent.facts.expect("the request's facts").session_key;
-        key.and_then(|key| key.form)
     };
     // The keys a pair's two frames state: its first call states a prompt
     // of `first` token ids, and its decode call one of `again`.
@@ -722,15 +749,84 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
         }
         keys.push([sent, later].map(key_of));
     }
-    let [long, short, cut] = &keys[..] else {
-        panic!("three pairs");
+    each_frame_states_its_own_bindings_key(&keys);
+    assert!(silent(&mut peer));
+}
+
+/// Each of an encode request's two frames states the key of the binding
+/// that takes its request too, under `epd` bindings that state a routing
+/// key each beside a match by a prompt's size. The request's first frame
+/// states the key of its own binding's header, and the controller's
+/// placement names that key. The frame of its decode call states the key
+/// of the binding that call's request takes.
+#[tokio::test(start_paused = true)]
+async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_each_request() {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let engine = keyed_by_size(presets.expect("presets"));
+    // A window of six: three requests ask twice each.
+    let mut peer = Peer::speaking(6, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(engine, 2, 2, &peer).paired_with_all();
+    let host = &pair.host;
+
+    let ids = [7; 8];
+    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
+    let three = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let item = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &item,
+        ..EncodeItems::default()
     };
-    assert!(long[0].is_some() && short[0].is_some());
-    assert_ne!(long[0], short[0], "each binding reads its own header");
-    // A decode call that states its first call's request states its key.
-    assert_eq!((&long[1], &short[1]), (&long[0], &short[0]));
-    // One that states a short prompt states the short prompts' key.
-    assert_eq!((&cut[0], &cut[1]), (&long[0], &short[0]));
+    let sized = |id: &'static str, tokens: usize| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        },
+        headers: &stated,
+        request_id: Some(id),
+        decode_again: true,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    // The keys a request's two frames state: its first call states a
+    // prompt of `first` token ids, and its decode call one of `again`.
+    let mut keys = Vec::new();
+    for (id, first, again) in [("\u{1}", 8, 8), ("\u{2}", 7, 7), ("\u{3}", 8, 7)] {
+        let request = sized(id, first);
+        let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let beside = Some(placed_on(&[pair.encoder(0).0], false));
+        let (sent, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
+        let mut placement = asked.place(&request).expect("a placement");
+        // The controller's placement names the key in the clear.
+        let own = if first == 8 { "t-1" } else { "c-1" };
+        assert_eq!(placement.routing_key, Some(own), "ask {id:?}");
+        let Frame::Dispatched(_) = report(&mut peer).await else {
+            panic!("the encode side's dispatch");
+        };
+        placement.sent(Side::Prefill);
+        let Frame::Dispatched(_) = report(&mut peer).await else {
+            panic!("the prefill's dispatch");
+        };
+        let called = sized(id, again);
+        let ask = placement.decode_asked(&host.objects, &called, WAIT);
+        let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
+        let (later, asked) = host.answered(&mut peer, ask, told, None).await;
+        assert_eq!(later.decode_of, Some(LEASE), "ask {id:?}");
+        placement.decode_placed(asked, &called).expect("a decode");
+        placement.sent(Side::Decode);
+        placement.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+        placement.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        for _ in 0..3 {
+            report(&mut peer).await;
+        }
+        keys.push([sent, later].map(key_of));
+    }
+    each_frame_states_its_own_bindings_key(&keys);
     assert!(silent(&mut peer));
 }
 

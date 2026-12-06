@@ -1028,7 +1028,6 @@ One binding differs: where its own profile places a routing key by its own text,
 A `pd-pair` or an `epd` binding that names no canary may name a ring profile on a side.
 A pair's side walks the ring from the place its request states, and an encode side places each item from where the item's text stands.
 On a pair's side a ring by the routing key places the key of the request's own binding.
-An `epd` binding's key there is a sessions rule's.
 A request may name a ring profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
 
 Such a spec holds its profiles that read who holds a prompt by model.
@@ -1138,7 +1137,7 @@ Both pick their decode by `decode`.
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block.
 
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles and in `sessions`, and `pd-pair` bindings in their canaries and in `routing_key`.
+- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in `routing_key`, and `pd-pair` bindings in their canaries.
   No fact of a request chooses an `overload` block yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
@@ -1165,9 +1164,11 @@ Both pick their decode by `decode`.
 - A decode picked after its prefill asks the decode's shadow of the binding its call's request takes.
   Where no binding takes that request, it asks the shadow of the first binding that names the model.
 
-- A `pd-pair` binding can name a [`routing_key`](#the-requests-key) there, in a host whose catalog says `StageRegistry::keying_by_binding`.
-  Each of a pair's decisions reads the key off the binding its request takes.
-  A decode picked after its prefill reads it off the binding its call's request takes.
+- A `pd-pair` or an `epd` binding can name a [`routing_key`](#the-requests-key) there, in a host whose catalog says `StageRegistry::keying_by_binding`.
+  Each decision of a pair reads the key off the binding its request takes: a decode picked after its prefill too.
+
+- The pair of a request with encode items reads the key so too.
+  The key places that pair's sides alone: each item's encoder is picked by the item's own key.
 
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
   So a binding under `epd` matches on any request field but `match.uncached_tokens` there.
@@ -1181,7 +1182,6 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| An `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
@@ -1838,11 +1838,9 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - A target entry is refused there in every host, by its path, `bindings[N].routing_key.sources[M].target`.
   The number is read by the model alone, ahead of the request's facts.
 
-- A binding under `pd-pair` can name the block there too.
-  Each of a pair's two decisions reads the key off the binding that takes its own request.
-
-- A binding under `epd` cannot name the block there yet, in any host.
-  No case of this build holds an encode request's pass to one key read by its own binding's sources.
+- A binding under `pd-pair` or `epd` can name the block there too.
+  Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.
+  The key places no item: an item's own key picks its encoder.
 
 - [Sessions](#sessions) names the hosts that say the word.
 

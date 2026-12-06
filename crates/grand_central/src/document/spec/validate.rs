@@ -900,17 +900,16 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block that differs ([`check_pairs_alike`]). Each names
 /// the plan the binding states. A canary has a word under the `epd` plan
-/// alone: a binding of the `pd-pair` plan takes one. So has a routing key,
-/// said under a host that keys a request by the request's own binding: a
-/// binding of the `pd-pair` plan takes one there. A shadow has none: a
-/// binding of either plan names one by side, and a side's shadow has the
-/// two words of what its profile may not read. A profile a request names
-/// has none: a binding of either plan takes a name. A side that reads a
-/// hash ring by another rule than a side ahead of it has a word under
-/// each plan, said where the host's requests state the places of the
-/// profile that decides them: one request has one list.
+/// alone: a binding of the `pd-pair` plan takes one. A routing key has
+/// none: a binding of either plan takes one under a host that keys a
+/// request by the request's own binding. A shadow has none: a binding of
+/// either plan names one by side, and a side's shadow has the two words
+/// of what its profile may not read. A profile a request names has none:
+/// a binding of either plan takes a name. A side that reads a hash ring
+/// by another rule than a side ahead of it has a word under each plan,
+/// said where the host's requests state the places of the profile that
+/// decides them: one request has one list.
 struct UnderAPlan {
-    routing_key: Option<&'static str>,
     holders: &'static str,
     ring: &'static str,
     ring_rule: &'static str,
@@ -922,7 +921,6 @@ struct UnderAPlan {
 
 impl UnderAPlan {
     const PD_PAIR: Self = Self {
-        routing_key: None,
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
@@ -932,7 +930,6 @@ impl UnderAPlan {
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
-        routing_key: Some("a routing key on a binding of the epd plan in a document that matches by a fact of the request"),
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
@@ -1047,13 +1044,14 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// request with no binding that names a canary: an `epd` binding's own
 /// is refused, below.
 ///
-/// A routing key is taken on a binding of the `pd-pair` plan too, under a
-/// host that keys by the request's binding. Each of a pair's calls reads
-/// the key off the sources of the binding its own request takes: the
-/// first decision, and a decode decided after its prefill. On a binding
-/// of the `epd` plan the key stands refused, by its own path and in words
-/// that name the plan: no case of this build holds an encode request's
-/// pass to one key read by its own binding's sources.
+/// A routing key is taken on a binding of either plan too, under a host
+/// that keys by the request's binding. Each of a pair's calls reads the
+/// key off the sources of the binding its own request takes: the first
+/// decision, and a decode decided after its prefill. An encode request's
+/// calls read it so too: its pass decides its pair by the pair's own
+/// decision, under the key of the request's own binding. The key places
+/// the pair's sides alone: an item's encoder is picked by the item's own
+/// key.
 ///
 /// A shadow is taken on a binding of either plan, by side. Beside each of
 /// a pair's decisions a side asks the shadow of the binding that decision
@@ -1091,15 +1089,10 @@ fn note_beside_request_match(
     // profile.
     let under = UnderAPlan::of(plan);
     // Under a host that does not key by the request's binding the key is
-    // noted in the words of every plan. Under one that does, a plan that
-    // takes the key has no word for it.
-    let routing_key = b.routing_key.as_ref().and_then(|_| {
-        if cx.keys_by_binding {
-            under.and_then(|under| under.routing_key)
-        } else {
-            Some(ROUTING_KEY_BESIDE_A_REQUEST_MATCH)
-        }
-    });
+    // noted in the words of every plan. Under one that does, a binding of
+    // any plan takes it.
+    let unkeyed = b.routing_key.is_some() && !cx.keys_by_binding;
+    let routing_key = unkeyed.then_some(ROUTING_KEY_BESIDE_A_REQUEST_MATCH);
     // Whether the profile of a name reads who holds a prompt.
     let holds = |name: &str| {
         let place = cx.profiles.get(name).copied();

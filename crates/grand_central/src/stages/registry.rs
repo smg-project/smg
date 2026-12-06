@@ -854,9 +854,8 @@ impl StageRegistry {
     /// ([`AppliedSpec::key_sources_for`]).
     ///
     /// The validator takes a routing key in such a document over this
-    /// catalog too, on a binding of one profile and on one of the
-    /// `pd-pair` plan. Over any other it refuses the key as not in this
-    /// build, by its own path.
+    /// catalog too, on a binding of any plan. Over any other it refuses
+    /// the key as not in this build, by its own path.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
