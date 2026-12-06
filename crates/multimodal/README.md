@@ -62,6 +62,7 @@ the name its `name()` returns, with the processors it builds:
 | `kimi_k25` | `KimiK25Processor` (image) | |
 | `llama4` | `Llama4VisionProcessor` (image) | |
 | `minimax_m3` | `MiniMaxM3VisionProcessor` (image, video) | |
+| `mistral3` | `PixtralProcessor` by the merged patch (image) | |
 | `muse_spark` | `MuseSparkVisionProcessor` (image, video) | `MuseSparkAudioProcessor` |
 | `nemotron_omni` | `NemotronOmniProcessor` (image, video) | `ParakeetAudioProcessor` |
 | `nemotron_transcribe` | | `NemotronTranscribeAudioProcessor` |

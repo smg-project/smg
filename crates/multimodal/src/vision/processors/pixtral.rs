@@ -130,6 +130,15 @@ impl PixtralProcessor {
         }
     }
 
+    /// The processor of a tower that merges `merge` x `merge` patches into
+    /// one token: the image is sized to whole merged patches and counted by
+    /// them, as the reference processor hands the merged patch to its image
+    /// processor.
+    pub(crate) fn with_patch_merge(mut self, merge: u32) -> Self {
+        self.patch_size = self.patch_size.saturating_mul(merge.max(1));
+        self
+    }
+
     /// Refuse a patch size of zero: the output size divides by it.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
