@@ -1110,8 +1110,9 @@ async fn execute_tool_loop_streaming_internal(
         // it ends, a refused or failed start closes it with its debit kept.
         let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
+        let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat(
-            Arc::new(chat_request),
+            Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -1162,6 +1163,7 @@ async fn execute_tool_loop_streaming_internal(
                 }
                 Err(error) => break Turns::Failed(error),
             };
+        folded.take_back(chat_request);
         state.record_usage(accumulated_response.usage.as_ref());
         // Truncated or failed generation cannot request MCP execution.
         if accumulated_response
