@@ -2046,7 +2046,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
                 capacity.push(ranks && load.has_absolute_token_data());
-                load.sampled_at = Some(received);
+                let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
@@ -2055,7 +2055,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file,
                                 load,
                                 host.as_ref(),
-                                (asked, received),
+                                (asked, sampled_at),
                                 version,
                             );
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {

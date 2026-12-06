@@ -38,7 +38,7 @@ use smg_grpc_client::{
     constraint_refused_status, sglang_managed::proto as managed, sglang_proto, tokenspeed_proto,
     trtllm_proto, vllm_proto as vllm,
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
@@ -2177,6 +2177,61 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Notification that native load reports changed or the connection stopped.
+    pub fn load_updates(&self) -> watch::Receiver<()> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.load_updates(),
+            ZmqBackend::TokenSpeed(client) => client.load_updates(),
+            ZmqBackend::Sglang(client) => client.load_updates(),
+            ZmqBackend::Trtllm(client) => client.load_updates(),
+        }
+    }
+
+    /// The latest load and its receipt time, read together.
+    pub fn engine_load_observation(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::TokenSpeed(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Sglang(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Trtllm(client) => client.engine_load_observation(engine_index),
+        }
+    }
+
+    /// Routing rank and engine index of every connected load source.
+    pub fn load_rank_indices(&self) -> Vec<(i32, u32)> {
+        if let ZmqBackend::TokenSpeed(_) = &self.backend {
+            let ranks = &self.meta.tokenspeed.ranks;
+            return (0..ranks.len())
+                .filter_map(|rank| {
+                    Some((
+                        i32::try_from(rank).ok()?,
+                        ranks.index_of(u32::try_from(rank).ok()?)?,
+                    ))
+                })
+                .collect();
+        }
+        self.engines()
+            .iter()
+            .filter_map(|engine| {
+                let index = engine.engine_id.engine_index()?;
+                Some((i32::try_from(index).ok()?, index))
+            })
+            .collect()
+    }
+
+    fn load_sampled_at(&self) -> std::time::Instant {
+        let before_read = std::time::Instant::now();
+        self.engines()
+            .iter()
+            .filter_map(|engine| self.engine_load_observation(engine.engine_id.engine_index()?))
+            .map(|(_, received_at)| received_at)
+            .min()
+            .unwrap_or(before_read)
+    }
+
     /// The engine's silence on the requests in flight on it (the ZMQ client's
     /// `output_silence`): the time since its last output of any kind, `None`
     /// while nothing is in flight.
@@ -2290,6 +2345,7 @@ impl ZmqEngineClient {
     /// has not reported yet has no entry. An entry is numbered by its
     /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
+        let sampled_at = self.load_sampled_at();
         let engines = self.engines();
         let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
@@ -2299,6 +2355,7 @@ impl ZmqEngineClient {
         let all_covered = expected > 0 && loads.len() == expected;
         WorkerLoadResponse {
             timestamp: String::new(),
+            sampled_at: Some(sampled_at),
             dp_rank_count: i32::try_from(expected.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
@@ -2315,6 +2372,7 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.get_loads();
         };
+        let sampled_at = self.load_sampled_at();
         // The rank table was read off the engines of this connection: every
         // index it holds is a connected engine's.
         let expected = self.engine_count();
@@ -2331,6 +2389,7 @@ impl ZmqEngineClient {
                 .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
         WorkerLoadResponse {
             timestamp: String::new(),
+            sampled_at: Some(sampled_at),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
@@ -2400,20 +2459,33 @@ impl ZmqEngineClient {
     /// which [`rank_load`](Self::rank_load) finds out by a search of the
     /// engines.
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engine_load(engine_index)
-            .map(|load| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
-                num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
-                num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
-                token_usage: load.kv_cache_usage,
-                active_token_usage: load.active_kv_usage,
-                num_resident_tokens: load
-                    .num_resident_tokens
-                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
-                num_waiting_uncached_tokens: load
-                    .num_waiting_uncached_tokens
-                    .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                ..Default::default()
+        self.observed_load(engine_index).map(|(load, _)| load)
+    }
+
+    /// One connected engine's report and its original receipt time.
+    pub fn observed_load(
+        &self,
+        engine_index: u32,
+    ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
+        self.engine_load_observation(engine_index)
+            .map(|(load, received_at)| {
+                (
+                    SchedulerLoadSnapshot {
+                        dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
+                        num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
+                        num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
+                        token_usage: load.kv_cache_usage,
+                        active_token_usage: load.active_kv_usage,
+                        num_resident_tokens: load
+                            .num_resident_tokens
+                            .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
+                        num_waiting_uncached_tokens: load
+                            .num_waiting_uncached_tokens
+                            .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
+                        ..Default::default()
+                    },
+                    received_at,
+                )
             })
     }
 

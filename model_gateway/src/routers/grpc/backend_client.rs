@@ -41,7 +41,7 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -527,16 +527,14 @@ impl EngineConnection for BackendClient {
         }
     }
 
-    /// The worker's load records alone, no events; `Unimplemented` over ZMQ
-    /// (the engine pushes its scheduler stats on that wire already).
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+    /// Load records over gRPC or from the native output cache.
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_load_records().await,
-            Self::Zmq(_) => Err(tonic::Status::unimplemented(
-                "SubscribeKvEvents not supported over ZMQ",
-            )),
+            Self::Grpc(client) => client
+                .subscribe_load_records()
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => Ok(super::zmq_loads::records(client.clone())),
         }
     }
 }
@@ -886,9 +884,7 @@ impl EngineConnection for Fronted {
         self.front.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
     }
 }
@@ -2027,9 +2023,7 @@ mod tests {
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
             NoEngine.subscribe_load_records().await
         }
