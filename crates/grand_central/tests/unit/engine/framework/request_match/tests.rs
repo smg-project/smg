@@ -372,21 +372,21 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     );
 }
 
-/// One estimate stands for a request, taken at its first statement. So a
-/// match by it is refused, by the field's own path, beside a binding that
-/// lets the request name its profile: the name is looked up ahead of the
-/// decision, by a second finding of the request's binding that holds no
-/// number of the first. It is refused on the estimate's own binding and
-/// on any binding a request of it can take, and stands beside such a
-/// binding of a model the estimate's binding takes no request of.
+/// One estimate stands for a request, taken at its first statement. A
+/// binding that lets the request name its profile has the name looked up
+/// ahead of the decision, by a finding of the request's binding of its
+/// own: that lookup takes the estimate, and the decision states its
+/// number. So a match by the estimate stands beside such a binding: on the
+/// estimate's own binding, on any binding a request of it can take, and
+/// on one of a model the estimate's binding takes no request of.
 ///
 /// An admission that may hold the request stands beside the match, under
 /// `enforce` as under `count-only`, on the estimate's own binding and on a
 /// later one of its model: the ask at a ticket's turn states the number
-/// its ticket keeps of the first.
+/// its ticket keeps of the first. The two stand together too.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile() {
+fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let catalog = estimating()
         .naming_profiles()
         .stating_priorities()
@@ -407,8 +407,6 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile()
     };
     let (enforce, log_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
-    let named = "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
-    let refused = |what: &'static str| Some((estimate_field(0), what));
 
     // An admission with a load limit, which holds requests under `enforce` and
     // none under `count-only`: on a later binding of the model, and on the
@@ -428,21 +426,21 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile()
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(log_only, &naming), refused(named));
+    assert_eq!(lacks(log_only, &naming), None);
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(log_only, own), refused(named));
+    assert_eq!(lacks(log_only, own), None);
     let apart = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
     assert_eq!(lacks(log_only, &apart), None);
-    // The word refuses beside an admission that holds requests too.
+    // The word stands beside an admission that holds requests too.
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
            "admission":"batch"}}"#
     );
-    assert_eq!(lacks(enforce, &both), refused(named));
+    assert_eq!(lacks(enforce, &both), None);
 }
 
 /// A binding that states `match.tenant` takes the requests of that tenant

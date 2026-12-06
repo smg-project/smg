@@ -714,7 +714,10 @@ fn check_matcher(
 /// The estimate is one number a request, taken at its first call: the
 /// request's own first send moves the record it is read of. A pair's decode
 /// decided again finds its request's binding by a call of its own, and
-/// states the number its pair's guard keeps of the first. An encode
+/// states the number its pair's guard keeps of the first. A request that
+/// names its profile (`override: allowed`) finds its binding ahead of its
+/// placing, and the placing states the number that lookup took
+/// (`InProcess::place_overriding`). An encode
 /// request's three lists are estimated by no call yet. So the field stands
 /// on a binding of the `single` plan and of the `pd-pair` plan, and a
 /// binding of the `epd` plan is refused in words that name its plan.
@@ -1531,55 +1534,6 @@ fn check_keys_alike(
                 let other = first;
                 return Err(SpecError::NotAlikeInBuild { path, what, other });
             }
-        }
-    }
-    Ok(())
-}
-
-/// What this build lacks where a binding that matches by a request's
-/// estimated uncached tokens stands beside a binding that lets a request
-/// name its profile ([`check_beside_an_estimate`]), as a refusal prints it
-/// behind the path of the match's field.
-const ESTIMATE_BESIDE_A_NAMED_PROFILE: &str =
-    "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
-
-/// Holds a binding that matches by a request's estimated uncached tokens
-/// (`match.uncached_tokens`) to bindings that find a request once. The
-/// estimate is one number a request, taken where the request's making
-/// first states it, and the request's own first send moves the record it
-/// is read of. A binding that lets a request name its profile
-/// (`override: allowed`) brings a request to a second lookup of its
-/// binding, which holds no number of the first yet: the call that takes a
-/// name finds the request's binding ahead of its placing, by a making of
-/// its own.
-///
-/// So the field is refused, as not in this build and by its own path,
-/// where its binding says that word itself, and where one request can be
-/// taken by it and by a binding that does
-/// ([`BesideAPair::share_a_request`]). `specs` are the document's bindings
-/// and `asked` what each asks of a request, place for place.
-///
-/// An admission that holds requests stands beside the field. A held
-/// request is asked again at its ticket's turn, by a call of its own, and
-/// that call states the number its ticket keeps of the first: the engine's
-/// file of tickets holds it from the ticket's issue to its end.
-fn check_beside_an_estimate(
-    specs: &[BindingSpec],
-    beside: &BesideAPair<'_>,
-    asked: &[RequestMatch],
-) -> Result<(), SpecError> {
-    let names = |other: usize| specs[other].profile_override == Override::Allowed;
-    for (at, asks) in asked.iter().enumerate() {
-        if asks.uncached.is_none() {
-            continue;
-        }
-        let shares =
-            |other: usize| other == at || beside.share_a_request(other.min(at), other.max(at));
-        if (0..specs.len()).any(|other| names(other) && shares(other)) {
-            let path = At::new(format!("bindings[{at}]")).sub("match");
-            let path = path.field("uncached_tokens");
-            let what = ESTIMATE_BESIDE_A_NAMED_PROFILE;
-            return Err(SpecError::NotInBuild { path, what });
         }
     }
     Ok(())
@@ -2771,7 +2725,6 @@ impl PolicySpec {
             if !catalog.keys_by_binding() {
                 check_keys_alike(&self.view, &self.bindings, &beside)?;
             }
-            check_beside_an_estimate(&self.bindings, &beside, &asked)?;
         }
         check_admissions_alike(
             &self.bindings,

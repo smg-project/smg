@@ -136,7 +136,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` and on a `pd-pair` binding: `StageRegistry::asking_by_placing_calls`.
   Every other host refuses the field, the standalone service among them: no frame carries an estimate.
   An `epd` binding is refused it.
-  So is a binding beside `override: allowed`, where one request can take both.
+  The field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   A pair's estimate reads its prefill list alone.
   A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
