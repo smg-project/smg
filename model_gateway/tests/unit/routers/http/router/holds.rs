@@ -6,15 +6,22 @@
 //! upkeep behind that end. One case runs a whole answer, and one an event
 //! stream.
 //!
+//! Two more cases stand a line that reads the tokens left to prefill, a
+//! worker's limit in tokens. This router states each chat's text, and its
+//! engine sizes a chat at that text's bytes, four a token: no worker holds
+//! a prompt here, so a chat counts whole. A small chat passes beside a
+//! large one, a second large chat is held while the tokens stand over the
+//! limit, and it passes where the first one ends.
+//!
 //! The cases' worker holds each answer until its case lets one go. Every
 //! wait is for a step of another task ([`until`]), on the runtime's own
 //! clock: the engine's upkeep comes once a second.
 //!
-//! The cases of the module `under_controller` run the same steps on a
-//! gateway under a served controller. The controller's admission holds the
-//! chat there, and its own file counts the line's one send. Room opens
-//! only where this router's word of a request's end reaches the lease on
-//! that file.
+//! The cases of the module `under_controller` run the first two cases'
+//! steps on a gateway under a served controller. The controller's
+//! admission holds the chat there, and its own file counts the line's one
+//! send. Room opens only where this router's word of a request's end
+//! reaches the lease on that file.
 
 use std::{
     cell::Cell,
@@ -23,7 +30,10 @@ use std::{
 
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smg_grand_central::engine::AdmissionResult;
+use smg_grand_central::{
+    document::PolicySpec,
+    engine::{AdmissionResult, TEXT_BYTES_PER_TOKEN},
+};
 use tokio::sync::Notify;
 
 use super::{
@@ -32,7 +42,9 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig, routers::common::placement::hold::until, tenant::TenantKey,
+    config::types::PolicyConfig,
+    routers::common::placement::hold::{engine_under, until},
+    tenant::TenantKey,
 };
 
 /// The chunk a worker's event stream begins with.
@@ -44,7 +56,10 @@ const DONE: &str = "data: [DONE]\n\n";
 /// A loopback worker that takes every chat and holds its answer until the
 /// case lets one go ([`Notify::notify_one`]), with the count of the chats
 /// that reached it. A chat that asks for a stream is answered its head and
-/// its first chunk at once: the worker holds the stream's end.
+/// its first chunk at once: the worker holds the stream's end. Of several
+/// answers it holds, one release frees the answer held longest. The cases
+/// of a line in tokens rely on that order: their first release ends their
+/// first chat.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -83,22 +98,33 @@ async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     (format!("http://{address}"), taken, let_go)
 }
 
-/// One chat through `router`, which asks for a stream where `streamed`
-/// says so: the route's answer, with its body unread.
-async fn chat(router: &Router, streamed: bool) -> Response {
+/// A chat of one user message, `content`, which asks for a stream where
+/// `streamed` says so.
+fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
     let written = json!({
         "model": "m",
         "stream": streamed,
-        "messages": [{"role": "user", "content": "hello"}],
+        "messages": [{"role": "user", "content": content}],
     });
-    let request: ChatCompletionRequest = serde_json::from_value(written).expect("a chat request");
+    serde_json::from_value(written).expect("a chat request")
+}
+
+/// `request` through `router`: the route's answer, with its body unread.
+async fn sent(router: &Router, request: ChatCompletionRequest) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let answer = router.route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID);
     answer.await
 }
 
-/// What the spec's one line reads under `router`'s engine: the sends it
-/// counts, and the sends it takes.
+/// One chat through `router`, which asks for a stream where `streamed`
+/// says so: the route's answer, with its body unread.
+async fn chat(router: &Router, streamed: bool) -> Response {
+    sent(router, asking("hello", streamed)).await
+}
+
+/// What the spec's one line reads under `router`'s engine: what it counts,
+/// and what it takes. A line of sends reads sends, and a line of the
+/// tokens left to prefill reads tokens.
 fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
@@ -207,6 +233,132 @@ async fn a_held_chat_passes_where_the_whole_answer_ahead_of_it_ends() {
 #[tokio::test]
 async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
+}
+
+/// The tokens this router's engine sizes `request` at where no worker
+/// holds its prompt: the bytes of the text its route states for it, at the
+/// engine's bytes a token.
+fn size(request: &ChatCompletionRequest) -> u32 {
+    let stated = request.routing_text().len();
+    u32::try_from(stated).expect("a short text") / TEXT_BYTES_PER_TOKEN
+}
+
+/// Hands `router` an engine whose admission holds a chat behind one line
+/// of the tokens left to prefill, `capacity` a worker, started as
+/// [`holding_on`] starts one behind a line of sends. Its profile names no
+/// holder of a prompt, so a chat is sized at its whole prompt, and its
+/// send counts as much.
+async fn sized_on(router: &Router, capacity: u32) {
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "batch": {
+            "enabled": true,
+            "mode": "enforce",
+            "priority": { "max": 0 },
+            "lines": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
+            "queue_timeout_ms": 60_000,
+            "queue_size": 1,
+            "retry_after_s": { "min": 3, "max": 3 },
+        } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }],
+    });
+    let document: PolicySpec = serde_json::from_value(written).expect("a policy spec");
+    let engine = engine_under(&router.worker_registry, &document);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+}
+
+/// `request` through `router`, answered and read to its end.
+async fn read_whole(router: &Router, request: ChatCompletionRequest) {
+    let answer = sent(router, request).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let read = answer.into_body().collect().await;
+    read.expect("the answer to its end");
+}
+
+/// A line that reads the tokens left to prefill holds a chat while they
+/// stand over its limit, and lets it go where they fall. The line takes
+/// one large chat and a half a worker. The first large chat is sent, and
+/// the line reads its tokens: the bytes of the text this router states
+/// for it, four a token. A small chat passes beside it at once: the line
+/// counts tokens, and no sends. A second large chat takes a ticket and
+/// reaches no worker, for the three stand over the limit. The worker then
+/// ends the first large chat, and this router tells the engine that end.
+/// The held chat's turn comes at the engine's next upkeep behind it, and
+/// it reaches the worker: the line reads the small chat and the second
+/// large one. With every answer read to its end the line reads no token.
+///
+/// The wait for the held chat at its worker is the case's proof. An
+/// engine whose lines take no such term refuses the case's spec, and the
+/// case ends at its start there.
+async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool) {
+    let [first, little, second] = [("a", 8_000), ("b", 400), ("c", 8_000)]
+        .map(|(letter, bytes)| asking(&letter.repeat(bytes), streamed));
+    let [large, less, again] = [size(&first), size(&little), size(&second)];
+    assert_eq!(
+        [large, less, again],
+        [2_000, 100, 2_000],
+        "four bytes a token"
+    );
+    let capacity = large + large / 2;
+    let (url, taken, let_go) = holding_worker().await;
+    let workers = vec![plain_worker(&url)];
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    sized_on(&router, capacity).await;
+    let at_worker = || taken.load(Ordering::SeqCst);
+    let reads = |tokens: u32| [(f64::from(tokens), f64::from(capacity))];
+    // The case's own word to its second chat, and then to its third.
+    let stage = Cell::new(0);
+
+    let ahead = read_whole(&router, first);
+    let beside = async {
+        until("the first chat's readings", || stage.get() >= 1).await;
+        read_whole(&router, little).await;
+    };
+    let behind = async {
+        until("the small chat's readings", || stage.get() == 2).await;
+        read_whole(&router, second).await;
+    };
+    let steps = async {
+        until("the first large chat at its worker", || at_worker() == 1).await;
+        assert_eq!(line(&router), reads(large), "the first chat's tokens");
+        stage.set(1);
+        until("the small chat at the worker", || at_worker() == 2).await;
+        assert_eq!(line(&router), reads(large + less), "it has room there");
+        assert_eq!(counted(&router), (2, 0), "a small chat passes at once");
+        stage.set(2);
+        until("the second large chat's ticket", || {
+            counted(&router) == (2, 1)
+        })
+        .await;
+        assert_eq!(at_worker(), 2, "a held chat reaches no worker");
+        assert_eq!(line(&router), reads(large + less), "the two sends alone");
+        let_go.notify_one();
+        until("the held chat at its worker", || at_worker() == 3).await;
+        let after = reads(less + again);
+        assert_eq!(line(&router), after, "the first chat's tokens fell");
+        let_go.notify_one();
+        let_go.notify_one();
+    };
+    tokio::join!(ahead, beside, behind, steps);
+    until("a line that reads no token", || line(&router) == reads(0)).await;
+    assert_eq!(counted(&router), (2, 1), "a turn's pass counts no more");
+}
+
+/// The chats are answered whole: the worker holds each whole answer
+/// ([`a_line_of_the_tokens_left_holds_a_chat_until_they_fall`]).
+#[tokio::test]
+async fn a_line_of_the_tokens_left_holds_a_chat_until_a_whole_answer_ends() {
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(false).await;
+}
+
+/// The chats are answered streams: the worker holds each stream's end
+/// behind its head ([`a_line_of_the_tokens_left_holds_a_chat_until_they_fall`]).
+#[tokio::test]
+async fn a_line_of_the_tokens_left_holds_a_chat_until_a_stream_ends() {
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true).await;
 }
 
 /// The cases of a chat that the admission of a served controller holds.

@@ -18,9 +18,11 @@
 //! kept. The second pins a limit: that send leaves the line at a worker's
 //! report, and not at the request's end.
 //!
-//! Two helpers serve the cases of other modules too: [`limited_spec`] puts
-//! an admission's limits into a spec, and [`until`] waits for a step of
-//! another task.
+//! Six helpers serve the cases of other modules too. [`holding_spec`] and
+//! [`holding_spec_by`] write a spec that holds, and [`limited_spec`] puts
+//! an admission's limits into a spec. [`holding_engine`] starts an engine
+//! under a spec that holds, and [`engine_under`] starts one under a case's
+//! own spec. [`until`] waits for a step of another task.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
@@ -108,7 +110,10 @@ pub(crate) fn holding_engine(
 
 /// The engine of a gateway over `registry` under `document`, as
 /// [`holding_engine`] starts one.
-fn engine_under(registry: &Arc<WorkerRegistry>, document: &PolicySpec) -> &'static InProcess {
+pub(crate) fn engine_under(
+    registry: &Arc<WorkerRegistry>,
+    document: &PolicySpec,
+) -> &'static InProcess {
     let config = RouterConfig::default();
     let spec = config.hosted_policy(document, &config.stage_table(None));
     let spec = spec.expect("the gateway's table takes the case's spec");

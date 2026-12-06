@@ -485,9 +485,10 @@ fn a_set_up_writes_no_row_of_the_selection_metric() {
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
 }
 
-/// Hands `router` an engine whose admission holds a set-up behind one send
+/// Hands `router` an engine whose admission holds a request behind one send
 /// a worker, with the engine's task on the case's runtime
-/// ([`holding_engine`]). The task runs once here, so it has read the
+/// ([`holding_engine`]): a set-up in this file's cases, and a chat in the
+/// route's hold cases. The task runs once here, so it has read the
 /// registry ahead of the case's first request, as a gateway's start lets
 /// it: a send told ahead of its worker's join leaves the count of sends at
 /// that join. A ticket waits `wait_ms` at the longest.
