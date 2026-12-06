@@ -1585,8 +1585,10 @@ impl State {
     /// holds the report's lease. A dropped end takes its lease out of the
     /// table, so the next hello omits it. Where that hello sends a page,
     /// for another lease or for a pin, its controller frees the omitted
-    /// one. A hello that lists no lease and no pin sends no page, and its
-    /// controller frees nothing by it.
+    /// one. A hello that lists no lease and no pin sends no page: where it
+    /// states all the link holds it says so, and its controller frees
+    /// each dispatched side it still holds of the gateway, the omitted
+    /// one among them.
     fn wait(&mut self, frame: gateway_frame::Frame) {
         if self.line.len() == LINE {
             let dropped = self.line.pop_front();
@@ -1710,7 +1712,13 @@ impl State {
     /// more sides than a hello counts leases: a list cut short would have
     /// the controller free the sides it left out, and so would pages that
     /// list pins alone.
-    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>) {
+    ///
+    /// The last word says whether the list is whole: it states all the
+    /// link holds, which may be nothing. The hello says that word
+    /// (`Hello.resume`), and a controller that reads it on a hello which
+    /// counts nothing releases what it holds of the gateway. A list cut
+    /// short for one of the three reasons is not whole.
+    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
         self.decodes
@@ -1721,13 +1729,14 @@ impl State {
         if read && held > HELLO_LEASES {
             warn!(held, "a hello lists no lease: the link holds too many");
         }
+        let whole = read && held <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
-        if read && held <= HELLO_LEASES {
+        if whole {
             leases = self.leases.values().chain(decodes).cloned().collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
-        (leases, pins)
+        (leases, pins, whole)
     }
 }
 
@@ -2077,12 +2086,18 @@ impl Shared {
     /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
     /// last page of all says so.
     ///
+    /// The hello says whether it and its pages state all the link holds
+    /// (`Hello.resume`, the last word of [`State::listed`]). Behind one
+    /// that says so and counts nothing, its controller releases each
+    /// dispatched side it still holds of the gateway, those of an earlier
+    /// process under the gateway's name among them.
+    ///
     /// Each side and each pin states the key of its worker, where the
     /// link's keys hold it ([`Keys`]): read under the keys' own lock,
     /// behind the state's.
     fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, mut pins)) = {
+        let (generation, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -2100,6 +2115,7 @@ impl Shared {
         if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+            said.resume = states_all;
         }
         let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);

@@ -486,8 +486,15 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
   Where no page lists one, a pair's lease stays.
 
+- On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
+  One that waits for its dispatch is left to its five seconds.
+  Without the word, no side is released.
+
+- A session that a newer one replaced releases nothing more by the word: it asks ahead of each release, so it ends no lease that the newer one sent.
+
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+  The word's release reads so too.
 
 **How a pair's lease returns.**
 
@@ -596,8 +603,12 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
-- A link that holds no such lease and no pin sends no page, so its controller releases nothing.
-  A link that holds more than 65,536 sides lists none, and no pin.
+- A link that holds no such lease and no pin sends no page, and its `Hello` says that it states all it holds (`resume`).
+  Its controller then releases each dispatched side it still holds of that gateway, as expired.
+  No `Hello` to a replica without protocol 3 says so.
+
+- A link that holds more than 65,536 sides lists none, and no pin.
+  Its `Hello` does not say that it states all it holds, so its controller releases nothing.
 
 - A side no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
   A pair's decode leaves so only once its prefill is listed no more, counted from its prefill's end where one was reported.
@@ -606,7 +617,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`.
   One that reads no page says so behind its `Welcome`.
-  The next `Hello` then sends no page, and the one after it pages again.
+  The next `Hello` then sends no page and does not say that it states all, and the one after it pages again.
 
 - A replica that answers that it does not lead changes nothing here.
   Neither does a refusal behind the pages that names none, nor a dial that reads no `Welcome` in time.

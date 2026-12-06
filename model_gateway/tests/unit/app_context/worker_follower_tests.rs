@@ -3062,6 +3062,188 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
     served.expect("the controller stops clean");
 }
 
+/// One address ahead of a controller's gateway listener that a case can
+/// end. Each connection it takes is carried to `behind`, byte for byte,
+/// until the case says the word (`send_replace(true)`). Every carried
+/// connection ends then, and each later one is dropped as it is taken,
+/// with no byte carried. So a gateway that dials this address reads to
+/// its controller as a process that is gone: its streams end with no word
+/// of it, and it does not come back.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    let (end, ended) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut taken, _)) = listener.accept().await {
+            let mut ended = ended.clone();
+            tokio::spawn(async move {
+                if *ended.borrow() {
+                    return;
+                }
+                let Ok(mut dialed) = tokio::net::TcpStream::connect(behind).await else {
+                    return;
+                };
+                let carried = tokio::io::copy_bidirectional(&mut taken, &mut dialed);
+                // The word is asked first: no byte crosses behind it.
+                let gone = ended.wait_for(|ended| *ended);
+                select(Box::pin(gone), Box::pin(carried)).await;
+            });
+        }
+    });
+    (address, end)
+}
+
+/// A gateway that starts again under its name gives its controller's load
+/// limit back the send that the process before left. The controller's spec
+/// holds a request behind one send on a worker ([`holding_spec`]). A first
+/// gateway's request runs: its worker holds its answer, and the controller
+/// holds its lease, dispatched. A second gateway's request then waits on
+/// the controller's ticket, behind that send.
+///
+/// The first gateway goes with no word: the address it dialed ends its
+/// streams ([`front_that_ends`]), so the controller hears no end of its
+/// request. Inside the grace period a link keeper says `Hello` under the
+/// name the first gateway stated, as that gateway's start would once its
+/// process started again. It holds nothing, and its `Hello` says so. The
+/// controller releases the lease that the process before left, which ends
+/// its send. The request that waited is told its turn and reaches the
+/// worker, and its lease stands alone on the controller's file.
+///
+/// The case shows no second whole gateway under the first one's name. A
+/// gateway makes its name of its host's name and its port, so no case
+/// starts two whole ones under one name. The process that starts again is
+/// a keeper, the part of a gateway that says its `Hello`, and the request
+/// that passes is another gateway's.
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() {
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, taken, let_go) = holding_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let took = |app: &AppContext| {
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            engine.spec().digest() == Some(pushed)
+        };
+        let at_the_worker = || taken.load(Ordering::SeqCst);
+        // The id of the one lease on the controller's file, once that
+        // lease stands dispatched.
+        let dispatched = |rows: &[LeaseRow]| match rows {
+            [row] if row.dispatched => row.lease.as_ref().map(|lease| lease.id),
+            _ => None,
+        };
+
+        // The process before: its request runs on the worker, and the
+        // controller holds the request's lease, dispatched.
+        let (front, end) = front_that_ends(address).await;
+        let before = gateway_following(front, &url).await;
+        until("the spec at the first gateway", || took(&before)).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let router = Router::new(&before).await.expect("the HTTP router");
+        let mut running = Box::pin(generate(&router));
+        let sent = until("the request at its worker", || at_the_worker() == 1);
+        let Either::Right(_) = select(running.as_mut(), Box::pin(sent)).await else {
+            panic!("the worker holds its answer");
+        };
+        let left = leases_the_controller_holds(control, "the running lease", dispatched).await;
+
+        // Another gateway's request waits behind that send. Under port 0
+        // that gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let other = gateway_of(settings, address, &url).await;
+        until("the spec at the second gateway", || took(&other)).await;
+        let asked = Router::new(&other).await.expect("the HTTP router");
+        let through = || Box::pin(generate(&asked));
+        let (ahead, mut held) = until_one_waits(through).await;
+        assert!(
+            ahead.is_empty(),
+            "no request passes the load limit: {ahead:?}"
+        );
+        assert_eq!(at_the_worker(), 1, "the worker is sent nothing more");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
+        let registry = Arc::new(WorkerRegistry::new());
+        let again = LinkKeeper::start(
+            under_its_name,
+            Arc::new(MemoryStore::new()),
+            Arc::new(Objects::new(registry)),
+            || {},
+        );
+        until("the session under the first one's name", || {
+            again.link().stands()
+        })
+        .await;
+        assert_eq!(again.link().welcome().leases_restored, 0);
+
+        // The controller released the lease that the process before left,
+        // and its send ended there: the request that waited is told its
+        // turn and reaches the worker, and its lease stands alone on file.
+        // That request asks again as its own future runs.
+        let passed = until("the request that waited, at its worker", || {
+            at_the_worker() == 2
+        });
+        let Either::Right(_) = select(held.as_mut(), Box::pin(passed)).await else {
+            panic!("the worker holds this answer too");
+        };
+        let later = leases_the_controller_holds(control, "the later lease", dispatched).await;
+        assert_ne!(later, left, "the lease of the process before is gone");
+
+        // The worker answers both.
+        let_go.notify_one();
+        let_go.notify_one();
+        let both = async { (running.await, held.await) };
+        let answered = tokio::time::timeout(WITHIN, both).await;
+        let answered = answered.expect("the worker's two answers");
+        assert_eq!(answered, (StatusCode::OK, StatusCode::OK));
+        again.stop().await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
 /// The application the gateway of `context` serves, with bodies up to
 /// `size`: its front door bounds the requests in flight, with no queue
 /// behind the bound.

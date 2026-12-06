@@ -124,6 +124,7 @@ What else changes on the gateway:
   With no `HOSTNAME` it makes up a random name.
   It logs the name once at its start.
   Two gateways with one name keep ending each other's connection to the controller.
+- Run one live gateway under a name: a second one's connection can end the controller's count of requests that the first still runs.
 
 By default the gateway connects to the controller without TLS.
 With `--grand-central-ca-cert-path PATH` it uses TLS: it trusts only that root certificate, and checks the controller's certificate against the address's host.

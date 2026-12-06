@@ -383,9 +383,10 @@ async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hell
 /// link, whatever becomes of that session: the lease is listed no more.
 /// Where the next hello lists another lease its controller frees the
 /// omitted one. A hello that lists none sends no page, as the last one
-/// here, and its controller frees nothing by it. A line at its bound
-/// drops its oldest report, and an end dropped there takes its lease out
-/// the same way.
+/// here: it says that it states all the link holds, and its controller
+/// frees each dispatched side it still holds of the gateway. A line at
+/// its bound drops its oldest report, and an end dropped there takes its
+/// lease out the same way.
 #[tokio::test]
 async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -403,6 +404,7 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     }
     assert_eq!(link.frames_dropped(), 1);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
+    assert!(states_all(&link, PAGED), "the list is whole, and empty");
 }
 
 /// The entries of `count` leases laid in the link's table as their askers'
@@ -489,6 +491,42 @@ fn a_link_past_the_hellos_bound_lists_no_lease() {
     );
     held(&link, u64::from(HELLO_LEASES) + 1, 8);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
+}
+
+/// Whether the hello made for a controller whose replica offers `offered`
+/// says that it states all the link holds (`Hello.resume`).
+fn states_all(link: &Link, offered: u32) -> bool {
+    let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
+    let first = frames.next().expect("the hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame is the hello: {first:?}");
+    };
+    hello.resume
+}
+
+/// A hello says that it states all its link holds where its list is
+/// whole: for a link that holds nothing, and for one within the hello's
+/// bound. Its controller releases what it holds of the gateway behind
+/// such a hello that counts nothing. The hello does not say so where its
+/// list is cut short: past the bound, for a controller that reads no
+/// page, and behind a refusal that named the pages. Such a link may hold
+/// leases that its hello does not count.
+#[test]
+fn a_hello_says_that_it_states_all_only_where_its_list_is_whole() {
+    let link = Link::idle();
+    assert!(states_all(&link, PAGED), "a link that holds nothing");
+    held(&link, u64::from(HELLO_LEASES), 8);
+    assert!(states_all(&link, PAGED), "at the bound, each lease listed");
+    assert!(!states_all(&link, PAGED - 1), "no page is read there");
+    held(&link, u64::from(HELLO_LEASES) + 1, 8);
+    assert!(!states_all(&link, PAGED), "past the bound");
+
+    let link = Link::idle();
+    held(&link, 3, 8);
+    assert!(states_all(&link, PAGED), "three leases, each listed");
+    let refusal = Status::unimplemented(format!("{PAGE_NAMED} is not served by this build"));
+    dial_ended(&link, &refusal);
+    assert!(!states_all(&link, PAGED), "its pages were refused by name");
 }
 
 /// A session's queue follows its hello's last page: a veto said ahead of
