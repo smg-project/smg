@@ -1341,7 +1341,13 @@ impl Picker for InOrder {
 /// without the `healthy` filter, so that a worker that is not ready stays
 /// a candidate of the decision, under the host of these cases
 /// ([`hosted`]).
-fn in_order(mut document: PolicySpec) -> &'static InProcess {
+fn in_order(document: PolicySpec) -> &'static InProcess {
+    Box::leak(Box::new(InProcess::new(in_order_spec(document))))
+}
+
+/// The spec of [`in_order`]'s engine, for a case that makes the engine
+/// under a host of its own.
+fn in_order_spec(mut document: PolicySpec) -> AppliedSpec {
     let healthy = FilterSpec::Name("healthy".to_owned());
     for profile in document.profiles.values_mut() {
         profile.pick = "in-order".into();
@@ -1353,9 +1359,7 @@ fn in_order(mut document: PolicySpec) -> &'static InProcess {
     let added = catalog.picker("in-order", || Box::new(InOrder));
     added.expect("a free name");
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
-    Box::leak(Box::new(InProcess::new(
-        applied.expect("the document validates"),
-    )))
+    applied.expect("the document validates")
 }
 
 /// A placing call that can send to no target of a decision gives that

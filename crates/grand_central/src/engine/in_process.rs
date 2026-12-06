@@ -1217,7 +1217,9 @@ impl InProcess {
     /// charged the request is trued up by the counts the end states
     /// ([`Admitted::settled`]), at the instant the clock reads here. A
     /// single's release ends the charge untrued, and so does a pair's
-    /// release of both sides ([`Admitted::given_up`]). A prefill's last
+    /// release of both sides ([`Admitted::given_up`]). There and at an end
+    /// that failed, a part that an estimate charged as cached moves to the
+    /// uncached budget: a retry is handed no word of it. A prefill's last
     /// word, its end or its release, ends the charge of a pair whose
     /// decode never went ([`Admitted::never_went`]). The dispatch of a
     /// decode that stood chosen says that the side went
@@ -1267,7 +1269,10 @@ impl InProcess {
             Said::Released(Some(Side::Prefill), _) if pair => admitted.never_went(held),
             Said::Released(Some(Side::Decode), _) if pair => admitted.decode_given_up(held),
             Said::Released(Some(Side::Single | Side::Encode), _) if pair => {}
-            Said::Released(..) => admitted.given_up(held),
+            Said::Released(..) => {
+                // The clock is read for an estimate's part that moves.
+                admitted.given_up(held, || self.clock.micros(Instant::now()));
+            }
         });
     }
 

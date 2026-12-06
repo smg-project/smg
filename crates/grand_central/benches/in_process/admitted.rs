@@ -109,6 +109,10 @@
 //! the uncached input's and the cached input's too. Its counters keep five
 //! numbers, and each end corrects the three kinds. The count beside the
 //! same run without the switch is what a limit by kind costs a request.
+//! A request that states no size of its body takes no estimate of a
+//! cached part under such a limit. The turns of the `cache_aware_body`
+//! cell state theirs: each is charged inside its decision, by the part of
+//! its prompt that its deepest holder holds.
 //!
 //! `--limit-elsewhere 1`: a copy of the cell's binding under another
 //! model's name states the limit's admission, ahead of the cell's own

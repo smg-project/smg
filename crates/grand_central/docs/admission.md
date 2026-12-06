@@ -1029,7 +1029,8 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
 
 **The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
 Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
-Proposed and not built: every other load limit's reading and the rate limit's.
+A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
+Proposed and not built: every other load limit's reading, and a rate limit's for a pair, an encode request and a controller's ask.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -1064,11 +1065,12 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
+| The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
-The load limit's two rows are counted too, on that bench, under `enforce`: a held request at 8 and at 64 workers.
+The load limit's rows are counted too, on that bench, under `enforce`: a held request at 8 and at 64 workers.
 The other numbers are the parts of one run on main.
 A prompt's block hashes cost about five instructions a token, so a naming grows with the read depth.
 
@@ -1283,6 +1285,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 
 - When a session stands, a gateway asks once for each ticket it holds, in its own order.
   So a held request waits out a change of leader, and not its whole time.
+  Each held request sends its own ask, and no rule orders them.
 
 - A new leader files an older leader's tickets by band, then by number, ahead of its own.
   A ticket a gateway minted counts as a new arrival.

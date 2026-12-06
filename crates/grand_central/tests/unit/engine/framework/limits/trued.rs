@@ -60,6 +60,22 @@ impl Limit {
     }
 }
 
+impl Charged {
+    /// The limits that the word names, a bit a limit by its place in its
+    /// admission's list.
+    fn limits(&self) -> u8 {
+        self.marks & LIMITS
+    }
+
+    /// How the word was made: again, and with what size, or by the
+    /// decision that charged its request.
+    fn made(&self) -> Again {
+        let again = [Again::Sized, Again::Taking, Again::Unsized];
+        let made = again.into_iter().find(|again| self.is(*again));
+        made.unwrap_or(Again::No)
+    }
+}
+
 /// The true-up of the end of a request that `limits` charged, where the
 /// end states `tokens_in` and `tokens_out` and no cached part: the word
 /// of a limit by kind is the list's own.
@@ -217,9 +233,9 @@ fn a_retry_that_states_no_size_settles_its_output_alone() {
     // stands. The retry states none.
     let limits = a_minute(1_000);
     let failed = charged(&limits, NOBODY, 100, MINUTE);
-    assert!(failed.any() && failed.again == Again::No);
+    assert!(failed.any() && failed.made() == Again::No);
     let retry = Charged::again(&limits, 0, NOBODY, 0, false);
-    assert!(retry.any() && retry.again == Again::Unsized);
+    assert!(retry.any() && retry.made() == Again::Unsized);
     true_up(&limits, retry, 120, 30, || MINUTE);
     assert_eq!(
         limits[0].spent(NOBODY),
@@ -238,7 +254,7 @@ fn a_retry_that_states_no_size_settles_its_output_alone() {
     let limits = a_minute(1_000);
     let _failed = charged(&limits, NOBODY, 100, MINUTE);
     let retry = Charged::again(&limits, 0, NOBODY, 100, false);
-    assert_eq!(retry.again, Again::Taking);
+    assert_eq!(retry.made(), Again::Taking);
     true_up(&limits, retry, 120, 30, || MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(150.0));
 }
@@ -258,7 +274,7 @@ fn a_word_that_takes_alone_gives_nothing_back() {
         // request of the word.
         let _other = charged(&limits, who, 100, MINUTE);
         let takes = Charged::again(&limits, 0, who, 100, false);
-        assert_eq!(takes.again, Again::Taking);
+        assert_eq!(takes.made(), Again::Taking);
         // A prompt of forty tokens and an answer of ten: fifty under the size.
         true_up(&limits, takes, 40, 10, || panic!("no counter moves"));
         assert_eq!(limits[0].spent(who), Some(100.0), "nothing comes back");
@@ -266,7 +282,7 @@ fn a_word_that_takes_alone_gives_nothing_back() {
         true_up(&limits, takes, 120, 30, || MINUTE);
         assert_eq!(limits[0].spent(who), Some(150.0), "the rest is taken");
         let gives = Charged::again(&limits, 0, who, 100, true);
-        assert_eq!(gives.again, Again::Sized);
+        assert_eq!(gives.made(), Again::Sized);
         true_up(&limits, gives, 40, 10, || MINUTE);
         assert_eq!(limits[0].spent(who), Some(100.0), "this one gives back");
     }
@@ -293,7 +309,11 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     let passed = judge_marking(&limits, a, 100, MINUTE).expect("no limit that enforces refuses");
     assert_eq!(passed, 0b1101, "the second had no room and took nothing");
     let word = Charged::first(&limits, 0, passed, a, 100);
-    assert_eq!(word.limits, 0b1100, "a limit of requests is never trued up");
+    assert_eq!(
+        word.limits(),
+        0b1100,
+        "a limit of requests is never trued up"
+    );
     true_up(&limits, word, 100, 50, || MINUTE);
     assert_eq!(limits[2].spent(a), Some(150.0));
     assert_eq!(limits[3].spent(a), Some(150.0));
@@ -303,16 +323,16 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
         "the limit that took nothing is not moved"
     );
     let again = Charged::again(&limits, 0, a, 100, true);
-    assert_eq!(again.limits, 0b1110, "every limit of tokens");
+    assert_eq!(again.limits(), 0b1110, "every limit of tokens");
 
     // A request that states no tenant passes a limit by tenant uncounted.
     let passed =
         judge_marking(&limits, NOBODY, 100, MINUTE).expect("no limit that enforces refuses");
     assert_eq!(passed, 0b0101);
     let word = Charged::first(&limits, 0, passed, NOBODY, 100);
-    assert_eq!(word.limits, 0b0100);
+    assert_eq!(word.limits(), 0b0100);
     let again = Charged::again(&limits, 0, NOBODY, 100, false);
-    assert_eq!(again.limits, 0b0100, "no limit by tenant reads it");
+    assert_eq!(again.limits(), 0b0100, "no limit by tenant reads it");
 
     // A request that no limit of tokens charged takes the word of none.
     let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
@@ -374,7 +394,7 @@ fn a_word_made_again_gives_back_nothing_of_another_requests_charge() {
     assert_eq!(limits[0].spent(late), Some(40.0));
     let retry = Charged::again(&limits, 0, late, 40, true);
     assert!(retry.any(), "the word made again names the tenant's limit");
-    assert_eq!(retry.again, Again::Sized, "a word that gives back");
+    assert_eq!(retry.made(), Again::Sized, "a word that gives back");
     true_up(&limits, retry, 10, 5, || 3 * MINUTE);
     assert_eq!(
         limits[0].spent(late),
