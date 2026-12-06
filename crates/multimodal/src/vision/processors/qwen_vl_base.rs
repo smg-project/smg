@@ -44,8 +44,8 @@ use crate::{
         rgb_runs,
         transforms::{
             buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
-            resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, round_half_to_even,
-            ClipBicubic, TransformError, TENSOR_PIXEL_BYTES,
+            resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb, resize_rgb_bytes,
+            rgb_bytes, round_half_to_even, ClipBicubic, TransformError, TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -122,6 +122,25 @@ struct QwenImagePlan {
     num_patches: usize,
     patch_values: usize,
     tokens: usize,
+}
+
+impl QwenImagePlan {
+    /// `image` resized to the target, or `None` where it has the target's
+    /// size. BICUBIC, the family's default, runs the torchvision `uint8`
+    /// kernel its reference processors run, on x86-64 into a buffer of the
+    /// crate's pool that the caller offers back once it has laid the patches
+    /// out ([`buffer_pool::recycle_image`]); elsewhere the torch rows allocate
+    /// their own and the pool turns them away. Another filter keeps the SIMD
+    /// resize.
+    fn resized(&self, image: &DynamicImage, filter: FilterType) -> Option<DynamicImage> {
+        self.needs_resize.then(|| {
+            if filter == FilterType::CatmullRom {
+                resize_bicubic_torch_aa_pooled(image, self.target_width, self.target_height)
+            } else {
+                resize(image, self.target_width, self.target_height, filter)
+            }
+        })
+    }
 }
 
 struct QwenVideoPlan {
@@ -1608,19 +1627,15 @@ impl QwenVLProcessorBase {
         // One image's resize and patch layout into its band: the work of one
         // task, whether it runs here or on the pool.
         let per_image = |image: &DynamicImage, plan: &QwenImagePlan, band: &mut [u8]| {
-            let resized;
-            let img_ref = if plan.needs_resize {
-                resized = if filter == FilterType::CatmullRom {
-                    resize_bicubic_torch_aa(image, plan.target_width, plan.target_height)
-                } else {
-                    resize(image, plan.target_width, plan.target_height, filter)
-                };
-                &resized
-            } else {
-                image
-            };
-            self.patchify_image_rgb_wire_into(img_ref, plan.grid_h, plan.grid_w, band, writer)
-                .err()
+            let resized = plan.resized(image, filter);
+            let img_ref = resized.as_ref().unwrap_or(image);
+            let outcome =
+                self.patchify_image_rgb_wire_into(img_ref, plan.grid_h, plan.grid_w, band, writer);
+            // The resized pixels have been read for the last time.
+            if let Some(resized) = resized {
+                buffer_pool::recycle_image(resized);
+            }
+            outcome.err()
         };
         let parallel_tasks = task_count(wire_len, images.len(), 1);
         if parallel_tasks <= 1 {
@@ -1863,20 +1878,8 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         // One image's resize and patch layout into its band: the work of one
         // task, whether it runs here or on the pool.
         let per_image = |image: &DynamicImage, plan: &QwenImagePlan, band: &mut [u8]| {
-            // BICUBIC (Qwen default) uses the torchvision `uint8` kernel the
-            // family's reference processors run; other filters keep the SIMD
-            // path.
-            let resized;
-            let img_ref = if plan.needs_resize {
-                resized = if filter == FilterType::CatmullRom {
-                    resize_bicubic_torch_aa(image, plan.target_width, plan.target_height)
-                } else {
-                    resize(image, plan.target_width, plan.target_height, filter)
-                };
-                &resized
-            } else {
-                image
-            };
+            let resized = plan.resized(image, filter);
+            let img_ref = resized.as_ref().unwrap_or(image);
             // Patchify directly from RGB bytes to avoid the intermediate
             // [C,H,W] tensor allocation. This matches the tensor path's
             // channel/temporal/spatial order.
@@ -1884,6 +1887,10 @@ impl VisionPreProcessor for QwenVLProcessorBase {
             let outcome =
                 self.patchify_image_rgb_into(img_ref, plan.grid_h, plan.grid_w, band, &mut out_idx);
             debug_assert!(outcome.is_err() || out_idx == band.len());
+            // The resized pixels have been read for the last time.
+            if let Some(resized) = resized {
+                buffer_pool::recycle_image(resized);
+            }
             outcome.err()
         };
         let parallel_tasks = task_count(total_patch_values, images.len(), 1);
@@ -3135,5 +3142,78 @@ mod buffer_pool_tests {
             );
             assert!(second == reference, "the bytes differ on the reused buffer");
         });
+    }
+
+    /// A photo that needs a resize takes the resized pixels from the pool and
+    /// offers them back once its patches are laid out: on an empty pool the
+    /// resized pixels' buffer is back behind the run, and on an empty pool and
+    /// on a pool whose buffers hold the sentinel two photos of two sizes in a
+    /// row write the bytes of the photo resized on fresh buffers, on the wire
+    /// path and on the patch-bytes path. The reference's resize takes nothing
+    /// from the pool, which fills every buffer it hands out with the sentinel
+    /// in a debug build: a byte the pooled resize leaves unwritten differs.
+    #[test]
+    fn a_resized_photo_takes_its_pixels_from_the_pool_and_hands_them_back() {
+        use crate::{buffer_pool::SMALLEST, vision::execution::on_caller};
+        let processor = QwenVLProcessorBase::new(create_test_config());
+        let wire = |image: &DynamicImage| {
+            processor
+                .preprocess_wire(&[image], EncoderDtype::Float32)
+                .expect("one-pass")
+                .expect("preprocessed")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .expect("the wire moves out")
+        };
+        let patches = |image: &DynamicImage| {
+            processor
+                .preprocess(&[image])
+                .expect("preprocessed")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .expect("the patch bytes")
+        };
+        let check = |path: &str, run: &dyn Fn(&DynamicImage) -> Vec<u8>| {
+            let primed: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+            for class in 0..8 {
+                primed.recycle(vec![SENTINEL; SMALLEST << class]);
+            }
+            // 700x500 resizes its height alone; 610x650 then resizes both
+            // axes into the buffer the first photo handed back.
+            for (width, height) in [(700, 500), (610, 650)] {
+                let image = gradient(width, height, 9);
+                let batch = processor.plan_image_batch(&[&image]).expect("planned");
+                let plan = &batch.plans[0];
+                assert!(plan.needs_resize);
+                let resized = plan.target_width as usize * plan.target_height as usize * 3;
+                // The photo at the target's size needs no resize of its own.
+                let expected = run(&resize_bicubic_torch_aa(
+                    &image,
+                    plan.target_width,
+                    plan.target_height,
+                ));
+                let empty: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+                let on_empty = buffer_pool::with_pool(empty, || on_caller(|| run(&image)));
+                // Off x86-64 the resize rows allocate vectors of their exact
+                // length, which the pool does not keep.
+                if cfg!(target_arch = "x86_64") {
+                    assert!(
+                        empty.held() >= resized,
+                        "{path} {width}x{height}: the resized pixels came back to the pool"
+                    );
+                }
+                assert!(
+                    on_empty == expected,
+                    "{path} {width}x{height}: the pooled resize differs from the fresh one"
+                );
+                let written = buffer_pool::with_pool(primed, || on_caller(|| run(&image)));
+                assert!(
+                    written == expected,
+                    "{path} {width}x{height}: a byte of the pooled resize was left unwritten"
+                );
+            }
+        };
+        check("wire", &wire);
+        check("patch bytes", &patches);
     }
 }
