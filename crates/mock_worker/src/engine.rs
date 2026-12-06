@@ -5930,6 +5930,62 @@ mod tests {
         }
     }
 
+    /// A prompt chunk fills its blocks as the output does: behind a stored
+    /// block inside the chunk the room of the next block is taken at once,
+    /// behind the stored block that ends the chunk none is left, a block that
+    /// is not stored is cleared in place, and a chunk that starts on a part
+    /// block reserves only the rest of it, so a long prompt keeps one block of
+    /// room. Each prompt here is longer than its passes, so no output token
+    /// makes the room.
+    #[test]
+    fn a_prompt_chunk_keeps_one_block_of_room_and_none_behind_its_last_block() {
+        let on = EngineParams {
+            block_size: 8,
+            max_batched_tokens: 10,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..30).collect(), 1);
+        st.enqueue(r, &on);
+        st.step(&on);
+        assert_eq!(st.running[0].pending, vec![8, 9]);
+        let room = st.running[0].pending.capacity();
+        assert!(
+            (8..16).contains(&room),
+            "one block of room behind a stored block, not {room}"
+        );
+
+        let tight = EngineParams {
+            max_batched_tokens: 8,
+            ..on.clone()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("tight", (0..30).collect(), 1);
+        st.enqueue(r, &tight);
+        st.step(&tight);
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind the stored block that ends the chunk"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..30).collect(), 1);
+        st.enqueue(r, &off);
+        for pass in 1..=2 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (8..16).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
+    }
+
     /// A hybrid engine's step stores one event per group, each naming the
     /// index the engine declared its group at: the main group sits behind the
     /// window group here, as an engine may publish it, and every store is
