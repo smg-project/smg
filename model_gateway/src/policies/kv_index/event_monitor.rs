@@ -96,6 +96,8 @@ pub struct KvEventMonitor {
     /// drops. Set once by [`start_stats_task`](Self::start_stats_task); sync
     /// mutex because it is touched only at startup, never on event paths.
     stats_task: parking_lot::Mutex<Option<PeriodicTask>>,
+    /// Per-model capacity of the shared external-tier lane (`0` = disabled).
+    external_capacity: usize,
 }
 
 /// The index side of the monitor, as the collector's host: the models'
@@ -106,6 +108,8 @@ struct IndexHost {
     /// Where the events subscriptions' batches go: the sink over the models'
     /// indexes, which keeps each worker's stream state by its row.
     sink: Arc<IndexSink>,
+    /// Per-model capacity of the shared external-tier lane (`0` = disabled).
+    external_capacity: usize,
 }
 
 impl KvEventHost for IndexHost {
@@ -117,7 +121,7 @@ impl KvEventHost for IndexHost {
         let (indexer, created) = match self.indexers.entry(model.to_string()) {
             Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             Entry::Vacant(entry) => {
-                let index = Arc::new(KvIndex::chain());
+                let index = Arc::new(KvIndex::chain_with_external(self.external_capacity));
                 entry.insert(Arc::clone(&index));
                 (index, true)
             }
@@ -173,21 +177,39 @@ impl KvEventHost for IndexHost {
 }
 
 impl KvEventMonitor {
-    /// A monitor whose models get chain indexes.
+    /// A monitor whose models get chain indexes with external-tier indexing off.
     pub fn new() -> Self {
+        Self::with_external_tier(0)
+    }
+
+    /// A monitor whose models get chain indexes with a bounded shared
+    /// external-tier lane (`0` = disabled).
+    pub fn with_external_tier(external_capacity: usize) -> Self {
         let indexers = Arc::new(DashMap::new());
         let block_sizes = Arc::new(DashMap::new());
         let host = Arc::new(IndexHost {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
+            external_capacity,
         });
         Self {
             indexers,
             block_sizes,
             collector: KvEventCollector::new(host),
             stats_task: parking_lot::Mutex::new(None),
+            external_capacity,
         }
+    }
+
+    /// Whether this monitor admits shared external-tier and remote KV events.
+    pub fn indexes_external(&self) -> bool {
+        self.external_capacity > 0
+    }
+
+    /// Configured per-model capacity of the shared external-tier lane.
+    pub fn external_capacity(&self) -> usize {
+        self.external_capacity
     }
 
     /// Route the load records on every worker's event stream to the worker
@@ -227,6 +249,9 @@ impl KvEventMonitor {
             moved_hashes: stats.moved_hashes,
             engine_conflicts: stats.engine_conflicts,
             cap_refusals: stats.cap_refusals,
+            external_blocks_live: stats.external_blocks_live,
+            external_evictions: stats.external_evictions,
+            external_invalidations: stats.external_invalidations,
         }
     }
 
@@ -239,6 +264,11 @@ impl KvEventMonitor {
         if let Some(stats) = index.chain_stats() {
             Metrics::set_kv_index_chain_stats(model_id, &Self::chain_counters(&stats));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_index_for_test(model_id: &str, index: &KvIndex) {
+        Self::publish_index(model_id, index);
     }
 
     /// Zero a model's index-shape gauges once its index is dropped. The

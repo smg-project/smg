@@ -82,6 +82,118 @@ impl ChainIndex {
         walked
     }
 
+    /// Lock-free lookup of consecutive leading blocks of `content_hashes` held in the
+    /// shared external lane. Takes no locks and allocates nothing.
+    pub fn external_depth<T>(&self, content_hashes: &[T], hash_of: impl Fn(&T) -> u64) -> u32 {
+        self.external_depth_counted(content_hashes, hash_of).1
+    }
+
+    fn external_depth_counted<T>(
+        &self,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+    ) -> (usize, u32) {
+        let Some(first) = content_hashes.first() else {
+            return (0, 0);
+        };
+        if !self.has_external_blocks() {
+            return (0, 0);
+        }
+        let Some(entry) = self.head_entry(hash_of(first)) else {
+            return (0, 0);
+        };
+        let (mut run_id, mut expected) = entry;
+        let mut position = 0usize;
+        let mut walked = 0usize;
+        loop {
+            let run = self.slab.run(run_id);
+            let (window, version) = run.snapshot();
+            if (version >> 32) as u32 != expected {
+                break;
+            }
+            let ext = window.external as usize;
+            let len = window.len as usize;
+            let available = ext.min(len).min(content_hashes.len() - position);
+            let matched = if available == 0 {
+                0
+            } else {
+                let hashes = self.arena.words(window.block + window.base, available);
+                content_hashes[position..position + available]
+                    .iter()
+                    .zip(hashes)
+                    .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
+                    .count()
+            };
+            let next = if matched > 0 && position + matched < content_hashes.len() {
+                self.arena.table_find(
+                    window.children,
+                    self.child_key(matched, hash_of(&content_hashes[position + matched])),
+                )
+            } else {
+                None
+            };
+            if !run.confirm(version) {
+                continue;
+            }
+            walked += 1;
+            if matched == 0 {
+                break;
+            }
+            position += matched;
+            match next {
+                Some((child, generation)) => {
+                    run_id = child;
+                    expected = generation;
+                }
+                None => break,
+            }
+        }
+        (walked, position as u32)
+    }
+
+    /// Single-walk lock-free lookup returning `(runs_walked, external_depth)` while
+    /// populating `kept` with up to `cap` deepest per-worker Device/Host holders within
+    /// `within` (exactly as [`Self::deepest_into`] does). Even when `cap == 0` or `within` is
+    /// empty, walks the shared external path when [`Self::has_external_blocks`] is true.
+    pub fn deepest_with_external_into<T>(
+        &self,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        within: &[u64],
+        cap: usize,
+        below: impl FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> (usize, u32) {
+        kept.clear();
+        let Some(first) = content_hashes.first() else {
+            return (0, 0);
+        };
+        if !self.has_external_blocks() {
+            return (
+                self.deepest_into(content_hashes, hash_of, within, cap, below, kept),
+                0,
+            );
+        }
+        if cap == 0 || within.is_empty() {
+            return self.external_depth_counted(content_hashes, hash_of);
+        }
+        let Some(entry) = self.head_entry(hash_of(first)) else {
+            return (0, 0);
+        };
+        let mut deepest = Deepest {
+            within,
+            cap,
+            below,
+            kept,
+            cut: Group::NONE,
+            coming: Group::NONE,
+            seen: 0,
+        };
+        let result = self.walk_from_with_external(entry, content_hashes, hash_of, &mut deepest);
+        deepest.finish();
+        result
+    }
+
     /// The run under the root that starts with the content hash `first`, with its generation:
     /// whether any worker holds a chain starting there, read under the root's version. This is
     /// the lookup's first step, and what lets a sharded lookup pass over a shard that cannot
@@ -262,6 +374,150 @@ impl ChainIndex {
             }
             emit(&alive[..words], position as u32, holders);
             walked
+        })
+    }
+
+    /// Single-walk lookup combining per-worker coverage with shared external-tier depth.
+    fn walk_from_with_external<T, H: Holders>(
+        &self,
+        entry: (u32, u32),
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        holders: &mut H,
+    ) -> (usize, u32) {
+        let (mut run_id, mut expected) = entry;
+        let words = self.coverage_words();
+        let mut alive = [0u64; MAX_WORDS];
+        let mut workers_alive = true;
+        let mut ext_alive = true;
+        let mut ext_depth = 0u32;
+        PARTIAL_BUFFER.with(|buffer| {
+            let mut partial = buffer.borrow_mut();
+            let mut position = 0usize;
+            let mut walked = 0usize;
+            loop {
+                let run = self.slab.run(run_id);
+                let (window, version) = run.snapshot();
+                if (version >> 32) as u32 != expected {
+                    break;
+                }
+                let len = window.len as usize;
+                let ext = (window.external as usize).min(len);
+                let limit = if workers_alive { len } else { ext };
+                let available = limit.min(content_hashes.len() - position);
+                let matched = if available == 0 {
+                    0
+                } else {
+                    let hashes = self.arena.words(window.block + window.base, available);
+                    content_hashes[position..position + available]
+                        .iter()
+                        .zip(hashes)
+                        .take_while(|(content, slot)| {
+                            hash_of(content) == slot.load(Ordering::Relaxed)
+                        })
+                        .count()
+                };
+                let mut held = [0u64; MAX_WORDS];
+                let mut partials = 0usize;
+                if workers_alive {
+                    let coverage = self.slab.coverage(run_id);
+                    for (index, word) in held[..words].iter_mut().enumerate() {
+                        *word = coverage.word(index);
+                    }
+                    if window.partials != NONE
+                        && (position == 0
+                            || alive[..words]
+                                .iter()
+                                .zip(&held)
+                                .any(|(word, whole)| word & !whole != 0))
+                    {
+                        let (_, used) = self.arena.partials_shape(window.partials);
+                        for slot in self.arena.words(window.partials + 2, used) {
+                            let entry = slot.load(Ordering::Relaxed);
+                            if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
+                                partial[partials] = entry;
+                                partials += 1;
+                            }
+                        }
+                        for (index, word) in held[..words].iter_mut().enumerate() {
+                            *word |= coverage.word(index);
+                        }
+                    }
+                }
+                let next = if matched > 0 && position + matched < content_hashes.len() {
+                    self.arena.table_find(
+                        window.children,
+                        self.child_key(matched, hash_of(&content_hashes[position + matched])),
+                    )
+                } else {
+                    None
+                };
+                if !run.confirm(version) {
+                    continue;
+                }
+                walked += 1;
+                if matched == 0 {
+                    break;
+                }
+                if ext_alive {
+                    if ext >= matched {
+                        ext_depth = (position + matched) as u32;
+                    } else {
+                        ext_depth = (position + ext) as u32;
+                        ext_alive = false;
+                    }
+                }
+                if workers_alive {
+                    let mut through = [0u64; MAX_WORDS];
+                    for &entry in &partial[..partials] {
+                        let worker = entry as u32;
+                        let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
+                        if held[index] & bit != 0 || (position > 0 && alive[index] & bit == 0) {
+                            continue;
+                        }
+                        let cutoff = (entry >> 32) as usize;
+                        if matched < len && cutoff >= matched {
+                            through[index] |= bit;
+                        } else {
+                            holders.one(worker, (position + cutoff.min(matched)) as u32);
+                            alive[index] &= !bit;
+                        }
+                    }
+                    if position > 0 {
+                        for (index, word) in alive[..words].iter_mut().enumerate() {
+                            let dropped = *word & !held[index] & !through[index];
+                            if dropped != 0 {
+                                holders.word(index, dropped, position as u32);
+                            }
+                        }
+                        for (index, word) in alive[..words].iter_mut().enumerate() {
+                            *word &= held[index] | through[index];
+                        }
+                    } else {
+                        for (index, word) in alive[..words].iter_mut().enumerate() {
+                            *word = held[index] | through[index];
+                        }
+                    }
+                    if alive[..words].iter().all(|word| *word == 0) {
+                        workers_alive = false;
+                    }
+                }
+                if !workers_alive && !ext_alive {
+                    return (walked, ext_depth);
+                }
+                position += matched;
+                match next {
+                    Some((child, generation)) => {
+                        run_id = child;
+                        expected = generation;
+                    }
+                    None => break,
+                }
+            }
+            if workers_alive {
+                emit(&alive[..words], position as u32, holders);
+            }
+            (walked, ext_depth)
         })
     }
 }

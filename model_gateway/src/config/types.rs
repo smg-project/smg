@@ -407,6 +407,15 @@ pub struct RouterConfig {
     /// and is not polled while they flow; the poll is its fallback.
     #[serde(default)]
     pub engine_metrics: bool,
+    /// Admit `KvCacheTier::External` (`cache_level >= 3`) and
+    /// `KvCacheLocality::Remote` KV cache events into a bounded shared
+    /// external-tier prefix lane per model (off by default).
+    #[serde(default)]
+    pub kv_events_external_tier: bool,
+    /// Maximum distinct blocks retained per model in the shared external-tier
+    /// KV index lane before deterministic LRU eviction.
+    #[serde(default = "default_kv_index_external_max_blocks")]
+    pub kv_index_external_max_blocks: usize,
     /// Global multimodal tensor transport mode (`inline` | `shm` | `auto` | `rdma`).
     /// Per-worker `WorkerSpec.multimodal_tensor_transport` overrides this, but
     /// only this setting (or the legacy `mm_pixel_rdma`) turns the RDMA lane
@@ -969,6 +978,17 @@ fn default_role_dp_aware() -> bool {
 
 fn default_worker_overload_protection() -> bool {
     true
+}
+
+/// Default per-model block capacity for the shared external-tier KV index lane.
+pub const DEFAULT_KV_INDEX_EXTERNAL_MAX_BLOCKS: usize = 262_144;
+
+const _: () = assert!(
+    DEFAULT_KV_INDEX_EXTERNAL_MAX_BLOCKS == kv_index::ChainIndex::DEFAULT_EXTERNAL_CAPACITY
+);
+
+fn default_kv_index_external_max_blocks() -> usize {
+    DEFAULT_KV_INDEX_EXTERNAL_MAX_BLOCKS
 }
 
 // A serde default returns the field's type, `Option` included.
@@ -2102,6 +2122,8 @@ impl Default for RouterConfig {
             worker_overload_token_usage: default_worker_overload_token_usage(),
             worker_overload_shed: false,
             engine_metrics: false,
+            kv_events_external_tier: false,
+            kv_index_external_max_blocks: default_kv_index_external_max_blocks(),
             multimodal_tensor_transport: None,
             multimodal_shm_min_bytes: None,
             multimodal_max_inflight_bytes: None,

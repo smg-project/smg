@@ -946,7 +946,7 @@ impl AppContextBuilder {
             .with_mcp_orchestrator(&router_config)
             .await?
             .with_wasm_manager(&router_config)
-            .with_kv_event_monitor()
+            .with_kv_event_monitor(&router_config)
             .with_engine(policy, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages)?
             .webrtc_bind_addr(
@@ -1723,8 +1723,13 @@ impl AppContextBuilder {
     /// is cheap (empty maps) and stays dormant until workers are added; a
     /// model without an events subscription has no index and no index
     /// gauges.
-    fn with_kv_event_monitor(mut self) -> Self {
-        let monitor = Arc::new(KvEventMonitor::new());
+    fn with_kv_event_monitor(mut self, config: &RouterConfig) -> Self {
+        let external_capacity = if config.kv_events_external_tier {
+            config.kv_index_external_max_blocks
+        } else {
+            0
+        };
+        let monitor = Arc::new(KvEventMonitor::with_external_tier(external_capacity));
         debug!("Created KV event monitor for the workers' KV-event and load streams");
         // The load records on the streams are polls of the worker.
         if let Some(worker_monitor) = &self.worker_monitor {
@@ -1988,7 +1993,7 @@ mod tests {
         let config = config_with_policy(policy);
         AppContextBuilder::new()
             .with_policy_registry(&config)
-            .with_kv_event_monitor()
+            .with_kv_event_monitor(&config)
             .kv_event_monitor
             .is_some()
     }
@@ -2101,7 +2106,7 @@ mod tests {
         let config = config_with_policy(PolicyConfig::Random);
         let builder = AppContextBuilder::new()
             .with_policy_registry(&config)
-            .with_kv_event_monitor();
+            .with_kv_event_monitor(&config);
         assert!(builder.kv_event_monitor.is_some());
         let registry = builder
             .policy_registry
@@ -2111,6 +2116,31 @@ mod tests {
         let cache_aware =
             as_cache_aware(policy.as_ref()).expect("the label's policy is cache-aware");
         assert!(cache_aware.kv_event_monitor_is_set_for_test());
+    }
+
+    #[test]
+    fn kv_event_monitor_respects_external_tier_router_config() {
+        let off_config = RouterConfig::default();
+        let off_builder = AppContextBuilder::new().with_kv_event_monitor(&off_config);
+        let off_monitor = off_builder
+            .kv_event_monitor
+            .as_ref()
+            .expect("kv_event_monitor built");
+        assert!(!off_monitor.indexes_external());
+        assert_eq!(off_monitor.external_capacity(), 0);
+
+        let on_config = RouterConfig {
+            kv_events_external_tier: true,
+            kv_index_external_max_blocks: 8192,
+            ..RouterConfig::default()
+        };
+        let on_builder = AppContextBuilder::new().with_kv_event_monitor(&on_config);
+        let on_monitor = on_builder
+            .kv_event_monitor
+            .as_ref()
+            .expect("kv_event_monitor built");
+        assert!(on_monitor.indexes_external());
+        assert_eq!(on_monitor.external_capacity(), 8192);
     }
 
     /// A dropped context lets its worker monitor go: the monitor holds the
@@ -3317,7 +3347,7 @@ policy:
         let builder = AppContextBuilder::new()
             .with_worker_registry()
             .with_policy_registry(&config)
-            .with_kv_event_monitor();
+            .with_kv_event_monitor(&config);
         let monitor = builder
             .kv_event_monitor
             .as_ref()

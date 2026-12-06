@@ -26,7 +26,7 @@ use self::{
 use crate::{
     config::{
         AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        DEFAULT_KV_INDEX_EXTERNAL_MAX_BLOCKS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     secrets::SecretFiles,
     server::{self, posture::SecretSources, Extensions, ServerConfig, DEFAULT_SHUTDOWN_GRACE_SECS},
@@ -394,6 +394,22 @@ struct RoutingArgs {
     /// Interval in seconds between worker startup checks
     #[arg(long, default_value_t = 30, help_heading = "Worker Configuration")]
     worker_startup_check_interval: u64,
+
+    /// Admit `KvCacheTier::External` (`cache_level >= 3`) and
+    /// `KvCacheLocality::Remote` KV cache events into a bounded shared
+    /// external-tier prefix lane per model (off by default)
+    #[arg(long, default_value_t = false, help_heading = "Worker Configuration")]
+    kv_events_external_tier: bool,
+
+    /// Maximum distinct blocks retained per model in the shared external-tier
+    /// KV index lane before deterministic LRU eviction
+    #[arg(
+        long,
+        default_value_t = DEFAULT_KV_INDEX_EXTERNAL_MAX_BLOCKS,
+        value_parser = parse_positive_usize,
+        help_heading = "Worker Configuration"
+    )]
+    kv_index_external_max_blocks: usize,
 
     // ==================== Routing Policy ====================
     /// Load balancing policy to use. Defaults to cache_aware. A policy
@@ -2426,6 +2442,44 @@ mod tests {
         let built = config.registration_settings().overload_defaults;
         assert_eq!(built.waiting_requests, Some(32));
         assert_eq!(built.token_usage, Some(0.9));
+    }
+
+    #[test]
+    fn external_tier_flags_flow_into_both_configs_and_stand_beside_a_document() {
+        let defaults = cli_args_from(&[]);
+        let default_router = defaults.to_router_config(vec![], vec![]).unwrap();
+        assert!(!default_router.kv_events_external_tier);
+        assert_eq!(default_router.kv_index_external_max_blocks, 262_144);
+        let default_server = defaults.to_server_config(default_router).unwrap();
+        assert!(!default_server.router_config.kv_events_external_tier);
+        assert_eq!(
+            default_server.router_config.kv_index_external_max_blocks,
+            262_144
+        );
+
+        let (file, document) = policy_file("round_robin").expect("a policy document file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        let cli = cli_args_from(&[
+            "--grand-central",
+            "on",
+            "--policy-spec",
+            path,
+            "--kv-events-external-tier",
+            "--kv-index-external-max-blocks",
+            "4096",
+        ]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert_eq!(router_config.policy_document_in_force(), Ok(document));
+        assert!(router_config.kv_events_external_tier);
+        assert_eq!(router_config.kv_index_external_max_blocks, 4096);
+        let server_config = cli.to_server_config(router_config).unwrap();
+        assert!(server_config.router_config.kv_events_external_tier);
+        assert_eq!(
+            server_config.router_config.kv_index_external_max_blocks,
+            4096
+        );
+
+        assert!(Cli::try_parse_from(["smg", "--kv-index-external-max-blocks", "0"]).is_err());
     }
 
     /// The flags under the routing policy heading a document does not

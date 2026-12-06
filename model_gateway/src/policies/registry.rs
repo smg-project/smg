@@ -1002,12 +1002,12 @@ impl PolicyRegistry {
     /// Set KV event monitor (thread-safe, can be called after initialization).
     /// Propagates to all existing cache-aware policies (including default, prefill, decode).
     pub fn set_kv_event_monitor(&self, monitor: Option<Arc<KvEventMonitor>>) {
-        if !self.classic {
-            return;
-        }
         {
             let mut guard = self.kv_event_monitor.write();
             guard.clone_from(&monitor);
+        }
+        if !self.classic {
+            return;
         }
 
         // Propagate to existing cache-aware policies so they don't miss the monitor.
@@ -1973,6 +1973,12 @@ impl PolicyRegistry {
     /// that another kind of worker runs under opens no stream to this one.
     /// The answer is no before an engine stands.
     pub(crate) fn worker_needs_kv_events(&self, worker: &dyn Worker) -> bool {
+        let external_decode = *worker.worker_type() == WorkerType::Decode
+            && self
+                .kv_event_monitor
+                .read()
+                .as_ref()
+                .is_some_and(|monitor| monitor.indexes_external());
         if !self.classic {
             let phase = match worker.worker_type() {
                 WorkerType::Regular => Phase::Single,
@@ -1981,11 +1987,17 @@ impl PolicyRegistry {
                 WorkerType::Encode => Phase::Encode,
             };
             return self.engine().is_some_and(|engine| {
-                let reads = engine.spec().engine().needs_for(worker.model_id(), phase);
-                reads.events
+                let spec = engine.spec();
+                let spec_engine = spec.engine();
+                spec_engine.needs_for(worker.model_id(), phase).events
+                    || (external_decode
+                        && spec_engine
+                            .needs_for(worker.model_id(), Phase::Prefill)
+                            .events)
             });
         }
         self.policy_for_worker(worker).needs_kv_events()
+            || (external_decode && self.get_prefill_policy().needs_kv_events())
     }
 
     /// Initialize cache-aware policy with workers if applicable
