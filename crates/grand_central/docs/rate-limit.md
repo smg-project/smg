@@ -229,6 +229,9 @@ Its answers may hold 400,000 tokens.
   It refills evenly, the whole amount in a minute, and never holds more than the amount.
   The gateway's limiter counts the same way, so one number means one thing in both.
 
+- **One minute can take twice the amount.**
+  A full counter holds the amount, and that minute's refill brings as much again.
+
 ### The charge at the decision
 
 - **One charge a request.**
@@ -529,8 +532,11 @@ Each gateway under it would refuse that spec, and keep the one before it.
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
 So set `share` to one over the number of gateways there too.
-A tenant then gets two budgets at most: the controller's, and the gateways' together.
-A leader's change adds a third in its minute: the new leader's counters start full.
+
+A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.
+In one minute the two can hand out up to four, by [the bucket's rule](#the-bucket): a full counter and its refill at each.
+A leader's change adds one more in its minute: the new leader's counters start full.
+A debt that an end leaves comes on top: it is bounded by the requests in flight, as [What can go wrong](#what-can-go-wrong) says.
 
 - One value and one field are new on the wire.
   The value is the shed's name: the client's door keeps `admission-limit` among the names it reads, as it keeps `binding`.
@@ -687,7 +693,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | A worker sends no usage frame when asked. | Where an admission that is on limits tokens, the gateway asks each HTTP chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
 | A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
-| A new leader has none of the old one's counters. | A tenant can spend three budgets in that minute: the old leader's, the gateways' own by `share`, and the new leader's full one. Not answered: no counter is replicated. |
+| A new leader has none of the old one's counters. | A tenant can spend five budgets in that minute: [the four of any minute](#in-a-hosts-own-process-and-under-a-controller), and the new leader's full one. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant, and maybe no size. Its requests pass a limit by tenant uncounted, with no tokens counted. A limit `by: admission` of requests still bounds them. |
 

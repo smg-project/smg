@@ -310,4 +310,4 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 | A tenant spends a minute's budget in one burst. | That is allowed; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend three budgets in that minute: the old leader's, the gateways' own by `share`, and the new leader's full one. |
+| The controller changes leader. | A tenant can spend five budgets in that minute: a full bucket and its refill at the controller and at the gateways by `share`, and the new leader's full one. |
