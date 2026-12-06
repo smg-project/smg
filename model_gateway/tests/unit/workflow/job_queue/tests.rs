@@ -2901,6 +2901,12 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
         // second 44 to second 64, across the end of the wait.
         let mut spec = WorkerSpec::new(url.as_str());
         spec.health.timeout_secs = Some(30);
+        // The connect is bound as long as the probe. The paused clock can
+        // leap past a loopback handshake the kernel has yet to finish, and
+        // the default connect bound of ten seconds then ends a probe at
+        // half its step's bound: two such probes put the pause between
+        // probes on the DELETE's cancel, and the run ends before the wait.
+        spec.http_pool.connect_timeout_secs = Some(30);
         let job = Job::AddWorker {
             asker,
             config: Box::new(spec),
