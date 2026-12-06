@@ -1230,7 +1230,7 @@ impl Admitted {
     #[inline(never)]
     pub(crate) fn given_up(&self, held: &HeldDecision<'_>, now: impl FnOnce() -> u64) {
         if let Some(key) = key(held.decision, held.lease) {
-            if let Some(charged) = self.taken_under(key) {
+            if let Some(charged) = self.given_up_under(key) {
                 self.untrued(charged, now);
             }
         }
@@ -1239,16 +1239,10 @@ impl Admitted {
     /// [`Self::given_up`] by the key that the word stands under: the word
     /// of a request's charge ends untrued, wherever it stands. A
     /// controller's file tells a lease's words under no seed, so it names
-    /// the key itself: the number of the lease that it filed. A word that
-    /// a controller keeps holds no estimate.
-    pub(crate) fn given_up_under(&self, key: Key) {
-        self.taken_under(key);
-    }
-
-    /// Takes the word of the charge kept under `key`, wherever it stands,
-    /// and answers the one that stood with the requests that are out: a
-    /// single's, which alone may hold an estimate.
-    fn taken_under(&self, key: Key) -> Option<Charged> {
+    /// the key itself: the number of the lease that it filed. The answer
+    /// is the word that stood with the requests that are out: a single's,
+    /// which alone may hold an estimate, and never does at a controller.
+    pub(crate) fn given_up_under(&self, key: Key) -> Option<Charged> {
         let mut kept = self.bookings.of(key).lock();
         kept.chosen.remove(&key);
         kept.asked.remove(&key);
