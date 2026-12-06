@@ -1,6 +1,8 @@
 //! A band's own words in a host's own process, from the document to the
 //! ticket: the entry of an admission's `bands` that names a request's band
-//! states the wait its ticket is told and the cap that sheds the next.
+//! states the wait its ticket is told and the cap that sheds the next, and
+//! an entry's reserve keeps its share of every load limit from the bands
+//! under it.
 
 use super::*;
 
@@ -64,4 +66,166 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
     );
     assert!(shed, "the admission holds three tickets: {over:?}");
     drop(fitted);
+}
+
+/// `document`, whose admission `batch` lists one entry: the bands from -10
+/// to -1, which reserve half of every load limit.
+fn reserving(mut document: PolicySpec) -> PolicySpec {
+    let entry = json!({ "priority": { "min": -10, "max": -1 }, "reserved_share": 0.5 });
+    let batch = document.admissions.get_mut("batch");
+    batch.expect("the admission").bands = vec![serde_json::from_value(entry).expect("an entry")];
+    document
+}
+
+/// What `engine` counted of the admission `batch` under the answer
+/// `result` in `band`: one of the four bands that are counted by name, or
+/// `None` for every other band together.
+fn counted_in(engine: &InProcess, band: Option<i32>, result: AdmissionResult) -> u64 {
+    let mut count = 0;
+    engine.admission_counts(|row| {
+        if row.admission == "batch" && row.band == band && row.result == result {
+            count = row.count;
+        }
+    });
+    count
+}
+
+/// An entry's reserve keeps its share of every load limit from the bands
+/// under the entry. A request of such a band takes a ticket at its band's
+/// ceiling, while the load limit's use is under its whole ceiling, and a
+/// request of the entry's own band is placed at once into the reserve. The
+/// ticket's turn comes where the use falls under its band's ceiling.
+#[tokio::test]
+async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it() {
+    // Two workers of two sends each: the load limit's ceiling is four, and
+    // the bands under the entry read two of it.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let mut low: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let waits = place(-100, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the band's ceiling is two: {waits:?}");
+    };
+    assert_eq!(held(engine).0, [2.0], "half of the load limit stands free");
+    // The entry's own band reads the whole ceiling, past the ticket.
+    let high: Vec<_> = (0..2)
+        .map(|_| place(-5, None).expect("the reserve"))
+        .collect();
+    assert_eq!(held(engine).0, [4.0]);
+    // The band -5 is counted with the bands that have no row of their own.
+    assert_eq!(counted_in(engine, None, AdmissionResult::Passed), 2);
+
+    // The reserve empties, and the use stands at the lower band's ceiling.
+    drop(high);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine).0, [2.0], "no turn at its band's ceiling");
+    // A place under that ceiling frees: the ticket's turn comes.
+    drop(low.pop());
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(held(engine).0, [2.0], "the turn books the ticket's part");
+    let placed = place(-100, Some(ticket)).expect("its turn came");
+    drop((placed, low));
+}
+
+/// Under `count-only` a reserve holds nothing and is counted: a request of
+/// a band under the entry that finds its band's ceiling full is placed at
+/// once and counted `would-hold`, while the load limit's use is under its
+/// whole ceiling. A request of the entry's own band passes into the
+/// reserve.
+#[test]
+fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
+    // Two workers of two sends each: the load limit's ceiling is four, and
+    // the bands under the entry read two of it.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = log_hosted(&reserving(logging(
+        stock("round_robin"),
+        1,
+        load_limits,
+        1.0,
+    )));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    // Nothing is booked at the whole share: a send alone is in the use.
+    let mut sent = [place(-100), place(-100)];
+    for placed in &mut sent {
+        placed.sent(Side::Single);
+    }
+    assert_eq!(held(engine).0, [2.0]);
+    let over = place(-100);
+    let high = place(-5);
+    let low = |result| counted_in(engine, Some(-100), result);
+    assert_eq!(low(AdmissionResult::Passed), 2);
+    assert_eq!(low(AdmissionResult::WouldHold), 1, "at its band's ceiling");
+    // The band -5 is counted with the bands that have no row of their own.
+    assert_eq!(counted_in(engine, None, AdmissionResult::Passed), 1);
+    assert_eq!(counted_in(engine, None, AdmissionResult::WouldHold), 0);
+    drop((sent, over, high));
+}
+
+/// A load limit is crossed and clears for a band by the band's own ceiling.
+/// At its whole ceiling it is crossed for every band, and it clears first
+/// for the bands over the reserve, at the reopen mark of the whole ceiling.
+/// The bands under the reserve wait on, until the use is back at the reopen
+/// mark of their own ceiling.
+#[tokio::test]
+async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() {
+    // Four workers of two sends each: the load limit's ceiling is eight,
+    // and it reopens at four. The bands under the entry read four of it,
+    // and reopen at two.
+    let load_limits = json!([{
+        "used": { "sent.requests": 1 },
+        "capacity": 2,
+        "reopen": 0.5,
+    }]);
+    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 8)));
+    let members = PublishedList::new(pool(4));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let waits = |priority: i32| match place(priority, None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no room for the band {priority}: {other:?}"),
+    };
+    // The use behind the upkeep's pass, which gives each ticket that fits
+    // its turn.
+    let swept = || {
+        engine.sweep(Instant::now());
+        held(engine).0
+    };
+    let mut low: Vec<_> = (0..4).map(|_| place(-100, None).expect("room")).collect();
+    let lower = waits(-100);
+    let mut high: Vec<_> = (0..4)
+        .map(|_| place(-5, None).expect("the reserve"))
+        .collect();
+    let upper = waits(-5);
+    assert_eq!(held(engine).0, [8.0]);
+
+    // Over the whole ceiling's reopen mark no ticket's turn comes.
+    high.truncate(1);
+    assert_eq!(swept(), [5.0], "crossed for every band");
+    // At that mark the load limit clears for the band over the reserve.
+    high.clear();
+    assert_eq!(swept(), [5.0], "the upper ticket's turn books its part");
+    assert_eq!(engine.turn(upper).await, Turn::Now);
+    let upper = place(-5, Some(upper)).expect("its turn came");
+    // Under the lower band's ceiling and over its reopen mark, the lower
+    // ticket waits on.
+    low.truncate(2);
+    assert_eq!(swept(), [3.0], "crossed for the bands under the reserve");
+    // At its own reopen mark its turn comes.
+    low.truncate(1);
+    assert_eq!(swept(), [3.0], "the lower ticket's turn books its part");
+    assert_eq!(engine.turn(lower).await, Turn::Now);
+    let lower = place(-100, Some(lower)).expect("its turn came");
+    drop((upper, lower, low));
 }

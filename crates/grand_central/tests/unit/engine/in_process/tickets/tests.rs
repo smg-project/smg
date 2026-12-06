@@ -72,7 +72,8 @@ struct Pool {
     floor: i32,
     terms: Terms,
     /// What the entries of the admission's `bands` say: none, but in the
-    /// cases of a band's own words.
+    /// cases of a band's own words. A band books under the room that the
+    /// reserves of the entries over it leave.
     entries: BandEntries,
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
@@ -100,8 +101,12 @@ impl Room for Pool {
         (self.floor..0).contains(&band)
     }
 
-    fn book(&self, _: Part, _: u8) -> bool {
-        let fits = self.booked.get() < self.free.get();
+    fn book(&self, _: Part, _: u8, band: i32) -> bool {
+        // A band's own ceiling: the room, less the reserves of the entries
+        // over the band.
+        let level = self.entries.level_of(band);
+        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
+        let fits = f64::from(self.booked.get()) < ceiling;
         if fits {
             self.booked.set(self.booked.get() + 1);
         }

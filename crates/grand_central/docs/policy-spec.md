@@ -435,6 +435,8 @@ At `queue_size` tickets the next request is shed under `admission`.
 
 An entry of `bands` sets `queue_timeout_ms` and `queue_size` for a range of the held bands: a longest wait of their own, and a cap of their own beside the admission's.
 A band at its entry's cap is shed the same way, while the other bands still take tickets.
+An entry's `reserved_share` keeps that share of every load limit free of the bands under the entry.
+Such a band is held at its own ceiling, while a request of the entry's bands is still placed.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -464,7 +466,7 @@ It keeps fewer held requests than that bound instead: the next one that would wa
 | `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a load limit |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a load limit |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a load limit |
-| `bands` | What a range of the held bands states of its own tickets, at most 4 entries. With none, every band reads the admission's `queue_size` and `queue_timeout_ms`. | None |
+| `bands` | What a range of the held bands states of its own tickets, and what it reserves: at most 4 entries. With none, every band reads the admission's `queue_size` and `queue_timeout_ms`. | None |
 | `share` | A host's part of a load limit's room and of a rate limit's budget: above 0, at most 1. Under 1, a `count-only` pass stays booked until its send. | `1` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -491,13 +493,14 @@ A limit is a budget for a minute:
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 
-An entry of `bands` states what the hold keeps for the tickets of a range of its bands:
+An entry of `bands` states what the hold keeps for a range of its bands:
 
 | Field | What it holds | Default |
 |---|---|---|
 | `priority` | The entry's bands, from `min` to `max`, inside the admission's `priority`. Write one bound or both. | Required |
 | `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
+| `reserved_share` | The share of every load limit's ceiling that the bands under the entry leave free, from 0 to under 1. Above 0 only where a held band lies under it. | `0` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -534,6 +537,15 @@ An entry of `bands` states what the hold keeps for the tickets of a range of its
 
 - Under a controller an entry's `queue_size` is the fleet's, as the admission's is.
   Where its controller gives no answer, a gateway bounds its own tickets by each entry's `queue_size` too.
+
+- A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every entry above the band.
+  A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
+
+- The `reserved_share` of an admission's entries sum under 1, so the lowest band keeps a part of every load limit.
+  Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
+
+- Under a controller a band's ceiling is one number for the fleet.
+  With no controller each gateway takes it inside its `share`.
 
 - A pushed spec that changes `bands` puts no ticket out, and each ticket keeps the wait it was told.
   The later entries count the tickets that wait, each by its band.

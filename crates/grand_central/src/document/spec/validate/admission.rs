@@ -407,9 +407,11 @@ fn check_hold(
 
 /// The entries of an admission's `bands`, under `at`: four at the most,
 /// each a range of bands inside the admission's own, with no band in two
-/// of them, and each of an entry's two words in its range. An entry that
-/// states `priority` alone reads the admission's two. The admission's own
-/// range and its cap passed their checks ahead of this.
+/// of them, and each of an entry's words in its range. An entry that
+/// states `priority` alone reads the admission's two and reserves nothing.
+/// The entries' reserves sum under 1, and an entry reserves only where a
+/// held band lies under it. The admission's own range and its cap passed
+/// their checks ahead of this.
 fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
     let listed = admission.bands.len();
     if listed > MAX_ADMISSION_BANDS {
@@ -444,6 +446,29 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
         if let Some(ms) = entry.queue_timeout_ms.filter(waits) {
             return Err(at.bad("queue_timeout_ms", ms, "a whole number from 1 to 3599999"));
         }
+        if !(0.0..1.0).contains(&entry.reserved_share) {
+            let reason = "a number from 0 to under 1";
+            return Err(at.bad("reserved_share", entry.reserved_share, reason));
+        }
+        // A reserve keeps room from the held bands under its entry: where
+        // none lies under it, no request would read it.
+        if entry.reserved_share > 0.0 && least == held.0 {
+            let reason = "above 0 only where a held band lies under the entry";
+            return Err(at.bad("reserved_share", entry.reserved_share, reason));
+        }
+    }
+    // The lowest band keeps a part of every load limit: the reserves
+    // together stay under the whole of it. They are summed as the hold sums
+    // them, the highest entry first, so the part it keeps is above zero.
+    let shares = admission.bands.iter();
+    let mut shares: Vec<_> = shares
+        .map(|entry| (ends(&entry.priority).0, entry.reserved_share))
+        .collect();
+    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
+    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
+    if reserved >= 1.0 {
+        let reason = "entries whose `reserved_share` sum under 1";
+        return Err(at.bad("bands", reserved, reason));
     }
     Ok(())
 }
