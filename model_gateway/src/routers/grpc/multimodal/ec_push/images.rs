@@ -22,7 +22,7 @@ fn tokens(request: &vllm::GenerateRequest) -> Option<&[u32]> {
 
 /// Batch images assigned to the same E; leave single-E and mixed media alone.
 pub(super) fn split(
-    request: &ProtoGenerateRequest,
+    request: &mut ProtoGenerateRequest,
     assignments: &[EncodeWorkerAssignment],
     anchor: u32,
 ) -> Option<Vec<ImageGroup>> {
@@ -58,17 +58,22 @@ pub(super) fn split(
     if owners.len() < 2 {
         return None;
     }
-    // The request is copied once, whole: an item carries its whole `url` (a
-    // `data:` url is the payload), so a copy per group would copy every
-    // payload once per encoder. The ids and the text of that copy are dropped
-    // and its items taken out; each group then gets the ids it keeps and its
-    // own items, moved.
-    let mut rest = original.clone();
-    let vllm::generate_request::Input::Tokenized(rest_input) = rest.input.as_mut()? else {
+    // The request is copied once: an item carries its whole `url` (a `data:`
+    // url is the payload), so a copy per group would copy every payload once
+    // per encoder. The ids and the text are set aside around that copy, not
+    // copied, and its items are taken out; each group then gets the ids it
+    // keeps and its own items, moved.
+    let vllm::generate_request::Input::Tokenized(prompt) = original.input.as_mut()? else {
         return None;
     };
-    rest_input.original_text = String::new();
-    rest_input.input_ids = Vec::new();
+    let ids = std::mem::take(&mut prompt.input_ids);
+    let text = std::mem::take(&mut prompt.original_text);
+    let mut rest = original.clone();
+    if let Some(vllm::generate_request::Input::Tokenized(prompt)) = original.input.as_mut() {
+        prompt.input_ids = ids;
+        prompt.original_text = text;
+    }
+    let input = tokens(original)?;
     let mut items = std::mem::take(&mut rest.media_refs.as_mut()?.items);
     let mut groups = Vec::with_capacity(owners.len());
     let last = owners.len() - 1;
@@ -109,12 +114,12 @@ pub(super) fn split(
 /// Merge only updates confined to each image anchor. A processor with other
 /// prompt edits falls back to the existing full-prompt encode path.
 pub(super) fn merge(
-    request: &ProtoGenerateRequest,
+    request: &mut ProtoGenerateRequest,
     groups: &[ImageGroup],
     anchor: Option<u32>,
 ) -> Option<ProtoGenerateRequest> {
     let anchor = anchor?;
-    let ProtoGenerateRequest::Vllm(original) = request else {
+    let ProtoGenerateRequest::Vllm(original) = &*request else {
         return None;
     };
     let original_tokens = tokens(original)?;
@@ -236,7 +241,9 @@ pub(super) fn merge(
             transfer_ids.into_iter().collect::<Option<Vec<_>>>()?.into(),
         );
     }
-    let mut merged = request.clone();
+    // The identity below replaces the references, so they are left out of
+    // the copy rather than copied.
+    let mut merged = request.clone_without_mm_pixels_or_media_refs();
     if !merged.apply_media_identity(vllm::MediaIdentity {
         prompt_token_ids: expanded,
         mm_inputs: Some(mm),
