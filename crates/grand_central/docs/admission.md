@@ -1553,7 +1553,7 @@ Log lines come at an edge, and none at a request:
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
 
-- **That price**, by `decide_stream`: 161 instructions more for a single and 100 for a pair, summed over the crate's functions and the copies.
+- **That price**, by `decide_stream`: 196 instructions more for a single and 134 for a pair, summed over the crate's functions and the copies.
 
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary.
   An admission of limits and no line may leave a plain request its one pick or its draw ([Cost](rate-limit.md#cost)).
@@ -1679,11 +1679,12 @@ Log lines come at an edge, and none at a request:
 | `sent_cost` | 3.0 by the placing call. |
 | `cache_aware_held_credited` | At 8 workers, 8.0 by the placing call and 4.0 by `decide_at`. At 64, 13.6 by `decide_at`. |
 | `least_load` under a shadow or a canary | 3.0 by the placing call. |
-| A single a controller serves, by `decide_stream` | 161 at 64 members, summed by function. |
-| A pair a controller serves, by `decide_stream` | 100 at 64 members, summed by function. |
+| A single a controller serves, by `decide_stream` | 196 at 64 members, summed by function. |
+| A pair a controller serves, by `decide_stream` | 134 at 64 members, summed by function. |
 
 A pair cell is counted by the placing call.
 Each row was counted with Callgrind, the `in_process` cells at 8 and 64 workers, for the change that landed the lines.
+The two rows by `decide_stream` add two counts up: the change that landed that price, and a later one that takes 121 instructions from a single.
 That count is older than one test on the send of a placement that holds no lease.
 `cache_aware_held_credited` runs that test, so its row reads low by it.
 

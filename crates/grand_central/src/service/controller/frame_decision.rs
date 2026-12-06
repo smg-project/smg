@@ -480,7 +480,7 @@ fn decide_at(
                         // engine asks where it is lent that tree.
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
-                            front.decide_without_lease_beside(&maker, Some(&asker), now, None)
+                            front.decide_without_lease_asked(&maker, &asker, now)
                         }
                         // A frame that names its worker goes its own way
                         // to its end, out of line, and names no entry.
@@ -867,8 +867,7 @@ fn decide_named(
     } = named;
     let sources = spec.key_sources_by_lookup(frame.model(), phase);
     if !sources.is_some_and(KeySources::names_target) {
-        let (decision, said) =
-            front.decide_without_lease_beside(&maker, Some(&asker), now, None)?;
+        let (decision, said) = front.decide_without_lease_asked(&maker, &asker, now)?;
         return Ok(booked(decision, said, frame, read, true));
     }
     // The places the gateway may take whose worker meets the frame's hard
@@ -899,8 +898,7 @@ fn decide_named(
         Reached::Place(place) => {
             let one = [place];
             let maker = maker.held_to(Some(&one), held.stalled, held.held);
-            let (decision, said) =
-                front.decide_without_lease_beside(&maker, Some(&asker), now, None)?;
+            let (decision, said) = front.decide_without_lease_asked(&maker, &asker, now)?;
             let answer = named_worker::held_answer(decision);
             Ok(booked(answer, said, frame, read, true))
         }
@@ -912,8 +910,7 @@ fn decide_named(
         }
         Reached::NoneToCount => {
             let unkeyed = maker.unkeyed();
-            let (decision, said) =
-                front.decide_without_lease_beside(&unkeyed, Some(&asker), now, None)?;
+            let (decision, said) = front.decide_without_lease_asked(&unkeyed, &asker, now)?;
             Ok(booked(decision, said, frame, read, false))
         }
     }
