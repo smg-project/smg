@@ -481,10 +481,10 @@ pub(super) fn to_json(value: &Value) -> String {
 }
 
 /// `[tool["function"] for tool in tools]`
-pub(super) fn tools_from_openai_format(tools: &[Value]) -> Vec<Value> {
+pub(super) fn tools_from_openai_format(tools: &[Value]) -> Vec<&Value> {
     tools
         .iter()
-        .filter_map(|tool| tool.get("function").cloned())
+        .filter_map(|tool| tool.get("function"))
         .collect()
 }
 
@@ -514,7 +514,7 @@ pub(super) struct Turn<'m> {
     pub(super) msg: &'m Value,
     pub(super) role: &'m str,
     pub(super) content: &'m str,
-    pub(super) tools: Option<Vec<Value>>,
+    pub(super) tools: Option<Vec<&'m Value>>,
     /// The turn's response format when the reference would render one: its
     /// encoders test the field with Python's truthiness (see [`truthy`]).
     pub(super) response_format: Option<&'m Value>,
@@ -586,8 +586,8 @@ pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
 
 /// The tool schemas as the tools templates take them: each tool's JSON, one
 /// per line.
-pub(super) fn tool_schemas(tools: &[Value]) -> String {
-    let schemas: Vec<String> = tools.iter().map(to_json).collect();
+pub(super) fn tool_schemas(tools: &[&Value]) -> String {
+    let schemas: Vec<String> = tools.iter().copied().map(to_json).collect();
     schemas.join("\n")
 }
 
@@ -642,9 +642,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 /// is the dialect's tools template.
 pub(super) fn push_tools_and_response_format(
     prompt: &mut String,
-    tools: Option<&[Value]>,
+    tools: Option<&[&Value]>,
     response_format: Option<&Value>,
-    render_tools: fn(&[Value]) -> String,
+    render_tools: fn(&[&Value]) -> String,
 ) {
     if let Some(tools) = tools {
         prompt.push_str("\n\n");
@@ -666,7 +666,7 @@ pub(super) fn push_tools_and_response_format(
 pub(super) fn render_system_message(
     prompt: &mut String,
     turn: &Turn<'_>,
-    render_tools: fn(&[Value]) -> String,
+    render_tools: fn(&[&Value]) -> String,
 ) {
     prompt.push_str(turn.content);
     push_tools_and_response_format(
@@ -929,6 +929,27 @@ mod tests {
         let bare = json!({ "role": "system", "content": "x" });
         let turn = Turn::read(0, std::slice::from_ref(&bare)).unwrap();
         assert!(turn.response_format.is_none());
+    }
+
+    /// A turn reads the functions of its tools in place: each entry of its
+    /// list is the function object of the message's own tool, not a copy,
+    /// and a tool without a function stays out of the list.
+    #[test]
+    fn a_turn_reads_the_functions_of_its_tools_in_place() {
+        let msg = json!({
+            "role": "system",
+            "content": "x",
+            "tools": [
+                { "type": "function", "function": { "name": "a", "parameters": { "type": "object" } } },
+                { "type": "function" },
+                { "type": "function", "function": { "name": "b" } },
+            ],
+        });
+        let turn = Turn::read(0, std::slice::from_ref(&msg)).unwrap();
+        let tools = turn.tools.expect("the turn's tools");
+        assert_eq!(tools.len(), 2);
+        assert!(std::ptr::eq(tools[0], &msg["tools"][0]["function"]));
+        assert!(std::ptr::eq(tools[1], &msg["tools"][2]["function"]));
     }
 
     /// The two refusals the read spells for every dialect: an index past the
