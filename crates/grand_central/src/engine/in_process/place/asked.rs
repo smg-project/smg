@@ -1807,6 +1807,14 @@ impl<G: Generation> Asked<'_, G> {
     /// decided here as before. So is one that no later ask would mend,
     /// and one asked again behind a send that failed.
     ///
+    /// No controller judged a request that got no answer, so the host's
+    /// own engine charges and judges it where it decides it. It holds
+    /// that request under no load limit that reads a load report or a
+    /// signal: a host under a controller hears none, and such a load
+    /// limit would hold the request to its longest wait. Under load
+    /// limits that count sends alone the engine judges it by this host's
+    /// own count.
+    ///
     /// The deadline is the one the client keeps
     /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
     /// states, counted from the instant the ask left. So it ends ahead of
@@ -1917,6 +1925,17 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
+                // No controller judged a request that falls to the host's
+                // own engine below, and the request says so to that engine
+                // ([`PlaceRequest::unjudged`]). One that states a ticket of
+                // that engine's own file says no such word: the engine
+                // takes it at that ticket's turn, with the turn's booking
+                // ([`tickets::engines`]).
+                let engines = |stated: Ticket| tickets::engines(stated.id);
+                let request = &PlaceRequest {
+                    unjudged: !request.ticket.is_some_and(engines),
+                    ..*request
+                };
                 let again = asks_again(cause.as_ref(), asks);
                 if let Some(stated) = request.ticket {
                     // Its controller may still hold the ticket the request

@@ -4,7 +4,7 @@
 //! charges it no second time: not at the pick, and not at its end.
 
 use super::*;
-use crate::engine::framework::admission::booked::tests::charged;
+use crate::{document::spec::TenantSpec, engine::framework::admission::booked::tests::charged};
 
 /// An engine whose host said that it holds requests, whose own admission
 /// runs under `enforce` over one load limit that reads a load report.
@@ -273,4 +273,73 @@ async fn a_retry_behind_a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the
     given_up.ended(Side::Single, long_answer());
     assert_eq!(spent_and_kept(&host), (0.0, 0), "its end takes nothing");
     drop(given_up);
+}
+
+/// An engine whose host said that it holds requests and states tenants,
+/// under a document that states every tenant's highest band at [`TOP`]
+/// (`tenants`). Its first binding takes the bands above [`TOP`] under a
+/// profile of another name, with no admission. So a request that states
+/// such a band is decided by the admission's binding only where the
+/// engine cuts its band.
+fn cutting() -> InProcess {
+    let mut document = admitting("enforce");
+    let other = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let other = other.profiles.into_values().next();
+    let other = other.expect("the preset's profile");
+    document.profiles.insert("above".into(), other);
+    let mut above = document.bindings[0].clone();
+    above.admission = None;
+    above.profile = Some("above".into());
+    above.matcher.priority = Some(Bounds {
+        min: Some(TOP + 1),
+        max: None,
+    });
+    document.bindings.insert(0, above);
+    let highest = TenantSpec {
+        max_priority: Some(TOP),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    document.generation = 1;
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    InProcess::new(applied.expect("the document validates"))
+}
+
+/// The requests that the host's own engine counted as cut to their
+/// tenant's highest band, off its page.
+fn cuts_counted(host: &Host) -> u64 {
+    let mut page = String::new();
+    host.engine.render_series(&mut page);
+    let row = "smg_policy_tenant_priority_cut_total ";
+    let count = page.lines().find_map(|line| line.strip_prefix(row));
+    count.expect("the count's row").parse().expect("a count")
+}
+
+/// Under a document that states a tenant's highest band the host's own
+/// engine cuts the band of a given-up pick's request as it cuts any
+/// other: the request is decided by the binding of the band it is cut
+/// to. The engine counts no cut of that request: its controller judged
+/// it, and counted its own frame by its own document. An arrival of this
+/// host's that states the same band is decided by the same binding, and
+/// is counted once.
+#[tokio::test(start_paused = true)]
+async fn a_pick_given_up_is_placed_in_its_cut_band_and_its_host_counts_no_cut() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(cutting(), 2, &peer);
+    let above = PlaceRequest {
+        priority: TOP + 1,
+        ..host.request()
+    };
+    // The placement is the admission's binding's: under the band as the
+    // request states it, the first binding's profile would decide it.
+    let given_up = placed_behind_a_pick_given_up(&host, &mut peer, &above).await;
+    assert_eq!(cuts_counted(&host), 0, "its controller judged the request");
+    let arrival = host.engine.place(&above).expect("room");
+    assert_eq!(arrival.profile, given_up.profile, "the same binding");
+    assert_eq!(cuts_counted(&host), 1, "the arrival's cut alone");
+    drop((given_up, arrival));
 }

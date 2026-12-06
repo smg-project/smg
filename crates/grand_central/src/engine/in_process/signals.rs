@@ -276,7 +276,7 @@ pub(super) fn decide<'a, 'k>(
                 // An admission that keeps a booking answers a request of a
                 // band it holds, and decides one that passes
                 // ([`hold::single`]).
-                let judged = admitted::judge(own, &request.facts, &[members], loads, now);
+                let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
                 if let Some(load_limits) = judged {
                     return hold::single(
                         own,
@@ -383,7 +383,7 @@ fn decide_settling<'a>(
     // with this thread for the filing, and the hold is handed none of it.
     let kept = if asker.is_some() { Charged::NONE } else { word };
     if super::made::first_ask(late) {
-        let judged = admitted::judge(own, &request.facts, &[members], loads, now);
+        let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
         if let Some(load_limits) = judged {
             let decision = hold::single_charged(
                 own,

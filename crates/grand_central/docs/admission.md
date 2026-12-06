@@ -1292,7 +1292,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
   A host that matches the controller's frame whole, or writes a `DecideRequest` as a literal, no longer builds as it is.
 
 **Late, gone, or a new leader.**
-Only the controller places a request of a held band.
+Only the controller places a request of a held band, but where the list below says that a gateway's own engine decides.
 For those bands that changes the design's decision 6, which lets a gateway decide by itself.
 
 - With no answer in time, a gateway places no request of a band that its own spec holds.
@@ -1312,7 +1312,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   So it is where the controller said it was busy, or where the link had no credit or no session.
 
 - A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
-  Where only some of them name it, the gateway's own engine decides the request, as it decides a retry.
+  Where only some of them name it, the gateway's own engine decides the request, as it decides an ask that cannot leave.
 
 - The gateway's own ticket waits its band's longest wait at most.
   `queue_size` bounds such tickets by a count of their own, beside the tickets that the gateway's engine issues.
@@ -1331,6 +1331,10 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   That is the pace under the library's controller, whose `Busy` names no time yet.
 
 - An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
+  A first ask that cannot leave takes no ticket, and that engine decides it too.
+
+- **That engine judges such a request by its own load limits where they read nothing but `sent.` terms**, as a gateway alone does, by `share`.
+  Where one of them reads a `load.` name or a signal, it holds the request under none: no load report reaches that gateway.
 
 - The ask names the ticket it has, and waits as long as that ticket has left.
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
