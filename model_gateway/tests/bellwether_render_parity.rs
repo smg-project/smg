@@ -214,6 +214,30 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          a call history, not the encoder's (the cases without a call history match)",
     ),
     (
+        "glm-5.1/render/native-calls-back-to-back-and-a-result-in-text-parts",
+        "the reference hands the template a tool message's content as one text, its text \
+         parts joined with a newline, whatever the template's content format; the gateway \
+         hands a template of the openai content format the parts \
+         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
+         back to back",
+    ),
+    (
+        "glm-5.2/render/native-calls-back-to-back-and-a-result-in-text-parts",
+        "the reference hands the template a tool message's content as one text, its text \
+         parts joined with a newline, whatever the template's content format; the gateway \
+         hands a template of the openai content format the parts \
+         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
+         back to back",
+    ),
+    (
+        "glm-5.3/render/native-calls-back-to-back-and-a-result-in-text-parts",
+        "the reference hands the template a tool message's content as one text, its text \
+         parts joined with a newline, whatever the template's content format; the gateway \
+         hands a template of the openai content format the parts \
+         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
+         back to back",
+    ),
+    (
         "granite-4.1-3b-llmon-preview/render/*",
         "the checkpoint's template draws a two-character nonce after every role with Jinja's \
          `random` filter; the reference holds one unseeded draw (112 distinct nonces across \
@@ -231,6 +255,60 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
          differently (smg-project/smg#2783)",
+    ),
+    (
+        "inkling-2-mini/render/thinking-kwarg-off",
+        "the format has no thinking switch (its effort is a prompt line, not a toggle) and \
+         the gateway's native encoder refuses a template argument it does not read, \
+         `enable_thinking` here, where the reference is a render of the template the \
+         checkpoint ships",
+    ),
+    (
+        "inkling-2-mini/render/thinking-kwarg-on",
+        "the format has no thinking switch (its effort is a prompt line, not a toggle) and \
+         the gateway's native encoder refuses a template argument it does not read, \
+         `enable_thinking` here, where the reference is a render of the template the \
+         checkpoint ships",
+    ),
+    (
+        "inkling-2-mini/render/tools-call-arguments-object",
+        "the reference is the render of the template the checkpoint ships, which writes the \
+         tool's name as an author in the header of a history call; the gateway's native \
+         encoder follows the model's request format instead, where a call carries its name \
+         in its JSON alone (crates/tokenizer/README.md; pinned by \
+         `tools_use_sorted_native_json_and_http_author_rules`)",
+    ),
+    (
+        "inkling-2-mini/render/tools-history-content-and-call",
+        "the reference is the render of the template the checkpoint ships, which writes the \
+         tool's name as an author in the header of a history call; the gateway's native \
+         encoder follows the model's request format instead, where a call carries its name \
+         in its JSON alone (crates/tokenizer/README.md; pinned by \
+         `tools_use_sorted_native_json_and_http_author_rules`)",
+    ),
+    (
+        "inkling-2-mini/render/tools-history-parallel-calls",
+        "the reference is the render of the template the checkpoint ships, which writes the \
+         tool's name as an author in the header of a history call; the gateway's native \
+         encoder follows the model's request format instead, where a call carries its name \
+         in its JSON alone (crates/tokenizer/README.md; pinned by \
+         `tools_use_sorted_native_json_and_http_author_rules`)",
+    ),
+    (
+        "inkling-2-mini/render/tools-history-results-reordered",
+        "the reference is the render of the template the checkpoint ships, which writes the \
+         tool's name as an author in the header of a history call; the gateway's native \
+         encoder follows the model's request format instead, where a call carries its name \
+         in its JSON alone (crates/tokenizer/README.md; pinned by \
+         `tools_use_sorted_native_json_and_http_author_rules`)",
+    ),
+    (
+        "inkling-2-mini/render/tools-history-single-call",
+        "the reference is the render of the template the checkpoint ships, which writes the \
+         tool's name as an author in the header of a history call; the gateway's native \
+         encoder follows the model's request format instead, where a call carries its name \
+         in its JSON alone (crates/tokenizer/README.md; pinned by \
+         `tools_use_sorted_native_json_and_http_author_rules`)",
     ),
     (
         "inkling-2-small/render/native-parallel-calls-history",
@@ -312,12 +390,32 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          `tools_use_sorted_native_json_and_http_author_rules`)",
     ),
     (
+        "inkling/render/native-tool-result-name-given-wins",
+        "the request names the tool result `weather_lookup` and the reference writes that \
+         name as the result's author; the gateway's tool message carries no name \
+         (crates/protocols/src/chat.rs), so the render falls back to the matched call's \
+         name, `get_weather`",
+    ),
+    (
+        "jais-3-32b-fp8/render/native-think-field-variants",
+        "the request gives each past turn's thought under `think`, `think_fast` or \
+         `think_faster`, keys the template reads; the gateway reads a turn's thought from \
+         `reasoning_content` or `reasoning` alone (crates/protocols/src/chat.rs), so the \
+         template refuses the turn for want of a thinking key",
+    ),
+    (
         "kimi-k3/render/continue-final-message",
         "the checkpoint's own encoder, which the gateway ports (smg-project/smg#1968), reads no \
          `continue_final_message`: the vendor-code reference renders the final assistant \
          message closed (an empty thought, the response, the end of the message), while the \
          gateway appends the prefill after the generation prompt as the serving engine's \
          prefix append does (smg-project/smg#2434)",
+    ),
+    (
+        "kolibri-1/render/native-thinking-field-in-tool-loop",
+        "the request gives a past turn's thought under `thinking`, the key the template \
+         reads; the gateway reads a turn's thought from `reasoning_content` or `reasoning` \
+         alone (crates/protocols/src/chat.rs), so the template renders the thought empty",
     ),
     (
         "llama-xlam-2-8b-fc-r/render/hermes-func-calling-*",
@@ -332,6 +430,20 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          differently (smg-project/smg#2783)",
     ),
     (
+        "longcat-2.5/render/native-observation-of-named-results",
+        "the request names the tool result and the template writes that name in front of \
+         it; the gateway's tool message carries no name (crates/protocols/src/chat.rs), so \
+         the template writes none",
+    ),
+    (
+        "mistral-large-4-1t-a52b/render/native-empty-arguments-and-text-part-results",
+        "the reference hands the template a tool message's content as one text, its text \
+         parts joined with a newline, whatever the template's content format; the gateway \
+         hands a template of the openai content format the parts \
+         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
+         back to back",
+    ),
+    (
         "nvidia-nemotronlabs-ai-for-media-sports-basketball/render/thinking-history-with-reasoning-content",
         "both sides hand this template the assistant turn's text as a parts list; its \
          reasoning-content branch joins the list to the thought with `~`, which Jinja2 \
@@ -344,6 +456,20 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the gateway hands this template the text of an assistant or system turn as a \
          parts list, which the template prints as JSON where the reference run had the \
          string",
+    ),
+    (
+        "otel-2.0-llm-31b-it/render/native-tool-result-name-fallbacks",
+        "the request names the tool result and the template writes that name; the \
+         gateway's tool message carries no name (crates/protocols/src/chat.rs), so the \
+         template falls back to `unknown`",
+    ),
+    (
+        "otel-2.0-llm-31b-it/render/native-tool-result-text-parts",
+        "the reference hands the template a tool message's content as one text, its text \
+         parts joined with a newline, whatever the template's content format; the gateway \
+         hands a template of the openai content format the parts \
+         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
+         back to back",
     ),
     (
         "qwen2.5-7b-instruct-1m/render/hermes-func-calling-*",
@@ -368,6 +494,43 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
          differently (smg-project/smg#2783)",
+    ),
+    (
+        "seed-oss-36b-instruct/render/native-parallel-calls",
+        "the request's history call carries no `id`; the gateway's call type requires one \
+         (crates/protocols/src/common.rs), so the gateway refuses the request where the \
+         reference renders the turn",
+    ),
+    (
+        "seed-oss-36b-instruct/render/native-past-call-behind-a-thought-and-text",
+        "the request's history call carries no `id`; the gateway's call type requires one \
+         (crates/protocols/src/common.rs), so the gateway refuses the request where the \
+         reference renders the turn",
+    ),
+    (
+        "seed-oss-36b-instruct/render/native-past-call-typed-arguments",
+        "the request's history call carries no `id`; the gateway's call type requires one \
+         (crates/protocols/src/common.rs), so the gateway refuses the request where the \
+         reference renders the turn",
+    ),
+    (
+        "step-5-preview/render/native-history-call-list-and-lines",
+        "the request's history call carries no `id`; the gateway's call type requires one \
+         (crates/protocols/src/common.rs), so the gateway refuses the request where the \
+         reference renders the turn",
+    ),
+    (
+        "step-5-preview/render/native-tool-without-parameters",
+        "the request's tool declares no parameters; the gateway hands the template `null` \
+         for them (crates/protocols/src/common.rs, `Function::parameters`) and the template \
+         writes the key, where the reference, handed the tool as the request gives it, \
+         leaves the key out",
+    ),
+    (
+        "userlm-2.0/render/native-continue-final-user-message",
+        "the request continues a final user message; the gateway continues a final \
+         assistant message alone (`continues_final_assistant`, crates/protocols/src/chat.rs), \
+         so it renders the user turn closed, where the reference leaves it open",
     ),
 ];
 /// Models whose tokenizer is known not to load, with the reason and where it
