@@ -766,7 +766,7 @@ fn intermediate_of(
         .zip(bindings)
         .map(|(part, bindings)| PrecomputedMultimodalIntermediate {
             preprocessed: part.preprocessed,
-            media: part.media,
+            media: assembly_media(part.media),
             bindings,
             placeholder_token_id: part.placeholder_token_id,
             field_layouts: part.field_layouts,
@@ -778,6 +778,20 @@ fn intermediate_of(
         .with_encoder_input_format(spec.encoder_input_format())
         .with_image_prompt_tokens(image_prompt_tokens)
         .with_language_model_reads_grids(spec.language_model_reads_grids()))
+}
+
+/// The media a batch carries to assembly, which reads an audio clip for its
+/// hash alone. A clip the batch alone holds gives back its upload and its
+/// samples here, so they are not held through worker selection; a clip with
+/// another holder stays whole.
+fn assembly_media(mut media: MediaBatch) -> MediaBatch {
+    if let MediaBatch::Audios(clips) = &mut media {
+        for clip in clips.iter_mut().filter_map(Arc::get_mut) {
+            clip.raw_bytes = Default::default();
+            clip.decoded.samples = Vec::new();
+        }
+    }
+    media
 }
 
 /// The tokens the expansion writes into the prompt for the request's images:
