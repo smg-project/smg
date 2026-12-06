@@ -243,6 +243,10 @@ impl DispatchCredit {
     /// new and the readers kept read one set of entries, and a rank first
     /// heard later stands once. The engine tells the count it
     /// goes on with and no count that follows: a send is counted once.
+    /// The admissions' own count of a later document follows the
+    /// standing one the same way (`Admitted::succeed_untold`). There
+    /// each engine tells its own count, and a send is told to one
+    /// engine: it is counted once, in the one set of entries.
     /// Called once, before a word reaches this count, with a count that
     /// follows none: a count follows one count for its life, and no chain
     /// of them grows.
@@ -263,6 +267,14 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+    }
+
+    /// The count whose entries this one reads and writes: the count it
+    /// follows ([`Self::follow`]), or itself. A count that goes on with
+    /// those entries follows that count: no chain of followers grows.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn leader(self: &Arc<Self>) -> &Arc<Self> {
+        self.follows.get().unwrap_or(self)
     }
 
     /// Takes over the rows' entries `standing` holds, a count under the
@@ -686,8 +698,13 @@ impl DispatchCredit {
     /// issue, and an end knows the issue alone. So a send whose worker's
     /// report was sampled between the two ends nothing here, and counts
     /// to the next report.
+    ///
+    /// Built into each of its two callers. The end of a send its stages
+    /// heard of runs it in line, as it did with that one caller. The
+    /// end of a send the admissions' own counts took runs it out of
+    /// line, with its caller.
     #[cfg(feature = "in-process")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn send_ended(
         &self,
         teller: u64,

@@ -8923,6 +8923,10 @@ impl Engine {
         if let (Some(own), Some(stood)) = (&self.admitted, &standing.admitted) {
             own.succeed(stood);
         }
+        // The admissions' own counts, where the standing engine holds
+        // no admission too: each takes its ends from here.
+        #[cfg(feature = "in-process")]
+        self.succeed_untold(standing);
     }
 
     /// The counts' part of [`Self::succeed`]: each count of this engine

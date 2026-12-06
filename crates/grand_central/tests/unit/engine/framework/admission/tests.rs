@@ -1639,7 +1639,11 @@ fn a_send_kept_from_its_profile_counts_until_the_report_that_states_it() {
 /// A later engine goes on from the admissions' own count of sends: a send
 /// the standing engine counted there is in the later one's load limit at its
 /// first restate. So under the same two settings, by the standing count's
-/// entries, and under two others, by a copy of the sends that stand.
+/// entries, and under two others, by a copy of the sends that stand. The
+/// step is the own counts' ([`Admitted::succeed_untold`]), which an
+/// engine runs with its rule for a count's ends: here with none, as
+/// under a document that states no load limit. The cases of a push hold that
+/// rule (`engine::in_process::admitted::tests::ended`).
 #[test]
 fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
     let terms = [(CostTerm::SentRequests, 1.0)];
@@ -1656,10 +1660,98 @@ fn a_later_engine_goes_on_from_the_admissions_own_count_of_sends() {
     for settings in [SentSettings::default(), limited] {
         let tally = Arc::new(DispatchCredit::new(settings));
         let later = keeping(&terms, 4.0, &tally, 1);
-        later.admitted.succeed(&standing.admitted);
+        let stood = Some(&standing.admitted);
+        later.admitted.succeed_untold(stood, |_, _| {});
         later.staffed(&later.loads(&[(0, 0)], start), sent);
         assert_eq!(later.first().0, 1.0, "{settings:?}");
     }
+}
+
+/// One kept send to the first worker of `room` at `at`, told as
+/// [`Room::send_untold`] tells one, and its lease: an end names it.
+fn kept_send(room: &Room, at: Instant) -> Lease {
+    let lease = Lease {
+        issued_micros: room.clock.micros(at),
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    room.admitted
+        .dispatched_untold(&lease, &target, Side::Single, 0, &|| true);
+    let part = Part {
+        tokens: 0,
+        uncached: 0,
+    };
+    room.admitted.sent(room.ids[0], 0, part);
+    lease
+}
+
+/// A kept send told to the standing admissions behind the take-over, as
+/// its worker's first, lands in the entries both own counts read: the
+/// later count follows the standing one under the same two settings. So
+/// the later load limit reads it beside a send of its own, and the end of the
+/// early send, told to the later admissions, finds its row.
+#[test]
+fn a_kept_send_told_to_the_standing_engine_behind_the_take_over_ends_in_its_own_row() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let own = || Arc::new(DispatchCredit::new(SentSettings::default()));
+    let standing = keeping(&terms, 4.0, &own(), 1);
+    let later = keeping(&terms, 4.0, &own(), 1);
+    let stood = Some(&standing.admitted);
+    later.admitted.succeed_untold(stood, |_, _| {});
+    let start = Instant::now();
+    later.staffed(&later.loads(&[(0, 0)], start), start);
+    let second = |after: u64| start + Duration::from_secs(after);
+    let early = kept_send(&standing, second(1));
+    kept_send(&later, second(2));
+    later.admitted.swept(&later.clock, second(2));
+    assert_eq!(later.first().0, 2.0, "a send told to either engine");
+    let went = (later.ids[0], 0);
+    later.admitted.untold_ended(&early, went, Side::Single);
+    later.admitted.swept(&later.clock, second(3));
+    assert_eq!(later.first().0, 1.0, "the early send's end finds its row");
+}
+
+/// A second push under the same two settings: the next own count follows
+/// the count its standing one follows, so the three read one set of
+/// entries and no chain of followers grows. A push's second run finds
+/// the count as the first left it. A count under two other settings takes
+/// its copy of the count the standing one follows.
+#[test]
+fn an_own_count_follows_the_count_its_standing_one_follows() {
+    let terms = [(CostTerm::SentRequests, 1.0)];
+    let own = |settings| Arc::new(DispatchCredit::new(settings));
+    let plain = SentSettings::default();
+    let rooms = [(); 3].map(|()| keeping(&terms, 4.0, &own(plain), 1));
+    for at in [1, 2] {
+        // Both runs of a push.
+        for _ in 0..2 {
+            let stood = Some(&rooms[at - 1].admitted);
+            rooms[at].admitted.succeed_untold(stood, |_, _| {});
+        }
+    }
+    let last = &rooms[2];
+    let start = Instant::now();
+    last.staffed(&last.loads(&[(0, 0)], start), start);
+    let second = |after: u64| start + Duration::from_secs(after);
+    let first = kept_send(&rooms[0], second(1));
+    last.admitted.swept(&last.clock, second(1));
+    assert_eq!(last.first().0, 1.0, "a send told to the first engine");
+    let limited = SentSettings {
+        ttl_ms: Some(9_000),
+        ..plain
+    };
+    let copied = keeping(&terms, 4.0, &own(limited), 1);
+    let stood = Some(&last.admitted);
+    copied.admitted.succeed_untold(stood, |_, _| {});
+    copied.staffed(&copied.loads(&[(0, 0)], start), second(1));
+    assert_eq!(copied.first().0, 1.0, "a copy of the followed count");
+    let went = (last.ids[0], 0);
+    last.admitted.untold_ended(&first, went, Side::Single);
+    last.admitted.swept(&last.clock, second(2));
+    assert_eq!(last.first().0, 0.0, "and its end, told to the last");
 }
 
 /// A worker that leaves takes its sends out of the admissions' own count,

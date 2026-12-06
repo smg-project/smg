@@ -156,6 +156,39 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
+/// Neither does a completion end a send behind such a dispatch. The
+/// file lends that end with the lease's own target, and the lease stands
+/// dispatched: its teller answers the rule that no count took the send
+/// of the request. So the send another request holds on its worker
+/// stays.
+#[test]
+fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
+
+    // One request on each worker is sent under an index its pick holds no
+    // target at, and then ends: on the worker that holds the second
+    // request's send too.
+    let mut stood = Vec::new();
+    for id in 3..=4 {
+        let unnamed = filed(&bed, id, 1).expect("the store files the lease");
+        let unnamed = unnamed.expect("a pick");
+        let mut frame = a_dispatched(unnamed.id.0);
+        frame.target_index = 7;
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        assert_eq!(swept(store), (vec![1.0], 0), "no count took its send");
+        let frame = a_completed(unnamed.id.0, unnamed.booked);
+        completed(store, &hand, &frame).expect("the frame reads");
+        stood.push(unnamed.booked);
+    }
+    assert!(stood.contains(&second.booked), "{stood:?}");
+    assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
+}
+
 /// A gateway that says `Hello` again lists the leases it holds. A lease
 /// on file that stands dispatched and that its pages do not list is
 /// released by the controller: its gateway holds the request no more, and

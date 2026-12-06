@@ -2503,6 +2503,7 @@ The rule says whether such a request is the profile's own (`rule_placed`).
 Under `told`, the default, it is: the stages that name them hear its issue and its dispatch, every count of sends takes it, and its prompt is recorded as behind any pick.
 Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no profile's count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
 Where an admission with a load limit is on, the admissions count its send in a count of their own, which their load limits alone read.
+A load limit reads that count as it reads a profile's count of sends: less each send whose request has ended ([the admission step](admission.md)).
 The session's pin still follows its dispatch, and its completion and its release are told as any request's, so a stage matches an end by the lease's id.
 
 The routing settings write `untold` for the sticky override's rule alone: a gateway's sticky map keeps a request it places from the gateway's policy.

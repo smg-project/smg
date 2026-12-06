@@ -182,6 +182,53 @@ fn a_pair_books_its_prefill_to_its_dispatch_and_its_decode_to_its_issue() {
     );
 }
 
+/// A prefill's end that no dispatch came ahead of ends no send: a count
+/// takes a prefill at its dispatch, and this one never went. The
+/// prefills in flight count on across the upkeep's pass. A decode
+/// issued with its prefill was counted at that issue: its end takes it
+/// out, with no dispatch ahead of it too.
+#[test]
+fn a_prefills_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let pair = |n: u8| {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, decode) = filed.expect("a pick");
+        let decode = decode.expect("the decode is issued with its prefill");
+        (prefill, decode)
+    };
+    // The two prefills take turns: each holds a send, whichever the
+    // third pair books.
+    let flying = [pair(1).0, pair(2).0];
+    assert_ne!(flying[0].booked, flying[1].booked, "a send a prefill");
+    for lease in &flying {
+        let frame = sent(lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    }
+    let (unsent, decode) = pair(3);
+    assert_eq!(booked_on(store), (vec![3.0, 3.0], 1));
+    completed(store, &hand, &prefill_ended(&unsent)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0, 3.0], 0),
+        "both prefills in flight count on"
+    );
+    let ended = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(unsent.id.0, decode.booked)
+    };
+    completed(store, &hand, &ended).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0, 2.0], 0),
+        "a decode counted at its issue ends with no dispatch"
+    );
+}
+
 /// A pair that sends its decode later books the decodes' part while the
 /// decode stands chosen. The part ends where a count of sends takes the
 /// decode: at the dispatch of the chosen decode, or at the decode call
