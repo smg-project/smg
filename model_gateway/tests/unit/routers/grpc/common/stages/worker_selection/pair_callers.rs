@@ -4,13 +4,14 @@
 //! kept. The spec in force gives one tenant a prefill profile of its own,
 //! and the bands over `default` another.
 //!
-//! The last six cases hold six shapes a `pd-pair` binding takes: labels
-//! of its own beside a match on the prompt's size, a shadow for each side
-//! beside such a match, such a shadow under a sessions rule, a canary's
-//! decode profile chosen by the prompt's size, a ring on its decode side
-//! beside such a match, and a match on the estimate of a prompt's uncached
-//! tokens. Each spec is checked by the gateway's own check over its own
-//! table, and pairs are placed under it.
+//! The last seven cases hold seven shapes a `pd-pair` binding takes:
+//! labels of its own beside a match on the prompt's size, a shadow for each
+//! side beside such a match, such a shadow under a sessions rule, a
+//! canary's decode profile chosen by the prompt's size, a ring on its
+//! decode side beside such a match, a routing key of its own beside such a
+//! match, and a match on the estimate of a prompt's uncached tokens. Each
+//! spec is checked by the gateway's own check over its own table, and
+//! pairs are placed under it.
 
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
@@ -331,14 +332,29 @@ async fn placed_pair(
     tokens: usize,
     key: Option<&str>,
 ) -> (String, String) {
+    let stated: Vec<_> = key.map(|key| ("x-talk", key)).into_iter().collect();
+    placed_stating(stage, registry, tokens, &stated).await
+}
+
+/// The prefill and the decode that one pair of `tokens` token ids is
+/// placed on, by their addresses. The request carries each value of
+/// `stated` under its header.
+async fn placed_stating(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    tokens: usize,
+    stated: &[(&'static str, &str)],
+) -> (String, String) {
     let mut ctx = pair_ctx(registry, None, None, false);
     ctx.state.preparation = Some(PreparationOutput::Generate {
         original_text: None,
         token_ids: vec![7; tokens],
     });
-    ctx.input.headers = key.map(|key| {
+    ctx.input.headers = (!stated.is_empty()).then(|| {
         let mut headers = HeaderMap::new();
-        headers.insert("x-talk", key.parse().expect("a header value"));
+        for &(name, value) in stated {
+            headers.insert(name, value.parse().expect("a header value"));
+        }
         headers
     });
     stage.execute(&mut ctx).await.expect("a pair");
@@ -724,6 +740,64 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
     }
     assert_ne!(short[0], short[1], "a short prompt's decodes: {short:?}");
     assert_eq!(short[..2], short[2..], "taken in turn: {short:?}");
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose two `pd-pair` bindings are told apart by the prompt's size
+/// and state a routing key each. A prompt of eight token ids or more is
+/// keyed by the header `x-talk`, and every other pair by `x-chat`. Both
+/// bindings decode by the hash ring, from where the pair's key stands, and
+/// take their prefills in turn.
+fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = |header: &str| {
+        format!(
+            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"ring"}},
+               "routing_key":{{"sources":[{{"header":"{header}"}}]}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-talk","x-chat"]}},
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
+                {{"match":{{"model":"*"}},{short}}}]}}"#,
+        long = sides("x-talk"),
+        short = sides("x-chat"),
+    );
+    host(&stage, &text);
+    (stage, registry)
+}
+
+/// A routing key that a `pd-pair` binding states beside a match on the
+/// request is read off the pair's own binding, through the stage. Each
+/// pair here carries a value under both bindings' headers. A prompt of
+/// eight token ids is decoded where the value of `x-talk` stands on the
+/// gateway's own ring of the model, and a shorter prompt where the value
+/// of `x-chat` stands: the other binding's header is no key of the pair.
+/// The sixteen keys of each binding take both decodes.
+#[tokio::test]
+async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring() {
+    let (stage, registry) = keyed_stage();
+    let ring = stage.policy_registry.hash_ring(&registry, MODEL);
+    let ring = ring.expect("the model's ring");
+    for (tokens, long) in [(8, true), (7, false)] {
+        let mut placed = Vec::new();
+        for n in 0..16 {
+            let (talk, chat) = (format!("talk-{n}"), format!("chat-{n}"));
+            let stated = [("x-talk", talk.as_str()), ("x-chat", chat.as_str())];
+            let key = if long { &talk } else { &chat };
+            let owner = ring.find_healthy_url(key, |url| DECODES.contains(&url));
+            let pair = placed_stating(&stage, &registry, tokens, &stated).await;
+            assert_eq!(Some(pair.1.as_str()), owner, "the ring's decode of {key}");
+            placed.push(pair);
+        }
+        assert_eq!(workers_of(&placed, true), 2, "the decodes: {placed:?}");
+    }
 }
 
 /// The block size of the model's index of cache events in tokens, and the

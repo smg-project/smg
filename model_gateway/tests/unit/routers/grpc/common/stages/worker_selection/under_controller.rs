@@ -14,6 +14,11 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
+//! Under a spec whose bindings state a routing key each, beside a match on
+//! the request, the controller decodes a request by the key of its own
+//! binding, which the gateway's ask states: an encode request, and a pair
+//! of the pair mode.
+//!
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
 //!
@@ -912,6 +917,195 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
         }
         let row = format!("{} token ids, a name: {}", tokens.len(), headers.is_some());
         assert_eq!(decoded.len(), 1, "{row}");
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A spec whose two bindings of `plan` state a routing key each, told
+/// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
+/// by the header `x-talk`, and every other request by `x-chat`. Each
+/// binding decodes by `ring`, which reads the hash ring by the request's
+/// key, and takes its other workers in turn.
+fn keyed_by_size(plan: &str) -> PolicySpec {
+    let encode = if plan == "epd" {
+        r#""encode":"turns","#
+    } else {
+        ""
+    };
+    let binding = |size: &str, header: &str| {
+        format!(
+            r#"{{"match":{{"model":"*"{size}}},"plan":"{plan}",
+                "profiles":{{{encode}"prefill":"turns","decode":"ring"}},
+                "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-talk","x-chat"]}},
+            "profiles":{{
+                "turns":{{"filter":["healthy"],"pick":"round-robin"}},
+                "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[{long},{short}]}}"#,
+        long = binding(r#","prompt_tokens":{"min":1024}"#, "x-talk"),
+        short = binding("", "x-chat"),
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// The headers of the request `n` of a row: one value under the header
+/// `kept`, the same for the whole row, and a value of the request's own
+/// under the header `varied`.
+fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
+    let mut stated = HeaderMap::new();
+    stated.insert(kept, HeaderValue::from_static("one"));
+    let own = format!("{varied}-{n}");
+    stated.insert(varied, own.parse().expect("a header value"));
+    stated
+}
+
+/// Under a controller whose spec states a routing key on each of two `epd`
+/// bindings, beside a match on the prompt's size, the controller decodes
+/// an encode request by the key of the request's own binding. The
+/// gateway's ask states that key, read under the binding's own header: the
+/// controller derives none. A long prompt is keyed by `x-talk` and a short
+/// one by `x-chat`, and every request carries both headers. Sixteen
+/// requests of one key keep one decode, whatever the other header says,
+/// and sixteen keys take more than one. Each counted request is placed by
+/// the controller's answer.
+#[tokio::test]
+async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() {
+    let document = keyed_by_size("epd");
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    served.tell(fit(9220, WorkerType::Encode).as_ref());
+    served.tell(fit(9221, WorkerType::Prefill).as_ref());
+    for port in [9222, 9223, 9224] {
+        served.tell(fit(port, WorkerType::Decode).as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 5).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+
+    let long = vec![7_u32; 1024];
+    let short = [7_u32; 8];
+    let rows = [
+        (&long[..], "x-talk", "x-chat"),
+        (&short[..], "x-chat", "x-talk"),
+    ];
+    for (tokens, own, other) in rows {
+        for (kept, varied) in [(own, other), (other, own)] {
+            let mut decodes = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(kept, varied, n);
+                let selected = the_controller_places_sized(&stage, tokens, Some(&stated)).await;
+                assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+                decodes.insert(selected.pair.1);
+            }
+            let row = format!("{} token ids, one value of {kept}", tokens.len());
+            assert_eq!(decodes.len() == 1, kept == own, "{row}: {decodes:?}");
+        }
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// One turn of a pair stage for a generate request of [`MODEL`] whose
+/// prompt is `tokens` token ids and which carries `stated`
+/// ([`accepted_now`]). For a pair the stage placed the answer is the
+/// pair's decode, and whether its controller's answer placed the pair
+/// ([`turn_counted`]). A refusal answers nothing.
+async fn pair_turn(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    tokens: usize,
+    stated: &HeaderMap,
+) -> Option<(String, bool)> {
+    let mut ctx = accepted_now(app);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    ctx.input.headers = Some(stated.clone());
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
+    executed.ok()?;
+    let placed = ctx.state.workers.as_ref().expect("a selection");
+    let decode = placed.decode().expect("the pair's decode");
+    Some((decode.url().to_owned(), by_controller))
+}
+
+/// Asks turns of the pair stage ([`pair_turn`]) until the controller's
+/// answer places a pair, [`WITHIN`] at most, and answers that pair's
+/// decode. An answer that comes behind the wait leaves its pair to the
+/// gateway's own engine, which is no fault: the case asks again.
+async fn the_controller_places_a_pair(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    tokens: usize,
+    stated: &HeaderMap,
+) -> String {
+    let asked = async {
+        loop {
+            match pair_turn(stage, app, tokens, stated).await {
+                Some((decode, true)) => break decode,
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for a pair of the controller's"))
+}
+
+/// Under a controller whose spec states a routing key on each of two
+/// `pd-pair` bindings, beside a match on the prompt's size, the controller
+/// decodes a pair of the pair mode by the key of the pair's own binding,
+/// as it decodes an encode request
+/// ([`a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding`]).
+/// The gateway's ask states the key, sixteen pairs of one key keep one
+/// decode, and sixteen keys take more than one. Each counted pair is
+/// placed by the controller's answer.
+#[tokio::test]
+async fn a_controller_decodes_a_pair_by_the_key_of_its_own_binding() {
+    let document = keyed_by_size("pd-pair");
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    served.tell(fit(9230, WorkerType::Prefill).as_ref());
+    for port in [9231, 9232, 9233] {
+        served.tell(fit(port, WorkerType::Decode).as_ref());
+    }
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        ..RouterConfig::default()
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = app.expect("the gateway starts");
+    joined(&app, 4).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+
+    for (tokens, own, other) in [(1024, "x-talk", "x-chat"), (8, "x-chat", "x-talk")] {
+        for (kept, varied) in [(own, other), (other, own)] {
+            let mut decodes = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(kept, varied, n);
+                let decode = the_controller_places_a_pair(&stage, &app, tokens, &stated).await;
+                decodes.insert(decode);
+            }
+            let row = format!("{tokens} token ids, one value of {kept}");
+            assert_eq!(decodes.len() == 1, kept == own, "{row}: {decodes:?}");
+        }
     }
     assert!(stands(&app), "the session stood throughout");
 
