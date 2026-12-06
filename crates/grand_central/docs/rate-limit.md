@@ -15,6 +15,7 @@ Three kinds of tokens, each with a budget of its own, are built in a host's own 
 The problem is one caller that takes more than its part.
 A load limit guards a pool and cannot tell callers apart.
 So one tenant's flood fills the pool, or the hold that guards it, and every other tenant waits or is refused.
+A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 
 This design changes two things that the crate's pages state.
 Section 11 of [the design](design.md) says that a rate limiter is no part of it: here a spec can write one, beside the gateway's own.
@@ -42,7 +43,7 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 ## What is new
 
-Each row is the maintainer's to grant.
+Rows 1 to 9 are built, and [Three kinds of tokens](#three-kinds-of-tokens) says how far rows 23 to 29 are.
 No flag is new.
 
 | # | What is new | Recommended |
@@ -80,7 +81,7 @@ No flag is new.
 The engine counts each send once: one request, and its prompt's tokens.
 Those are `sent.requests` and `sent.tokens`, the part that a held request books on a load limit.
 A limit takes one request from its budget as well, and of tokens the body's own size, which a gateway states beside the prompt's.
-Both are counted where the engine decides, so hosts split one `share`, and a controller owns both counts.
+Both are counted where the engine decides, so one `share` gives each host its part of both, and a controller owns both counts.
 
 ## Three kinds of tokens
 
@@ -213,6 +214,8 @@ Its answers may hold 400,000 tokens.
 
 ## The counter
 
+### The bucket
+
 - **One counter for each limit and key.**
   The key is a tenant's fingerprint, or the admission itself.
   A request that states no tenant passes a limit by tenant uncounted.
@@ -224,6 +227,8 @@ Its answers may hold 400,000 tokens.
   A charge takes from it.
   It refills evenly, the whole amount in a minute, and never holds more than the amount.
   The gateway's limiter counts the same way, so one number means one thing in both.
+
+### The charge at the decision
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
@@ -274,6 +279,8 @@ Its answers may hold 400,000 tokens.
 - **A request that another amount refuses takes no estimate.**
   The amounts that need none are tested first in every limit, so a flood that the count of requests refuses pays for no estimate.
   A count-only limit then judges its input kinds as with no estimate: the whole body as uncached.
+
+### The true-up at a request's end
 
 - **Tokens that the routes report.**
   On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
@@ -358,6 +365,8 @@ Its answers may hold 400,000 tokens.
   A request sent under an earlier spec is not trued up: it pays the size that it stated.
   Its retry is given nothing back, and neither is a held request that takes its turn behind the push.
 
+### The three kinds at the end
+
 - **The kinds at the end.**
   The end reports a third count, the cached part of the input.
   The cached budget takes that count and the uncached budget the rest of the input, each less its charge at the decision.
@@ -383,6 +392,8 @@ Its answers may hold 400,000 tokens.
 - **An end may state its output and no input.**
   A limit then takes the output alone, and both input budgets keep the decision's charge.
   A `/generate` stream whose frames name an `index` ends so.
+
+### A counter's life
 
 - **A forgotten counter is a full one.**
   A counter that has refilled is dropped.
@@ -554,7 +565,7 @@ On main a gateway states one only under a spec that reads a tenant.
 It states the fingerprint of its canonical tenant key, the key that its own limiter counts by.
 A limit by tenant asks it for every request, on every route.
 
-An unauthenticated caller with no trusted tenant header is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
+An unauthenticated caller with no [trusted tenant header](policy-spec.md#the-tenant-and-the-priority-band) is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
 
 Why the fingerprint: the engine needs who a caller is, and never the caller's text.
 A fingerprint is eight bytes and no copy.
