@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::Admitted;
 use crate::{
-    document::spec::LimitBy,
+    document::spec::RateLimitBy,
     engine::{
         framework::limits::{Answer, Limit},
         records::DecisionClock,
@@ -17,7 +17,7 @@ use crate::{
 
 /// A limit of `requests` requests a minute by `by`, in a host that holds
 /// the whole budget.
-fn requests(by: LimitBy, requests: u32) -> Limit {
+fn requests(by: RateLimitBy, requests: u32) -> Limit {
     Limit::new(by, Some(requests), None, 1.0)
 }
 
@@ -38,21 +38,21 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
 }
 
 /// A binding's requests are charged in the limits of the admission it
-/// names, and in no other's: a binding that names none has none, and so
-/// has a place past the document's bindings. An admission of limits alone
-/// states no line, so no binding names a hold, and each binding that names
-/// it still names an admission that is on.
+/// names, and in no other's: a binding that names none has none, and so has
+/// a place past the document's bindings. An admission of rate limits alone
+/// states no load limit, so no binding names a hold, and each binding that
+/// names it still names an admission that is on.
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
     let mut admitted = Admitted::new(3, u64::MAX);
-    assert!(!admitted.has_limits() && !admitted.has_lines());
+    assert!(!admitted.has_limits() && !admitted.has_load_limits());
     let two = vec![
-        requests(LimitBy::Admission, 3),
-        requests(LimitBy::Admission, 9),
+        requests(RateLimitBy::Admission, 3),
+        requests(RateLimitBy::Admission, 9),
     ];
     admitted.limit("first", two, [0, 2]);
-    admitted.limit("second", vec![requests(LimitBy::Admission, 1)], [1]);
-    assert!(admitted.has_limits() && !admitted.has_lines());
+    admitted.limit("second", vec![requests(RateLimitBy::Admission, 1)], [1]);
+    assert!(admitted.has_limits() && !admitted.has_load_limits());
     assert_eq!(admitted.limits_of(0).len(), 2);
     assert_eq!(admitted.limits_of(1).len(), 1);
     assert_eq!(
@@ -63,7 +63,7 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
     assert!(admitted.limits_of(3).is_empty(), "past the bindings");
     for at in 0..3 {
         assert!(admitted.named_at(at), "binding {at}");
-        assert_eq!(admitted.of_binding(at), None, "no line, no hold");
+        assert_eq!(admitted.of_binding(at), None, "no load limit, no hold");
     }
     assert!(!admitted.named_at(3));
     // The two bindings of one admission spend one budget.
@@ -92,11 +92,11 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     let mut admitted = Admitted::new(4, u64::MAX);
-    let counts = || requests(LimitBy::Admission, 3);
-    let refuses = |by: LimitBy| requests(by, 3).enforcing(true);
+    let counts = || requests(RateLimitBy::Admission, 3);
+    let refuses = |by: RateLimitBy| requests(by, 3).enforcing(true);
     admitted.limit("counting", vec![counts(), counts()], [0]);
-    admitted.limit("last", vec![counts(), refuses(LimitBy::Admission)], [1]);
-    admitted.limit("first", vec![refuses(LimitBy::Tenant), counts()], [2]);
+    admitted.limit("last", vec![counts(), refuses(RateLimitBy::Admission)], [1]);
+    admitted.limit("first", vec![refuses(RateLimitBy::Tenant), counts()], [2]);
     let word = |at: u32| {
         let limited = admitted.limited_of(at);
         limited.map(|(limits, enforces, name)| (limits.len(), enforces, name))
@@ -124,11 +124,11 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
         admitted.limit("budget", vec![limit], [0]);
         (admitted.needs(), admitted.limits_by_tenant())
     };
-    let plain = requests(LimitBy::Admission, 600);
+    let plain = requests(RateLimitBy::Admission, 600);
     assert_eq!(asked(plain), ((false, false), false));
-    let sized = Limit::new(LimitBy::Admission, None, Some(1000), 1.0);
+    let sized = Limit::new(RateLimitBy::Admission, None, Some(1000), 1.0);
     assert_eq!(asked(sized), ((false, true), false));
-    let by_tenant = requests(LimitBy::Tenant, 600);
+    let by_tenant = requests(RateLimitBy::Tenant, 600);
     assert_eq!(asked(by_tenant), ((false, false), true));
 }
 
@@ -142,8 +142,8 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     let mut standing = Admitted::new(1, u64::MAX);
     let stood = vec![
-        requests(LimitBy::Admission, 3),
-        requests(LimitBy::Admission, 3),
+        requests(RateLimitBy::Admission, 3),
+        requests(RateLimitBy::Admission, 3),
     ];
     standing.limit("budget", stood, [0]);
     for limit in standing.limits_of(0) {
@@ -153,12 +153,12 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
 
     let mut next = Admitted::new(2, u64::MAX);
     let kept = vec![
-        requests(LimitBy::Admission, 5),
-        requests(LimitBy::Tenant, 3),
-        requests(LimitBy::Admission, 3),
+        requests(RateLimitBy::Admission, 5),
+        requests(RateLimitBy::Tenant, 3),
+        requests(RateLimitBy::Admission, 3),
     ];
     next.limit("budget", kept, [0]);
-    next.limit("other", vec![requests(LimitBy::Admission, 3)], [1]);
+    next.limit("other", vec![requests(RateLimitBy::Admission, 3)], [1]);
     next.succeed(&standing);
     assert_eq!(
         counted(&next, "budget"),
@@ -191,7 +191,7 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let clock = DecisionClock::new();
     let start = Instant::now();
     let mut admitted = Admitted::new(1, u64::MAX);
-    admitted.limit("budget", vec![requests(LimitBy::Tenant, 60)], [0]);
+    admitted.limit("budget", vec![requests(RateLimitBy::Tenant, 60)], [0]);
     let limit = &admitted.limits_of(0)[0];
     let at = |seconds: u64| start + Duration::from_secs(seconds);
     for tenant in 1..=3 {

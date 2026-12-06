@@ -180,7 +180,7 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// lists a lease no more, and in a gateway's own frame. The side's
 /// dispatch entered the counts, and no completion follows: the counts in
 /// force are told that send's end ahead of the rule's word, and an
-/// admission's line lets the request go at its worker's next restate. A
+/// admission's load limit lets the request go at its worker's next restate. A
 /// dispatch that named no target of the pick entered no count, and its
 /// release ends no send. A release reads the side's state for it, as the
 /// file found it ahead of the word, and the end is told out of line: a
@@ -205,7 +205,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         sends: world.spec().engine(),
         listed,
     };
-    // A request that booked its part on an admission's lines: its booking
+    // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
     let booked = found.record.picked.booked();
     let lease = found.record.lease.id;
@@ -231,7 +231,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 }
 
 /// Ends, at its drop, the booking of a lease whose request booked its
-/// part on an admission's lines ([`PickRecord::booked`]), on the pools it
+/// part on an admission's load limits ([`PickRecord::booked`]), on the pools it
 /// names. A controller keeps that booking under the lease's number from
 /// the filing on. The teller makes this value ahead of a word of such a
 /// lease ([`tell`]), so the booking ends behind the word.
@@ -249,7 +249,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// ends the booking all the same.
 ///
 /// The engine in force is asked. A lease of an earlier document keeps no
-/// booking there: that document's lines went with it, and a later
+/// booking there: that document's load limits went with it, and a later
 /// document's never held the part.
 ///
 /// [`PickRecord::booked`]: crate::store::PickRecord
@@ -332,7 +332,7 @@ fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {
 /// too, and no count took its send: the teller was lent nothing of that
 /// dispatch. The record says so ([`PickRecord::untaken`]), and no end is
 /// told behind it: an end there would take the send of another request
-/// off its worker's line.
+/// off its worker's load limit.
 ///
 /// Cold and out of line: a lease in flight ends by its completion.
 ///

@@ -1,6 +1,6 @@
 //! The cases of a pair's booking across its decode call: a call that
 //! takes no decode leaves the pair as it stood before the call, and the
-//! part it booked on the decodes' lines with it.
+//! part it booked on the decodes' load limits with it.
 
 use std::{
     cell::Cell,
@@ -17,9 +17,9 @@ use crate::engine::{
     in_process::task::tests::{monitor, settle, spawned},
 };
 
-/// The lines of a pair's cases: a line a side that counts the side's
-/// sends, four of them a prefill and `decodes` a decode.
-fn lines(decodes: u32) -> Value {
+/// The load limits of a pair's cases: a load limit a side that counts the
+/// side's sends, four of them a prefill and `decodes` a decode.
+fn load_limits(decodes: u32) -> Value {
     json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": decodes },
@@ -30,7 +30,7 @@ fn lines(decodes: u32) -> Value {
 /// prefill, with four sends a decode.
 fn later() -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = holding(presets, 1, lines(4), 8);
+    let mut document = holding(presets, 1, load_limits(4), 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document
 }
@@ -60,9 +60,9 @@ fn kept_records(engine: &InProcess) -> usize {
 
 /// A decode call that can send to none of its decodes leaves the pair as
 /// it stood before the call, its decode chosen again. The part the pair
-/// booked stands on the decodes' lines again, with no test of room. A
+/// booked stands on the decodes' load limits again, with no test of room. A
 /// count of sends took the side the call issued, and a report of that
-/// decode sampled behind the issue ends that count: the line then reads
+/// decode sampled behind the issue ends that count: the load limit then reads
 /// the pair by its part, until the pair's next word. The send of the
 /// chosen decode ends the part and is counted once, a later call that
 /// takes its decode ends it at its issue, and the prefill's end takes it.
@@ -102,7 +102,7 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     assert_eq!(
         held(engine),
         (vec![0.0, 1.0], 1),
-        "the decodes' line reads the pair by its part"
+        "the decodes' load limit reads the pair by its part"
     );
     // The host sends the decode that stands chosen.
     sent.sent(Side::Decode);
@@ -131,7 +131,7 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     task.abort();
 }
 
-/// Under `log-only` at a `share` under 1 the admission keeps a booking
+/// Under `count-only` at a `share` under 1 the admission keeps a booking
 /// too, and holds no request. The part that stands again behind such a
 /// call fills this host's share of the decodes' room: the next pair is
 /// counted `would-hold`, and placed at once with no part booked.
@@ -139,7 +139,7 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
 async fn under_log_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     // Two decodes of one send each: this host's half of their room is one.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = logging(presets, 1, lines(1), 0.5);
+    let mut document = logging(presets, 1, load_limits(1), 0.5);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = log_hosted(&document);
     let sides = Sides::two();

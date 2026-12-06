@@ -1497,10 +1497,10 @@ enum Entry {
 /// ([`decide`]): the lists' own decision declines nobody so.
 ///
 /// A request whose binding is of another plan is asked all the same. The
-/// ask reads the admission by the request's model and phase, whatever
-/// plan the binding states, as a pair's ask does. Its limits charge such
-/// a request and its `log-only` lines count it. Lines under `enforce`
-/// take no step for it, so no hold takes it: the ask that keeps a
+/// ask reads the admission by the request's model and phase, whatever plan
+/// the binding states, as a pair's ask does. Its rate limits charge such a
+/// request and its `count-only` load limits count it. Load limits under
+/// `enforce` take no step for it, so no hold takes it: the ask that keeps a
 /// booking holds a request whose own binding states the plan `epd`, and
 /// asks any other as an entry with no lease behind it does
 /// ([`admitted::leased`](super::admitted::leased)). Its decision then
@@ -1515,11 +1515,11 @@ enum Entry {
 /// placing call has three lists with no item. So a request with no item
 /// counts the same by every entry.
 ///
-/// The encoders' list is asked under a document a line of which reads
+/// The encoders' list is asked under a document a load limit of which reads
 /// their pool
-/// ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)),
-/// for a request whose own model's lines may read it: its prefills' list
-/// says so in one byte ([`PoolMembers::may_gate_encoders`]). That road
+/// ([`InForce::load_limits_encoders`](super::document::InForce::load_limits_encoders)),
+/// for a request whose own model's load limits may read it: its prefills'
+/// list says so in one byte ([`PoolMembers::may_gate_encoders`]). That road
 /// stands out of line ([`asked_with_encoders`]). Every other request is
 /// asked here over its pair's two lists, and no list of the encoders is
 /// asked for it: it pays the document's test, and under such a document
@@ -1531,16 +1531,16 @@ enum Entry {
 /// asked.
 ///
 /// Then the judge ([`admitted::judge`](super::admitted::judge)). Under
-/// `log-only` at the whole `share` the request is judged and counted, and
-/// is decided at once whatever the answer. A line of the encoders only
+/// `count-only` at the whole `share` the request is judged and counted, and
+/// is decided at once whatever the answer. A load limit of the encoders only
 /// gates. No count takes an encoder's send, so the request adds no part
 /// to it.
 ///
 /// An admission that keeps a booking, one under `enforce` or at a `share`
-/// under 1, is not judged by that call: the judge answers its lines, and
+/// under 1, is not judged by that call: the judge answers its load limits, and
 /// the request takes the pair's step. At the entry that issues a lease
 /// ([`Entry::Leased`]) it takes that step by its own road
-/// ([`admitted::leased`](super::admitted::leased)): it books on the lines
+/// ([`admitted::leased`](super::admitted::leased)): it books on the load limits
 /// of its prefills and of its decodes, and with an item its road holds
 /// its encoders' pool too. A ticket or a refusal is the request's answer,
 /// as a pair's is: no lease, and no encoder placed. A part that books is
@@ -1555,13 +1555,13 @@ enum Entry {
 /// lease. A ticket or a refusal is its answer. A part that books is
 /// handed back, and that entry keeps it under the request's seed until
 /// the controller files the pair's lease ([`decided_unfiled`]). A
-/// controller's engine is built at the whole `share`: under `log-only`
+/// controller's engine is built at the whole `share`: under `count-only`
 /// the judge counts its request, which takes no step.
 ///
 /// An entry that hands no asker's word has no lease behind it: the lists'
 /// own decision, and a caller that is no controller. The request is asked
 /// there in the one body of a pair's ask at such an entry
-/// ([`admitted::unleased`](super::admitted::unleased)). Under `log-only`
+/// ([`admitted::unleased`](super::admitted::unleased)). Under `count-only`
 /// it takes the step and its booking ends at once: it is counted against
 /// the room that the kept bookings leave, and no part of it stays booked.
 /// Under `enforce` it takes no step there.
@@ -1602,14 +1602,14 @@ fn asked_of_its_admission<'m>(
         return Step::Go;
     }
     let facts = &request.facts;
-    // Whether a line of the document reads the encoders' pool. Under a
+    // Whether a load limit of the document reads the encoders' pool. Under a
     // document with none no list of theirs is asked.
-    let lined = own.document.lines_encoders;
+    let load_limited = own.document.load_limits_encoders;
     if left_to_its_pair(cx) {
         // The pair's own decision asks its two lists alone: the encoders'
         // list is asked its word here, by the snapshot this request reads,
-        // where the lines of the request's own model may read their pool.
-        if lined && own.members_of(lists.pair.prefill).may_gate_encoders() {
+        // where the load limits of the request's own model may read their pool.
+        if load_limited && own.members_of(lists.pair.prefill).may_gate_encoders() {
             let encoders = own.members_of(lists.encoders);
             let place = (facts.model, facts.phase);
             super::admitted::encoders_asked_over(own, encoders, place, loads, now);
@@ -1625,11 +1625,11 @@ fn asked_of_its_admission<'m>(
         }
     }
     let (pair, entry) = ([prefill, decode], (late, asker, by == Entry::Leased));
-    // The encoders' road, where the lines of the request's own model may
+    // The encoders' road, where the load limits of the request's own model may
     // read their pool: its prefills' list says so, in one byte. A request
-    // whose lines read no such pool has no list of theirs asked, whatever
+    // whose load limits read no such pool has no list of theirs asked, whatever
     // another admission of the document writes.
-    if lined && prefill.may_gate_encoders() {
+    if load_limited && prefill.may_gate_encoders() {
         let item = !items.keys.is_empty();
         return asked_with_encoders(own, lists, facts, (&pair, item), loads, entry, now);
     }
@@ -1637,7 +1637,7 @@ fn asked_of_its_admission<'m>(
 }
 
 /// The encoders' road of an encode request's ask
-/// ([`asked_of_its_admission`]): the request's own model's lines may read
+/// ([`asked_of_its_admission`]): the request's own model's load limits may read
 /// the encoders' pool, so the encoders' list is asked its word. `pair` are
 /// the request's prefills and decodes, and `item` says that it states an
 /// item. `entry` is the ask's own word of the request and of its entry,
@@ -1649,11 +1649,11 @@ fn asked_of_its_admission<'m>(
 /// asked its word, and the request is asked over its pair's two lists, as
 /// the placing call has three lists with no item.
 ///
-/// Out of line, so that a request that reads no line of the encoders pays
-/// the document's test, and under a document that writes such a line the
+/// Out of line, so that a request that reads no load limit of the encoders pays
+/// the document's test, and under a document that writes such a load limit the
 /// list's byte, and no more. In the ask's own body behind those two tests,
 /// this road cost such a request 8 instructions, counted with Callgrind.
-/// A request whose lines read the encoders' pool pays for the call.
+/// A request whose load limits read the encoders' pool pays for the call.
 #[inline(never)]
 fn asked_with_encoders<'m>(
     own: Loaded<'_, '_>,

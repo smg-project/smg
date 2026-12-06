@@ -124,14 +124,14 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_policy_admission_line_workers` is 0 while `smg_policy_admission_line_use_ratio` is 1. An `encode` line that knows no encode worker reads 0 in both, and holds nothing. | A *pressure line*, one check of an admission's `lines`, counts no worker, so it reads as over its limit: under `enforce`, the admission holds its low-priority requests. |
-| `smg_policy_admission_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
+| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
+| `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
 
 ### When load reports stop
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A pressure line counts only the workers with a fresh report, so with none left it reads as over its limit.
+- A load limit counts only the workers with a fresh report, so with none left it reads as over its ceiling.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries

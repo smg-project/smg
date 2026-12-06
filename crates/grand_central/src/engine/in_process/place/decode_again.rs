@@ -163,7 +163,7 @@ impl InProcess {
         };
         // A call that takes no decode leaves the pair as before the call,
         // its decode chosen again: a part its request booked on an
-        // admission's lines stands there again. One test of the pick's
+        // admission's load limits stands there again. One test of the pick's
         // word for a pair that booked none.
         let stands_again = |held: &HeldDecision<'_>| {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
@@ -189,7 +189,7 @@ impl InProcess {
     }
 
     /// Behind a decode call of a placement that took no decode: the part
-    /// the pair booked under `key` stands on its admission's lines again
+    /// the pair booked under `key` stands on its admission's load limits again
     /// ([`hold::decode_stands_again`]), by the document in force. Out of
     /// line and cold: a call that takes its decode runs none of it, and
     /// neither does a pair that booked no part.

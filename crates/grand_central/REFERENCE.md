@@ -235,14 +235,14 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- A `sent.` term on a line of the encoders' pool.
+- A `sent.` term on a load limit of the encoders' pool.
   Under a controller, a limit that counts a response's tokens, and a limit's budget of one kind of token.
   In an admission that an `epd` binding names, a limit's budget of one kind of token: a request with an item to encode is not trued up yet.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
-  An admission states pressure lines, rate limits or both.
+  An admission states load limits, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
-  Under `mode: log-only` the engine judges and counts, and holds no request.
-  Under `log-only` at the whole `share` a judged request books no part of a line ahead of its send.
+  Under `mode: count-only` the engine judges and counts, and holds no request.
+  Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
   At a `share` under 1 a request that passes keeps its part booked until its send.
   The standalone service judges at the whole `share`, whatever the spec states.
   Under `enforce` it holds a request, where the host says it holds requests.
@@ -257,9 +257,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service says that it holds requests too, for the gateways that say they do.
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
   The service holds an encode request of an `epd` binding so too.
-  Every build refuses a line of the encoders' pool that names a `sent.` term.
-  A line of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process: every other side and the standalone service refuse the name.
-  Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
+  Every build refuses a load limit of the encoders' pool that names a `sent.` term.
+  A load limit of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process: every other side and the standalone service refuse the name.
+  Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
   It counts each limit's whole amount, once for every gateway, and reads no `share`.
   A gateway under it still counts what it decides alone, by its `share`.
@@ -267,7 +267,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   No limit counts the response of a request that the standalone service decides yet.
   A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service refuses it.
   Every host refuses it in an admission that an `epd` binding names.
-  A document lists an admission's limits under `limits`, and each is checked for its shape.
+  A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.

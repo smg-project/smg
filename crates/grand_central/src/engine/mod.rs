@@ -53,7 +53,7 @@ pub use explain::{
     DecisionNames, DecisionRecord,
 };
 #[cfg(feature = "in-process")]
-pub use framework::admission::{AdmissionCount, AdmissionLineUse, AdmissionResult};
+pub use framework::admission::{AdmissionCount, AdmissionLoadLimitUse, AdmissionResult};
 pub use framework::{
     encode_classes::{hands_to, EncodeClasses, EncodeMember},
     pair_classes::PartnerClasses,

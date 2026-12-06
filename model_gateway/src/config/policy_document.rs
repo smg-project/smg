@@ -56,7 +56,7 @@ const NO_BAND_IN_RANGE: &str =
     "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
 /// Why an admission under `enforce` is refused while the priority scheduler
 /// is on.
-const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `log-only`";
+const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `count-only`";
 /// Why an admission's cap is refused where the caps of the admissions under
 /// `enforce` reach the bound on requests in flight.
 const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";

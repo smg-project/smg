@@ -241,10 +241,10 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// chosen. A decode that owes a dispatch or an end was then picked by
     /// a decode call, and was issued with its prefill otherwise.
     later: bool,
-    /// Whether the document the decision was made under takes an end, for
-    /// a stage, a limit of tokens or a line's count of sends, as the call
-    /// that placed the request stated it ([`Self::set_takes_end`]).
-    /// `false` where no call stated it.
+    /// Whether the document the decision was made under takes an end, for a
+    /// stage, a rate limit of tokens or a load limit's count of sends, as
+    /// the call that placed the request stated it
+    /// ([`Self::set_takes_end`]). `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
     /// The three sizes the decode side's words state: the lease's own, and
@@ -593,7 +593,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// release and its restore, on both of those roads: a door that keeps
     /// a word of a decode that stands chosen puts it back there, as the
     /// engine of a gateway's own process books the pair's part on its
-    /// admission's lines again. A call that takes its decode, and one its
+    /// admission's load limits again. A call that takes its decode, and one its
     /// door sheds or queues, tell it nothing.
     ///
     /// # Errors
@@ -693,8 +693,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// States whether the document the decision was made under takes an
-    /// end: a stage of it does, a limit of tokens, or a count of sends
-    /// under a line. The call that places a request states it of the
+    /// end: a stage of it does, a rate limit of tokens, or a count of sends
+    /// under a load limit. The call that places a request states it of the
     /// document it decided under, and the split of the placement reads it
     /// ([`Self::takes_end`]).
     #[cfg(feature = "in-process")]

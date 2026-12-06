@@ -99,12 +99,12 @@ By the first the engine over worker lists keeps a table of holders for each prof
 By the second each request states its place on a lent ring by the profile that decides it: a canary's own, and one of two ring rules for one model.
 By the third it takes each request's estimated uncached tokens, ahead of the request's binding, so a binding matches by `match.uncached_tokens`.
 
-A host that links the library runs an admission under `mode: log-only`, and under `enforce` where its catalog says `holding_requests`.
+A host that links the library runs an admission under `mode: count-only`, and under `enforce` where its catalog says `holding_requests`.
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
-  `InProcess::admission_lines` tells each line's use, its limit and the workers it counts.
-  `InProcess::render_series` writes both as a scrape's text, and the engine logs a line's turns.
+  `InProcess::admission_load_limits` tells each load limit's use, its ceiling and the workers it counts.
+  `InProcess::render_series` writes both as a scrape's text, and the engine logs a load limit's turns.
 
 - A placing call judges its request once, at its first ask.
   A stage may place a request, or ask a decision, from inside a decision of its thread.
@@ -151,7 +151,7 @@ This holds there in this build:
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
-  Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
+  Under `count-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
   Nor is it charged a token at its decision: that call states no size of its body.
@@ -162,23 +162,23 @@ This holds there in this build:
 
 - A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 
-- The engine's own task feeds the lines each load snapshot.
-  Where a host does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask.
-  A request of a held band soon counts as `would-hold` there, or waits out its ticket under `enforce`.
+- The engine's own task feeds the load limits each load snapshot.
+  Where a host does not spawn it, a load limit that reads a `load.` name takes no report behind its list's first ask.
+  A held band's request soon counts as `would-hold` there, or waits out its ticket under `enforce`.
 
-- A line lets a send go where its request ends, and the request's placement tells that end.
+- A load limit lets a send go where its request ends, and the request's placement tells that end.
   A placement tells it by the outcome its host reports, and by its drop where its host reported none.
 
 - A host keeps a request's placement, or the load guard that holds it, until the request has ended.
-  A placement dropped at its send ends the send there, and the line then reads less than its workers hold.
+  A placement dropped at its send ends the send there, and the load limit then reads less than its workers hold.
 
-- A host that says no word of its request tells no end: its lines count each send until a report states it.
-  So does a line whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
+- A host that says no word of its request tells no end: its load limits count each send until a report states it.
+  So does a load limit whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
 
 - A sessions rule can keep a pick from its profile (`rule_placed: untold`).
-  No end is told of such a pick: its line counts it until a report states it.
+  No end is told of such a pick: its load limit counts it until a report states it.
 
-- A worker list's lines are those of the model the list was first asked for.
+- A worker list's load limits are those of the model the list was first asked for.
   A request of another model over the same list is not judged.
 
 A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it.

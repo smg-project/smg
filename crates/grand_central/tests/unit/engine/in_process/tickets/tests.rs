@@ -40,7 +40,7 @@ const PART: Part = Part {
     uncached: 0,
 };
 
-/// Room may have opened in `admission`'s lines for `model`: a case wakes
+/// Room may have opened in `admission`'s load limits for `model`: a case wakes
 /// one order by the file's own call. The engine wakes every order that
 /// holds a ticket ([`Tickets::reported`], [`Tickets::sweep`]).
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
@@ -52,7 +52,7 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
 /// The rooms the cases made so far: the next one's number.
 static ROOMS: AtomicU64 = AtomicU64::new(0);
 
-/// A room a case writes: one line that counts requests, with `free` of
+/// A room a case writes: one load limit that counts requests, with `free` of
 /// them left, held for the bands from `floor` up to -1. It keeps the ends
 /// that were counted on it, in their order: each ticket's band, its end
 /// and its wait.
@@ -605,7 +605,7 @@ fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
 /// A gateway's give-up and a gateway let go keep the rule of a host's own
 /// give-up ([`Tickets::give_up`]). A call that is lent an earlier document
 /// than the file last heard put in force takes no ticket off. A turn's
-/// booking stands on the lines in force, which that call could not end.
+/// booking stands on the load limits in force, which that call could not end.
 /// The same calls under the document in force take the tickets, and end
 /// the booking there. Each call answers whether it was taken: the engine's
 /// door asks once more where it was not.
@@ -1224,11 +1224,11 @@ fn a_ticket_handed_back_under_another_model_is_given_up() {
 }
 
 /// A pushed spec, by the admission's name. A ticket whose admission still
-/// holds its band keeps its place, and the later lines decide its turn. A
+/// holds its band keeps its place, and the later load limits decide its turn. A
 /// ticket whose band the later spec holds no more, and one whose
 /// admission left, has its turn at once with nothing booked. A turn
-/// booked on the lines that went names their room: given up under the
-/// later spec, it takes nothing off the later lines.
+/// booked on the load limits that went names their room: given up under the
+/// later spec, it takes nothing off the later load limits.
 #[test]
 fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     let gone = "nightly";
@@ -1274,7 +1274,7 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     assert_eq!(after.pool().booked.get(), 0);
 
     // Given up, the turn that stood booked takes nothing off the later
-    // lines, and the tickets released booked nothing there.
+    // load limits, and the tickets released booked nothing there.
     tickets.give_up(turned, &after, now);
     tickets.give_up(unheld, &after, now);
     assert_eq!(after.pool().booked.get(), 0);
@@ -1284,16 +1284,16 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     assert_eq!(
         stands(&tickets, kept),
         Some(Wait::Now),
-        "by the later lines"
+        "by the later load limits"
     );
     assert_eq!(after.pool().booked.get(), 1);
 }
 
 /// A turn books on the room of one document, and names it. Under the
 /// next document its request passes with nothing booked, and a give-up
-/// ends nothing: no call takes a part off lines that never held it. A
+/// ends nothing: no call takes a part off load limits that never held it. A
 /// call that still holds the earlier document behind the next one's
-/// apply changes nothing. Its wake gives no turn on lines that went, its
+/// apply changes nothing. Its wake gives no turn on load limits that went, its
 /// give-up leaves the ticket to the upkeep, and a request decided under
 /// it takes no ticket and books no part.
 #[test]
@@ -1319,15 +1319,23 @@ fn a_turns_booking_is_its_own_documents() {
     assert_eq!(
         after.pool().booked.get(),
         0,
-        "nothing ends on the next lines"
+        "nothing ends on the next load limits"
     );
-    assert_eq!(before.pool().booked.get(), 2, "the lines that went keep it");
+    assert_eq!(
+        before.pool().booked.get(),
+        2,
+        "the load limits that went keep it"
+    );
 
     // A call that read the earlier document ahead of the apply.
     before.pool().free.set(3);
     tickets.reported(&before, now);
     tickets.sweep(&before, now + TERMS.queue_timeout + DISPATCH_TTL);
-    assert_eq!(stands(&tickets, waits), None, "no turn on lines that went");
+    assert_eq!(
+        stands(&tickets, waits),
+        None,
+        "no turn on load limits that went"
+    );
     tickets.give_up(waits, &before, now);
     assert!(tickets.waiter(waits).is_some(), "left to the upkeep");
     let late = tickets.admit(&asked(-100, 4), before.pool(), &before, now);
@@ -1339,12 +1347,12 @@ fn a_turns_booking_is_its_own_documents() {
     assert!(tickets.waiter(waits).is_none());
 }
 
-/// Between two lists of its host a pool's lines count no worker, and a
+/// Between two lists of its host a pool's load limits count no worker, and a
 /// request alone asks the next list. The list falls and the upkeep
 /// passes: the tickets still wait. Where the room says that no list
 /// stands, one ticket's turn comes with nothing booked, and the others
 /// wait: its request has the next list asked. The room says it once a
-/// pass of its lines.
+/// pass of its load limits.
 #[test]
 fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -1369,7 +1377,7 @@ fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     let answer = tickets.admit(&again, spec.pool(), &spec, now);
     assert_eq!(answer, Admitted::Passed { booked: None });
 
-    // The lines' next pass finds no list still, and says so again.
+    // The load limits' next pass finds no list still, and says so again.
     spec.pool().unlisted.set(true);
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
@@ -1721,9 +1729,9 @@ fn the_close_ahead_of_the_push_counts_a_ticket_under_its_name() {
 
 /// A ticket whose turn stood where a spec is pushed. One whose band the
 /// later spec holds no more counts as a turn there, with the wait to its
-/// turn, and the give-up that follows counts none. One the later spec
-/// still holds counts where its request takes the turn up, on the later
-/// room: the lines its turn booked went, so it passes with nothing booked.
+/// turn, and the give-up that follows counts none. One the later spec still
+/// holds counts where its request takes the turn up, on the later room: the
+/// load limits its turn booked went, so it passes with nothing booked.
 #[test]
 fn a_turn_that_stood_counts_at_the_push_where_the_later_spec_holds_it_no_more() {
     let before = Spec::of(0);
@@ -1958,7 +1966,7 @@ async fn the_hosts_close_ends_a_wait_as_closed() {
 /// A request whose turn came is not held again, whichever admission the
 /// later spec names for it. Its ticket's admission left at the apply, so
 /// its turn came with nothing booked. Handed back under the admission the
-/// later spec binds its model to, whose line is full, the request passes
+/// later spec binds its model to, whose load limit is full, the request passes
 /// with nothing booked and takes no second ticket. A turn that stood
 /// booked on another admission's room ends there, and the next ticket of
 /// that order takes the room. Each ticket is counted once, as a turn:
@@ -1990,7 +1998,7 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
     assert_eq!(
         tickets.admit(&again, room, &after, now),
         Admitted::Passed { booked: None },
-        "its line is full, and the request had its turn"
+        "its load limit is full, and the request had its turn"
     );
     assert!(tickets.waiter(ticket).is_none(), "the ticket left the file");
     assert_eq!(room.booked.get(), 0);

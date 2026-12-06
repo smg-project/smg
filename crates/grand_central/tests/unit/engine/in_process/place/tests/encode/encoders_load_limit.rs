@@ -1,5 +1,5 @@
-//! A line that reads the encoders' pool, under an admission of a binding
-//! of the plan `epd`. Such a line only gates: it reads what the encoders
+//! A load limit that reads the encoders' pool, under an admission of a binding
+//! of the plan `epd`. Such a load limit only gates: it reads what the encoders
 //! report, and every request of the bands its admission holds reads it,
 //! with an item or with none. No request books on it, and an item adds no
 //! part. A request that lends three lists has the encoders' list asked,
@@ -11,12 +11,12 @@ use serde_json::{json, Value};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 
 use super::{
-    admitted::{admitting, by_turns, counted, lined},
+    admitted::{admitting, by_turns, counted, load_limited},
     *,
 };
 use crate::{
     engine::{
-        framework::admission::Lines,
+        framework::admission::LoadLimits,
         in_process::task::tests::{monitor, settle},
     },
     tracking::lease::Side,
@@ -38,17 +38,17 @@ pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(named).collect()
 }
 
-/// Two lines: the prefills' counts sends against a capacity no case
+/// Two load limits: the prefills' counts sends against a capacity no case
 /// reaches, and the encoders' reads the requests that wait at each
 /// encoder, four an encoder.
 fn gated() -> Value {
-    lined(json!([
+    load_limited(json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
     ]))
 }
 
-/// An engine whose first binding names an admission of those two lines
+/// An engine whose first binding names an admission of those two load limits
 /// ([`gated`]), under a view that reads a report for fifteen seconds.
 fn gating() -> &'static InProcess {
     let mut document = by_turns();
@@ -59,7 +59,7 @@ fn gating() -> &'static InProcess {
 /// [`gating`]'s admission under another model's name. A copy of the stock
 /// binding, and of each profile it names, stands ahead of the stock one
 /// under the model `model-b` and names the admission. The stock binding
-/// names none: no line that a request of the rig's model reads counts an
+/// names none: no load limit that a request of the rig's model reads counts an
 /// encoder.
 fn gating_another_model() -> &'static InProcess {
     let mut document = by_turns();
@@ -76,12 +76,14 @@ fn gating_another_model() -> &'static InProcess {
     admitting(document, gated())
 }
 
-/// Each line of `engine` as a reader is told it: its use, its limit and
+/// Each load limit of `engine` as a reader is told it: its use, its ceiling and
 /// the workers it counts.
-fn lines_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
-    let mut lines = Vec::new();
-    engine.admission_lines(|line| lines.push((line.used, line.limit, line.workers)));
-    lines
+fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
+    let mut load_limits = Vec::new();
+    engine.admission_load_limits(|load_limit| {
+        load_limits.push((load_limit.used, load_limit.ceiling, load_limit.workers));
+    });
+    load_limits
 }
 
 /// One request of the band -100 over the lists of `three`, with `encode`
@@ -103,13 +105,13 @@ fn sent<'a>(
     Ok(placement)
 }
 
-/// A line of the encoders reads what they report, and gates every request
+/// A load limit of the encoders reads what they report, and gates every request
 /// of the bands its admission holds: one with an item, and one with none,
 /// which goes to no encoder. It is crossed while the reports stand at its
 /// limit, and reopens by a later report. No request books on it and no
 /// send is counted to it: its use is the reports' alone.
 #[tokio::test(start_paused = true)]
-async fn a_line_of_the_encoders_gates_every_request_of_its_bands() {
+async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
     let engine = gating();
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
@@ -130,16 +132,20 @@ async fn a_line_of_the_encoders_gates_every_request_of_its_bands() {
     assert_eq!(first.encoders.workers().len(), 1, "the item's encoder");
     assert_eq!(counted(engine), (1, 0), "three wait where four fit");
     assert_eq!(
-        lines_of(engine),
+        load_limits_of(engine),
         [(1.0, 200.0, 2), (3.0, 4.0, 1)],
-        "the encoders' line reads their reports, and no send"
+        "the encoders' load limit reads their reports, and no send"
     );
 
     feed.publish(&queued(&[5]));
     settle().await;
-    assert_eq!(lines_of(engine)[1], (5.0, 4.0, 1));
+    assert_eq!(load_limits_of(engine)[1], (5.0, 4.0, 1));
     let second = sent(engine, &three, said, Some(item)).expect("placed at once");
-    assert_eq!(counted(engine), (1, 1), "the encoders' line is crossed");
+    assert_eq!(
+        counted(engine),
+        (1, 1),
+        "the encoders' load limit is crossed"
+    );
     let bare = sent(engine, &three, said, None).expect("placed at once");
     assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
     assert_eq!(counted(engine), (1, 2), "a request with no item reads it");
@@ -147,9 +153,9 @@ async fn a_line_of_the_encoders_gates_every_request_of_its_bands() {
     feed.publish(&queued(&[1]));
     settle().await;
     let third = sent(engine, &three, said, None).expect("a placement");
-    assert_eq!(counted(engine), (2, 2), "the line reopened");
+    assert_eq!(counted(engine), (2, 2), "the load limit reopened");
     assert_eq!(
-        lines_of(engine)[1],
+        load_limits_of(engine)[1],
         (1.0, 4.0, 1),
         "four requests were placed, and none added a part"
     );
@@ -175,35 +181,42 @@ async fn a_request_with_no_item_has_the_encoders_list_asked() {
     )]
     let task = tokio::spawn(engine.run());
     settle().await;
-    assert!(lines_of(engine).is_empty(), "no line ahead of a first ask");
+    assert!(
+        load_limits_of(engine).is_empty(),
+        "no load limit ahead of a first ask"
+    );
 
     let bare = sent(engine, &three, said, None).expect("a placement");
     assert_eq!(
-        lines_of(engine)[1],
+        load_limits_of(engine)[1],
         (5.0, 8.0, 2),
-        "both encoders stand in the line's pool"
+        "both encoders stand in the load limit's pool"
     );
     assert_eq!(counted(engine), (1, 0), "judged over the encoders it lends");
     drop(bare);
     task.abort();
 }
 
-/// A model with no encoder at all: its encoders' line counts no worker,
+/// A model with no encoder at all: its encoders' load limit counts no worker,
 /// and closes nothing. A request with no item needs no encoder: it is
-/// judged by its pair's lines alone, and passes, whether it states no
+/// judged by its pair's load limits alone, and passes, whether it states no
 /// items or a list of none. A request with an item passes its admission
 /// too, and is placed nowhere: its decision finds no encoder.
 #[test]
-fn a_model_with_no_encoder_has_its_encoders_line_close_nothing() {
+fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     let engine = gating();
     let three = Three::of([2, 2, 0], |_, _| false);
     let said: Said<'_> = (&[], &[1; 2]);
     let bare = sent(engine, &three, said, None).expect("a pair needs no encoder");
-    assert_eq!(lines_of(engine)[1], (0.0, 0.0, 0), "nobody is counted");
+    assert_eq!(
+        load_limits_of(engine)[1],
+        (0.0, 0.0, 0),
+        "nobody is counted"
+    );
     assert_eq!(
         counted(engine),
         (1, 0),
-        "a line of the encoders that counts nobody closes nothing"
+        "a load limit of the encoders that counts nobody closes nothing"
     );
     let empty = Some(EncodeItems::default());
     let listed = sent(engine, &three, said, empty).expect("no item: no encoder");
@@ -224,19 +237,19 @@ fn a_model_with_no_encoder_has_its_encoders_line_close_nothing() {
 }
 
 /// Three lists with no item ask no encoders' list where the request's own
-/// lines read no pool of theirs, whatever another admission of the
+/// load limits read no pool of theirs, whatever another admission of the
 /// document writes. The prefills' list says so from its first request on,
 /// which asks the encoders' list still. Behind it a new list of the
 /// encoders is asked nothing.
 #[test]
-fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
+fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let engine = gating_another_model();
     let mut three = Three::of([2, 2, 2], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let asked = |three: &Three| {
         let own = engine.loaded();
         let encoders = own.members_of(three.published[2].lent());
-        encoders.lines[Lines::ENCODERS].get().is_some()
+        encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
     };
     drop(sent(engine, &three, said, None).expect("a placement"));
     assert!(asked(&three), "a list's first request asks");
@@ -245,14 +258,17 @@ fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
     three.published[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());
     assert!(!asked(&three), "a new list of the encoders");
     drop(sent(engine, &three, said, None).expect("a placement"));
-    assert!(!asked(&three), "no line of the request reads their pool");
+    assert!(
+        !asked(&three),
+        "no load limit of the request reads their pool"
+    );
 }
 
-/// A host that lends a pair's two lists lends no list of the encoders:
-/// the line's pool was never asked, and the line closes nothing. The pair
-/// is judged by its own lines alone.
+/// A host that lends a pair's two lists lends no list of the encoders: the
+/// load limit's pool was never asked, and the load limit closes nothing.
+/// The pair is judged by its own lines alone.
 #[test]
-fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_lines() {
+fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_load_limits() {
     let engine = gating();
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
@@ -262,11 +278,15 @@ fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_lines() {
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
     let placed = engine.place(&request).expect("a placement");
-    assert_eq!(lines_of(engine)[1], (0.0, 0.0, 0), "no encoder was listed");
+    assert_eq!(
+        load_limits_of(engine)[1],
+        (0.0, 0.0, 0),
+        "no encoder was listed"
+    );
     assert_eq!(
         counted(engine),
         (1, 0),
-        "a line whose pool no list stands for closes nothing"
+        "a load limit whose pool no list stands for closes nothing"
     );
     drop(placed);
 }

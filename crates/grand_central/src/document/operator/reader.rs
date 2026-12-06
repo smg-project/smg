@@ -142,7 +142,9 @@ const TWO_KEYS: &str =
 /// field the read refused. A view that writes its runtime list under both
 /// of the list's keys is refused ahead of that read, at the key's first
 /// name and by a text that names the other ([`TWO_KEYS`]): the typed read
-/// takes either key as the one field, and would name one.
+/// takes either key as the one field, and would name one. A key of an
+/// admission that was written under another name is refused in the words
+/// of its name now ([`renamed`]).
 fn placed(values: Value) -> Result<PolicySpec, Refused> {
     let view = values.get("view").and_then(Value::as_object);
     if view.is_some_and(|view| view.contains_key("runtimes") && view.contains_key("engines")) {
@@ -154,8 +156,15 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
     }
     serde_path_to_error::deserialize(values).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
+        let renamed = renamed(refused.path());
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
+        let message = match renamed {
+            Some((old, new)) if message.starts_with("unknown field") => {
+                format!("the key `{old}` is written `{new}`")
+            }
+            _ => message,
+        };
         // The document itself has no name.
         let path = if path == "." { String::new() } else { path };
         Refused {
@@ -220,6 +229,26 @@ fn wanted(mut path: String, message: &str) -> String {
         path.push_str(key);
     }
     path
+}
+
+/// The keys of an admission that were written under another name, each
+/// beside the name it is written under now.
+const RENAMED: [(&str, &str); 2] = [("lines", "load_limits"), ("limits", "rate_limits")];
+
+/// The key at `path` and its name now, where the path is a key of an
+/// admission that was written under another name. The typed read refuses
+/// such a key as one it does not know, and its refusal then names the key
+/// a writer writes instead.
+fn renamed(path: &serde_path_to_error::Path) -> Option<(&'static str, &'static str)> {
+    let mut keys = path.iter().map(|segment| match segment {
+        Segment::Map { key } => Some(key.as_str()),
+        _ => None,
+    });
+    let place = [keys.next(), keys.next(), keys.next(), keys.next()];
+    let [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] = place else {
+        return None;
+    };
+    RENAMED.iter().copied().find(|(old, _)| *old == key)
 }
 
 /// Why a reader refused a document: the path of the field, where the

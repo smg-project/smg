@@ -992,17 +992,17 @@ async fn the_controller_places_a_retry(
         .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
 }
 
-/// One profile for an encode request's three sides, and an admission on
-/// the `epd` binding. The profile keeps the first worker that stands among
+/// One profile for an encode request's three sides, and an admission on the
+/// `epd` binding. The profile keeps the first worker that stands among
 /// those the request did not try. The admission writes no mode, so it is
-/// under `log-only`: the engine holds no request, and counts each request
-/// it judges. Its one line has room for far more sends on a prefill than a
-/// case makes.
+/// under `count-only`: the engine holds no request, and counts each request
+/// it judges. Its one load limit has room for far more sends on a prefill
+/// than a case makes.
 fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
         "admissions":{"batch":{"enabled":true,"priority":{"max":0},
-            "lines":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
+            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
             "queue_timeout_ms":60000,"queue_size":8,
             "retry_after_s":{"min":3,"max":3}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
@@ -1013,7 +1013,7 @@ fn judging_each_request() -> PolicySpec {
 
 /// A retry states its attempt to its controller: the number of the
 /// request's failed attempts, read off the engines it tried. The
-/// controller's spec names an admission under `log-only`, which judges a
+/// controller's spec names an admission under `count-only`, which judges a
 /// request at its first attempt alone, and the controller's admin page
 /// counts each request it judged. A first attempt is counted there. Its
 /// retry names the pair that attempt took. The spec's profile keeps the
@@ -1800,8 +1800,8 @@ fn accepted_now(app: &AppContext) -> RequestContext {
 /// A request that an admission holds waits in a stage of `mode` under a
 /// controller's address too. Nobody serves the address here, so no ask
 /// finds an answer, and the gateway places no request of a held band by
-/// itself: only the controller places one, and the gateway reads no line
-/// for it. The line of this spec reads a load report. The request takes
+/// itself: only the controller places one, and the gateway reads no load limit
+/// for it. The load limit of this spec reads a load report. The request takes
 /// a ticket of the gateway's own, whose turn no controller tells, waits
 /// its whole wait and is answered the hold's 429 under its own code, with
 /// the admission's retry hint, and no worker.
@@ -1842,8 +1842,8 @@ async fn a_pair_of_the_encode_mode_no_controller_answers_waits_its_whole_wait() 
 }
 
 /// A single request no controller answers waits past the stage's queue
-/// bound, with room on its line. The spec holds behind one send on the
-/// worker, a line of sends alone, and nothing is sent there: still the
+/// bound, with room on its load limit. The spec holds behind one send on the
+/// worker, a load limit of sends alone, and nothing is sent there: still the
 /// gateway places no request of a held band by itself. The request takes
 /// a ticket of the gateway's own and waits on it two seconds, past the
 /// queue bound of one. The stage moves the request's acceptance on by the
@@ -1983,13 +1983,13 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
 
 /// A spec that holds under the plan `epd`: the admission of
 /// [`holding_spec`], named by a binding whose three sides take their
-/// workers in turn. Its one line reads the prefills' sends, one a worker.
+/// workers in turn. Its one load limit reads the prefills' sends, one a worker.
 fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "lines":[{{"pool":"prefill","used":{{"sent.requests":1}},"capacity":1}}],
+                "load_limits":[{{"pool":"prefill","used":{{"sent.requests":1}},"capacity":1}}],
                 "queue_timeout_ms":{wait_ms},"queue_size":1,
                 "retry_after_s":{{"min":3,"max":3}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"epd",

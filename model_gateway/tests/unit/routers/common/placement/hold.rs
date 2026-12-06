@@ -3,19 +3,19 @@
 //! is asked again at its turn. A wait that runs out and a full hold answer
 //! 429, each under its own code, and the close answers the shutdown's 503.
 //! Every ticket here is the engine's own: its spec holds the bands up to
-//! zero behind one line of one send a worker.
+//! zero behind one load limit of one send a worker.
 //!
-//! A pair's case asks its decode again behind its prefill, behind a line
+//! A pair's case asks its decode again behind its prefill, behind a load limit
 //! on its decodes: a call that takes no decode leaves the pair's part on
-//! that line.
+//! that load limit.
 //!
-//! One case is of an admission under `log-only` at a share. The gateway's
+//! One case is of an admission under `count-only` at a share. The gateway's
 //! table takes its spec, no request waits, and a request that passes is
 //! booked until its send.
 //!
-//! The last two cases stand a line beside a sessions rule that keeps its
-//! picks from the profile. The line counts the send of a request the rule
-//! kept. The second pins a limit: that send leaves the line at a worker's
+//! The last two cases stand a load limit beside a sessions rule that keeps its
+//! picks from the profile. The load limit counts the send of a request the rule
+//! kept. The second pins a limit: that send leaves the load limit at a worker's
 //! report, and not at the request's end.
 //!
 //! Six helpers serve the cases of other modules too. [`holding_spec`] and
@@ -44,18 +44,18 @@ use crate::{
 const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
 
 /// A spec that holds. The admission `batch` holds every band up to zero
-/// behind one line of one send a worker: a pair's line reads its prefill
-/// pool. So it holds a request that states no band too, as a route's case
-/// sends one. It keeps one ticket, waits `wait_ms` at the longest and
-/// hints three seconds. A case under a controller's address runs this spec
-/// too.
+/// behind one load limit of one send a worker: a pair's load limit reads
+/// its prefill pool. So it holds a request that states no band too, as a
+/// route's case sends one. It keeps one ticket, waits `wait_ms` at the
+/// longest and hints three seconds. A case under a controller's address
+/// runs this spec too.
 pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
     holding_spec_by(false, wait_ms, pair)
 }
 
-/// [`holding_spec`], whose line reads a worker's queue beside its sends
+/// [`holding_spec`], whose load limit reads a worker's queue beside its sends
 /// where `by_report` says so, under an age limit of its reports. Where no
-/// report comes such a line stands crossed: a request it holds gets no
+/// report comes such a load limit stands crossed: a request it holds gets no
 /// turn.
 pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> PolicySpec {
     let (pool, plan) = if pair {
@@ -78,7 +78,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "lines":[{{{pool}"used":{{{used}}},"capacity":1}}],
+                "load_limits":[{{{pool}"used":{{{used}}},"capacity":1}}],
                 "queue_timeout_ms":{wait_ms},"queue_size":1,
                 "retry_after_s":{{"min":3,"max":3}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
@@ -89,7 +89,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
 /// `document` with its first binding under the admission `batch`, whose
 /// limits are `limits` as a spec writes them.
 pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
-    let limits = serde_json::json!({ "enabled": true, "limits": limits });
+    let limits = serde_json::json!({ "enabled": true, "rate_limits": limits });
     let limits = serde_json::from_value(limits).expect("an admission");
     document.admissions.insert("batch".to_owned(), limits);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
@@ -190,10 +190,13 @@ fn ask_pair(
 /// The wait of a request the engine holds behind the worker's one send:
 /// the placement that took the send, and the wait the route awaits.
 fn held_behind(registry: &WorkerRegistry, policies: &PolicyRegistry) -> (Placed, Turning) {
-    let first = ask(registry, policies, None).expect("the line has room");
+    let first = ask(registry, policies, None).expect("the load limit has room");
     let hold = RequestHold::default();
     assert!(ask(registry, policies, Some(&hold)).is_err());
-    assert!(hold.waits(), "the line is full: the request takes a ticket");
+    assert!(
+        hold.waits(),
+        "the load limit is full: the request takes a ticket"
+    );
     (first, turn(hold, policies).expect("the request waits"))
 }
 
@@ -245,9 +248,9 @@ async fn a_held_pair_waits_for_its_turn_and_is_placed_with_its_ticket() {
     let policies = holding(&registry, 60_000, true);
     let pairs = pairs_of(&registry, &policies);
     let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
-    let first = ask(None).expect("the line has room");
+    let first = ask(None).expect("the load limit has room");
     let hold = RequestHold::default();
-    let failure = ask(Some(&hold)).err().expect("the line is full");
+    let failure = ask(Some(&hold)).err().expect("the load limit is full");
     assert!(hold.waits(), "the pair takes a ticket");
     let unjudged = matches!(failure.verdict, PlacementFailure::Unavailable);
     assert!(unjudged, "{failure:?}");
@@ -310,7 +313,7 @@ async fn the_close_answers_the_shutdowns_503_to_a_wait_and_behind_it() {
 #[tokio::test(start_paused = true)]
 async fn a_ticket_no_hold_takes_is_given_up_at_once() {
     let (registry, policies) = single(60_000);
-    let _first = ask(&registry, &policies, None).expect("the line has room");
+    let _first = ask(&registry, &policies, None).expect("the load limit has room");
     for _ in 0..2 {
         assert!(ask(&registry, &policies, None).is_err());
     }
@@ -431,9 +434,9 @@ async fn a_pair_that_is_placed_holds_no_place() {
     let policies = bounded_at_two(&registry, true);
     let pairs = pairs_of(&registry, &policies);
     let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
-    let first = ask(None).expect("the line has room");
+    let first = ask(None).expect("the load limit has room");
     let hold = RequestHold::default();
-    assert!(ask(Some(&hold)).is_err(), "the line is full");
+    assert!(ask(Some(&hold)).is_err(), "the load limit is full");
     let wait = turn(hold, &policies).expect("the pair waits");
     drop(first);
     let hold = wait.await.expect("the turn comes");
@@ -442,7 +445,10 @@ async fn a_pair_that_is_placed_holds_no_place() {
     let waits = turn(hold, &policies);
     assert!(waits.is_none(), "a placed pair waits no more");
     let next = RequestHold::default();
-    assert!(ask(Some(&next)).is_err(), "the first pair keeps the line");
+    assert!(
+        ask(Some(&next)).is_err(),
+        "the first pair keeps the load limit"
+    );
     let mut next = turn(next, &policies).expect("the next pair is held");
     let waits = futures::poll!(&mut next).is_pending();
     assert!(waits, "a pair that is placed holds no place");
@@ -485,26 +491,26 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
 }
 
 /// [`holding_spec`] for a pair whose decode is asked again behind its
-/// prefill (`decode: after-prefill`), with its one line on the decodes.
+/// prefill (`decode: after-prefill`), with its one load limit on the decodes.
 fn later_spec() -> PolicySpec {
     let mut document = holding_spec(60_000, true);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let batch = document.admissions.get_mut("batch");
-    batch.expect("the spec's admission").lines[0].pool = Some("decode".to_owned());
+    batch.expect("the spec's admission").load_limits[0].pool = Some("decode".to_owned());
     document
 }
 
 /// A decode call that takes no decode leaves the pair's part on the
-/// decodes' line. The gateway's table takes the spec, and the one decode's
-/// line takes one send. The first pair books its part there. Its prefill
-/// is sent, and its route asks the decode again under a rule that refuses
-/// every decode: the call takes none, and the first decision's decode
-/// stands. The call's issue was counted as a send, and the call gave that
-/// side up: the send has ended, and the line lets it go. The pair's part
-/// stands on the line again, so the next pair finds no room and takes a
-/// ticket. It waits on while the engine reads the line again: the part
-/// holds its place, and no count of the call does. The first pair is
-/// given up, and the next pair is placed at its turn.
+/// decodes' load limit. The gateway's table takes the spec, and the one
+/// decode's load limit takes one send. The first pair books its part there.
+/// Its prefill is sent, and its route asks the decode again under a rule
+/// that refuses every decode: the call takes none, and the first decision's
+/// decode stands. The call's issue was counted as a send, and the call gave
+/// that side up: the send has ended, and the load limit lets it go. The
+/// pair's part stands on the load limit again, so the next pair finds no
+/// room and takes a ticket. It waits on while the engine reads the load
+/// limit again: the part holds its place, and no count of the call does.
+/// The first pair is given up, and the next pair is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
     let registry = Arc::new(one_pair());
@@ -512,7 +518,7 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
     policies.set_engine(engine_under(&registry, &later_spec()));
     let pairs = pairs_of(&registry, &policies);
     let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
-    let first = ask(None).expect("the line has room");
+    let first = ask(None).expect("the load limit has room");
     drop(first.prefill.guard(None));
     let ahead = first.decode.ahead(None);
     let nobody = |_: &dyn Worker| false;
@@ -535,13 +541,17 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
     assert!(moved.is_none(), "the first decision's decode stands");
 
     let hold = RequestHold::default();
-    assert!(ask(Some(&hold)).is_err(), "the pair's part fills the line");
+    assert!(
+        ask(Some(&hold)).is_err(),
+        "the pair's part fills the load limit"
+    );
     assert!(hold.waits(), "the next pair takes a ticket");
     let mut wait = turn(hold, &policies).expect("the next pair waits");
-    // The engine's upkeep reads the line again, with the call's send ended.
+    // The engine's upkeep reads the load limit again, with the call's send
+    // ended.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let waits = futures::poll!(&mut wait).is_pending();
-    assert!(waits, "the pair's part holds the line");
+    assert!(waits, "the pair's part holds the load limit");
     drop((ahead, first));
     let hold = wait.await.expect("the turn comes");
     let placed = ask(Some(&hold));
@@ -550,15 +560,15 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
 
 /// The policies of a gateway over `registry` whose engine holds nothing
 /// and counts what it would hold. Its admission `batch` writes no mode, so
-/// it is under `log-only`, and it states a share: this host's part is half
-/// of the room of its one line, which takes four sends a worker. The spec
+/// it is under `count-only`, and it states a share: this host's part is half
+/// of the room of its one load limit, which takes four sends a worker. The spec
 /// is checked over the gateway's own table, as the gateway's start checks
 /// one, and the engine's task runs on the case's runtime.
 fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,"share":0.5,
-            "lines":[{"used":{"sent.requests":1},"capacity":4}],
+            "load_limits":[{"used":{"sent.requests":1},"capacity":4}],
             "queue_timeout_ms":60000,"queue_size":500,
             "retry_after_s":{"min":10,"max":30}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
@@ -584,24 +594,24 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
     })
 }
 
-/// The gateway's start takes an admission under `log-only` that states a
+/// The gateway's start takes an admission under `count-only` that states a
 /// share under 1, and the engine books a request that passes until its
-/// send. The one worker's line has room for four sends, and this host's
+/// send. The one worker's load limit has room for four sends, and this host's
 /// half is two. Two requests of a held band pass, and nothing of them is
-/// sent yet: the third finds their parts in the line and is counted
+/// sent yet: the third finds their parts in the load limit and is counted
 /// `would-hold`. It is placed all the same, since no request waits under
-/// `log-only`. A request given up ahead of its send books its part no
+/// `count-only`. A request given up ahead of its send books its part no
 /// more: with the three given up, the next passes.
 #[tokio::test]
 async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = logging_at_a_share(&registry);
-    let place = || ask(&registry, &policies, None).expect("no request waits under log-only");
+    let place = || ask(&registry, &policies, None).expect("no request waits under count-only");
     let unsent = [place(), place(), place()];
     assert_eq!(
         logged(&policies),
         [2, 1],
-        "two parts stand in the line ahead of a send"
+        "two parts stand in the load limit ahead of a send"
     );
     drop(unsent);
     let next = place();
@@ -622,7 +632,7 @@ fn keeping_spec() -> PolicySpec {
         "view":{"headers":["x-talk"]},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-            "lines":[{"used":{"sent.requests":1},"capacity":1}],
+            "load_limits":[{"used":{"sent.requests":1},"capacity":1}],
             "queue_timeout_ms":60000,"queue_size":1,
             "retry_after_s":{"min":3,"max":3}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
@@ -646,17 +656,17 @@ fn ask_with(
     select_single(registry, policies, MODEL, POOL, None, inputs, bulk)
 }
 
-/// An admission's line stands beside a sessions rule that keeps its picks
+/// An admission's load limit stands beside a sessions rule that keeps its picks
 /// from the profile, and counts the send of a request the rule kept. The
-/// gateway's table takes the two together. The line takes one send a
+/// gateway's table takes the two together. The load limit takes one send a
 /// worker, and the gateway has two workers: two sends fill it. A key's
 /// first request is the profile's own: its send takes one place on the
-/// line and pins the key. The key's next request is placed by that pin
+/// load limit and pins the key. The key's next request is placed by that pin
 /// alone, on the key's worker, where the profile's turn would take the
 /// other: the profile is told nothing of it. Its send is said. No
-/// profile's count takes it, the admissions' own count does, and the line
+/// profile's count takes it, the admissions' own count does, and the load limit
 /// is full: a request with no key finds no room and takes a ticket. No
-/// request is asked between the two sends: a line that a request finds
+/// request is asked between the two sends: a load limit that a request finds
 /// full stays closed until the engine's next pass, whatever is counted on
 /// it then.
 #[tokio::test]
@@ -673,7 +683,7 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_li
         ask_with(&registry, &policies, headers, hold)
     };
 
-    let first = ask(Some(&keyed), None).expect("the line has room for two");
+    let first = ask(Some(&keyed), None).expect("the load limit has room for two");
     let _first = first.guard(None);
     let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
     assert_eq!(kept.url(), first.url(), "the pin's worker, not the turn's");
@@ -684,17 +694,17 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_li
     assert!(hold.waits(), "the kept request's send is counted");
 }
 
-/// A pin of a limit, with no red form. The end of a request that a
-/// sessions rule kept from the profile is told to no count of sends: the
-/// admissions' own count keeps its send until a worker's report states
-/// it. The line is filled as in the case above, by the key's first request
-/// and by the one the rule kept, and a request with no key waits. The kept
-/// request then ends, and the engine's upkeeps restate the line for five
+/// A pin of a limit, with no red form. The end of a request that a sessions
+/// rule kept from the profile is told to no count of sends: the admissions'
+/// own count keeps its send until a worker's report states it. The load
+/// limit is filled as in the case above, by the key's first request and by
+/// the one the rule kept, and a request with no key waits. The kept request
+/// then ends, and the engine's upkeeps restate the load limit for five
 /// seconds of the case's own clock: it still reads two sends of two, and
 /// the request waits on. The key's first request stays in flight, so no
 /// room is of its end. A report of the key's worker sampled behind the two
 /// sends states both, and the turn comes. A turn books its request's part
-/// in the same step: the line reads that one part of two.
+/// in the same step: the load limit reads that one part of two.
 #[tokio::test(start_paused = true)]
 async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_its_end() {
     use std::collections::HashMap;
@@ -714,7 +724,7 @@ async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_it
     tokio::task::yield_now().await;
     let lines = || {
         let mut lines = Vec::new();
-        engine.admission_lines(|line| lines.push((line.used, line.limit)));
+        engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
         lines
     };
     let mut keyed = HeaderMap::new();
@@ -723,13 +733,13 @@ async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_it
         ask_with(&registry, &policies, headers, hold)
     };
 
-    let first = ask(Some(&keyed), None).expect("the line has room for two");
+    let first = ask(Some(&keyed), None).expect("the load limit has room for two");
     let _first = first.guard(None);
     let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
     let kept_sent = kept.guard(None);
     let hold = RequestHold::default();
     assert!(ask(None, Some(&hold)).is_err());
-    let wait = turn(hold, &policies).expect("the line is full: the request waits");
+    let wait = turn(hold, &policies).expect("the load limit is full: the request waits");
     tokio::pin!(wait);
 
     drop(kept_sent);

@@ -8,7 +8,7 @@
 //! budget in a minute and never past it. A request is charged once, as one
 //! request and the tokens that its host states of its body.
 //!
-//! **Log-only.** A limit judges a request and counts its answer
+//! **Count-only.** A limit judges a request and counts its answer
 //! ([`Answer`]). A request the limit has room for is charged. One it has
 //! no room for takes nothing, and is counted as one the limit would
 //! refuse.
@@ -74,7 +74,7 @@ use rustc_hash::FxHashMap;
 use tracing::warn;
 
 use super::limit_hint::{Lack, Wait};
-use crate::{document::spec::LimitBy, engine::decision::LimitAmount};
+use crate::{document::spec::RateLimitBy, engine::decision::LimitAmount};
 
 /// The most tenants one limit counts. A new tenant past it passes the
 /// limit uncounted ([`Answer::PastBound`]) until the upkeep's pass drops a
@@ -813,10 +813,10 @@ enum Counters<const N: usize> {
 
 impl<const N: usize> Counters<N> {
     /// The counters of a limit by `by` that has counted nothing.
-    fn new(by: LimitBy) -> Self {
+    fn new(by: RateLimitBy) -> Self {
         match by {
-            LimitBy::Tenant => Self::Tenants(Box::default()),
-            LimitBy::Admission => Self::Admission(Mutex::default()),
+            RateLimitBy::Tenant => Self::Tenants(Box::default()),
+            RateLimitBy::Admission => Self::Admission(Mutex::default()),
         }
     }
 }
@@ -855,7 +855,7 @@ struct State {
 impl State {
     /// The state of a limit by `by` that has counted nothing, in the slot
     /// of a limit that states a kind where `by_kind` says so.
-    fn new(by: LimitBy, by_kind: bool) -> Self {
+    fn new(by: RateLimitBy, by_kind: bool) -> Self {
         let counters = if by_kind {
             Slot::ByKind(Counters::new(by))
         } else {
@@ -874,7 +874,7 @@ impl State {
 /// ([`Limit::say`]).
 #[derive(Debug)]
 pub(crate) struct Limit {
-    by: LimitBy,
+    by: RateLimitBy,
     budget: Budget,
     /// Whether the limit states an amount of tokens: of every kind
     /// together, or of one kind ([`Self::counts_tokens`]).
@@ -898,7 +898,12 @@ impl Limit {
     /// A limit by `by` that states `requests` or `tokens` for a minute, or
     /// both, in a host that holds `share` of them. Its counters start
     /// full, and it refuses no request ([`Self::enforcing`]).
-    pub(crate) fn new(by: LimitBy, requests: Option<u32>, tokens: Option<u32>, share: f64) -> Self {
+    pub(crate) fn new(
+        by: RateLimitBy,
+        requests: Option<u32>,
+        tokens: Option<u32>,
+        share: f64,
+    ) -> Self {
         Self {
             by,
             budget: Budget::of([requests, tokens, None, None, None], share),
@@ -949,7 +954,7 @@ impl Limit {
     }
 
     /// Whose budget the limit is.
-    pub(crate) const fn by(&self) -> LimitBy {
+    pub(crate) const fn by(&self) -> RateLimitBy {
         self.by
     }
 
@@ -1277,20 +1282,20 @@ impl Limit {
     /// Writes one warning for each cause for which the limit has passed a
     /// request uncounted under this document and has said nothing yet
     /// ([`Self::unsaid`]). Each names the admission and the limit's place
-    /// in its list, `limit`. The upkeep's pass says it, within the second,
+    /// in its list, `rate_limit`. The upkeep's pass says it, within the second,
     /// and no request does.
     pub(crate) fn say(&self, admission: &str, limit: usize) {
         self.unsaid(|cause| match cause {
             Answer::NoTenant => warn!(
                 %admission,
-                limit,
-                "an admission's limit by tenant passes a request that states no tenant uncounted"
+                rate_limit = limit,
+                "an admission's rate limit by tenant passes a request that states no tenant uncounted"
             ),
             Answer::PastBound => warn!(
                 %admission,
-                limit,
+                rate_limit = limit,
                 tenants = TENANTS,
-                "an admission's limit counts its most tenants: a new tenant passes it uncounted"
+                "an admission's rate limit counts its most tenants: a new tenant passes it uncounted"
             ),
             Answer::Passed | Answer::Refused | Answer::WouldRefuse => {}
         });
@@ -1312,7 +1317,7 @@ impl Limit {
     pub(crate) fn read(&self) -> Counts {
         let mut counts = Counts {
             states: self.budget.states(),
-            counters: usize::from(self.by == LimitBy::Admission),
+            counters: usize::from(self.by == RateLimitBy::Admission),
             told: self.by_kind.then_some([0; KINDS.len()]),
             ..Counts::default()
         };
@@ -1793,7 +1798,7 @@ impl Charged {
 /// by tenant for a request that states no tenant, which it never counts.
 fn of_tokens(limits: &[Limit], tenant: u64) -> u8 {
     let trues =
-        |limit: &Limit| limit.counts_tokens() && (tenant != 0 || limit.by != LimitBy::Tenant);
+        |limit: &Limit| limit.counts_tokens() && (tenant != 0 || limit.by != RateLimitBy::Tenant);
     let places = limits.iter().enumerate().filter(|(_, limit)| trues(limit));
     places.fold(0, |word, (place, _)| word | bit(place))
 }

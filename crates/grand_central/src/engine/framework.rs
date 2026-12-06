@@ -6810,7 +6810,7 @@ pub struct Engine {
     /// that no lease states (`Engine::credit_sent`).
     tells: Tells,
     /// The admissions of the document that are on, with what the engine
-    /// keeps of their pressure lines and of their limits
+    /// keeps of their load limits and of their rate limits
     /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
@@ -7017,7 +7017,7 @@ pub(crate) const LABELS: u8 = 16;
 /// by one test before it asks a pair what its canary answered.
 pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
-/// line ([`Engine::admit`]).
+/// load limit ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
 /// A binding of the generation matches by a request's estimated uncached
 /// tokens ([`Engine::match_requests`]): the engine's own placing call takes
@@ -7026,9 +7026,9 @@ pub(crate) const ESTIMATES: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that
-/// credits a send's remainder and the second for an admission's lines. A
+/// credits a send's remainder and the second for an admission's load limits. A
 /// document of neither and a document of the first alone each take a
-/// road that holds no instruction of the lines.
+/// road that holds no instruction of the load limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Tells {
@@ -7038,14 +7038,14 @@ enum Tells {
     /// send's decision states is read once, and each tally takes the
     /// send by it.
     Holding = 1,
-    /// The lines of an admission take the send behind the tallies, which
+    /// The load limits of an admission take the send behind the tallies, which
     /// take it whole.
     #[cfg(feature = "in-process")]
-    Lines = 2,
-    /// The lines of an admission take the send behind the tallies, which
+    LoadLimits = 2,
+    /// The load limits of an admission take the send behind the tallies, which
     /// take it by the holding its decision states.
     #[cfg(feature = "in-process")]
-    LinesHolding = 3,
+    LoadLimitsHolding = 3,
 }
 
 /// Which of a profile's leading stages are ranks, read once when the engine
@@ -8904,19 +8904,19 @@ impl Engine {
     ///
     /// The apply of an engine in its host's process keeps first
     /// (`Engine::keep_from`): a count under the settings of a standing
-    /// count is that count itself, and takes nothing over here. So is
-    /// a line's count that went on with a standing count under another
-    /// report delay. A count of this engine under that standing
-    /// count's settings shares none of its rows then, and takes a
-    /// copy. A count that takes a copy there takes it once more as the
-    /// apply's last step, under a document whose admission states a
-    /// line: what the standing engine was told between the two is in
-    /// the copy then, and the limits above stand for a word told
-    /// behind that step. One copy is taken once: a line's count takes
-    /// a copy of the count its line read where a second line's count
-    /// holds that one, with its ended sends. That count hands the copy
-    /// each word the standing engine tells it from the copy's read on,
-    /// a rank's first send too (`DispatchCredit::copy_told`).
+    /// count is that count itself, and takes nothing over here. So is a
+    /// load limit's count that went on with a standing count under another
+    /// report delay. A count of this engine under that standing count's
+    /// settings shares none of its rows then, and takes a copy. A count
+    /// that takes a copy there takes it once more as the apply's last step,
+    /// under a document whose admission states a load limit: what the
+    /// standing engine was told between the two is in the copy then, and
+    /// the rate limits above stand for a word told behind that step. One
+    /// copy is taken once: a load limit's count takes a copy of the count
+    /// its load limit read where a second load limit's count holds that
+    /// one, with its ended sends. That count hands the copy each word the
+    /// standing engine tells it from the copy's read on, a rank's first
+    /// send too (`DispatchCredit::copy_told`).
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
@@ -8976,18 +8976,17 @@ impl Engine {
     /// over ([`Self::succeed_counts`]), and the generation it takes
     /// ends on from where it takes them on.
     ///
-    /// A line's count whose line read a standing count under no time
-    /// limit that counts each send whole takes a copy of that one, and
+    /// A load limit's count whose load limit read a standing count under no
+    /// time limit that counts each send whole takes a copy of that one, and
     /// is told each word that the standing engine tells it from here on
-    /// ([`DispatchCredit::copy_told`]). That count stays with a second
-    /// line, whose settings stand or which went on with it
-    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two lines on
-    /// one count, the line whose delay changed reads on, and misses no
-    /// word of a thread that still speaks to the standing engine.
-    /// `told` names beside each standing count the count that took
-    /// such a copy last at this run: the next takes its copy of that
-    /// one, which holds the same, and the standing count hands each
-    /// word on to both.
+    /// ([`DispatchCredit::copy_told`]). That count stays with a second load
+    /// limit, whose settings stand or which went on with it
+    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two load limits
+    /// on one count, the load limit whose delay changed reads on, and
+    /// misses no word of a thread that still speaks to the standing engine.
+    /// `told` names beside each standing count the count that took such a
+    /// copy last at this run: the next takes its copy of that one, which
+    /// holds the same, and the standing count hands each word on to both.
     ///
     /// Any other count takes a copy of what the standing counts hold
     /// ([`DispatchCredit::copy_fullest`]), and carries no end.
@@ -9010,11 +9009,11 @@ impl Engine {
         Some(whole.ends_since())
     }
 
-    /// The place of the standing count that the line of `count` read:
-    /// that of the standing document's line under the same admission's
+    /// The place of the standing count that the load limit of `count` read:
+    /// that of the standing document's load limit under the same admission's
     /// name, on the same pool (`Admitted::read_before`). The count that
-    /// line holds itself, or the one it follows. `None` for a count
-    /// that no line reads, and for a line the standing document did
+    /// load limit holds itself, or the one it follows. `None` for a count
+    /// that no load limit reads, and for a load limit the standing document did
     /// not state.
     #[cfg(feature = "in-process")]
     fn read_before(&self, standing: &Engine, count: &Arc<DispatchCredit>) -> Option<usize> {
@@ -9038,28 +9037,28 @@ impl Engine {
 
     /// What `credit`, a count of this engine, takes of ends behind a
     /// take-over ([`Self::succeed_counts`]), under a document that
-    /// states a line, each time the counts take over. `stood`
+    /// states a load limit, each time the counts take over. `stood`
     /// is the generation the standing count under its two settings took
     /// ends from, where one handed it its rows, or the count that hands
     /// it each later word.
     ///
-    /// The count's rows hold the end of each of their sends where they
-    /// are the rows of the standing count under the same settings, and
-    /// the standing engine told that count each end, under a document
-    /// that stated a line too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]). So does a
-    /// line's count that took a copy of the count its line read: the
-    /// copy holds that count's ended sends, and is handed each later
-    /// word ([`Self::copy_before`]).
+    /// The count's rows hold the end of each of their sends where they are
+    /// the rows of the standing count under the same settings, and the
+    /// standing engine told that count each end, under a document that
+    /// stated a load limit too. Such a count takes ends on as the count
+    /// before it did ([`DispatchCredit::ends_carried`]). So does a load
+    /// limit's count that took a copy of the count its load limit read: the
+    /// copy holds that count's ended sends, and is handed each later word
+    /// ([`Self::copy_before`]).
     ///
     /// Any other count reads each send it holds as ended, and takes the
     /// ends of this engine's own leases and of later ones
     /// ([`DispatchCredit::ends_from`]): under a document that turns the
-    /// first line on, where no count stood, and behind any other copy.
+    /// first load limit on, where no count stood, and behind any other copy.
     /// Such a copy's rows are its own, and a word told to the standing
     /// engine behind the copy's read reaches none of them. So it keeps
-    /// no send of an older lease for a line to read, and no end of one
-    /// can be missed: its line starts with no send at the push.
+    /// no send of an older lease for a load limit to read, and no end of one
+    /// can be missed: its load limit starts with no send at the push.
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -9074,37 +9073,35 @@ impl Engine {
     /// Keeps the standing engine's profile objects where nothing they were
     /// built from changed: a profile of the same name for which `same`
     /// holds, asked by that name, and whose stages say of themselves what
-    /// the standing ones say. Such a profile's stages keep what they
-    /// hold, and a decision under either engine runs the one set of them.
-    /// What a stage says of itself is its name, in the stages' order, its
-    /// needs, the words it takes, whether it keeps load reports and
-    /// whether it needs the lifecycle's calls, and what the build read of
-    /// the profile ([`Self::read_as`]). The spec's validation and this
-    /// engine's tables were folded from the stages built for it: a
-    /// profile whose factory built it a stage that says otherwise, under
-    /// the same name and text, is built new.
-    /// A count of sends stands where the standing engine holds one under
-    /// its settings, whether a profile that reads it is kept or not:
-    /// this engine goes on with the standing count, and the count its
-    /// build made follows that one ([`DispatchCredit::follow`]). So a
-    /// reader built new and a reader kept read one set of entries, a rank
-    /// that either engine first hears of behind this call stands once,
+    /// the standing ones say. Such a profile's stages keep what they hold,
+    /// and a decision under either engine runs the one set of them. What a
+    /// stage says of itself is its name, in the stages' order, its needs,
+    /// the words it takes, whether it keeps load reports and whether it
+    /// needs the lifecycle's calls, and what the build read of the profile
+    /// ([`Self::read_as`]). The spec's validation and this engine's tables
+    /// were folded from the stages built for it: a profile whose factory
+    /// built it a stage that says otherwise, under the same name and text,
+    /// is built new. A count of sends stands where the standing engine
+    /// holds one under its settings, whether a profile that reads it is
+    /// kept or not: this engine goes on with the standing count, and the
+    /// count its build made follows that one ([`DispatchCredit::follow`]).
+    /// So a reader built new and a reader kept read one set of entries, a
+    /// rank that either engine first hears of behind this call stands once,
     /// and the end of a send finds the row that counted it, whichever
-    /// engine was told the send. A line's count of whole sends that
+    /// engine was told the send. A load limit's count of whole sends that
     /// finds none goes on under another report delay: with the standing
-    /// count its line read, where the push leaves that one behind or
-    /// the count that would go on with it is read by no line
+    /// count its load limit read, where the push leaves that one behind or
+    /// the count that would go on with it is read by no load limit
     /// ([`Self::lines_first`]), else with a standing count left behind
-    /// ([`Self::keep_left`]). A
-    /// line's count whose line read a count that a second line's count
-    /// holds takes a copy of it, and is told each later word
-    /// ([`Self::copy_before`]). A count that gives its standing
-    /// count up so is this engine's own, and a profile that reads it
-    /// is built new, whatever it was built from. Any other count under
-    /// settings that no standing count is read under is this engine's
+    /// ([`Self::keep_left`]). A load limit's count whose load limit read a
+    /// count that a second load limit's count holds takes a copy of it, and
+    /// is told each later word ([`Self::copy_before`]). A count that gives
+    /// its standing count up so is this engine's own, and a profile that
+    /// reads it is built new, whatever it was built from. Any other count
+    /// under settings that no standing count is read under is this engine's
     /// own too. A count of this engine's own takes a copy of what the
-    /// standing counts hold ([`Self::succeed`]). A profile kept keeps
-    /// the generation its object was made under ([`Engine::stood_by`]).
+    /// standing counts hold ([`Self::succeed`]). A profile kept keeps the
+    /// generation its object was made under ([`Engine::stood_by`]).
     ///
     /// A stage of a profile that is not kept holds nothing of an earlier
     /// lease, and is told no word of one. What such a stage hears for may
@@ -9162,9 +9159,9 @@ impl Engine {
         };
         let profiles = self.profiles.iter().enumerate();
         let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
-        // A line's count first: the standing count its line read stays
-        // with it, and the readers kept of the count that gives it up
-        // are built anew.
+        // A load limit's count first: the standing count its load limit
+        // read stays with it, and the readers kept of the count that gives
+        // it up are built anew.
         let (takes, gives) = self.lines_first(standing, &mut kept);
         // A count's readers, by their places. Where one of them is kept,
         // the engine goes on with the standing count that reader holds, and
@@ -9212,36 +9209,36 @@ impl Engine {
         }
     }
 
-    /// A line's count first, ahead of the walk of a keep's counts
+    /// A load limit's count first, ahead of the walk of a keep's counts
     /// ([`Self::keep_from`]). A push changes the report delay of a count
-    /// that a line reads, and another count of this engine keeps the
+    /// that a load limit reads, and another count of this engine keeps the
     /// settings before: by the walk that count would go on with the
-    /// standing count, and the line's would take a copy.
-    /// Where no line reads the other count, the standing count
-    /// stays with the line. The answer says so beside each count of
-    /// this engine: the standing count a line's count takes, and
+    /// standing count, and the load limit's would take a copy.
+    /// Where no load limit reads the other count, the standing count
+    /// stays with the load limit. The answer says so beside each count of
+    /// this engine: the standing count a load limit's count takes, and
     /// whether a count gives the standing one up. A count that gives it
     /// up is this engine's own and takes a copy
     /// ([`Self::succeed_counts`]): a stage reads it whole. Its readers
-    /// kept hold the standing count, which the line reads under its own
+    /// kept hold the standing count, which the load limit reads under its own
     /// delay from here on, so `kept` loses each: the profile is built
     /// anew over the count its build made.
     ///
-    /// The line's count and the standing one count each send whole
+    /// The load limit's count and the standing one count each send whole
     /// under no time limit, as [`Self::keep_left`] asks of a pair. The
-    /// standing count is the one the line read: that of the standing
-    /// document's line under the same admission's name, on the same
-    /// pool ([`Self::read_before`]). No profile's name is asked: the
-    /// count a line reads here counts each send whole, and no profile
-    /// reads it where the line's own profile credits a send's remainder.
-    /// The count of a line's own term credits one too, and takes no
-    /// part in this walk. A line that the standing
-    /// document did not state read none, and takes none here. A count
-    /// that a line reads gives nothing up: of two lines on one count,
-    /// the line whose delay changed takes a copy, and is told each
-    /// later word ([`Self::copy_before`]). Where the push leaves the
-    /// count the line read behind, no count gives it up: the line's
-    /// count takes it all the same, ahead of the first count left
+    /// standing count is the one the load limit read: that of the standing
+    /// document's load limit under the same admission's name, on the same
+    /// pool ([`Self::read_before`]). No profile's name is asked: the count
+    /// a load limit reads here counts each send whole, and no profile reads
+    /// it where the load limit's own profile credits a send's remainder.
+    /// The count of a load limit's own term credits one too, and takes no
+    /// part in this walk. A load limit that the standing document did not
+    /// state read none, and takes none here. A count that a load limit
+    /// reads gives nothing up: of two load limits on one count, the load
+    /// limit whose delay changed takes a copy, and is told each later word
+    /// ([`Self::copy_before`]). Where the push leaves the count the load
+    /// limit read behind, no count gives it up: the load limit's count
+    /// takes it all the same, ahead of the first count left
     /// ([`Self::keep_left`]).
     #[cfg(feature = "in-process")]
     fn lines_first(
@@ -9267,24 +9264,24 @@ impl Engine {
             let stood = readers(count).find_map(|at| read(standing, kept[at]?));
             stood.or_else(|| (0..standing.sent_credits.len()).find(read_under))
         };
-        let lined = |count: &usize| admitted.reads(&self.sent_credits[*count]);
-        for line in 0..counts {
-            let own = &self.sent_credits[line];
-            if !free(own) || !lined(&line) || finds(line, kept).is_some() {
+        let load_limited = |count: &usize| admitted.reads(&self.sent_credits[*count]);
+        for load_limit in 0..counts {
+            let own = &self.sent_credits[load_limit];
+            if !free(own) || !load_limited(&load_limit) || finds(load_limit, kept).is_some() {
                 continue;
             }
             let stood = self.read_before(standing, own);
-            // One count goes on with one: a second line's count that
+            // One count goes on with one: a second load limit's count that
             // read the same standing count takes a copy.
             let whole = |at: &usize| free(&standing.sent_credits[*at]);
             let Some(stood) = stood.filter(|at| whole(at) && !takes.contains(&Some(*at))) else {
                 continue;
             };
             let other = (0..counts).find(|&count| finds(count, kept) == Some(stood));
-            if other.is_some_and(|count| lined(&count)) {
+            if other.is_some_and(|count| load_limited(&count)) {
                 continue;
             }
-            takes[line] = Some(stood);
+            takes[load_limit] = Some(stood);
             let Some(other) = other else { continue };
             gives[other] = true;
             for at in readers(other) {
@@ -9308,32 +9305,32 @@ impl Engine {
     }
 
     /// The second walk of a keep's counts ([`Self::keep_from`]), where
-    /// this engine's document states a line and takes the place of one
-    /// that stated a line. `lone` are the places of its counts that
+    /// this engine's document states a load limit and takes the place of one
+    /// that stated a load limit. `lone` are the places of its counts that
     /// the walk before left with no standing count, and `left` those
     /// of the standing counts that none of its counts goes on with. A
-    /// count of `lone` that a line reads goes on with a count of
+    /// count of `lone` that a load limit reads goes on with a count of
     /// `left`, the first with the first, where both count each send
     /// whole under no time limit:
     /// the two differ in the report delay alone, which a read applies.
     /// So the count built reads the standing rows by its own delay, and
-    /// its line reads each earlier send there until that send ends, as
-    /// the line before read it. One count goes on with one: two counts
+    /// its load limit reads each earlier send there until that send ends, as
+    /// the load limit before read it. One count goes on with one: two counts
     /// of a document share no rows under two delays, as a read under
     /// the shorter lets go what the longer keeps.
     ///
     /// A count under a time limit took no end, so a push that lifts the
-    /// limit leaves nothing to go on with: its count takes a copy and
-    /// reads it as ended ([`Self::succeed_counts`]). So does a line's
-    /// count that finds none here where the standing document did not
-    /// state its line. Where a second line's count holds the count its
-    /// line read, the line's count takes a copy of that one and is told
-    /// each later word ([`Self::copy_before`]): where another line's
-    /// count keeps the settings before ([`Self::lines_first`]), and the
-    /// second of two where one count is left. A document held beside
+    /// limit leaves nothing to go on with: its count takes a copy and reads
+    /// it as ended ([`Self::succeed_counts`]). So does a load limit's count
+    /// that finds none here where the standing document did not state its
+    /// load limit. Where a second load limit's count holds the count its
+    /// load limit read, the load limit's count takes a copy of that one and
+    /// is told each later word ([`Self::copy_before`]): where another load
+    /// limit's count keeps the settings before ([`Self::lines_first`]), and
+    /// the second of two where one count is left. A document held beside
     /// its generation's whole one, for a profile a request names, keeps
-    /// from that one too. Its lines are that one's from its next step on
-    /// ([`Self::share_admitted`]), and the engine in force alone is told
+    /// from that one too. Its load limits are that one's from its next step
+    /// on ([`Self::share_admitted`]), and the engine in force alone is told
     /// a send: a count it goes on with here keeps no reader of its own.
     #[cfg(feature = "in-process")]
     fn keep_left(&mut self, standing: &Engine, lone: &[usize], left: &[usize]) {
@@ -9894,21 +9891,21 @@ impl Engine {
         self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
     }
 
-    /// [`Self::owes_sends_alone`] but for the lines of an admission:
-    /// whether a count of sends, with those lines where a binding turns an
-    /// admission on, is all that takes a word of a lease under the
-    /// document, which keeps no sample. The lines take two things of a
-    /// lease: its dispatch, by its worker and its size, and the end of what
-    /// a request they judged booked ([`Self::credit_admitted`]). A single
-    /// request whose binding names no admission books nothing, and neither
-    /// does one whose admission states limits alone. So the place one pick
-    /// decides for it holds no lease where the engine's own call asked:
-    /// its placement owes its send, and that send is counted to each tally
-    /// and then to the lines by its worker, as a dispatch is
+    /// [`Self::owes_sends_alone`] but for the load limits of an admission:
+    /// whether a count of sends, with those load limits where a binding
+    /// turns an admission on, is all that takes a word of a lease under the
+    /// document, which keeps no sample. The load limits take two things of
+    /// a lease: its dispatch, by its worker and its size, and the end of
+    /// what a request they judged booked ([`Self::credit_admitted`]). A
+    /// single request whose binding names no admission books nothing, and
+    /// neither does one whose admission states limits alone. So the place
+    /// one pick decides for it holds no lease where the engine's own call
+    /// asked: its placement owes its send, and that send is counted to each
+    /// tally and then to the load limits by its worker, as a dispatch is
     /// ([`Self::sent`]). A request that call decides with none made holds
-    /// no lease either, by the same send: the binding of such a place
-    /// names no admission. A request that call made keeps its lease beside
-    /// an admission, as a request whose admission states a line does.
+    /// no lease either, by the same send: the binding of such a place names
+    /// no admission. A request that call made keeps its lease beside an
+    /// admission, as a request whose admission states a load limit does.
     ///
     /// The word stands under a limit of tokens too ([`Self::trues_up`]):
     /// no limit charges a request whose binding names no admission, so no
@@ -9935,16 +9932,16 @@ impl Engine {
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
         let holding = self.sent_credits.iter().any(credits);
-        // An admission's lines take each send behind the tallies, out of
+        // An admission's load limits take each send behind the tallies, out of
         // line with them and on a road of their own.
-        let lines = self.seat_flags & ADMISSIONS != 0;
-        self.tells = match (lines, holding) {
+        let load_limits = self.seat_flags & ADMISSIONS != 0;
+        self.tells = match (load_limits, holding) {
             (false, false) => Tells::Whole,
             (false, true) => Tells::Holding,
             #[cfg(feature = "in-process")]
-            (true, false) => Tells::Lines,
+            (true, false) => Tells::LoadLimits,
             #[cfg(feature = "in-process")]
-            (true, true) => Tells::LinesHolding,
+            (true, true) => Tells::LoadLimitsHolding,
             // No build without the engine over worker lists turns an
             // admission on.
             #[cfg(not(feature = "in-process"))]
@@ -9956,14 +9953,14 @@ impl Engine {
                 }
             }
         };
-        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !lines;
+        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
     /// pair's decode at its issue too, under the lease that dispatch holds
     /// the pair to (`Engine::decode_issued`). Under an admission that
-    /// states a line a request's end is taken too, in either mode: a send
-    /// leaves the count its lines read where its request ends
+    /// states a load limit a request's end is taken too, in either mode: a send
+    /// leaves the count its load limits read where its request ends
     /// (`Engine::send_ended`). Under an admission that holds requests a
     /// release is taken too: a request given up ahead of its send books
     /// its part no more ([`admission::Admitted::unbook`]).
@@ -9995,8 +9992,8 @@ impl Engine {
         self.with_counts(self.hears)
     }
 
-    /// [`Self::with_sends`] but for a limit's true-up: `hears` with what
-    /// the counts of sends and a hold's lines take.
+    /// [`Self::with_sends`] but for a rate limit's true-up: `hears` with what
+    /// the counts of sends and a hold's load limits take.
     fn with_counts(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
             return hears;
@@ -10004,7 +10001,7 @@ impl Engine {
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_lines() {
+            let hears = if admitted.has_load_limits() {
                 hears.with(EventKind::Completed)
             } else {
                 hears

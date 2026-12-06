@@ -143,7 +143,7 @@ struct Own {
 
 /// Counts the one end of a ticket the file minted itself, behind its wait
 /// to `now` ([`Own`]): on the counts of its admission's name, as the
-/// engine's own file counts a ticket whose lines are gone. The end is
+/// engine's own file counts a ticket whose load limits are gone. The end is
 /// `turn` where its controller's answer took its place, `waited` behind
 /// its longest wait, `closed` at the host's close, and `client` where its
 /// host gave it up. No turn of the engine's own is ever its, so it is
@@ -433,7 +433,7 @@ impl InProcess {
     /// Only a controller places a request of a band its admission holds.
     /// A host that holds requests knows such a band by its own document:
     /// the admission that every binding of the request's model names, in
-    /// `enforce`, for the request's band. No line is read. Under a
+    /// `enforce`, for the request's band. No load limit is read. Under a
     /// controller the host hears no load report, and its counts are one
     /// gateway's.
     ///
@@ -479,8 +479,8 @@ impl InProcess {
         let document = self.in_force();
         let (admission, _) = Self::asked_holding(&document, request)?;
         let admitted = document.spec.engine().admitted()?;
-        let lines = admitted.lines(admission, request.model)?;
-        let terms = Room::terms(&*lines);
+        let load_limits = admitted.load_limits(admission, request.model)?;
+        let terms = Room::terms(&*load_limits);
         // The ticket's wait counts from its request's first frame where
         // it keeps that ask. It holds the ask to that wait here, at its
         // mint: the spec in force may hold a request no longer than the
@@ -495,7 +495,7 @@ impl InProcess {
         let mut file = self.tickets.asked.file.lock();
         file.minted += 1;
         let seed = file.minted;
-        let waiting = file.own.get(lines.name()).copied().unwrap_or(0);
+        let waiting = file.own.get(load_limits.name()).copied().unwrap_or(0);
         let refused = if file.closed {
             Some((Judged::Closed, ShedReason::PolicyDeclined, ADMISSION_CLOSED))
         } else if waiting >= u32::from(terms.queue_size) {
@@ -505,7 +505,7 @@ impl InProcess {
         };
         if let Some((judged, reason, emptied_by)) = refused {
             drop(file);
-            lines.count(request.priority, judged);
+            load_limits.count(request.priority, judged);
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,
@@ -520,7 +520,7 @@ impl InProcess {
         } else {
             pause
         };
-        let name: Arc<str> = Arc::from(lines.name());
+        let name: Arc<str> = Arc::from(load_limits.name());
         *file.own.entry(Arc::clone(&name)).or_default() += 1;
         let held = Held {
             waiter: waiter_until(until, seed, terms),
@@ -536,7 +536,7 @@ impl InProcess {
         };
         file.held.insert(id, held);
         drop(file);
-        lines.count(request.priority, Judged::Held);
+        load_limits.count(request.priority, Judged::Held);
         let wait = terms.queue_timeout.as_micros();
         let ticket = Ticket {
             id,
@@ -554,7 +554,7 @@ impl InProcess {
     /// holds requests. `None` where this host places the request itself.
     /// A band outside the one range that the document's admissions hold
     /// leaves ahead of its model's bindings. The document alone is read:
-    /// no line is made, and no lock taken.
+    /// no load limit is made, and no lock taken.
     fn asked_holding(document: &InForce, request: &PlaceRequest<'_>) -> Option<(usize, Duration)> {
         let engine = document.spec.engine();
         let asked = request.attempt != 0 || request.asked_again;

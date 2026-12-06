@@ -1953,7 +1953,7 @@ impl Engine {
     /// a request's priority band. A binding reads each by its match
     /// (`match.tenant`, `match.priority`), and a canary reads the tenant
     /// where it names its requests by their tenants (`canary.tenants`). An
-    /// admission that is on reads the band where it states a line: it
+    /// admission that is on reads the band where it states a load limit: it
     /// judges a request by it. One that states a limit by tenant reads
     /// the tenant: the limit counts a request by it. A
     /// host whose catalog says it states the two facts may read each at a

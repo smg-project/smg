@@ -21,7 +21,7 @@ fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     free.matcher.model = "free".into();
     free.admission = None;
     if let Some(limits) = limits {
-        let written = json!({ "enabled": true, "limits": limits });
+        let written = json!({ "enabled": true, "rate_limits": limits });
         let counted: Admission = serde_json::from_value(written).expect("a well-formed admission");
         document.admissions.insert("counted".to_owned(), counted);
         free.admission = Some(BindingAdmission::Named("counted".to_owned()));
@@ -79,7 +79,7 @@ fn a_limit_of_requests_keeps_its_pick_and_its_draw_beside_a_limit_of_tokens() {
         let lists = WorkerLists::Single(members.lent());
         let judged = || {
             let own = engine.loaded().members_of(members.lent());
-            own.lines[0].get().is_some()
+            own.load_limits[0].get().is_some()
         };
         let before = leased(engine);
         for _ in 0..3 {
@@ -199,9 +199,9 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
           "pick":"round-robin"}},
         "admissions":{
           "counted":{"enabled":true,
-            "limits":[{"by":"admission","requests_per_minute":600}]},
+            "rate_limits":[{"by":"admission","requests_per_minute":600}]},
           "batch":{"enabled":true,
-            "limits":[{"by":"admission","tokens_per_minute":600}]}},
+            "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold",
            "admission":"counted"},
@@ -226,7 +226,7 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     }
     assert_eq!(passed(engine, "counted"), 3, "one charge each");
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     assert_eq!((leased(engine), words(engine)), (before, 0));
     let charged = engine.place(&PlaceRequest::of(MODEL, lists));
     let charged = charged.expect("a placement");

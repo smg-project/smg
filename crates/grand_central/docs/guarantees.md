@@ -980,24 +980,24 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - So a changed `sent_ttl_ms` applies from the next read.
 
-- One tally is the exception, where both specs state an admission's line: a line's tally under another `sent_report_delay_ms`.
-  Under no `sent_ttl_ms` it goes on with a standing tally: the one its line read, or one that the push leaves behind.
+- One tally is the exception, where both specs state an admission's load limit: a load limit's tally under another `sent_report_delay_ms`.
+  Under no `sent_ttl_ms` it goes on with a standing tally: the one its load limit read, or one that the push leaves behind.
 
 - That standing tally has no time limit and no `spill.uncached_credit`.
-  The line's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
+  The load limit's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
 
-- It takes the one its line read where the push leaves that tally behind.
+- It takes the one its load limit read where the push leaves that tally behind.
 
-- It takes it too where another tally keeps the old settings and no line reads that tally.
+- It takes it too where another tally keeps the old settings and no load limit reads that tally.
   That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
 
-- Where a second line's tally holds the one its line read, the line's tally takes a copy of it.
-  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the line reads on.
+- Where a second load limit's tally holds the one its load limit read, the load limit's tally takes a copy of it.
+  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the load limit reads on.
 
-- The tally that an admission's line of `sent.uncached_tokens` reads is no such tally: it credits a send's remainder.
+- The tally that an admission's load limit of `sent.uncached_tokens` reads is no such tally: it credits a send's remainder.
   Under settings that no standing tally has it is built new and takes a copy.
 
-- Under no `sent_ttl_ms` that line reads the copy as ended: the term starts with no send.
+- Under no `sent_ttl_ms` that load limit reads the copy as ended: the term starts with no send.
   Under `sent_ttl_ms` it reads each send of the copy to that limit, at the size the copied tally gave it: whole, where that tally counts whole.
 
 - A send that every standing tally has released is in no copy.
@@ -1051,7 +1051,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 
-- Where an admission with a line is on, the admissions count that dispatch in a tally of their own, which their lines alone read.
+- Where an admission with a load limit is on, the admissions count that dispatch in a tally of their own, which their load limits alone read.
 
 - The session table can still hear that dispatch.
 
@@ -1098,8 +1098,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
 
-- A profile is built anew too where a line's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
-  Such a push changes the `sent_report_delay_ms` of a profile under a line, and this profile shared that profile's tally.
+- A profile is built anew too where a load limit's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
+  Such a push changes the `sent_report_delay_ms` of a profile under a load limit, and this profile shared that profile's tally.
 
 **A plugin's stage built anew.**
 
@@ -1128,9 +1128,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
 - A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
-  That section names one exception: a line's tally under another `sent_report_delay_ms` can go on with a standing tally.
+  That section names one exception: a load limit's tally under another `sent_report_delay_ms` can go on with a standing tally.
 
-- Where a line's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
+- Where a load limit's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.

@@ -266,39 +266,39 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
 
 /// The preset `name` as generation `generation`, with an admission that
 /// holds every band under zero ([`holding_with`]), over this build's own
-/// stages. The admission has one line of one send a worker.
+/// stages. The admission has one load limit of one send a worker.
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
-    let lines = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    holding_with(document, lines, StageRegistry::builtin())
+    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    holding_with(document, load_limits, StageRegistry::builtin())
 }
 
-/// [`holding_at`] the whole share of each line's room.
+/// [`holding_at`] the whole share of each load limit's room.
 pub(crate) fn holding_with(
     document: PolicySpec,
-    lines: serde_json::Value,
+    load_limits: serde_json::Value,
     catalog: StageRegistry,
 ) -> AppliedSpec {
-    holding_at(1.0, document, lines, catalog)
+    holding_at(1.0, document, load_limits, catalog)
 }
 
-/// `document` with an admission that holds every band under zero, which
-/// its first binding names, over the stages of `catalog`. The admission
-/// has the lines `lines`, the share `share` of their room, a wait of a
-/// second and eight tickets at most. It is validated for a host that
-/// states bands and holds requests.
+/// `document` with an admission that holds every band under zero, which its
+/// first binding names, over the stages of `catalog`. The admission has the
+/// load limits `load_limits`, the share `share` of their room, a wait of a
+/// second and eight tickets at most. It is validated for a host that states
+/// bands and holds requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
-    lines: serde_json::Value,
+    load_limits: serde_json::Value,
     catalog: StageRegistry,
 ) -> AppliedSpec {
     let written = serde_json::json!({
         "enabled": true,
         "mode": "enforce",
         "share": share,
-        "lines": lines,
+        "load_limits": load_limits,
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },

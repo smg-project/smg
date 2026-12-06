@@ -1,5 +1,5 @@
 //! The cases of a row's ended sends: the sends whose requests ended while
-//! the row held them. An admission's line reads the row's sends less
+//! the row held them. An admission's load limit reads the row's sends less
 //! them, and no other reader asks.
 
 use std::sync::Arc;
@@ -22,7 +22,7 @@ fn behind(tally: &Credits, worker: WorkerId) -> u64 {
     tally.dropped.lock().behind(worker)
 }
 
-/// What a line reads of `row` where its read releases through `through`:
+/// What a load limit reads of `row` where its read releases through `through`:
 /// the requests and the tokens of the sends less the ended ones.
 fn flying(row: &RankCredit, through: u64) -> (i64, i64) {
     let (counts, ended) = row.flying_through(through);
@@ -123,10 +123,10 @@ fn an_end_told_around_a_release_leaves_no_part_under() {
     assert_eq!(flying(&row, 9_000), (0, 0), "nor at a later report");
 }
 
-/// An end and a line's read each take the row's first lane, which a
+/// An end and a load limit's read each take the row's first lane, which a
 /// release holds with every other: while it is held, neither goes on.
-/// So no end and no line's read crosses a release's start of the ended
-/// sends, and no end crosses a line's read.
+/// So no end and no load limit's read crosses a release's start of the ended
+/// sends, and no end crosses a load limit's read.
 #[test]
 fn an_end_and_a_lines_read_wait_for_the_first_lane() {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -159,7 +159,7 @@ fn an_end_and_a_lines_read_wait_for_the_first_lane() {
     assert_eq!(row.ended_so_far(), (1, 10), "the end, once");
 }
 
-/// A line's read releases first, and then reads the row's sends and its
+/// A load limit's read releases first, and then reads the row's sends and its
 /// ended sends under one lock: the end of a send told behind that
 /// release is taken out with its own send, and with no other.
 #[test]
@@ -274,7 +274,7 @@ fn a_release_short_of_what_the_far_bound_let_go_leaves_it_counted() {
 }
 
 /// A row past its far bound that reads its sends as ended forgets what
-/// the bound let go: a line reads none of it. A report that falls short
+/// the bound let go: a load limit reads none of it. A report that falls short
 /// of those sends leaves the row the sends it does not state, which
 /// count again from there, and none the bound let go.
 #[test]
@@ -523,7 +523,7 @@ fn a_tally_keeps_the_notes_of_its_newest_workers() {
 }
 
 /// A row whose sends took no end reads each as ended where it is asked
-/// to: a line reads none of them, and reads the row's sends from there
+/// to: a load limit reads none of them, and reads the row's sends from there
 /// on.
 #[test]
 fn a_row_of_sends_that_took_no_end_reads_each_as_ended() {
@@ -560,7 +560,7 @@ fn a_row_read_as_ended_lets_go_first_what_its_last_report_states() {
 
 /// A send that is born ended joins the ended sends in the step that
 /// holds it, where it is dated behind the instant they count behind: a
-/// line reads nothing of it, ahead of a release and behind one that
+/// load limit reads nothing of it, ahead of a release and behind one that
 /// leaves it in the row.
 #[test]
 fn a_send_ended_at_its_dispatch_reads_as_nothing() {

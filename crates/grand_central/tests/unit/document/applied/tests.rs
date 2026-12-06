@@ -1413,14 +1413,14 @@ fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit(
         limits_tokens(admissions.iter())
     };
     let of_tokens =
-        r#"{"enabled":true,"limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
-    let of_requests = r#"{"enabled":true,"limits":[{"requests_per_minute":5}]}"#;
-    let off = r#"{"limits":[{"tokens_per_minute":9000}]}"#;
+        r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5}]}"#;
+    let off = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
     assert!(limits(&[of_tokens]));
     assert!(limits(&[of_requests, off, of_tokens]));
     for kind in ["uncached", "cached", "output"] {
         let of_a_kind =
-            format!(r#"{{"enabled":true,"limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
+            format!(r#"{{"enabled":true,"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
         assert!(limits(&[of_requests, &of_a_kind]), "{kind}");
     }
     assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
@@ -1441,7 +1441,7 @@ fn a_generation_stores_its_limits_word_where_it_is_made() {
     limited.generation = 1;
     let built = limited.built(&STOCK, &[]).expect("the document validates");
     let digest = limited.digest().expect("the document has a digest");
-    let of_tokens = r#"{"enabled":true,"limits":[{"tokens_per_minute":9000}]}"#;
+    let of_tokens = r#"{"enabled":true,"rate_limits":[{"tokens_per_minute":9000}]}"#;
     let budget = serde_json::from_str(of_tokens).expect("an admission");
     limited.admissions.insert("budget".to_owned(), budget);
     assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());

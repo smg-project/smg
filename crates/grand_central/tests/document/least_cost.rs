@@ -765,7 +765,8 @@ fn terms_need_a_known_field_and_a_bounded_nonzero_coefficient() {
         "terms",
         "at least one field with its coefficient",
     );
-    // The last is an admission's line's own name: no stage's rule takes it.
+    // The last is an admission's load limit's own name: no stage's rule
+    // takes it.
     for name in [
         "load.quue",
         "load.live_rate",

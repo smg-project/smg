@@ -317,8 +317,8 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
 /// [`hosting`] a spec whose one binding lists the label `tier=gold` and
-/// stands under a limit: its admission passes two requests a minute, in
-/// `enforce`, and states no line. The worker at [`GOLD`] carries the
+/// stands under a rate limit: its admission passes two requests a minute, in
+/// `enforce`, and states no load limit. The worker at [`GOLD`] carries the
 /// label, and the profile takes its workers in turn.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,

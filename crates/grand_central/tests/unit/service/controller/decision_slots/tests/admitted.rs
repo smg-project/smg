@@ -1,15 +1,15 @@
 //! The cases of an admission that is on under a controller's deciders. A
 //! request of a held band is judged and counted at its decision, and a
-//! pair at its prefill. The lines read each publication of the load
+//! pair at its prefill. The load limits read each publication of the load
 //! monitor.
 
 use super::*;
 use crate::{engine::AdmissionResult, service::controller::Controller};
 
-/// A document of generation 1 whose `bindings` name the admission
-/// `batch`: on under `log-only` with the one line `line`, and holding
+/// A document of generation 1 whose `bindings` name the admission `batch`:
+/// on under `count-only` with the one load limit `load_limit`, and holding
 /// band 0 alone. It is validated over the catalog a controller serves.
-pub(crate) fn admitting(line: &str, bindings: &str) -> AppliedSpec {
+pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
@@ -19,7 +19,7 @@ pub(crate) fn admitting(line: &str, bindings: &str) -> AppliedSpec {
               "admissions": {{ "batch": {{
                 "enabled": true,
                 "priority": {{ "min": 0, "max": 0 }},
-                "lines": [{line}],
+                "load_limits": [{load_limit}],
                 "queue_timeout_ms": 60000,
                 "queue_size": 8,
                 "retry_after_s": {{ "min": 1, "max": 2 }}
@@ -31,7 +31,7 @@ pub(crate) fn admitting(line: &str, bindings: &str) -> AppliedSpec {
     let catalog = Controller::served_catalog(StageRegistry::builtin());
     let digest = document.digest().expect("the document digests");
     AppliedSpec::validate_digested(&document, digest, &catalog, &[])
-        .expect("a controller's catalog takes an admission under log-only")
+        .expect("a controller's catalog takes an admission under count-only")
 }
 
 /// What the bed's admission counted of band 0: the requests that passed,
@@ -50,33 +50,33 @@ fn judged(bed: &Bed) -> [u64; 2] {
     judged
 }
 
-/// The workers the admission's one line counts: none ahead of its list's
+/// The workers the admission's one load limit counts: none ahead of its list's
 /// first ask.
 fn counted(bed: &Bed) -> u32 {
     let mut workers = 0;
     bed.store.deciding(|world| {
         let admitted = world.spec().engine().admitted();
         let admitted = admitted.expect("an admission that is on");
-        admitted.uses(|line| workers = line.workers);
+        admitted.uses(|load_limit| workers = load_limit.workers);
     });
     workers
 }
 
 /// The serve's task tells the store's engine each publication of the load
-/// monitor ([`frame_loads::tell_engine`]), and an admission's lines read
-/// it. The line here reads each worker's running requests.
+/// monitor ([`frame_loads::tell_engine`]), and an admission's load limits read
+/// it. The load limit here reads each worker's running requests.
 ///
 /// The first frame enters the three workers under a snapshot that holds no
-/// report. The line counts none of them, and the frame is counted
+/// report. The load limit counts none of them, and the frame is counted
 /// `would-hold` and placed all the same. The monitor then publishes a
-/// report of each. The task tells the engine, the line counts the three,
-/// and the next frame is counted `passed`. No decision restates a line
+/// report of each. The task tells the engine, the load limit counts the three,
+/// and the next frame is counted `passed`. No decision restates a load limit
 /// behind its list's first ask: with no task the second frame is counted
 /// `would-hold` too.
 #[tokio::test]
-async fn an_admissions_lines_read_each_publication_of_the_load_monitor() {
-    let line = r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity": 4 }"#;
-    let spec = admitting(line, r#"{ "profile": "p", "admission": "batch" }"#);
+async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
+    let load_limit = r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity": 4 }"#;
+    let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
@@ -112,16 +112,16 @@ async fn an_admissions_lines_read_each_publication_of_the_load_monitor() {
 }
 
 /// A pair's frame is judged at its prefill, by the engine's own pair
-/// decision, which a controller's decider runs. The line reads the sends
+/// decision, which a controller's decider runs. The load limit reads the sends
 /// to the prefills alone: it counts the pool's worker with no report, and
 /// the pair passes and is placed.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }"#;
+    let load_limit = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }"#;
     let bindings = r#"{ "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
                         "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
-    let mut bed = bed(Some(admitting(line, bindings)), true, (2, 8), []);
+    let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
     assert_eq!(judged(&bed), [1, 0]);

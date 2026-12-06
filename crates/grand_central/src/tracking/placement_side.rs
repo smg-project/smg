@@ -25,8 +25,8 @@
 //!
 //! A handle is heard only under a document that takes an end
 //! ([`EventKind::Completed`](super::lease::EventKind::Completed)): one of
-//! its stages does, or one of its admissions states a limit of tokens,
-//! which a request's end trues up, or a line beside a count of sends,
+//! its stages does, or one of its admissions states a rate limit of tokens,
+//! which a request's end trues up, or a load limit beside a count of sends,
 //! which a send leaves at that end. Under any other document a side keeps
 //! its placement by itself, as it does with no handle: the handle it hands
 //! out is empty, allocates nothing and takes no lock, and a report through
@@ -363,13 +363,13 @@ impl Placement<'static> {
     /// pair's placement whose decode worker was taken out, and on any other
     /// leased placement that a decode worker was written into.
     ///
-    /// Where the document the placement was decided under takes an end,
-    /// for a stage, a limit of tokens or a line's count of sends, each
-    /// side shares the placement with the handles on its end
+    /// Where the document the placement was decided under takes an end, for
+    /// a stage, a rate limit of tokens or a load limit's count of sends,
+    /// each side shares the placement with the handles on its end
     /// ([`PlacementSide::side_end`]): one allocation a side. Under any
     /// other document a side keeps it by itself. A document put in force
-    /// since the decision changes neither: a word of the placement's
-    /// lease goes to the stages that stood at its issue.
+    /// since the decision changes neither: a word of the placement's lease
+    /// goes to the stages that stood at its issue.
     ///
     /// A placement that still tells its controller a side's end
     /// (`Asked::place`) answers sides that share it with their handles too,

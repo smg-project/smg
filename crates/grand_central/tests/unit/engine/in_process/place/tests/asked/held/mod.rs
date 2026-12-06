@@ -63,7 +63,7 @@ fn admitting(mode: &str) -> PolicySpec {
         "enabled": true,
         "mode": mode,
         "priority": { "max": TOP },
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": HINT, "max": HINT },

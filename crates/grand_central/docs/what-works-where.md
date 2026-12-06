@@ -51,11 +51,11 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A canary by `tenants` | Yes | Not yet proved | Yes | `stating_tenants` |
 | A canary on a `pd-pair` or `epd` binding | Yes | Not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
-| An [admission](policy-spec.md#admissions) under `log-only` | Yes | Yes | Yes | Yes |
+| An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
-| An admission's line of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes under a profile that names no holders, where a request counts whole. Not yet proved under a profile that names holders | No | No | Yes |
-| A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
+| An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes under a profile that names no holders, where a request counts whole. Not yet proved under a profile that names holders | No | No | Yes |
+| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `count-only` | Yes | Yes |
 | A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | No: the controller refuses the spec | No: it refuses the spec | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
@@ -81,7 +81,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 - A canary on an `epd` binding, in a spec with a match on the request.
 - A routing key on a `pd-pair` or `epd` binding, in such a spec.
-- Under the `epd` plan, a pressure line of the encode pool that reads the tally of sends: a `sent.` name.
+- Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.

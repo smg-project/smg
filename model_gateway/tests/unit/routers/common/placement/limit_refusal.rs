@@ -157,7 +157,7 @@ fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
     engine.render_series(&mut page);
     ["passed", over].map(|result| {
         let row = format!(
-            r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}""#
+            r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
         );
         let rows: Vec<&str> = page.lines().filter(|line| line.starts_with(&row)).collect();
         assert!(!rows.is_empty(), "the limit's row of {result}: {page}");
@@ -451,7 +451,7 @@ fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
 
 /// A limit of tokens beside a pick keeps a plain single request its turn
 /// of the rotation. The stock document's one profile takes turns, and its
-/// binding's admission states a limit in `enforce` and no line: four
+/// binding's admission states a rate limit in `enforce` and no load limit: four
 /// tokens a minute. Such a limit is trued up at a request's end, so no
 /// pick is charged ahead of it: the engine makes each request and charges
 /// it at its whole decision. The requests the limit passes take the
@@ -570,12 +570,12 @@ fn asked_beside(
 
 /// What the two cases below read of the gateways of [`turns_beside`] whose
 /// other place stands under the stock profile `beside`. The model's own
-/// binding states a limit in `enforce` and no line: four requests a minute.
-/// A limit of requests owes a request's end nothing, so its charge stands
-/// ahead of a pick. The four requests the limit passes take the rotation's
-/// turns over the two workers, as four requests do under no admission.
-/// Each placement keeps the engine's side of its request, under the limit
-/// as under none.
+/// binding states a rate limit in `enforce` and no load limit: four
+/// requests a minute. A limit of requests owes a request's end nothing, so
+/// its charge stands ahead of a pick. The four requests the limit passes
+/// take the rotation's turns over the two workers, as four requests do
+/// under no admission. Each placement keeps the engine's side of its
+/// request, under the limit as under none.
 ///
 /// One pick reads no fact of a request, so its placement names no routing
 /// value: the route's guard counts each request under the route's own key,
@@ -634,10 +634,10 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 
 /// What the two cases below read of the gateways of [`turns_beside`] whose
 /// other place stands under the stock profile `beside`. The model's own
-/// binding states a limit in `enforce` and no line: four tokens a minute.
-/// Such a limit is trued up at a request's end, so no pick is charged
-/// ahead of it: the engine makes each request and charges it at its whole
-/// decision.
+/// binding states a rate limit in `enforce` and no load limit: four tokens
+/// a minute. Such a limit is trued up at a request's end, so no pick is
+/// charged ahead of it: the engine makes each request and charges it at its
+/// whole decision.
 ///
 /// The four bodies of one token that the limit passes take the rotation's
 /// turns, and each placement keeps the engine's side of its request. A

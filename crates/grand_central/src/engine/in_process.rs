@@ -478,17 +478,18 @@ pub(crate) struct PoolMembers {
     /// no other.
     affinity: PoolAffinity,
     /// The model of the list's first request under a document that turns
-    /// an admission on, and that model's pressure lines where a binding of
-    /// it names one ([`Self::lines`]): a word for each pool of a plan the
+    /// an admission on, and that model's load limits where a binding of
+    /// it names one ([`Self::load_limits`]): a word for each pool of a plan the
     /// list may stand in, since one list may be both of a pair's. The
     /// third is the word of a list that stands as the encoders of the plan
     /// `epd`.
-    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; super::framework::admission::POOLS],
-    /// Whether the lines of the list's first model read the encoders'
-    /// pool, as the list's first ask found them ([`Self::lines`]): not
+    load_limits:
+        [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
+    /// Whether the load limits of the list's first model read the encoders'
+    /// pool, as the list's first ask found them ([`Self::load_limits`]): not
     /// asked yet, yes or no. An encode request reads it off its prefills'
     /// list ([`Self::may_gate_encoders`]).
-    encoders_line: AtomicU8,
+    encoders_load_limit: AtomicU8,
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -1437,8 +1438,8 @@ impl InProcess {
             drawn_charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
-            lines: Default::default(),
-            encoders_line: AtomicU8::new(admitted::UNASKED),
+            load_limits: Default::default(),
+            encoders_load_limit: AtomicU8::new(admitted::UNASKED),
         }
     }
 }
@@ -2644,7 +2645,7 @@ impl Loaded<'_, '_> {
     /// `whole`. It is the decision the request made is given at that seed
     /// and instant ([`Self::decide_made`]): the same pick, the same lease,
     /// and the same word to each stage that takes one. Under a document
-    /// where the counts of sends, with the lines of an admission another
+    /// where the counts of sends, with the load limits of an admission another
     /// binding names, are all that take a word of a lease, the pick is the
     /// same and no lease is issued: the placement owes its send
     /// ([`single::issued_bare`]). It states no later
@@ -2995,10 +2996,10 @@ impl Loaded<'_, '_> {
                 }
                 return Ok(Some(pick));
             }
-            // The counts of sends, with the lines of an admission where
+            // The counts of sends, with the load limits of an admission where
             // one is on, are all that take a word, and one pick decides no
-            // place of a binding whose admission states a line: a charged
-            // pick's states limits alone, and books nothing. The place is
+            // place of a binding whose admission states a load limit: a charged
+            // pick's states rate limits alone, and books nothing. The place is
             // the whole answer of a request the engine's own call states,
             // on the pick's one read of its worker as above: that call's
             // placement owes its send. A host's own maker holds no
@@ -3323,7 +3324,7 @@ impl DecisionEngine for InProcess {
     // read of a key sweeps the table. The records of sent prefixes take a
     // bounded step of the work they left waiting. A ticket's turn that no
     // ask followed ends here, and each order of tickets is woken: time is
-    // no event of an admission's lines.
+    // no event of an admission's load limits.
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();

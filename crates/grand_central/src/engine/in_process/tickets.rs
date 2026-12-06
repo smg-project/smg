@@ -4,9 +4,9 @@
 //! ([`Tickets::admit`]), and its host waits for the ticket's turn
 //! ([`Waiter::ended`]). The tickets of one admission and one model stand in
 //! one order: the higher band first, then the earlier arrival. Only the
-//! first takes a turn, where its part fits every line. The turn books that
-//! part in the same step ([`Room::book`]), so the room a load report opens
-//! is handed out once.
+//! first takes a turn, where its part fits every load limit. The turn books
+//! that part in the same step ([`Room::book`]), so the room a load report
+//! opens is handed out once.
 //!
 //! Under a controller the request's host is a gateway, and nobody waits on
 //! the ticket here. Its turn is listed for the gateway that holds it
@@ -18,7 +18,7 @@
 //! admission of its name where a later document is put in force
 //! ([`Tickets::applied`]). It stands under one lock. A request outside
 //! the held bands never takes it, and a request of a held band takes it
-//! only where a line is crossed or a ticket waits ([`Lines::open`]).
+//! only where a load limit is crossed or a ticket waits ([`LoadLimits::open`]).
 //!
 //! **A turn's booking and its document.** The file outlives each
 //! document, and a turn books on the room of one. So a turn names the
@@ -27,7 +27,7 @@
 //! rooms of the document the file last heard put in force
 //! ([`Tickets::applied`]). A call that is lent an earlier document
 //! takes no ticket whose turn came off the file, since it could not end
-//! that turn's booking on the lines in force: a request decided under
+//! that turn's booking on the load limits in force: a request decided under
 //! one passes with nothing booked, and a ticket given up under one ends
 //! at the upkeep.
 //!
@@ -43,7 +43,7 @@
 //! The count goes to the room in force, and for a ticket the document
 //! holds no more to its admission's name, where that stands in the
 //! document ([`Rooms::unheld`]): a name keeps its counts through a push
-//! to `log-only`. A ticket whose admission left the document has no row
+//! to `count-only`. A ticket whose admission left the document has no row
 //! to be counted in.
 //! A ticket that a call lent an earlier document leaves on file is
 //! counted where the upkeep ends it: as abandoned where its turn came,
@@ -71,7 +71,7 @@ use super::{document::InForce, place::Turn, InProcess};
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
-        framework::admission::{booked::Left, Lines, Part, TicketEnd, DECODES},
+        framework::admission::{booked::Left, LoadLimits, Part, TicketEnd, DECODES},
         view::Phase,
     },
     store::{membership, GatewayId},
@@ -81,20 +81,20 @@ use crate::{
 #[cfg(feature = "follower")]
 mod asked;
 
-/// One admission's lines over one model's pools, as the document in force
+/// One admission's load limits over one model's pools, as the document in force
 /// keeps them, and what that document says of the admission's tickets.
 pub(crate) trait Room {
     /// Whether the admission holds `band`.
     fn holds(&self, band: i32) -> bool;
-    /// Books `part` on the lines of `pools` where it fits every line,
-    /// none of them crossed: whether it stands booked.
+    /// Books `part` on the load limits of `pools` where it fits every load
+    /// limit, none of them crossed: whether it stands booked.
     fn book(&self, part: Part, pools: u8) -> bool;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
-    /// Whether a pool of the lines holds no worker at all.
+    /// Whether a pool of the load limits holds no worker at all.
     fn unstaffed(&self) -> bool;
-    /// Whether no list of a pool of the lines stands, said once a pass
-    /// of the lines: its host holds a list that no request asked yet.
+    /// Whether no list of a pool of the load limits stands, said once a pass
+    /// of the load limits: its host holds a list that no request asked yet.
     fn unlisted(&self) -> bool;
     /// The room's number, which no other room of the process has: a
     /// turn names the room it booked on by it.
@@ -147,16 +147,17 @@ impl<P: Deref<Target: Room>> Room for P {
     }
 }
 
-/// A model's lines, as the file's room.
-impl Room for Lines {
+/// A model's load limits, as the file's room.
+impl Room for LoadLimits {
     fn holds(&self, band: i32) -> bool {
         Self::holds(self, band)
     }
 
     fn book(&self, part: Part, pools: u8) -> bool {
-        // The lines say which kind of part a ticket's is. One that lines
-        // of another term issued, kept across a pushed document, states
-        // no tokens left to prefill: such lines count it whole.
+        // The load limits say which kind of part a ticket's is. One that
+        // load limits of another term issued, kept across a pushed
+        // document, states no tokens left to prefill: such load limits
+        // count it whole.
         if self.sized() {
             return Self::book(self, Left(part), pools);
         }
@@ -253,7 +254,7 @@ pub(crate) struct Asked<'a> {
     pub model: &'a str,
     /// Its priority band.
     pub band: i32,
-    /// Its part of a line: the request and its prompt's tokens.
+    /// Its part of a load limit: the request and its prompt's tokens.
     pub part: Part,
     /// The pools it books: a plan's one, or a pair's two.
     pub pools: u8,
@@ -570,7 +571,7 @@ enum Stands {
     Waiting,
     /// Its turn came at the instant. Where the turn booked its part, the
     /// number is the room's it booked on ([`Room::number`]): the booking
-    /// stands on that room's lines, and is handed to its request or ended
+    /// stands on that room's load limits, and is handed to its request or ended
     /// on that room alone.
     Turned(Instant, Option<u64>),
     /// The close ended it: its host reads so at its wait.
@@ -683,17 +684,17 @@ impl File {
     /// The first tickets of an order take their turns, one after another,
     /// while each fits the room. Over a pool whose lists stand empty every
     /// ticket's turn comes, with nothing booked: its request is shed with
-    /// no endpoint. Between two lists of its host a pool's lines count no
+    /// no endpoint. Between two lists of its host a pool's load limits count no
     /// worker, and a request alone asks the next list. There one ticket's
-    /// turn comes with nothing booked, once a pass of the lines
+    /// turn comes with nothing booked, once a pass of the load limits
     /// ([`Room::unlisted`]): its request has the next list asked, and the
-    /// others wait. So it is on lines no request asked yet, where a
+    /// others wait. So it is on load limits no request asked yet, where a
     /// ticket waits across a pushed document ([`Tickets::applied`]).
     ///
     /// `lent` is the number of the document that lends `room`. An order
     /// is woken on the rooms of the document the file last heard put in
     /// force, and on no other ([`Self::under`]): a turn booked on an
-    /// earlier document's room would book lines that went.
+    /// earlier document's room would book load limits that went.
     fn wake(&mut self, admission: &str, model: &str, room: &dyn Room, lent: u64, now: Instant) {
         if lent != self.under {
             return;
@@ -763,7 +764,7 @@ impl File {
     /// its waiting ended ([`Ticket::ended`]), its turn's booking ends
     /// where it stands on the room at hand ([`Stands::Turned`]), and the
     /// order it stood in is woken, on the room in force. A turn booked on
-    /// the room of an earlier document ends nothing here: those lines
+    /// the room of an earlier document ends nothing here: those load limits
     /// went.
     ///
     /// A call may be lent a later document than the file has heard put
@@ -862,7 +863,7 @@ impl Tickets {
     /// Such a request passes on the turn's booking where that stands on
     /// its own room, and is handed the part the turn booked, the one its
     /// ticket was issued for. Where a later document names another
-    /// admission for it, or its turn booked lines that went, the booking
+    /// admission for it, or its turn booked load limits that went, the booking
     /// ends on the ticket's own room and the request passes with nothing
     /// booked.
     ///
@@ -957,7 +958,7 @@ impl Tickets {
                     let own = plan && matches!(ticket.stands, Stands::Turned(..));
                     // The turn's booking is the request's where it stands
                     // on the request's own room. One booked on an earlier
-                    // document's room stood on lines that went, and one
+                    // document's room stood on load limits that went, and one
                     // booked on another admission's room ends there.
                     let on = room.number();
                     let booked = matches!(ticket.stands, Stands::Turned(_, Some(of)) if of == on);
@@ -1331,17 +1332,17 @@ impl Tickets {
     }
 
     /// A later document is in force. A ticket keeps its place where that
-    /// document's admission of its name still holds its band for its
-    /// model, and the later lines decide its turn. Those lines count no
-    /// worker until a request asks a list of the model: one such ticket a
-    /// pass of the lines takes its turn with nothing booked, and its
-    /// request has the list asked ([`Room::unlisted`]). Any other
-    /// ticket's turn comes at once, with nothing booked: the later
-    /// document decides its request and does not hold it. A turn that
-    /// stood booked the lines that went. It names their room, so no call
-    /// ends that booking on the later lines or hands it to a request of
-    /// the later document ([`Stands::Turned`]). The orders are woken on
-    /// the later document's rooms from here ([`File::under`]).
+    /// document's admission of its name still holds its band for its model,
+    /// and the later load limits decide its turn. Those load limits count
+    /// no worker until a request asks a list of the model: one such ticket
+    /// a pass of the load limits takes its turn with nothing booked, and
+    /// its request has the list asked ([`Room::unlisted`]). Any other
+    /// ticket's turn comes at once, with nothing booked: the later document
+    /// decides its request and does not hold it. A turn that stood booked
+    /// the load limits that went. It names their room, so no call ends that
+    /// booking on the later load limits or hands it to a request of the
+    /// later document ([`Stands::Turned`]). The orders are woken on the
+    /// later document's rooms from here ([`File::under`]).
     ///
     /// The end of a ticket the later document holds no more is counted
     /// here, as a turn, under its admission's name ([`Rooms::unheld`]):
@@ -1387,7 +1388,7 @@ impl Tickets {
         file.wake_all(rooms, now);
     }
 
-    /// Room may have opened in any line: a load report landed. Each order
+    /// Room may have opened in any load limit: a load report landed. Each order
     /// that holds a ticket is woken on the room in force. A file that
     /// holds no ticket is read and left.
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
@@ -1401,7 +1402,7 @@ impl Tickets {
     /// within a lease's dispatch deadline ends as abandoned, and its
     /// booking with it. A ticket nobody waited on ends that long behind
     /// its longest wait. Each order is then woken on the room in force:
-    /// time is no event of a line. A pass that is lent an earlier
+    /// time is no event of a load limit. A pass that is lent an earlier
     /// document than the file last heard put in force changes nothing:
     /// the next one reads the document in force.
     pub(crate) fn sweep(&self, rooms: &impl Rooms, now: Instant) {
@@ -1445,15 +1446,15 @@ impl Tickets {
     }
 }
 
-/// The document in force lends the lines its engine keeps for an
+/// The document in force lends the load limits its engine keeps for an
 /// admission of the name and a model, where that admission holds requests
 /// and the model's bindings name it: made where the model was not asked
 /// under the document yet, so a ticket of an earlier document keeps its
-/// place. Such lines count no worker until a list of the model is asked.
+/// place. Such load limits count no worker until a list of the model is asked.
 impl Rooms for InForce {
-    type Room<'a> = Arc<Lines>;
+    type Room<'a> = Arc<LoadLimits>;
 
-    fn room(&self, admission: &str, model: &str, pools: u8) -> Option<Arc<Lines>> {
+    fn room(&self, admission: &str, model: &str, pools: u8) -> Option<Arc<LoadLimits>> {
         let engine = self.spec.engine();
         let phase = if pools & DECODES == 0 {
             Phase::Single
@@ -1594,7 +1595,7 @@ impl InProcess {
     /// an admission on, a close that refuses nobody too, and wherever
     /// the close ended a ticket. A close that ended none under a document
     /// with no admission is silent, and so is every later close.
-    /// A ticket a controller issued ends at every close, and the line
+    /// A ticket a controller issued ends at every close, and the load limit
     /// counts it with the engine's own.
     pub(super) fn close_tickets(&self) {
         let in_force = self.in_force();

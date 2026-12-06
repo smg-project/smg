@@ -163,8 +163,8 @@ const ADMISSION_FAMILIES: [(&str, &str); 6] = [
     ("smg_policy_admission_tickets_total", "counter"),
     ("smg_policy_admission_held", "gauge"),
     ("smg_policy_admission_wait_seconds", "histogram"),
-    ("smg_policy_admission_line_use_ratio", "gauge"),
-    ("smg_policy_admission_line_workers", "gauge"),
+    ("smg_policy_admission_load_limit_use_ratio", "gauge"),
+    ("smg_policy_admission_load_limit_workers", "gauge"),
 ];
 
 /// A scrape of a gateway that started Grand Central under a spec with an
@@ -173,9 +173,9 @@ const ADMISSION_FAMILIES: [(&str, &str); 6] = [
 /// one, so each family stands under one `# TYPE` line on the whole page.
 ///
 /// The first scrape reads the held band's count at zero, ahead of any
-/// request, and shows no line: no model was asked. A request of that band
+/// request, and shows no load limit: no model was asked. A request of that band
 /// is placed between two scrapes of the one endpoint. The second scrape
-/// counts it and shows the line of its model with the one worker it
+/// counts it and shows the load limit of its model with the one worker it
 /// counts.
 ///
 /// An engine whose spec turns no admission on shows none of the six
@@ -186,7 +186,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let admission = json!({
         "enabled": true,
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -223,10 +223,13 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
         panic!("two scrapes: {scrapes:?}");
     };
     assert!(first.contains(&passed(0)), "{first}");
-    assert!(!first.contains("smg_policy_admission_line_"), "{first}");
+    assert!(
+        !first.contains("smg_policy_admission_load_limit_"),
+        "{first}"
+    );
     assert!(second.contains(&passed(1)), "{second}");
     let workers = format!(
-        "smg_policy_admission_line_workers{{admission=\"batch\",model=\"{MODEL}\",line=\"0\"}} 1\n"
+        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",load_limit=\"0\"}} 1\n"
     );
     assert!(second.contains(&workers), "{second}");
     for (family, kind) in ADMISSION_FAMILIES {

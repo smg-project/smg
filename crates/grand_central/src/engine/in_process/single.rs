@@ -474,8 +474,8 @@ fn labelled_alone(
 }
 
 /// The pick of a plain single request of a place whose binding asks
-/// nothing but the charge of its admission, which states a limit and no
-/// pressure line ([`Ahead::Charged`]): the place in `members` of the
+/// nothing but the charge of its admission, which states a rate limit and no
+/// load limit ([`Ahead::Charged`]): the place in `members` of the
 /// worker that the picker of `profile` picks, as the short path picks a
 /// place nothing stands in the way of ([`alone_by`]). No request is made:
 /// the pick reads no fact of one. Its caller charged the request ahead of
@@ -835,7 +835,7 @@ impl WholeDecision for Unmade {
 
 /// What the road of a made single request states beside it of a step
 /// taken inside its whole decision: nothing ([`Unstepped`]), or the
-/// admission step of a request that its lines size by its estimate
+/// admission step of a request that its load limits size by its estimate
 /// ([`SteppedBy`]). Each function of that road hands the word on, and the
 /// one that states the form wraps it ([`Self::whole`]). The word is a type
 /// of the road: under [`Unstepped`] each of those functions is the code
@@ -1641,7 +1641,7 @@ fn leased_by<const KEPT: bool>(
 /// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
 /// alone asks: its answer goes into a placement and nowhere else.
 ///
-/// Under a document where the counts of sends, with the lines of an
+/// Under a document where the counts of sends, with the load limits of an
 /// admission where a binding turns one on, are all that take a word of a
 /// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
 /// the pick is issued no lease: no id is taken, and nothing of the pick is
@@ -1652,8 +1652,8 @@ fn leased_by<const KEPT: bool>(
 /// call that placed the request states of it (`place::owing`). Such a
 /// place's binding states no sessions rule, so the pick is the profile's
 /// own and its session table has no word for it. It names no admission
-/// either: a request of it books nothing a line would end, and the lines
-/// take its send by its worker.
+/// either: a request of it books nothing a load limit would end, and the
+/// load limits take its send by its worker.
 ///
 /// Under any other document the decision is issued as every whole
 /// decision is. Either way it is written into `whole`, the room its
@@ -1674,21 +1674,20 @@ pub(super) fn issued_bare(
     unleased(decision, false, whole);
 }
 
-/// A decision written into `whole` beside `later` with no lease, where
-/// the placement it goes into owes its send: the one over a request's
-/// bare facts ([`issued_bare`]), beside the lines of an admission too, and
+/// A decision written into `whole` beside `later` with no lease, where the
+/// placement it goes into owes its send: the one over a request's bare
+/// facts ([`issued_bare`]), beside the load limits of an admission too, and
 /// the one over the single request the engine's own call made
-/// ([`Loaded::placed_or`]), under a document where a count of sends is
-/// all that takes a word of a lease
-/// ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged pick
-/// is written here under any document (`place::charged_made`): a shed is
-/// issued no lease. A request made states in its facts the
-/// instant and the size its placement states at its send, which its lease
-/// would carry. The decision states what the worker holds, which a lease's
-/// dispatch reads of it: the placement keeps that share for its send, and
-/// a count that credits a send's remainder takes the send less it. No
-/// binding of such a document states a sessions rule: one makes the
-/// engine's session table take a lease's words.
+/// ([`Loaded::placed_or`]), under a document where a count of sends is all
+/// that takes a word of a lease ([`InForce::owes_sends_alone`]). A limit's
+/// shed ahead of a charged pick is written here under any document
+/// (`place::charged_made`): a shed is issued no lease. A request made
+/// states in its facts the instant and the size its placement states at its
+/// send, which its lease would carry. The decision states what the worker
+/// holds, which a lease's dispatch reads of it: the placement keeps that
+/// share for its send, and a count that credits a send's remainder takes
+/// the send less it. No binding of such a document states a sessions rule:
+/// one makes the engine's session table take a lease's words.
 ///
 /// [`InForce::owes_sends_alone`]: super::document::InForce
 #[inline(always)]

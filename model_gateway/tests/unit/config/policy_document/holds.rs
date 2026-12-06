@@ -13,7 +13,7 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
             r#""{name}":{{"enabled":true,"mode":"{mode}",
-                "lines":[{{"used":{{"sent.requests":1}},"capacity":4}}],
+                "load_limits":[{{"used":{{"sent.requests":1}},"capacity":4}}],
                 "queue_timeout_ms":1000,"queue_size":{cap},
                 "retry_after_s":{{"min":1,"max":2}}}}"#
         )
@@ -71,7 +71,7 @@ fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
     let said = answer.expect_err("a refusal").to_string();
     let begins = "admissions.batch.mode = enforce is not a mode this gateway takes while";
     assert!(said.starts_with(begins), "{said}");
-    let logs = holding(&[("batch", "log-only", 8)]);
+    let logs = holding(&[("batch", "count-only", 8)]);
     assert_eq!(RouterConfig::holds_fit(&logs, beside, None), Ok(()));
     assert_eq!(RouterConfig::holds_fit(&spec, None, None), Ok(()));
 }
@@ -100,7 +100,7 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     assert!(hosted(false, 16, &unwritten).is_err());
     let logged = holding(&[
         ("a", "enforce", 8),
-        ("b", "log-only", 900),
+        ("b", "count-only", 900),
         ("c", "enforce", 7),
     ]);
     assert_eq!(RouterConfig::holds_fit(&logged, None, Some(16)), Ok(()));
@@ -126,7 +126,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{"enabled":true,"mode":"{mode}","priority":{{"max":0}},
-                    "lines":[{{"used":{{"sent.requests":1}},"capacity":1}}],
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":1}}],
                     "queue_timeout_ms":1000,"queue_size":1,
                     "retry_after_s":{{"min":3,"max":3}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
@@ -153,7 +153,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     assert_eq!(under(false, 1, None, &enforce), Ok(()));
     let reaches = refused("batch", "queue_size", "1", HOLDS_REACH_IN_FLIGHT);
     assert_eq!(hosted(false, 1, &enforce), reaches);
-    assert_eq!(under(true, 0, None, &spec("log-only")), Ok(()));
+    assert_eq!(under(true, 0, None, &spec("count-only")), Ok(()));
 }
 
 /// The room a gateway under a controller keeps for the requests that wait

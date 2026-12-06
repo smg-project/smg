@@ -81,7 +81,7 @@ fn true_up(
 
 /// One limit by admission of `tokens` tokens a minute, which enforces.
 fn a_minute(tokens: u32) -> [Limit; 1] {
-    [Limit::new(LimitBy::Admission, None, Some(tokens), 1.0).enforcing(true)]
+    [Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0).enforcing(true)]
 }
 
 /// The refusal of a request that a budget of tokens keeps out for `secs`
@@ -252,7 +252,7 @@ fn a_retry_that_states_no_size_settles_its_output_alone() {
 /// The same word that gives back settles both ways.
 #[test]
 fn a_word_that_takes_alone_gives_nothing_back() {
-    let by_tenant = [Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     for (limits, who) in [(a_minute(1_000), NOBODY), (by_tenant, tenant(1))] {
         // Another request's hundred tokens: this limit never charged the
         // request of the word.
@@ -284,10 +284,10 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     // counted: no room for the request. A thousand tokens a minute are
     // enforced, and a thousand a tenant are counted.
     let limits = [
-        Limit::new(LimitBy::Admission, Some(10), None, 1.0).enforcing(true),
-        Limit::new(LimitBy::Tenant, None, Some(5), 1.0),
-        Limit::new(LimitBy::Admission, None, Some(1_000), 1.0).enforcing(true),
-        Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0),
+        Limit::new(RateLimitBy::Admission, Some(10), None, 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Tenant, None, Some(5), 1.0),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0),
     ];
     let a = tenant(1);
     let passed = judge_marking(&limits, a, 100, MINUTE).expect("no limit that enforces refuses");
@@ -315,7 +315,7 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     assert_eq!(again.limits, 0b0100, "no limit by tenant reads it");
 
     // A request that no limit of tokens charged takes the word of none.
-    let counted = [Limit::new(LimitBy::Admission, Some(10), None, 1.0)];
+    let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
     let passed = judge_marking(&counted, a, 100, MINUTE).expect("counted alone");
     assert_eq!(passed, 0b1);
     assert_eq!(Charged::first(&counted, 0, passed, a, 100), Charged::NONE);
@@ -327,7 +327,7 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 /// its word names no limit and its end is never read.
 #[test]
 fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
-    let limits = [Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
         assert_eq!(judge_marking(&limits, tenant(number), 1, MINUTE), Ok(1));
@@ -343,7 +343,7 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
 /// tenant is returned beside it. The upkeep's pass has dropped every
 /// counter since, so the table counts whoever comes next.
 fn overflowed() -> ([Limit; 1], u64) {
-    let limits = [Limit::new(LimitBy::Tenant, None, Some(60), 1.0).enforcing(true)];
+    let limits = [Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
         assert_eq!(judge_marking(&limits, tenant(number), 1, MINUTE), Ok(1));
@@ -417,7 +417,7 @@ fn a_shard_that_counted_every_tenant_gives_back_to_a_word_made_again() {
 /// every tenant.
 #[test]
 fn a_word_made_again_settles_both_ways_where_nobody_passed_uncounted() {
-    let by_tenant = [Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     for (limits, who) in [(a_minute(1_000), NOBODY), (by_tenant, tenant(1))] {
         let _failed = charged(&limits, who, 100, MINUTE);
         let retry = Charged::again(&limits, 0, who, 100, true);
@@ -460,7 +460,7 @@ fn an_end_that_moves_no_counter_reads_no_clock() {
 /// and the upkeep's pass drops it once the refill has paid.
 #[test]
 fn a_late_end_gives_nothing_to_a_dropped_counter_and_a_debt_takes_one() {
-    let limits = [Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0)];
+    let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0)];
     let a = tenant(1);
     let word = charged(&limits, a, 100, MINUTE);
     limits[0].sweep(11 * MINUTE);

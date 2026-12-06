@@ -274,9 +274,18 @@ pub(super) fn decide<'a, 'k>(
                 // band it holds, and decides one that passes
                 // ([`hold::single`]).
                 let judged = admitted::judge(own, &request.facts, &[members], loads, now);
-                if let Some(lines) = judged {
+                if let Some(load_limits) = judged {
                     return hold::single(
-                        own, lines, request, members, maker, late, asker, loads, now, said,
+                        own,
+                        load_limits,
+                        request,
+                        members,
+                        maker,
+                        late,
+                        asker,
+                        loads,
+                        now,
+                        said,
                     );
                 }
             } else if own.document.settles {
@@ -311,10 +320,10 @@ pub(super) fn decide<'a, 'k>(
 /// Ahead of the labels' road stand the limits' step that keeps the word
 /// of the charge ([`admitted::charge_keeping`]) and, at the call's first
 /// ask, the judge and the hold, as under any admission. A request whose
-/// word names a limit of tokens says so in `said` ([`Beside::Kept`]): the
+/// word names a rate limit of tokens says so in `said` ([`Beside::Kept`]): the
 /// word is kept behind its pick, under its seed, with its booking where
 /// the hold booked its part ([`hold::single_charged`]) or alone
-/// ([`hold::charged`]), as behind a booking of lines that read the tokens
+/// ([`hold::charged`]), as behind a booking of load limits that read the tokens
 /// left to prefill. The pass that issues the decision issues that pick
 /// a lease whatever else the document hears of one, and the lease's end
 /// trues the limits up by the word. Every other request keeps nothing and
@@ -352,9 +361,18 @@ fn decide_settling<'a>(
     let charged = word.any();
     if super::place::first_ask(late) {
         let judged = admitted::judge(own, &request.facts, &[members], loads, now);
-        if let Some(lines) = judged {
+        if let Some(load_limits) = judged {
             let decision = hold::single_charged(
-                own, lines, request, members, maker, late, loads, now, said, word,
+                own,
+                load_limits,
+                request,
+                members,
+                maker,
+                late,
+                loads,
+                now,
+                said,
+                word,
             );
             if charged {
                 Beside::keep(said);

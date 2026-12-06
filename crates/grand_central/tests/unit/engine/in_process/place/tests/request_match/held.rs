@@ -8,7 +8,7 @@ use crate::engine::framework::admission::AdmissionResult;
 
 /// Requests of 1,200 estimated uncached tokens or more under `cold`, those
 /// of 512 or more under `part`, and every other request under `warm`. The
-/// admission `batch` of `part` holds every band under zero on a line of
+/// admission `batch` of `part` holds every band under zero on a load limit of
 /// one send a worker, and no admission holds a request of the other two.
 /// Every decision is kept as a sample. The engine is one of a host that
 /// asks by the placing calls, states each request's band and holds
@@ -20,7 +20,7 @@ fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
           "part":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,"mode":"enforce",
-          "lines":[{"used":{"sent.requests":1},"capacity":1}],
+          "load_limits":[{"used":{"sent.requests":1},"capacity":1}],
           "queue_timeout_ms":1000,"queue_size":1,"retry_after_s":{"min":1,"max":2}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":1200}},"profile":"cold"},
@@ -56,7 +56,7 @@ fn counted(engine: &InProcess, result: AdmissionResult) -> u64 {
 /// One held request, through its whole life. A worker holds the first
 /// half of its prompt at its first call: its estimate is the other half,
 /// `part` takes it, and `part`'s admission holds it on a ticket, since two
-/// requests fill the line. The ticket keeps the blocks that the estimate
+/// requests fill the load limit. The ticket keeps the blocks that the estimate
 /// found held, as the hold step states them. While the ticket waits that
 /// worker's cache events store the prompt whole: a new arrival with the
 /// same prompt is estimated at nothing and placed by `warm`. Room opens
@@ -97,7 +97,8 @@ async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_
     };
     let (part, warm) = (("part", Some(1)), ("warm", Some(2)));
 
-    // Two requests of 800 tokens that no worker holds take the line's room.
+    // Two requests of 800 tokens that no worker holds take the load limit's
+    // room.
     let others: [Vec<u32>; 2] = [(10_000..10_800).collect(), (20_000..20_800).collect()];
     let ids = ["fits-0", "fits-1"];
     let fits = |at: usize| place(&others[at], ids[at], None).expect("room");
@@ -111,7 +112,7 @@ async fn a_held_request_is_placed_at_its_turn_by_the_binding_its_first_estimate_
     prompt_entry::stores(engine, &index, list[0].as_ref(), &long[..800]);
     let first = place(&long, "first", None).map(|placed| placed.profile);
     let Err(Unplaced::Held(ticket)) = first else {
-        panic!("the line is full: {first:?}");
+        panic!("the load limit is full: {first:?}");
     };
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
 

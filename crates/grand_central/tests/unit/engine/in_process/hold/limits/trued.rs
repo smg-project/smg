@@ -22,11 +22,11 @@ use crate::{
 /// `document` as [`holding`] makes it, whose admission states one limit
 /// too: sixty tokens a minute by admission, in `enforce`. A token fills
 /// again in a second.
-fn sixty(document: PolicySpec, lines: Value, queue_size: u16) -> PolicySpec {
-    let mut document = holding(document, 1, lines, queue_size);
+fn sixty(document: PolicySpec, load_limits: Value, queue_size: u16) -> PolicySpec {
+    let mut document = holding(document, 1, load_limits, queue_size);
     let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     document
 }
@@ -72,9 +72,9 @@ fn kept(engine: &InProcess) -> (usize, usize) {
 /// by its one release.
 #[test]
 fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
-    // Two workers of two sends each: the line's limit is four.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = hosted(&sixty(stock("round_robin"), lines, 8));
+    // Two workers of two sends each: the load limit's ceiling is four.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |body_tokens: u32| {
@@ -83,7 +83,7 @@ fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
             ..request(-100, 0, None, WorkerLists::Single(members.lent()))
         })
     };
-    let mut placed = place(40).expect("room on the line and in the budget");
+    let mut placed = place(40).expect("room on the load limit and in the budget");
     assert_eq!(kept(engine), (1, 1), "the part and the word");
     placed.sent(Side::Single);
     assert_eq!(
@@ -96,7 +96,7 @@ fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
     assert_eq!(kept(engine), (0, 0), "the end takes the word");
     spent(engine, 15.0);
 
-    let given_up = place(10).expect("room on the line and in the budget");
+    let given_up = place(10).expect("room on the load limit and in the budget");
     assert_eq!((held(engine).0, kept(engine)), (vec![2.0], (1, 1)));
     drop(given_up);
     assert_eq!(
@@ -114,9 +114,9 @@ fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
 /// end trues the limit up.
 #[tokio::test]
 async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
-    // Two workers of one send each: the line's limit is two.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&sixty(stock("round_robin"), lines, 1));
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |body_tokens: u32, ticket: Option<Ticket>| {
@@ -129,7 +129,7 @@ async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
     assert_eq!(kept(engine), (2, 2));
     let waits = place(20, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     let full = place(5, None).map(|_| ());
     assert!(
@@ -164,14 +164,14 @@ async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
 }
 
 /// The engine behind one ticket's turn that ends with `end`. Two requests
-/// of five tokens fill the line, and a request of twenty takes a ticket.
-/// Where `pushed`, a second document of the same lines and the same limit
-/// comes into force while the ticket waits. The line then opens, and the
-/// ticket's turn states its twenty again.
+/// of five tokens fill the load limit, and a request of twenty takes a
+/// ticket. Where `pushed`, a second document of the same load limits and
+/// the same ceiling comes into force while the ticket waits. The load limit
+/// then opens, and the ticket's turn states its twenty again.
 async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
-    // Two workers of one send each: the line's limit is two.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&sixty(stock("round_robin"), lines.clone(), 1));
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits.clone(), 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |body_tokens: u32, ticket: Option<Ticket>| {
@@ -183,10 +183,10 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     let fitted: Vec<_> = (0..2).map(|_| place(5, None).expect("room")).collect();
     let waits = place(20, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     if pushed {
-        let mut next = sixty(stock("round_robin"), lines, 1);
+        let mut next = sixty(stock("round_robin"), load_limits, 1);
         next.generation = 2;
         let applied = engine.apply(validated(&next));
         applied.expect("a number above the standing");
@@ -219,9 +219,9 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
 }
 
 /// A ticket's turn behind an uncounted pass gives back nothing that
-/// another request of its tenant took. The table of a limit by tenant is
+/// another request of its tenant took. The table of a rate limit by tenant is
 /// full, so a new tenant's request passes uncounted, and it takes a
-/// ticket: its line is full. The upkeep drops the counters that have
+/// ticket: its load limit is full. The upkeep drops the counters that have
 /// filled again, and another request of the tenant, of a band the
 /// admission does not hold, is charged forty of the tenant's sixty
 /// tokens. The ticket's turn states its forty again and ends at ten
@@ -231,12 +231,12 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
 /// more do not fit.
 #[tokio::test]
 async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charge() {
-    // Two workers of one send each: the line's limit is two.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let mut document = holding(stock("round_robin"), 1, lines, 1);
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 1);
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     // A host that holds requests and states each one's tenant and band.
     let catalog = StageRegistry::builtin()
@@ -256,7 +256,8 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
             ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
         })
     };
-    // Two requests of no tenant fill the line: no limit by tenant reads one.
+    // Two requests of no tenant fill the load limit: no rate limit by
+    // tenant reads one.
     let fitted: Vec<_> = (0..2)
         .map(|_| place(None, -100, None).expect("room"))
         .collect();
@@ -273,7 +274,7 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
     }
     let waits = place(Some("late"), -100, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("a full table judges no new tenant, and the line is full: {waits:?}");
+        panic!("a full table judges no new tenant, and the load limit is full: {waits:?}");
     };
     engine.admitted_swept(Instant::now() + Duration::from_secs(120));
     let other = place(Some("late"), 0, None);
@@ -298,8 +299,8 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
 /// three.
 #[test]
 fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let engine = in_order(sixty(stock("random"), lines, 8));
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let engine = in_order(sixty(stock("random"), load_limits, 8));
     let list = pool(14);
     for worker in &list[..8] {
         worker.set_status(WorkerStatus::NotReady);
@@ -338,12 +339,12 @@ fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
 /// name, of which no word is said.
 #[test]
 fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = sixty(presets, lines, 8);
+    let mut document = sixty(presets, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = hosted(&document);
     // The sides of a split placement outlive the call that placed it.
@@ -421,12 +422,12 @@ fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
 /// word with it, untrued.
 #[test]
 fn a_decode_call_that_takes_no_decode_keeps_the_word_for_the_chosen_decode() {
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = sixty(presets, lines, 8);
+    let mut document = sixty(presets, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = hosted(&document);
     let sides: &'static Sides = Box::leak(Box::new(Sides::two()));

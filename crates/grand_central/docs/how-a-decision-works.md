@@ -46,7 +46,7 @@ A hold queues low-priority requests while the workers are too busy.
 It applies only to a request whose priority band the admission holds, and by default those are the bands below 0.
 A request that states no priority is in band 0, so by default it is never held.
 A held request waits for its turn, then goes on to step 4 like any other.
-The hold acts only when the admission is on and its mode is `enforce`; in `log-only` mode it only counts.
+The hold acts only when the admission is on and its mode is `enforce`; in `count-only` mode it only counts.
 
 A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
 Under a standalone service the service keeps the queue: the request waits at its gateway, and the gateway asks the service again at the request's turn.
@@ -184,8 +184,8 @@ A request in a band that an enforced hold covers waits on a ticket instead: the 
 | turn | The moment a held request may go on to its profile. |
 | priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `lines` | An admission's pressure checks: each compares the summed load of one pool of workers with a capacity. |
-| `limits` | An admission's rate limits: budgets of requests or tokens a minute. |
+| `load_limits` | An admission's pressure checks: each compares the summed load of one pool of workers with a capacity. |
+| `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload veto | The check that keeps an overloaded worker out of the filters' result. |
 | fallback | Running the filters again with the overload check, then the liveness check, ignored. |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. |

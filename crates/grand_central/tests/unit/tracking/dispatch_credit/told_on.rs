@@ -7,8 +7,8 @@ use super::*;
 /// An end gives back what its send put in. A count that credits a send's
 /// remainder took the remainder of a send whose worker held part of the
 /// prompt, and that send's end takes the remainder out of the count's
-/// read of the sends in flight, and no token more. No line reads such a
-/// count: a line's count sets no floor. A later document's count may
+/// read of the sends in flight, and no token more. No load limit reads such a
+/// count: a load limit's count sets no floor. A later document's count may
 /// copy its rows, ended sends and all.
 #[cfg(feature = "in-process")]
 #[test]
@@ -69,7 +69,7 @@ fn an_end_gives_back_the_remainder_its_count_took() {
 
 /// A send of a lease issued ahead of the generation a count takes ends
 /// from is born ended: its row keeps it among its ended sends in the
-/// step that takes it, and its end takes nothing. A line reads nothing
+/// step that takes it, and its end takes nothing. A load limit reads nothing
 /// of it, ahead of its end and behind it.
 /// A lease of that generation or a later one counts, and its end takes
 /// it out.
@@ -232,7 +232,7 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
 }
 
 /// A count of sends under no time limit, and one under a report delay
-/// of `delay_ms` beside it: a line's count that takes a copy of the
+/// of `delay_ms` beside it: a load limit's count that takes a copy of the
 /// first.
 #[cfg(feature = "in-process")]
 fn lined(delay_ms: u32) -> Arc<DispatchCredit> {
@@ -243,7 +243,7 @@ fn lined(delay_ms: u32) -> Arc<DispatchCredit> {
     }))
 }
 
-/// The sends in flight that a line reads of `count` on the rank
+/// The sends in flight that a load limit reads of `count` on the rank
 /// `(7, 0)`.
 #[cfg(feature = "in-process")]
 fn in_flight(count: &DispatchCredit) -> u32 {
@@ -251,9 +251,9 @@ fn in_flight(count: &DispatchCredit) -> u32 {
 }
 
 /// A copy of a copy takes each word that an older engine tells the
-/// first count where the copy between them fell. Three lines read one
+/// first count where the copy between them fell. Three load limits read one
 /// count, a push leaves them under three delays, and a later push
-/// drops the second line. A count hands a word to every count that
+/// drops the second load limit. A count hands a word to every count that
 /// descends from it itself, and none passes through a count between.
 #[cfg(feature = "in-process")]
 #[test]
@@ -274,7 +274,7 @@ fn a_copy_of_a_copy_takes_an_older_engines_words_where_the_copy_between_fell() {
 }
 
 /// A word handed on is reckoned by the cutoff of the count that takes
-/// it. A copy's line is stated again: the copy reads its earlier sends
+/// it. A copy's load limit is stated again: the copy reads its earlier sends
 /// as ended and takes ends from that generation on. The end of an
 /// earlier send, told to the standing count by an older engine, takes
 /// nothing of the copy, and a late send under an earlier lease is born
@@ -299,7 +299,7 @@ fn a_word_handed_on_is_reckoned_by_the_cutoff_of_the_copy_that_takes_it() {
 }
 
 /// The count told first reckons a word by its own cutoff for its own
-/// row alone. A standing count's line is stated again: it reads its
+/// row alone. A standing count's load limit is stated again: it reads its
 /// earlier sends as ended, and the end of one takes nothing of it. A
 /// copy made ahead of that still counts the send, and is handed its
 /// end.
@@ -380,8 +380,8 @@ fn a_count_that_two_pushes_copy_hands_each_word_to_the_copies_that_miss_it() {
     assert_eq!(read(), [5, 5, 5], "and the second copy's engine's to none");
 }
 
-/// A send that a document with no line tells reads the same in a copy
-/// that takes it and in one that misses it. The first line is stated
+/// A send that a document with no load limit tells reads the same in a copy
+/// that takes it and in one that misses it. The first load limit is stated
 /// over a count that the document before kept: the count takes ends
 /// from that generation on, and a copy carries that with it. A call
 /// that began under the document before tells its send by a road that

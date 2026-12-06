@@ -381,7 +381,7 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 /// binding of a model the estimate's binding takes no request of.
 ///
 /// An admission that may hold the request stands beside the match, under
-/// `enforce` as under `log-only`, on the estimate's own binding and on a
+/// `enforce` as under `count-only`, on the estimate's own binding and on a
 /// later one of its model: the ask at a ticket's turn states the number
 /// its ticket keeps of the first.
 #[cfg(feature = "in-process")]
@@ -397,7 +397,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile()
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{"enabled":true,{mode}
-                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
                     "queue_timeout_ms":1000,"queue_size":8,
                     "retry_after_s":{{"min":1,"max":2}}}}}},
                 "bindings":[{bindings}]}}"#
@@ -410,8 +410,8 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_not_beside_a_named_profile()
     let named = "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
     let refused = |what: &'static str| Some((estimate_field(0), what));
 
-    // An admission with a line, which holds requests under `enforce` and
-    // none under `log-only`: on a later binding of the model, and on the
+    // An admission with a load limit, which holds requests under `enforce` and
+    // none under `count-only`: on a later binding of the model, and on the
     // estimate's own.
     let held = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","admission":"batch"}}"#
@@ -573,7 +573,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}}}},
                 "admissions":{{"batch":{{"enabled":{enabled},
-                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
                     "queue_timeout_ms":1000,"queue_size":8,
                     "retry_after_s":{{"min":1,"max":2}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first",

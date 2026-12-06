@@ -7490,7 +7490,7 @@ mod tests {
             let judging = serde_json::json!({
                 "enabled": true,
                 "priority": { "min": 0, "max": 0 },
-                "lines": [{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 }],
+                "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 }],
                 "queue_timeout_ms": 60000,
                 "queue_size": 8,
                 "retry_after_s": { "min": 1, "max": 2 },

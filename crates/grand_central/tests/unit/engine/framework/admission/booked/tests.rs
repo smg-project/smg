@@ -21,7 +21,7 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
 
 /// How many records the engine keeps of its bookings, those that book no
 /// pool too: a pair that a decode call asked keeps its record off the
-/// lines until its next word. A case of the hold reads it to hold that no
+/// load limits until its next word. A case of the hold reads it to hold that no
 /// record outlives its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
