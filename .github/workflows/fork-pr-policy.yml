@@ -6,12 +6,15 @@ on:
   schedule:
     - cron: '23 * * * *'
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
   enforce:
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      closed: ${{ steps.policy.outputs.result }}
     if: >-
       github.repository == 'smg-project/smg' &&
       (github.event_name == 'schedule' ||
@@ -30,5 +33,33 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/github-script@v9
+        id: policy
         with:
-          script: await require('./scripts/fork_pr_policy.cjs')({github, context, core});
+          script: return await require('./scripts/fork_pr_policy.cjs')({github, context, core});
+
+  refresh-api-review:
+    needs: enforce
+    if: ${{ !cancelled() && needs.enforce.outputs.closed != '' && needs.enforce.outputs.closed != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # Closing with GITHUB_TOKEN does not fire the pull_request closed workflow.
+      # The approval check belongs to the commit shared with the replacement PR.
+      - uses: actions/github-script@v9
+        env:
+          CLOSED_PRS: ${{ needs.enforce.outputs.closed }}
+        with:
+          retries: 3
+          script: |
+            for (const number of JSON.parse(process.env.CLOSED_PRS)) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({
+                  ...context.repo, workflow_id: 'api-review-approval.yml',
+                  ref: context.payload.repository.default_branch,
+                  inputs: {pull_request: String(number)},
+                });
+              } catch (error) {
+                core.setFailed(`API review refresh for PR #${number}: ${error.message}`);
+              }
+            }
