@@ -27,7 +27,10 @@
 //! publishes once. `--overloaded 1` puts every worker over its
 //! overload threshold, so the list admits no worker, and gives each worker
 //! requests in flight: its place plus one, the middle worker none, so the
-//! rule for such a list has loads to steer by. `--unready N` takes the
+//! rule for such a list has loads to steer by. `--new-keys 1` has each
+//! request of the keyed placing call (`--entry place_keyed`) state a key
+//! of its own, its seed's digits: past the list's untimed first requests
+//! each is its session's first. `--unready N` takes the
 //! list's last `N` workers out of service: the list then holds a worker
 //! that publishes a veto, so it does not rest, and a decision reads every
 //! worker it asks about. A single request's cell alone takes the switch,
@@ -725,6 +728,17 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "least_load_ring_canary",
         document: ring_canary,
+        ..Cell::PLAIN
+    },
+    // The manual preset with a request of a session that comes back, one
+    // of 4,096: its rule follows the key's pin. Through the one call with
+    // the key under its header (`--entry place_keyed`) the engine derives
+    // the key itself, as a gateway's request states it.
+    Cell {
+        name: "manual",
+        document: || preset("manual"),
+        behind: sessions,
+        request: session,
         ..Cell::PLAIN
     },
     // The manual preset with a request that states no key: its rule places
@@ -1701,6 +1715,20 @@ fn session_key(seed: u64) -> &'static str {
     &sessions[(seed % sessions.len() as u64) as usize].0
 }
 
+/// A routing key of a request's own (`--new-keys 1`): the sixteen
+/// hexadecimal digits of `seed`, written into `digits`. A turn whose seed
+/// no earlier turn took states its session's first request. The list's
+/// untimed first requests take the seeds of a caller's first turns, and
+/// every later turn has a seed of its own.
+fn seed_digits(seed: u64, digits: &mut [u8; 16]) -> &str {
+    for (at, digit) in digits.iter_mut().enumerate() {
+        let nibble = (seed >> (60 - 4 * at)) & 0xf;
+        *digit = b"0123456789abcdef"[nibble as usize];
+    }
+    // Sixteen ASCII digits: the conversion cannot fail.
+    std::str::from_utf8(digits).unwrap_or_default()
+}
+
 /// [`plain`]'s request with a routing key of its own, by its seed: the
 /// first request of its key where no earlier request took the seed.
 fn first_of_its_key(seed: u64) -> Request<'static> {
@@ -1922,6 +1950,9 @@ struct Run {
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
+    /// Whether each request of the keyed placing call states a key of its
+    /// own, its seed's digits: each is then its session's first request.
+    new_keys: bool,
     /// How many decodes at the end of a pair's cell have no room at their
     /// host's gate: the bench's `pair` file reads it.
     no_room: usize,
@@ -1976,6 +2007,7 @@ fn run() -> Run {
         line: admitted::Term::Requests,
         lists: 1,
         live_gates: false,
+        new_keys: false,
         no_room: 0,
         other_models: 0,
         other_profile: None,
@@ -2036,6 +2068,7 @@ fn run() -> Run {
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
+            "--new-keys" => run.new_keys = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
@@ -2056,6 +2089,10 @@ fn run() -> Run {
             other => panic!("no switch {other}"),
         }
     }
+    assert!(
+        !run.new_keys || run.entry == place::KEYED,
+        "--new-keys at the entry `place_keyed`: the key is that call's"
+    );
     run
 }
 
@@ -2479,6 +2516,15 @@ fn main() {
             });
             return;
         }
+        if run.entry == place::KEYED && run.new_keys {
+            // Each request states a key of its own: its session's first.
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                let mut digits = [0_u8; 16];
+                place::keyed(&host, seed_digits(seed, &mut digits))
+            });
+            return;
+        }
         if run.entry == place::KEYED {
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
@@ -2697,6 +2743,11 @@ fn measure(
     // A run that walked says so on its row: its times hold the walk.
     if run.cold_kb > 0 {
         print!(" cold_kb={}", run.cold_kb);
+    }
+    // A run whose requests state keys of their own says so too: each
+    // timed request is its session's first.
+    if run.new_keys {
+        print!(" new_keys=1");
     }
     // A run beside other models says so too: its times are of the
     // document that holds them.

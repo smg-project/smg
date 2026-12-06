@@ -8,6 +8,7 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod followed_pin;
 mod issued;
 mod kept_names;
 mod key_first;

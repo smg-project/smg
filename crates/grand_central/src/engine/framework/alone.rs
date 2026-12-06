@@ -20,6 +20,8 @@
 use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
@@ -465,6 +467,89 @@ impl Engine {
         };
         let draws = super::DRAWS_TWO.contains(&place.profile.picker.name());
         (draws && !self.trues_at(place.at)).then_some(AloneProfile(place.index))
+    }
+
+    /// Whether a single place the document names lets a request that
+    /// states a key follow its key's settled pin with no request made
+    /// ([`Self::follow_settled`]): a place where a sessions rule's
+    /// assignment decides a request with no key ([`OnePick::NoKey`]),
+    /// under a rule that holds no cap of a key's requests. The engine of a
+    /// gateway's own process asks it once, where a document is put in
+    /// force: under a document that names no such place the call that
+    /// places a request asks no follow.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn follows_settled(&self) -> bool {
+        let uncapped = |binding: &Binding| {
+            let rule = binding.sessions.as_ref();
+            rule.is_some_and(|rule| rule.inflight_cap == 0)
+        };
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| {
+                matches!(self.one_pick(place), OnePick::NoKey(_)) && uncapped(place.binding)
+            })
+    }
+
+    /// The place in its list of the worker a plain keyed request follows
+    /// with no request made, under the binding at `at`: the first of the
+    /// pins of `key` that `eligible` finds in the list and fit to route to,
+    /// where the key stands settled ([`SessionTable::pins_settled`]). Its
+    /// caller asks at a place where the rule's assignment decides a request
+    /// with no key ([`AloneAsks::SessionKey`]), and `at` is that place's
+    /// binding in the document's order. It is the pin the keyed entry
+    /// follows for the request made ([`Self::decide_keyed`]): no filter of
+    /// such a place asks more of a row than a worker's own test for
+    /// routing, and the pins are read in one order. The picker of such a
+    /// place runs no scorer, so nothing is kept of where a prompt went.
+    ///
+    /// `None` under a rule that holds a cap of a key's requests: a cap
+    /// counts them under their leases, and each is made.
+    ///
+    /// The key is renewed where a pin is followed, and nowhere else, as
+    /// that entry renews it ([`SessionTable::renew_followed`]), and the
+    /// sweep that read owes runs behind it. `now_micros` reads the
+    /// decision's clock for the renewal: it is asked once a pin is found
+    /// fit, so a key that holds no pin costs no clock read. Nothing else
+    /// is written here, and the follow asks no lease of a document whose
+    /// session table alone takes a word of one. The answer names the pin
+    /// and the renewal's instant beside the place: the request's send
+    /// tells the table its dispatch by them, as a lease's would
+    /// ([`SessionTable::followed_sent`]). That dispatch writes nothing
+    /// while the key stands settled, and puts the pin back where a claim
+    /// took its place between the follow and the send.
+    ///
+    /// `None` too where the key is not settled, none of its pins is fit,
+    /// the key is past its end, or another call wrote the key between the
+    /// two reads: nothing is written, and the request is made and decided
+    /// whole.
+    ///
+    /// [`SessionTable::pins_settled`]: crate::engine::sticky_sessions::SessionTable::pins_settled
+    /// [`SessionTable::renew_followed`]: crate::engine::sticky_sessions::SessionTable::renew_followed
+    /// [`SessionTable::followed_sent`]: crate::engine::sticky_sessions::SessionTable::followed_sent
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn follow_settled(
+        &self,
+        at: u32,
+        key: Session,
+        now_micros: impl FnOnce() -> u64,
+        eligible: impl Fn(WorkerId) -> Option<u32>,
+    ) -> Option<(u32, WorkerId, u64)> {
+        let rule = self.binding_at(at)?.sessions.as_ref()?;
+        if rule.inflight_cap != 0 {
+            return None;
+        }
+        let pins = self.sessions.pins_settled(key);
+        let (pin, place) = pins
+            .iter()
+            .filter(|pin| **pin != WorkerId(0))
+            .find_map(|pin| Some((*pin, eligible(*pin)?)))?;
+        let now_micros = now_micros();
+        if !self.sessions.renew_followed(key, now_micros, rule, pins) {
+            return None;
+        }
+        self.sessions.sweep_owed(now_micros);
+        Some((place, pin, now_micros))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that

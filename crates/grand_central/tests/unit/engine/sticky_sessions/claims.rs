@@ -1509,3 +1509,87 @@ fn a_claim_of_a_keys_one_pin_leaves_it_behind_a_commit_elsewhere() {
         assert_eq!(table.pins(s(1)), Some(kept), "the served pin stays");
     }
 }
+
+/// A key that holds a pin and no claim stands settled: the read for a
+/// follow with no lease answers its pins with nothing written, a dispatch
+/// on its pin writes nothing, and the renewal behind the read touches the
+/// key as the following read of a request made touches it. A key whose
+/// claim no dispatch confirmed reads as no pins there. The read asks no
+/// instant: a key past its end reads its pins yet, and the renewal refuses
+/// it. A renewal that finds other pins than its read saw writes nothing.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_settled_keys_pins_are_read_and_renewed_for_a_follow_with_no_lease() {
+    let id = WorkerId;
+    // The table of the short path, and its twin, which the request made
+    // reads and renews in one call.
+    let tables = [0, 1].map(|_| {
+        let table = SessionTable::new(RULE.sweep_micros);
+        let seen = table.lookup(s(7), 10, &RULE);
+        assert_eq!(
+            table.claim(s(7), seen, id(2), 10, &RULE),
+            Claim::Made(id(2))
+        );
+        table
+    });
+    let [table, twin] = &tables;
+    assert_eq!(table.pins_settled(s(7)), [id(0); 2], "a claim stands");
+    assert!(!table.renew_followed(s(7), 20, &RULE, [id(2), id(0)]));
+    assert_eq!(table.held(s(7)), twin.held(s(7)), "nothing is written");
+    for table in &tables {
+        table.dispatched(s(7), SessionVerdict::Claimed(id(2)), id(2), 10);
+    }
+    let pins = table.pins_settled(s(7));
+    assert_eq!(
+        pins,
+        [id(2), id(0)],
+        "the claim confirmed, the key is settled"
+    );
+    assert_eq!(table.held(s(7)), twin.held(s(7)), "the read writes nothing");
+    // A dispatch on the pin of a settled key: what a lease would tell.
+    let stood = table.held(s(7));
+    table.dispatched(s(7), SessionVerdict::Pinned, id(2), 20);
+    assert_eq!(table.held(s(7)), stood, "the dispatch writes nothing");
+    // One renewal, the following read's, past the sweep the key's end
+    // stood at: the end moves.
+    assert_eq!(twin.pins_renewed(s(7), 300, &RULE), pins);
+    assert!(table.renew_followed(s(7), 300, &RULE, pins));
+    assert_eq!(table.held(s(7)), twin.held(s(7)), "one renewal");
+    assert_ne!(table.held(s(7)), stood, "the key's end moved");
+    // Pins another call moved between the read and the renewal.
+    let renewed = table.held(s(7));
+    assert!(!table.renew_followed(s(7), 400, &RULE, [id(3), id(0)]));
+    assert_eq!(table.held(s(7)), renewed, "other pins: nothing is written");
+    // Past its end the key reads its pins yet, and no renewal takes it.
+    assert_eq!(table.pins_settled(s(7)), pins, "the read asks no instant");
+    assert!(!table.renew_followed(s(7), u64::MAX - 1, &RULE, pins));
+    assert_eq!(
+        table.held(s(7)),
+        renewed,
+        "past its end: nothing is written"
+    );
+    // A claim written over one no dispatch confirmed, and taken back by
+    // its own decision: no claim stands and the first one's pin does, and
+    // the key is not settled until a dispatch says it was served there.
+    let table = SessionTable::new(RULE.sweep_micros);
+    let seen = table.lookup(s(7), 10, &RULE);
+    assert_eq!(
+        table.claim(s(7), seen, id(2), 10, &RULE),
+        Claim::Made(id(2))
+    );
+    let seen = table.lookup(s(7), 40, &RULE);
+    assert_eq!(
+        table.claim(s(7), seen, id(3), 40, &RULE),
+        Claim::Made(id(3))
+    );
+    let back = table.move_claim(s(7), id(3), id(0), 40);
+    assert_eq!(back, SessionVerdict::Pinned);
+    assert_eq!(table.pins(s(7)), Some([id(2), id(0)]), "the first pin");
+    assert_eq!(table.pins_settled(s(7)), [id(0); 2], "tied yet");
+    table.dispatched(s(7), SessionVerdict::Pinned, id(2), 50);
+    assert_eq!(table.pins_settled(s(7)), [id(2), id(0)], "served");
+    // A key that holds no pin is not settled either: a read began its
+    // life, and no decision claimed a worker for it.
+    assert_eq!(table.lookup(s(8), 10, &RULE), [id(0); 2]);
+    assert!(!table.renew_followed(s(8), 20, &RULE, [id(0); 2]), "no pin");
+}

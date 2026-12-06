@@ -1440,6 +1440,22 @@ pub const fn key_of_session(session: u64, model: u64, phase: Phase) -> u64 {
     h ^ scope.wrapping_mul(SESSION_MIX)
 }
 
+/// The session of the key whose fingerprint is `key` within a model and a
+/// phase: the formula of [`RequestFacts::session`], which calls it. `model`
+/// is the fingerprint of the model's name. A caller in the crate that keeps
+/// that fingerprint and makes no request states a key's session by it, and
+/// hashes no name. `key` is a present key's: no key has no session, and
+/// the caller answers that itself.
+#[inline]
+pub(crate) const fn session_of_key(key: u64, model: u64, phase: Phase) -> Session {
+    let scope = model ^ session_phase(phase).wrapping_mul(SESSION_MIX);
+    let mut h = key ^ scope.wrapping_mul(SESSION_MIX);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Session(if h == 0 { 1 } else { h })
+}
+
 impl<'a> RequestFacts<'a> {
     /// The request's size in tokens for a reader that prices a request of
     /// text by its length (`tokens_or_text`): the count of its token ids
@@ -1555,12 +1571,7 @@ impl<'a> RequestFacts<'a> {
             );
             self.model_fingerprint.0
         };
-        let scope = model ^ session_phase(self.phase).wrapping_mul(SESSION_MIX);
-        let mut h = self.session_key.hash ^ scope.wrapping_mul(SESSION_MIX);
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        Session(if h == 0 { 1 } else { h })
+        session_of_key(self.session_key.hash, model, self.phase)
     }
 }
 

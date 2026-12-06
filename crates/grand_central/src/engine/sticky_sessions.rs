@@ -673,6 +673,15 @@ impl Entry {
         }
     }
 
+    /// Whether the key holds a pin, no claim stands on it and none is tied
+    /// to another ([`Over::None`]). A dispatch on a pin of such a key
+    /// writes nothing ([`SessionTable::dispatched`]): it finds no claim to
+    /// confirm or withdraw, and the worker it names is held.
+    #[cfg(feature = "in-process")]
+    fn settled(&self) -> bool {
+        self.claim == WorkerId(0) && self.over == Over::None && self.pins != [WorkerId(0); 2]
+    }
+
     /// A dispatch to `worker` confirms the claim on it: the mark goes and
     /// its pin stands, a pin the key was served on.
     fn confirm_claim(&mut self, worker: WorkerId) {
@@ -2283,6 +2292,64 @@ impl SessionTable {
             }
             _ => [WorkerId(0); 2],
         }
+    }
+
+    /// The pins of `key` where the key stands settled ([`Entry::settled`]),
+    /// with nothing written, as at [`Self::pins_at`]. A key that is not
+    /// settled reads as no pins. No instant is asked: a key that holds no
+    /// entry costs its reader no clock read, and one past its end is
+    /// refused by the renewal behind this read ([`Self::renew_followed`]).
+    /// A decision that follows one of these pins is issued no lease under
+    /// a document whose session table alone takes a word of one: its
+    /// dispatch is told all the same ([`Self::followed_sent`]), and writes
+    /// nothing while the key stands as this read found it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pins_settled(&self, key: Session) -> SessionPins {
+        let key = key.get();
+        match self.shard(key).lock().get(&key) {
+            Some(entry) if entry.settled() => entry.pins,
+            _ => [WorkerId(0); 2],
+        }
+    }
+
+    /// Renews `key` for a decision at `now_micros` that follows one of the
+    /// pins `seen`, which it read settled ([`Self::pins_settled`]): the
+    /// key is touched as [`Self::pins_renewed`] touches it. `false`, with
+    /// nothing written, where the key no longer stands settled with those
+    /// pins or is past its end: its life ended, or another call wrote it
+    /// between the two reads, and the decision is the whole pass's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn renew_followed(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        seen: SessionPins,
+    ) -> bool {
+        let key = key.get();
+        match self.shard(key).lock().get_mut(&key) {
+            Some(entry)
+                if entry.expires_at_micros > now_micros
+                    && entry.settled()
+                    && entry.pins == seen =>
+            {
+                entry.touch(now_micros, rule);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The dispatch of a request that followed a pin of `key` under no
+    /// lease ([`Self::renew_followed`]): [`Self::dispatched`] as that
+    /// request's lease would say it, under the verdict of a pin taken, on
+    /// the pin's `worker` and dated `at`, the follow's instant. It writes
+    /// nothing while the key stands as the follow read it. Where a claim
+    /// took the pin's place since, the worker joins the key's pins again
+    /// by the key's recovery: the key was served there.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn followed_sent(&self, key: Session, worker: WorkerId, at: u64) {
+        self.dispatched(key, SessionVerdict::Pinned, worker, at);
     }
 
     /// The sweep a renewing read owes where no pass of the table's host

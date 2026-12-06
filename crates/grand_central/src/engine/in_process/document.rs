@@ -296,6 +296,16 @@ pub(in crate::engine) struct InForce {
     /// no profile for the request's model, where a request ends at a
     /// whole decision under any other document.
     pub(super) draws_charged: bool,
+    /// Whether the ask of a key that the call makes first
+    /// ([`SingleFirst::Key`]) lets a request that states one follow its
+    /// key's settled pin with no request made: a single place of the
+    /// document is its sessions rule's by assignment for a request with no
+    /// key, under a rule that holds no cap of a key's requests
+    /// ([`Engine::follows_settled`](crate::engine::Engine::follows_settled)).
+    /// Read once, here: the call reads it behind a short path that left a
+    /// keyed request to its rule, and under any other document such a
+    /// request is made at once.
+    pub(super) follows_settled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -557,9 +567,13 @@ pub(super) enum SingleFirst {
     /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
     /// The table has no word for a request that states no key, so its pick
     /// is the whole of what the document asks of it, and nothing of it is
-    /// built. A request that states a key is its rule's: it is made with
-    /// the key that test derived, and decided. A request that is not plain,
-    /// or that states a route's rule, is asked a decision.
+    /// built. A request that states a key is its rule's. Where the rule's
+    /// assignment decides a request with no key and the rule holds no cap,
+    /// it follows its key's settled pin, with no request made either
+    /// ([`InForce::follows_settled`]): its placement owes the table the
+    /// request's dispatch under no lease. Any other is made with the key
+    /// that test derived, and decided. A request that is not plain, or that states a
+    /// route's rule, is asked a decision.
     ///
     /// It stands between the two words beside it: the call's out-of-line
     /// arm reads the three by one comparison with the middle one
@@ -835,6 +849,7 @@ impl InForce {
             notes_charged: leases_or_samples && !samples && engine.picks_charged(),
             charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
+            follows_settled: single_first == SingleFirst::Key && engine.follows_settled(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
