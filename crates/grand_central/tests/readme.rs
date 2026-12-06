@@ -240,9 +240,9 @@ const SHOWS: &str = "<!-- documents: ";
 /// gateway does, and the stock catalog refuses it at the limit's `by`.
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
-/// The documents the pages show under that mark: the worked example of the
-/// page of a rate limit by tenant.
-const TENANT_DOCUMENTS: usize = 1;
+/// The documents the pages show under that mark: the two worked examples of
+/// the page of a rate limit by tenant.
+const TENANT_DOCUMENTS: usize = 2;
 
 /// The mark on the line before a document that turns on a hold. It runs
 /// under a host that states each request's priority band and says that it
@@ -634,7 +634,7 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
     }
     assert_eq!(
         shown, TENANT_DOCUMENTS,
-        "the pages show {TENANT_DOCUMENTS} document by tenant: a mark was lost, or a new one raises the count"
+        "the pages show {TENANT_DOCUMENTS} documents by tenant: a mark was lost, or a new one raises the count"
     );
 }
 

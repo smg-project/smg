@@ -30,7 +30,7 @@ The two differ like this:
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back: under a controller, for a single request alone. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back: under a controller, for a `single` binding's request alone. |
 | Counted over | One model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
@@ -69,6 +69,52 @@ An admission may have rate limits alone, as here, or rate limits together with l
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
 
+## One tenant's own budget
+
+To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
+Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
+
+<!-- a host that states tenants -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  shared:
+    enabled: true
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 600
+        tokens_per_minute: 2000000
+        mode: enforce
+      - by: admission
+        tokens_per_minute: 30000000
+  research:
+    enabled: true
+    rate_limits:
+      - by: tenant
+        tokens_per_minute: 20000000
+        mode: enforce
+bindings:
+  - match: { model: "*", tenant: "auth:research" }
+    profile: default
+    admission: research
+  - match: { model: "*" }
+    profile: default
+    admission: shared
+```
+
+The tenant `auth:research` may send twenty million tokens a minute, with no budget of requests.
+Every other tenant keeps the two limits of the first example.
+`auth:research` is then counted in `research` alone: it leaves the limits of `shared`, the limit `by: admission` too.
+A binding may also name no admission: its requests then meet no limit of the spec.
+
+An SMG gateway knows a caller as `auth:research` where its tenant API key was given as `--tenant-api-key research:KEY`.
+[The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant id.
+
 ## A limit's fields
 
 | Field | What it holds | Default |
@@ -85,10 +131,7 @@ A limit sets one amount at least, of the five, and a request needs room in each.
 [A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
 
 The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are settings of its hold, and switch no limit.
-To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
-Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
-That tenant is then counted in the other admission alone: it leaves this one's limits, the limit `by: admission` too.
-A binding may also name no admission: its requests then meet no limit of the spec.
+[One tenant's own budget](#one-tenants-own-budget) shows a binding with `match.tenant` that names another admission.
 
 ## How a budget is counted
 
@@ -106,7 +149,7 @@ A limit `by: admission` still bounds them all.
 
 A budget of tokens charges a request's prompt the first time a worker is sought for it.
 A gateway that decides by itself corrects the charge when the request succeeds: it adds the answer's tokens and uses the prompt's true count, where the end states them.
-A controller corrects a single request's charge the same way, when the gateway reports the request's end.
+A controller corrects the charge of a `single` binding's request the same way, when the gateway reports the request's end.
 A prefill-decode pair or an encode request that a controller decides is charged its prompt alone: its output is not charged yet.
 [The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
 
