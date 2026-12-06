@@ -883,7 +883,7 @@ It never takes the host down.
 A stage that panics at a word of a lease, its issue among them, or at a change of membership is held and counted apart: the request keeps its decision and its lease, and a registration, a removal or an apply goes on.
 A gateway shows both counts and the count of its upkeep's panics at each scrape of its metrics endpoint, as the series `smg_policy_faults_total` by `kind`: `decision`, `event` and `upkeep`.
 A controller shows the same series on its metrics page, counted on its store's one engine, so a count outlasts the document it rose under.
-Its `event` is a change of membership alone: a controller holds a stage's panic at a word of a lease under catches of its own, and counts it in series of its own.
+Its `event` is a change of membership alone: a controller holds a stage's panic at a word of a lease under catches of its own, and counts it in series of its own ([the service's metrics](metrics.md#the-services-metrics) name them).
 Where such a panic unwinds the decision that told the word, as at the issue of a single's or a pair's lease, the request is answered with no decision.
 
 A request whose host hands no list (`WorkerLists::None`) is decided over no worker: it is shed with no endpoint under the stage `none`, and its trace names no profile.

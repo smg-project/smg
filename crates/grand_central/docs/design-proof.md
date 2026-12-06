@@ -110,7 +110,7 @@ Classic's cost is counted in the gateway's decision bench: instructions for one 
 That count is the mark the engine has to meet.
 
 The crate's bench of the engine over worker objects is `crates/grand_central/benches/in_process.rs` **[built]**: a cell is one document over a host's worker lists, with the request its callers make.
-Every change to a policy shows its cell before and after, with classic's count beside it.
+Every change to a policy shows its cell before and after, with classic's count beside it ([Benchmarks and regression gates](benchmarks.md#run-a-benchmark) says how a cell is run).
 
 ### 13.3 On a cluster
 

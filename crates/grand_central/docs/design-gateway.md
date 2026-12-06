@@ -73,7 +73,7 @@ request ──> route (HTTP or gRPC, any family)
   They fill `PlaceRequest` from the inputs they already take.
   A route names the answer's type and makes its load guard from the answer, in the places it made one before.
 
-  The gateway observes classic's match ratio series from a placement that states what share of the request its worker holds (`Placement::overlap`), in blocks, or inside a lent tree in the tree's tokens or UTF-8 bytes, as classic divides a tree's match.
+  The gateway observes classic's match ratio series, `smg_cache_aware_match_ratio` ([the match ratio](metrics.md#the-match-ratio)), from a placement that states what share of the request its worker holds (`Placement::overlap`), in blocks, or inside a lent tree in the tree's tokens or UTF-8 bytes, as classic divides a tree's match.
   It observes once for a single request, and once for a pair, of its prefill.
   A pick states that share only where its own profile reads who holds the prompt, whatever the profile's name.
   Classic observes a `cache_aware` selection that it decides by events or in a tree, so both sides of a pair where both make such a selection.
@@ -138,6 +138,7 @@ request ──> route (HTTP or gRPC, any family)
   Single and pair routes answer it alike, and the encode stage for a request that carries an item.
 
   A request that an admission of the policy spec holds waits in its route, with no byte sent **[built]**.
+  [The admission step](admission.md#the-smg-gateway) holds the hold's rules whole, for a gateway alone and [under a controller](admission.md#under-a-controller).
   The route keeps the ticket, waits for its turn and asks the engine again with it.
   The ask states the wait left to the first ticket, so a request that is held again waits no longer than that.
   The crate's `RequestHold` keeps the ticket and that wait for the route.
@@ -169,7 +170,7 @@ request ──> route (HTTP or gRPC, any family)
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   A pair that had its turn takes its prefill slot like any pair.
-  Where the slot comes later than the turn's five seconds, the pair asks again as a new arrival, inside its first ticket's wait.
+  Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
   With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
 
   The fourth is the encode stage's own selection **[built]**.
@@ -540,7 +541,7 @@ gateway                                           controller (leader)
 - Open: where a gateway under a controller gets a worker's API key.
   The contract's worker entry has no field for one.
 
-On main the controller's half is served (section 10.1): `Decide`, `Session` in part and `WatchWorkers`.
+On main the controller's half is served: `Decide`, `Session` in part and `WatchWorkers` (section 10.1 says which part).
 The gateway's half is built in part: the option, the worker list, the pushed document and the asks its routes make.
 Under the option a gateway follows the controller's list into its own registry, and runs no discovery, no health checker and no load monitor.
 The option needs `--grand-central on`, and is refused beside worker URLs, a discovery provider or a mesh.
@@ -722,7 +723,7 @@ That table says the gateway asks a single request at the `single` phase alone.
 So the check refuses a shadow profile on a single request's binding whose match leaves the `single` phase out: the gateway would load it and never run it.
 A push of such a document is refused in a start's words.
 The gateway's own engine keeps the document it ran, and the controller decides under the new one, until it pushes a document the gateway takes.
-The controller logs the refusal, and its spec read call lists it.
+The controller logs the refusal, and its spec read call, `GetPolicySpec`, lists it ([what each call does](service.md#what-each-call-does)).
 
 Three things a label's document cannot do are met behind a push's apply.
 A push can write a model's `index` entry anew.
@@ -743,7 +744,7 @@ With no `HOSTNAME`, under port 0, or where the whole is no name a controller tak
 Two gateways that state one name end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took this one's place".
 That is one host name and one port on two machines, or on two processes of one host that overlap.
 Each gateway's retry warning says so, with its name.
-No option names a gateway.
+No option names a gateway ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
 
 The list is the controller's.
 Under the option the gateway's admin routes refuse a worker write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.

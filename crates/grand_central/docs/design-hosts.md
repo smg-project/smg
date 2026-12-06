@@ -252,6 +252,7 @@ engine.set_lists(lists);                   // the worker lists by model: the tas
 runtime.spawn(task);                       // the engine's own background task
 ```
 
+The start's call is built, and section 8.1 lists it step by step.
 The engine lives as long as the process, so a placement holds a plain reference to it.
 
 The start answers the task, and the host spawns it on a runtime of its choice: the start spawns nothing.
@@ -266,7 +267,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Five of its jobs are built (`InProcess::run`):
+Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -320,7 +321,7 @@ So six kinds of list are filled ahead only where a later ask of their model find
 
 - one the host builds behind the task's ask.
 
-These faults are held and counted with the task's faults (`InProcess::upkeep_faults`):
+These faults are held and counted with the task's faults (`InProcess::upkeep_faults`), which an operator reads under [faults of the engine](metrics.md#faults-of-the-engine):
 
 - a panic of the host's own code where a worker names its models, which costs that worker's fills and, where the worker was replaced under its id, its record of sent prefixes and the stages' word of the models it left;
 
@@ -879,7 +880,7 @@ A decision behind it is made among the rule's workers, as any held request's is.
 Where the rule takes a worker of each list, the first decision is made among the rule's workers, and its shed or its wait answers the call.
 
 A rule that is the same for every request of a route belongs to the list itself.
-And a plain request touches neither the load snapshot nor the other fields of the request, with one exception in a gateway's own process.
+And a plain request touches neither the load snapshot nor the other fields of the request, with one exception in a gateway's own process:
 Where a stage needs lease events, the lease states the text's bytes, and its characters where a stage reads a size.
 Counting the characters is the one pass over a plain request's text.
 
