@@ -642,6 +642,16 @@ pub struct PlaceRequest<'a> {
     /// states such a band (`Loaded::cut_copy`). A caller's request
     /// says no.
     pub(crate) band_cut: bool,
+    /// Whether the call that asks a controller hands the request to this
+    /// engine behind a pick that it gave up ([`InProcess::place_asked`]):
+    /// its controller judged that request, passed it and charged it. The
+    /// engine keeps no word of a charge for it, so no limit of tokens
+    /// takes anything of it at its end
+    /// ([`charge_keeping`](super::admitted::charge_keeping)). The crate's
+    /// own word: a host states none.
+    ///
+    /// [`InProcess::place_asked`]: super::InProcess::place_asked
+    pub(crate) passed: bool,
 }
 
 impl<'a> PlaceRequest<'a> {
@@ -682,6 +692,7 @@ impl<'a> PlaceRequest<'a> {
             ticket: None,
             refusal_amount_kept: None,
             band_cut: false,
+            passed: false,
         }
     }
 

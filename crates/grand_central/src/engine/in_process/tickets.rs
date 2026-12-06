@@ -337,6 +337,16 @@ pub(super) const fn unanswered(id: u64) -> bool {
     id & both == both
 }
 
+/// Whether `id` is a number the engine's own file issued: one of a host's
+/// own ids that bears no [`UNANSWERED`]. No word of the file of a
+/// controller's tickets ends such a ticket: the engine's hold takes it at
+/// its turn.
+#[cfg(feature = "follower")]
+pub(super) const fn engines(id: u64) -> bool {
+    let both = LeaseId::OWN | UNANSWERED;
+    id & both == LeaseId::OWN
+}
+
 /// Whether an older leader minted the number `id`, as the leader that
 /// mints under `word` reads it: a term of 1 or more stands over the
 /// number's count, under that leader's own. A host's own word is no

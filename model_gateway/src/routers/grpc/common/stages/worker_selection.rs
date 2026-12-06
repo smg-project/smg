@@ -6896,11 +6896,12 @@ mod tests {
         /// A request that waits on a ticket is refused at its queue bound
         /// too, with the ticket's wait still left. The controller here
         /// hangs under a spec that holds the request's band. So the
-        /// request's first ask gets no answer, the request takes a ticket
-        /// of the gateway's own, and it asks again. That ask states the
-        /// ticket, so it waits as long as the ticket has left: a minute
-        /// here. The bound ends inside that wait, and the stage cuts the
-        /// ask there: 503 under the bound's own code, and no worker.
+        /// request's first ask gets no answer, and the request takes a
+        /// ticket of the gateway's own, which keeps that ask. Its next ask
+        /// states the ticket and sends no frame: it waits for the first
+        /// ask's answer as long as the ticket has left, a minute here. The
+        /// bound ends inside that wait, and the stage cuts the ask there:
+        /// 503 under the bound's own code, and no worker.
         ///
         /// A stage that read the bound behind the ask's wait would answer
         /// so where the ask ends. The link ends a session whose controller
@@ -7461,32 +7462,14 @@ mod tests {
             placed
         }
 
-        /// A controller's answer for a gRPC pair behind a full prefill. The
-        /// stage's admission lets one pair at a time onto a prefill, and the
-        /// fleet holds one pair. A first pair is the controller's, and it
-        /// keeps the prefill's place with its context. The next pair is
-        /// asked too, and its answer names the prefill that is full: the
-        /// pick is given up, and the pair waits in the admission's queue.
-        /// It is not shed. Once the first pair lets go, the selection made
-        /// again at the queue's head is the gateway's own engine's, and it
-        /// says that it asks again: a controller's answer is placed once,
-        /// as its pair arrives.
-        ///
-        /// The spec turns an admission on that holds no request, so the
-        /// gateway's own engine counts each request it judges, at its
-        /// first ask. It judges the pair that waits once, as that pair
-        /// arrives, and not again at the queue's head.
-        ///
-        /// An answer that comes behind the wait leaves its pair to the
-        /// gateway's own engine from the start, and that pair reads the
-        /// same. So the case takes four rounds: the round whose answer
-        /// came in time is the one that holds the answer to its one use.
-        #[tokio::test]
-        async fn a_controllers_answer_for_a_grpc_pair_behind_a_full_prefill_is_given_up() {
-            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8407", "grpc://127.0.0.1:8408"];
+        /// The pair presets under an admission that judges and counts and
+        /// holds nothing, behind a load limit of sends on the prefill pool:
+        /// the spec of the two cases below, and its text. It states no
+        /// `mode`, so the gateway's own engine counts each request it
+        /// judges, at its first ask.
+        fn judging_pair_spec() -> (PolicySpec, String) {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
-            // No `mode`: the admission judges and counts, and holds nothing.
             let judging = serde_json::json!({
                 "enabled": true,
                 "priority": { "min": 0, "max": 0 },
@@ -7500,6 +7483,123 @@ mod tests {
             let named = smg_grand_central::document::BindingAdmission::Named("batch".to_owned());
             spec.bindings[0].admission = Some(named);
             let written = serde_json::to_string(&spec).expect("the spec's text");
+            (spec, written)
+        }
+
+        /// The pair stage of `app` once `spec` stands in force there, and
+        /// its admission: one claim a prefill, and one place in its queue.
+        async fn one_pair_at_a_time(
+            app: &AppContext,
+            spec: &PolicySpec,
+        ) -> (WorkerSelectionStage, Arc<PrefillAdmission>) {
+            let pushed = spec.digest().expect("the spec's digest");
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let held = || engine.spec().digest() == Some(pushed);
+            until("the controller's spec in force", held).await;
+            let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
+            let stage = pd_stage(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                Arc::clone(&admission),
+            );
+            (stage, admission)
+        }
+
+        /// The pair that arrives behind `first`, which keeps the prefill's
+        /// one place with its context. The pair waits in the admission's
+        /// queue: it is not shed. Once `first` lets go, the selection made
+        /// again at the queue's head is the gateway's own engine's, and it
+        /// says that it asks again, so that engine judges nothing there.
+        /// The answer is how many requests the gateway's own engine judged
+        /// as the pair arrived.
+        async fn judged_behind(
+            app: &AppContext,
+            stage: &WorkerSelectionStage,
+            admission: &PrefillAdmission,
+            first: RequestContext,
+            pair: [&str; 2],
+        ) -> u64 {
+            let before = counted_as_new(app);
+            let mut second = generate_ctx(app);
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let arrived = {
+                let turn = stage.execute(&mut second);
+                let mut turn = std::pin::pin!(turn);
+                let mut polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), context))
+                });
+                // The pair is past its ask once it stands in the
+                // admission's queue. The case waits for that state and for
+                // no clock: on a starved host a pair stands ahead of its
+                // ask for longer than any wait.
+                let queued = async {
+                    while admission.queued_requests() == 0 {
+                        let waits = tokio::time::timeout(Duration::from_millis(5), &mut polled);
+                        assert!(
+                            waits.await.is_err(),
+                            "the next pair waits for the prefill's place"
+                        );
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), queued)
+                    .await
+                    .expect("the next pair in the admission's queue");
+                let arrived = counted_as_new(app);
+
+                drop(first);
+                let placed = tokio::time::timeout(Duration::from_secs(10), &mut polled);
+                let placed = placed.await.expect("the queued pair is decided");
+                placed.expect("the queued pair is placed, not shed");
+                assert_eq!(
+                    counted_as_new(app),
+                    arrived,
+                    "the selection at the queue's head says that it asks again"
+                );
+                arrived
+            };
+            let (asked, own) = selections_counted(&recorder);
+            assert!(
+                asked == 0 && own > 0,
+                "the selection at the queue's head is the gateway's own"
+            );
+            let (prefill, decode) = selected_pair(second.state.workers.take());
+            assert_eq!([prefill.as_str(), decode.url()], pair);
+            arrived - before
+        }
+
+        /// The rounds the case below takes at the most to meet a
+        /// controller's answer that came inside the gateway's wait.
+        const ROUNDS: usize = 32;
+
+        /// A controller's answer for a gRPC pair behind a full prefill. The
+        /// stage's admission lets one pair at a time onto a prefill, and the
+        /// fleet holds one pair. A first pair is the controller's, and it
+        /// keeps the prefill's place with its context. The next pair is
+        /// asked too, and its answer names the prefill that is full: the
+        /// pick is given up, and the pair waits in the admission's queue.
+        /// It is not shed. Once the first pair lets go, the selection made
+        /// again at the queue's head is the gateway's own engine's, and it
+        /// says that it asks again: a controller's answer is placed once,
+        /// as its pair arrives.
+        ///
+        /// The spec turns an admission on that holds no request, so the
+        /// gateway's own engine counts each request it judges, at its
+        /// first ask. Its controller judged the pair whose pick is given
+        /// up, so that engine judges the pair no time: not as the pair
+        /// arrives, and not at the queue's head.
+        ///
+        /// The gateway waits [`placement::CONTROLLER_WAIT`] for an answer,
+        /// and no case holds a served controller to that. An answer that
+        /// comes behind the wait leaves its pair to the gateway's own
+        /// engine from the start, which judges it once: the case below
+        /// holds that. On the gateway only this count tells such a round,
+        /// and it is no fault here, as it is none for the first pair. The
+        /// case takes rounds until one answer came in time, and it holds
+        /// that round: it fails where no round reads no judgment.
+        #[tokio::test]
+        async fn a_controllers_answer_for_a_grpc_pair_behind_a_full_prefill_is_given_up() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8407", "grpc://127.0.0.1:8408"];
+            let (spec, written) = judging_pair_spec();
             let (controller, _spec) = controller_holding(&written).await;
             let address = controller
                 .addresses()
@@ -7516,19 +7616,10 @@ mod tests {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
                 tell_pair(&store, &holder, PAIR);
                 let app = gateway_following_a_pair(address, PAIR).await;
-                let pushed = spec.digest().expect("the spec's digest");
-                let engine = app.policy_registry.engine().expect("the engine runs");
-                let held = || engine.spec().digest() == Some(pushed);
-                until("the controller's spec in force", held).await;
-                // One claim a prefill, and one place in its queue.
-                let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
-                let stage = pd_stage(
-                    Arc::clone(&app.worker_registry),
-                    Arc::clone(&app.policy_registry),
-                    Arc::clone(&admission),
-                );
+                let (stage, admission) = one_pair_at_a_time(&app, &spec).await;
 
-                for _ in 0..4 {
+                let mut in_time = false;
+                for _ in 0..ROUNDS {
                     // The first pair is the controller's. An answer behind
                     // the wait leaves a pair to the gateway's own engine,
                     // which is no fault: the case asks again.
@@ -7559,65 +7650,54 @@ mod tests {
                         .await
                         .expect("a pair of the controller's");
 
-                    let before = counted_as_new(&app);
-                    let mut second = generate_ctx(&app);
-                    let recorder =
-                        metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-                    {
-                        let turn = stage.execute(&mut second);
-                        let mut turn = std::pin::pin!(turn);
-                        let mut polled = std::future::poll_fn(|context| {
-                            metrics::with_local_recorder(&recorder, || {
-                                Future::poll(turn.as_mut(), context)
-                            })
-                        });
-                        // The pair is past its ask once it stands in the
-                        // admission's queue. The case waits for that state
-                        // and for no clock: on a starved host a pair stands
-                        // ahead of its ask for longer than any wait.
-                        let queued = async {
-                            while admission.queued_requests() == 0 {
-                                let waits =
-                                    tokio::time::timeout(Duration::from_millis(5), &mut polled);
-                                assert!(
-                                    waits.await.is_err(),
-                                    "the next pair waits for the prefill's place"
-                                );
-                            }
-                        };
-                        tokio::time::timeout(Duration::from_secs(10), queued)
-                            .await
-                            .expect("the next pair in the admission's queue");
-                        let arrived = counted_as_new(&app);
-                        assert_eq!(
-                            arrived,
-                            before + 1,
-                            "the pair is judged once, as it arrives"
-                        );
-
-                        drop(first);
-                        let placed = tokio::time::timeout(Duration::from_secs(10), &mut polled);
-                        let placed = placed.await.expect("the queued pair is decided");
-                        placed.expect("the queued pair is placed, not shed");
-                        assert_eq!(
-                            counted_as_new(&app),
-                            arrived,
-                            "the selection at the queue's head says that it asks again"
-                        );
+                    let judged = judged_behind(&app, &stage, &admission, first, PAIR).await;
+                    if judged == 0 {
+                        in_time = true;
+                        break;
                     }
-                    let (asked, own) = selections_counted(&recorder);
-                    assert!(
-                        asked == 0 && own > 0,
-                        "the selection at the queue's head is the gateway's own"
-                    );
-                    let (prefill, decode) = selected_pair(second.state.workers.take());
-                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    // The next pair's answer came behind the wait: that
+                    // pair was the gateway's own engine's from the start.
+                    assert_eq!(judged, 1, "a pair no answer reached in time");
                 }
+                assert!(in_time, "a round whose answer came in time");
 
                 stop.send(()).expect("the controller still serves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        /// A gRPC pair behind a full prefill that no answer reaches in
+        /// time. The controller's one thread is held still: its session
+        /// stands, and it answers nothing. So no pick is given up, and
+        /// each pair is the gateway's own engine's from the start. That
+        /// engine judges the pair that waits once, as that pair arrives,
+        /// and not again at the queue's head. The case above holds the
+        /// answer that comes in time, behind which the engine judges the
+        /// pair no time.
+        #[tokio::test]
+        async fn a_grpc_pair_behind_a_full_prefill_no_answer_reaches_is_judged_once() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8419", "grpc://127.0.0.1:8420"];
+            let (spec, written) = judging_pair_spec();
+            let apart = Apart::serving(written.into_bytes()).await;
+            tell_pair(&apart.store, &apart.holder, PAIR);
+            let app = gateway_following_a_pair(apart.address, PAIR).await;
+            let (stage, admission) = one_pair_at_a_time(&app, &spec).await;
+
+            let let_go = apart.held().await;
+            assert!(link(&app).stands());
+            // The first pair is the gateway's own too. It keeps the
+            // prefill's place with its context.
+            let mut first = generate_ctx(&app);
+            stage
+                .execute(&mut first)
+                .await
+                .expect("a pair for the model");
+            let judged = judged_behind(&app, &stage, &admission, first, PAIR).await;
+            assert_eq!(judged, 1, "the pair is judged once, as it arrives");
+
+            let_go.send(()).expect("the controller's thread waits");
+            apart.stopped().await;
         }
 
         /// The policy values a turn's selections of a decode were counted

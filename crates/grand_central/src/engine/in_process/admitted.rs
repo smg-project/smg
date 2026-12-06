@@ -676,7 +676,12 @@ pub(super) fn charge(
 /// the size it states now. So a request is trued up at the end of
 /// whichever of its decisions is sent. A retry takes it where it names a
 /// worker it tried: that attempt was placed, so it was charged. A retry
-/// that names none follows a refusal, and takes no word.
+/// that names none follows a refusal, and takes no word. Neither does a
+/// request that the call that asks a controller hands on behind a pick
+/// it gave up ([`Made::passed`]), at a retry too: its controller charged
+/// that request, and no limit of this engine's trues it up. Where this
+/// engine charged such a retry's first attempt, with no answer in time
+/// then, that charge stands as it is.
 ///
 /// **What a word made again gives back.** Its end gives back where the
 /// engine knows that the limits in force charged the request. A later
@@ -764,7 +769,12 @@ pub(super) fn charge_keeping(
         // under the document of its first ask, which charged a request
         // that arrived with that call: the word gives back. A retry takes
         // alone, and so does a request that another call asked first: one
-        // that states a ticket, or an ask made again.
+        // that states a ticket, or an ask made again. A request that the
+        // asked call hands on behind a pick it gave up was charged by its
+        // controller: it takes no word, at a retry too.
+        if late.is_some_and(Made::passed) {
+            return Ok(Charged::NONE);
+        }
         let placed = facts.attempt == 0 || !facts.tried.is_empty();
         let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
         return Ok(if placed { again(gives) } else { Charged::NONE });

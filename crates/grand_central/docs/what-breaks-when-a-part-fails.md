@@ -69,7 +69,7 @@ The sections below give each row's rules.
 - The gateway drops such a pick, and decides that request by itself.
 - Its `smg_worker_selection_total` then counts that request under another name than `policy="controller"`.
 - A [held request](#a-held-request) whose turn comes in that time loses its place: the pick ends its ticket, and the gateway decides it by itself.
-- Where the gateway's own engine would still hold it, it waits on a ticket of the gateway's own, and asks again as a new arrival.
+- Its own engine holds neither request again: the controller had passed both.
 - After the restart, the controller restores the requests in flight that a controller had placed, on the workers registered again by then.
 - A request whose worker is not registered again by then is not restored.
 - No count of requests in flight reads it, and its end reaches no circuit breaker.

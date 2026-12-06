@@ -1285,6 +1285,9 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
   A pick more than a lease's dispatch deadline behind its ask is not placed.
 
+- A pick that the gateway gives up, as late or with no target to send to, is asked no second time, and its own engine places that request.
+  That engine neither holds nor charges it: its controller judged and charged it already.
+
 - A gateway's gRPC routes hold that wait to `--queue-timeout-secs` too: one bound for all of a request's asks.
   A request that gets no worker inside it ends with that bound's 503, and its ticket is given up.
   A ticket's wait for its turn is no part of that bound.

@@ -102,7 +102,7 @@ use crate::{
         framework::{EncodeItems, EncodePlaced},
         in_process::{
             document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
-            pair::PairLists, InProcess, WorkerLists,
+            pair::PairLists, tickets, InProcess, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -740,6 +740,27 @@ fn decided_counted<'a, G: Generation>(
 /// is given up ([`decided_itself`]). `counted` is the ticket that the
 /// request states to that engine where its own followed one the host
 /// minted itself ([`decided_counted`]).
+///
+/// `picks` says that the answer given up is a pick: one held past its
+/// lease's dispatch deadline, or one none of whose targets the host
+/// holds. Its controller judged that request, passed it and charged it.
+/// So the engine takes it as an ask made again that states no ticket
+/// ([`PlaceRequest::asked_again`]): it charges no limit a second time,
+/// judges and counts the request against no admission, and holds it
+/// nowhere. It keeps no word of a charge for the request either
+/// ([`PlaceRequest::passed`]): no limit of tokens takes anything of it at
+/// its end. A ticket the request stated ended with the answer
+/// ([`InProcess::asked_decided`]), and the engine is handed none.
+///
+/// One ticket did not end there: a ticket of the engine's own file, which
+/// its request states at its turn ([`tickets::engines`]). No word of the
+/// file of a controller's tickets names it, and the engine's hold takes it
+/// at that turn. Such a request is asked of the engine as it stands,
+/// behind a pick too: that engine charged and judged it when it issued the
+/// ticket.
+///
+/// No controller passed a shed or a queue that is given up: the engine is
+/// asked of such a request as it stands.
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -748,7 +769,18 @@ fn decided_behind<'a, G: Generation>(
     request: &PlaceRequest<'a>,
     named: &[u8],
     counted: Option<Ticket>,
+    picks: bool,
 ) -> Result<Placement<'a>, Unplaced> {
+    let engines = |stated: Ticket| tickets::engines(stated.id);
+    if picks && !request.ticket.is_some_and(engines) {
+        let judged = PlaceRequest {
+            ticket: None,
+            asked_again: true,
+            passed: true,
+            ..*request
+        };
+        return decided_itself(engine, link, objects, &judged, named);
+    }
     match counted {
         Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
         None => decided_itself(engine, link, objects, request, named),
@@ -1740,7 +1772,10 @@ impl<G: Generation> Asked<'_, G> {
     /// is the controller's own word for a lease whose dispatch nobody
     /// named in time, and as a commit that failed where no target holds.
     /// [`Self::place_saying`] is this call with a word for those two
-    /// beside its answer ([`GivenUp`]). No target
+    /// beside its answer ([`GivenUp`]). The engine takes a pick given up
+    /// so as one its controller judged ([`PlaceRequest::asked_again`]):
+    /// it charges no limit a second time, and holds the request under no
+    /// admission. No target
     /// holds for an encode request stated again with items beside facts or
     /// classes of another length than their list, whatever the answer
     /// says: a shed and a queue are given up for it too, and the engine
@@ -1931,7 +1966,10 @@ impl<G: Generation> Asked<'_, G> {
         // One of the host's own is counted as a turn: the answer took its
         // place. A controller's ticket that followed one gives way to a
         // number of that mint, which the request states to the host's own
-        // engine where the answer is given up.
+        // engine where a shed or a queue is given up. A pick given up
+        // states that engine none of them ([`decided_behind`]). A ticket
+        // of the engine's own file is none of this file's: no word here
+        // ends it, and its request states it to that engine still.
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
@@ -1946,7 +1984,7 @@ impl<G: Generation> Asked<'_, G> {
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
             *gave_up = Some(GivenUp::PastDeadline);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         }
         let no_item = |taken| (taken, Encoders::default());
         let pick = picked(held.decision());
@@ -2009,14 +2047,14 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, picks);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             *gave_up = Some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         };
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its
