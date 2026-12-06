@@ -73,7 +73,7 @@ use smg_worker::registry::Generation;
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
-    lease::{EventKind, Outcome, Side},
+    lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -732,7 +732,7 @@ impl Placement<'_> {
                 // lease goes to the stages that stood at its issue,
                 // whatever document is in force when the placement is
                 // split.
-                held.set_takes_end(engine.takes(EventKind::Completed));
+                held.set_takes_end(engine.tells_ends());
                 held.take(index)?;
                 Encoders::default()
             }
@@ -807,6 +807,19 @@ impl Placement<'_> {
             named: None,
             held,
         })
+    }
+
+    /// Keeps `blocks` with a pair's lease: the count its placing call took
+    /// for the request's estimated uncached tokens
+    /// ([`DecisionGuard::keep_held_blocks`]), which the pair's decode
+    /// decided again states ([`Self::decode_again`]). The call that places
+    /// a pair says it, under a spec a binding of which matches by that
+    /// estimate. A placement that holds no lease keeps nothing: no decode
+    /// of it is decided again.
+    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+        if let Some(held) = self.held.guard_mut() {
+            held.keep_held_blocks(blocks);
+        }
     }
 
     /// The request's items go out to their encoders from here, ahead of

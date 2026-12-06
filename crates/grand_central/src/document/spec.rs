@@ -942,11 +942,12 @@ pub struct Match {
     pub prompt_tokens: Option<Bounds<u32>>,
     /// The request's estimated uncached tokens, as a closed range: its
     /// prompt size less the deepest prefix of the prompt that a worker of
-    /// the request's list holds by the model's index of cache events. The
-    /// whole prompt where the index names no worker of the list for it.
-    /// The index is read as deep as a request's block hashes
-    /// (`view.max_block_hashes`): what lies deeper counts as uncached. An
-    /// estimate, taken once a call, ahead of the request's binding.
+    /// the request's list holds by the model's index of cache events. A
+    /// pair's list is its prefill list. The whole prompt where the index
+    /// names no worker of the list for it. The index is read as deep as a
+    /// request's block hashes (`view.max_block_hashes`): what lies deeper
+    /// counts as uncached. An estimate, taken once a call, ahead of the
+    /// request's binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncached_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.

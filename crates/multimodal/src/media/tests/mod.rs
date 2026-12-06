@@ -10,6 +10,7 @@ mod max_long_side_pixel;
 mod named_containers;
 mod opaque_composite;
 mod plain_bmp;
+mod png_profile;
 mod pooled_general;
 mod pooled_png;
 mod seek_decode;

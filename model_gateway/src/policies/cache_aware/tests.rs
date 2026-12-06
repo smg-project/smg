@@ -21,6 +21,35 @@ fn text_is_wanted_only_without_token_ids() {
     assert!(!policy.needs_request_text_with_tokens());
 }
 
+#[test]
+fn prefill_prefix_is_scoped_to_prefill_token_keys() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let tokens = [1, 2, 3, 4, 5, 6, 7];
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+    let prefix = vec![(2, marker)].into();
+    with_prefill_image_prefix(Some(&prefix), || {
+        let (key, _) = policy.keyed_tokens(&info, &tokens);
+        assert_eq!(&key[..2], &tokens[..2]);
+        assert_eq!(&key[2..6], &marker);
+        assert_eq!(&key[6..], &tokens[6..]);
+        let decode = SelectWorkerInfo {
+            role: WorkerRole::Decode,
+            ..info.clone()
+        };
+        let (key, _) = policy.keyed_tokens(&decode, &tokens);
+        assert_eq!(key.as_ref(), &tokens);
+    });
+    assert_eq!(policy.keyed_tokens(&info, &tokens).0.as_ref(), &tokens);
+}
+
 /// Neutral tuning: decay and temperature off, no load snapshot — the
 /// historical selection behavior.
 fn default_tuning() -> OverlapTuning<'static> {

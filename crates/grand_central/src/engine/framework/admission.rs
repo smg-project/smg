@@ -1265,6 +1265,9 @@ struct Limited {
     /// Whether a limit of the list enforces ([`Limit::enforces`]): said
     /// once, where the list is turned on.
     enforces: bool,
+    /// Whether a limit of the list states an amount of tokens
+    /// ([`Limit::counts_tokens`]): said once, where the list is turned on.
+    trues: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -1347,10 +1350,12 @@ impl Admitted {
                 *of = Some(self.limited.len());
             }
         }
-        self.trues |= limits.iter().any(Limit::counts_tokens);
+        let trues = limits.iter().any(Limit::counts_tokens);
+        self.trues |= trues;
         self.limited.push(Limited {
             name: name.into(),
             enforces: limits.iter().any(Limit::enforces),
+            trues,
             limits: limits.into(),
         });
     }
@@ -1388,12 +1393,37 @@ impl Admitted {
         limited.map_or(&[], |limited| &limited.limits)
     }
 
+    /// What the limits' step that keeps the word of a charge reads of the
+    /// admission the binding at `at` names, where that one is on and states
+    /// a limit: its limits, whether one of them enforces
+    /// ([`Self::limited_of`]), and its place among the admissions that
+    /// state a limit ([`Self::limited_place_of`]) where it states a limit
+    /// of tokens ([`Self::trues_at`]). An admission that states none has no
+    /// place here: no limit charges its request a token, and the step
+    /// keeps no word of it.
+    pub(crate) fn kept_of(&self, at: u32) -> Option<(&[Limit], bool, Option<usize>)> {
+        let place = self.limited_place_of(at)?;
+        let limited = self.limited.get(place)?;
+        let kept = limited.trues.then_some(place);
+        Some((&limited.limits, limited.enforces, kept))
+    }
+
     /// Whether a limit states an amount of tokens. Such a document trues a
     /// request up at its lease's end ([`limits::true_up`]): it takes that
     /// end and the lease's release, and keeps what each request was
     /// charged until then ([`Self::charged`]).
     pub(crate) const fn trues_up(&self) -> bool {
         self.trues
+    }
+
+    /// Whether the admission that the binding at `at` names states a limit
+    /// of tokens: [`Self::trues_up`] of that one admission. A request of
+    /// any other binding is charged no token, so no end trues it up: it
+    /// keeps the road of a document that states no limit of tokens.
+    pub(crate) fn trues_at(&self, at: u32) -> bool {
+        let limited = self.limited_place_of(at);
+        let limited = limited.and_then(|place| self.limited.get(place));
+        limited.is_some_and(|limited| limited.trues)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -2145,9 +2175,9 @@ impl Engine {
     /// whose admissions state limits alone asks neither, and no band of a
     /// host. Its bindings that name one still take their requests to
     /// their whole decision, where each is charged
-    /// ([`Admitted::named_at`]). A limit of tokens asks the lease all the
-    /// same, and no count out of line: the lease's end trues the request
-    /// up ([`Admitted::trues_up`]).
+    /// ([`Admitted::named_at`]). A limit of tokens asks the lease of each
+    /// request it charges, and no count out of line: that lease's end
+    /// trues the request up ([`Admitted::trues_at`]).
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_lines() {
             self.seat_flags |= ADMISSIONS;

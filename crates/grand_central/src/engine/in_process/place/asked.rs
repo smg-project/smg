@@ -1957,6 +1957,14 @@ impl<G: Generation> Asked<'_, G> {
                         }
                         engine.asked_held(link, request, queue)
                     }
+                    // A limit's shed names the amount with no room, for a
+                    // host that lent the request a cell for it. A shed of
+                    // a controller older than the wire's field names none,
+                    // and the cell then reads none.
+                    refused @ Decision::Shed(shed) if shed.emptied_by == super::ADMISSION_LIMIT => {
+                        super::names_amount(request, refused);
+                        unplaced
+                    }
                     _ => unplaced,
                 });
             }

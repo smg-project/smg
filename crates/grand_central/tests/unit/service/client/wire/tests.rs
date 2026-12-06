@@ -893,9 +893,45 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
 /// and the retry hint its controller's engine gave. A host answers that
 /// its caller is over a rate limit, as it does in process, and no stage
 /// of a document bears the name. The amount that the controller's engine
-/// named does not cross: the message has no field for it.
+/// named crosses with it, each amount as itself, and a shed that names
+/// none reads none.
 #[test]
 fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
+    for amount in [
+        None,
+        Some(decision::LimitAmount::Requests),
+        Some(decision::LimitAmount::Tokens),
+        Some(decision::LimitAmount::OutputTokens),
+        Some(decision::LimitAmount::UncachedTokens),
+        Some(decision::LimitAmount::CachedTokens),
+    ] {
+        let limited = Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: decision::ADMISSION_LIMIT,
+            retry_after_secs: 7,
+            wait_allowed: false,
+            amount,
+            side: None,
+            trace: trace(Survivors::counted(0)),
+        };
+        let wire = told(Decision::Shed(limited), None);
+        let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+            Decision::Shed(shed) => shed,
+            other => panic!("a shed, got {other:?}"),
+        };
+        assert_eq!(
+            (read.reason, read.emptied_by, read.retry_after_secs),
+            (ShedReason::FlowLimit, decision::ADMISSION_LIMIT, 7)
+        );
+        assert_eq!(read.amount, amount, "the amount crosses as itself");
+    }
+}
+
+/// A shed whose amount this build does not know is read, with no amount.
+/// A newer controller's word for a budget costs an older host that word
+/// alone: the limit's answer stands.
+#[test]
+fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     let limited = Shed {
         reason: ShedReason::FlowLimit,
         emptied_by: decision::ADMISSION_LIMIT,
@@ -905,16 +941,19 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
         side: None,
         trace: trace(Survivors::counted(0)),
     };
-    let wire = told(Decision::Shed(limited), None);
+    let mut wire = told(Decision::Shed(limited), None);
+    let Some(Outcome::Shed(sent)) = &mut wire.outcome else {
+        panic!("a shed");
+    };
+    sent.amount = 99;
     let read = match decided(&wire, Instant::now()).expect("a shed").decision {
         Decision::Shed(shed) => shed,
         other => panic!("a shed, got {other:?}"),
     };
     assert_eq!(
-        (read.reason, read.emptied_by, read.retry_after_secs),
-        (ShedReason::FlowLimit, decision::ADMISSION_LIMIT, 7)
+        (read.emptied_by, read.retry_after_secs, read.amount),
+        (decision::ADMISSION_LIMIT, 7, None)
     );
-    assert_eq!(read.amount, None, "the wire has no field for the amount");
 }
 
 /// A shed made ahead of every profile goes out with the mark over a

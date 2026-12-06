@@ -949,6 +949,21 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pair of `pair_round_robin_by_size` with a request's estimated
+    // uncached tokens asked in the size's place. Asked by the one call
+    // (`--entry place`), each turn's prompt is hashed whole at its making,
+    // and its prefill list's table is asked for the prompt's deepest
+    // holder, once a call. The cell's host hands no index of cache events,
+    // so the table names nobody: the count less `pair_round_robin_by_size`
+    // is what the estimate costs a pair ahead of an index's own lookup.
+    Cell {
+        name: "pair_round_robin_by_estimate",
+        document: || by_the_estimate(pair_by_size("round_robin")),
+        fits: |run| assert!(run.entry == "place", "the one call takes the estimate"),
+        request: pair::request,
+        validated: by_profile,
+        ..Cell::PLAIN
+    },
     // The round-robin pair behind a binding that asks a prompt's size: each
     // turn's pair is decided whole under the binding its request takes.
     Cell {
@@ -1343,10 +1358,10 @@ fn sized(name: &str) -> PolicySpec {
 }
 
 /// `document`, of a cell that matches by a prompt's size ([`by_size`],
-/// [`sized`]), with a request's estimated uncached tokens asked in the
-/// size's place, under the same bounds. No turn of a cell is estimated at a
-/// million tokens, so the binding that asks takes the turns it took by
-/// their sizes, and leaves the ones it left.
+/// [`sized`], [`pair_by_size`]), with a request's estimated uncached
+/// tokens asked in the size's place, under the same bounds. No turn of a
+/// cell is estimated at a million tokens, so the binding that asks takes
+/// the turns it took by their sizes, and leaves the ones it left.
 fn by_the_estimate(mut document: PolicySpec) -> PolicySpec {
     let asks = &mut document.bindings[0].matcher;
     asks.uncached_tokens = asks.prompt_tokens.take();

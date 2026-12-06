@@ -1,6 +1,7 @@
 //! Worker selection stage: Select appropriate worker(s) based on routing mode
 
 use std::{
+    borrow::Cow,
     future::Future,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -39,8 +40,9 @@ use crate::{
     middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
     observability::metrics::{metrics_labels, Metrics},
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
-        PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
+        hash_ring::HashRing, policy_reads_hash_ring, with_prefill_image_prefix, CacheNamespace,
+        LoadBalancingPolicy, PolicyRegistry, PrefillImagePrefix, SelectWorkerInfo, Side,
+        WorkerRole,
     },
     routers::{
         common::{
@@ -613,9 +615,14 @@ impl<'a> SelectionInputs<'a> {
     /// controller ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]).
     /// That call is made for a body that states a `rid` no key derives
     /// from, and for no other request.
-    fn snapshot(&self, asked_again: impl FnOnce() -> bool) -> RoutingSnapshot {
+    fn snapshot(
+        &self,
+        asked_again: impl FnOnce() -> bool,
+        prefill_image_prefix: Option<PrefillImagePrefix>,
+    ) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
+            prefill_image_prefix,
             routing_text: self
                 .keep_text
                 .then(|| self.text.map(str::to_string))
@@ -684,8 +691,19 @@ impl WorkerSelectionStage {
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
             .map(str::to_string);
-        ctx.state.routing_snapshot =
-            Some(inputs.snapshot(|| self.keeps_the_id_for_a_decode_call()));
+        ctx.state.routing_snapshot = Some(
+            inputs.snapshot(
+                || self.keeps_the_id_for_a_decode_call(),
+                inputs
+                    .intermediate
+                    .filter(|_| {
+                        self.mode == WorkerSelectionMode::PrefillDecode
+                            && self.policy_registry.engine().is_none()
+                            && self.policy_registry.get_prefill_policy().name() == "cache_aware"
+                    })
+                    .and_then(|media| multimodal::prefill_image_prefix(inputs.ids, media)),
+            ),
+        );
 
         // The mode's pick runs here and not in a future of its own: the
         // regular mode awaits its controller's answer alone, where it asks.
@@ -889,6 +907,10 @@ impl WorkerSelectionStage {
                                 wire,
                                 media,
                                 inputs.demand,
+                                ctx.state
+                                    .routing_snapshot
+                                    .as_ref()
+                                    .and_then(|routing| routing.prefill_image_prefix.as_ref()),
                                 // A first selection states the budget its
                                 // demand holds, and the request's caller.
                                 // The call is lent: the loop keeps the one
@@ -906,16 +928,20 @@ impl WorkerSelectionStage {
                 (disaggregated(pair), Some(guard))
             }
             WorkerSelectionMode::EncodePrefillDecode => {
+                // The selection reads the hashes by reference: a prepared-input
+                // plan lends its digests, the other two arms build their own.
                 let hashes = if let Some(EncodeOutputs::PreparedInput(input)) =
                     ctx.state.encode_outputs.as_ref()
                 {
-                    Ok(input.hashes())
+                    Ok(Cow::Borrowed(input.hashes()))
                 } else if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
                     let refs = multimodal::assemble_media_refs(plan)
                         .map_err(multimodal::MmRefsError::into_response)?;
-                    Ok(refs.items.iter().map(media_ref_routing_hash).collect())
+                    Ok(Cow::Owned(
+                        refs.items.iter().map(media_ref_routing_hash).collect(),
+                    ))
                 } else {
-                    encode_item_hashes(inputs.intermediate)
+                    encode_item_hashes(inputs.intermediate).map(Cow::Owned)
                 };
                 let encode_item_hashes = match hashes {
                     Ok(hashes) => hashes,
@@ -1284,6 +1310,7 @@ impl WorkerSelectionStage {
                         .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements)
                         .with_partition(partition),
+                        ctx.routing.prefill_image_prefix.as_ref(),
                         restated,
                     )
                     .await?;
@@ -1610,6 +1637,7 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         media: MediaDemands,
         demand: PairDemands,
+        prefill_image_prefix: Option<&PrefillImagePrefix>,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
         // Who decides is read ahead of the admission and held to its end:
@@ -1643,7 +1671,9 @@ impl WorkerSelectionStage {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
                     ),
-                    None => stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated),
+                    None => with_prefill_image_prefix(prefill_image_prefix, || {
+                        stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated)
+                    }),
                 }
             },
             // The prefill's worker goes on behind its load, and what its
@@ -5209,6 +5239,7 @@ mod tests {
                 None,
                 MediaDemands::NONE,
                 PairDemands::default(),
+                None,
                 placement::Stated::nothing,
             )
             .await
@@ -5270,6 +5301,7 @@ mod tests {
                         None,
                         MediaDemands::NONE,
                         PairDemands::default(),
+                        None,
                         placement::Stated::nothing,
                     )
                     .await
@@ -5336,6 +5368,7 @@ mod tests {
                 None,
                 MediaDemands::NONE,
                 PairDemands::default(),
+                None,
                 placement::Stated::nothing,
             )
             .await
@@ -9085,6 +9118,7 @@ mod tests {
             caller: None,
             rate_limit_cell: None,
             routing: RoutingSnapshot {
+                prefill_image_prefix: None,
                 context_requirements: ContextRequirements::default(),
                 routing_text: None,
                 rid: None,
@@ -13597,6 +13631,144 @@ mod tests {
             Default::default(),
             false
         ));
+    }
+
+    /// A prepared-input request is placed by the routing digests of its
+    /// plan: the encoders `execute` picks for it are the ones a selection
+    /// keyed by those digests picks, though the references of the same
+    /// media stand on the request beside the plan and key apart from it.
+    #[tokio::test]
+    async fn a_prepared_input_request_is_placed_by_the_digests_of_its_plan() {
+        use crate::routers::grpc::common::stages::encode::{
+            plan_prepared_input, test_capability, test_components,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        for (port, role) in [
+            (8964, WorkerType::Encode),
+            (8965, WorkerType::Encode),
+            (8966, WorkerType::Encode),
+            (8967, WorkerType::Encode),
+            (8968, WorkerType::Prefill),
+            (8969, WorkerType::Decode),
+        ] {
+            let mut capability = test_capability(role, 2);
+            capability.embedding_backend = "mooncake".into();
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                        .model(ModelCard::new("served-name"))
+                        .worker_type(role)
+                        .runtime_type(RuntimeType::Sglang)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .label("supports_vision", "true")
+                        .label(
+                            "sglang_prepared",
+                            serde_json::to_string(&capability).unwrap(),
+                        )
+                        .label("sglang_prepared_key", "same-pd-contract")
+                        .label(
+                            "mm_processor",
+                            if role == WorkerType::Encode {
+                                "smg"
+                            } else {
+                                ""
+                            },
+                        )
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .build(),
+                ))
+                .unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(epd_policies(
+                Some(PolicyConfig::ConsistentHashing),
+                false,
+                false,
+            )),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let urls = |encoders: &[EncodeWorkerAssignment]| -> Vec<String> {
+            encoders
+                .iter()
+                .map(|assignment| assignment.worker.url().to_owned())
+                .collect()
+        };
+        let mut placed = Vec::new();
+        for image in 0..8 {
+            let url = format!("https://example.test/{image}.png");
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "served-name",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": url}}]
+                }]
+            }))
+            .unwrap();
+            let chat = RequestContext::for_chat(
+                Arc::new(request),
+                None,
+                "served-name".into(),
+                test_components(),
+            );
+            let plan = plan_prepared_input(&chat)
+                .unwrap()
+                .expect("an image request has a prepared-input plan");
+            let digests = plan.hashes().to_vec();
+            let (keyed, ..) = stage
+                .select_encode_prefill_decode_workers(
+                    "served-name",
+                    PlacementInputs::default(),
+                    &digests,
+                    EpdDemands {
+                        wire: None,
+                        encode: MediaDemands {
+                            media_refs: false,
+                            vision: true,
+                            pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
+                        },
+                        decode_vision: false,
+                        image_fanout: false,
+                        partition: CachePartitionDemand::default(),
+                    },
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("the prepared pipeline is selected"));
+
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            ctx.input.model_id = "served-name".into();
+            ctx.state.multimodal_refs = Some(multimodal::MediaPlan::new([
+                llm_multimodal::MediaContentPart::ImageUrl {
+                    url: url.into(),
+                    detail: None,
+                    max_long_side_pixel: None,
+                    uuid: None,
+                },
+            ]));
+            ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(plan)));
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("the prepared-input request is placed");
+            let Some(WorkerSelection::Disaggregated {
+                encode_assignments: Some(executed),
+                ..
+            }) = ctx.state.workers.as_ref()
+            else {
+                panic!("image {image}: the request is placed on encoders");
+            };
+            assert_eq!(urls(executed), urls(&keyed), "image {image}");
+            placed.extend(urls(executed));
+        }
+        // The case holds something: the digests spread the requests.
+        placed.sort();
+        placed.dedup();
+        assert!(placed.len() > 1, "{placed:?}");
     }
 
     /// What Grand Central reads of a generation's encoders and
@@ -19091,7 +19263,7 @@ mod tests {
             (
                 inputs.demand.refs_stripped_decode,
                 inputs.media.refs_stripped_decode,
-                inputs.snapshot(|| false).language_model_reads_grids,
+                inputs.snapshot(|| false, None).language_model_reads_grids,
             )
         };
         assert_eq!(gathered(&pd), (true, true, false));

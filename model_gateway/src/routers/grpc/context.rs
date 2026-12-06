@@ -395,6 +395,8 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
+    /// Image markers for the classic Prefill token tree, retained on retry.
+    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
     /// place, so the dispatch context keeps its size class. A pair's stage

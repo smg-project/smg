@@ -133,10 +133,12 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
-  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` binding: `StageRegistry::asking_by_placing_calls`.
+  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` and on a `pd-pair` binding: `StageRegistry::asking_by_placing_calls`.
   Every other host refuses the field, the standalone service among them: no frame carries an estimate.
-  A `pd-pair` and an `epd` binding are refused it.
+  An `epd` binding is refused it.
   So is a binding beside `override: allowed`, where one request can take both.
+  A pair's estimate reads its prefill list alone.
+  A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
   The estimate reads the model's index of cache events alone.
   It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
@@ -205,7 +207,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.
   Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
-  The stock controller takes either plan beside any request field but `match.uncached_tokens`, as a host does where the engine runs in its own process.
+  The stock controller takes either plan beside any request field but `match.uncached_tokens`.
+  A host where the engine runs in its own process takes that field too on a `pd-pair` binding, and not on an `epd` one.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.
@@ -232,7 +235,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- Under the plan `epd`, an admission that holds requests through the standalone service, and a limit that counts a response's tokens.
+- A `sent.` term on a line of the encoders' pool, and a limit that counts a response's tokens.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -251,7 +254,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A new leader files an older leader's tickets by band, then by number, ahead of its own.
   The standalone service says that it holds requests too, for the gateways that say they do.
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-  Under the plan `epd` the standalone service refuses an admission that holds requests, and every build refuses a line of the encoders' pool that names a `sent.` term.
+  The service holds an encode request of an `epd` binding so too.
+  Every build refuses a line of the encoders' pool that names a `sent.` term.
   A line of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process: every other side and the standalone service refuse the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.

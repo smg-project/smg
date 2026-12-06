@@ -80,6 +80,7 @@ use super::{
     admitted, binding_labels, hold,
     place::Made,
     single::{Stepped, Unstepped},
+    with_shadow::Beside,
     Loaded, PoolMembers,
 };
 use crate::{
@@ -87,7 +88,6 @@ use crate::{
     engine::{
         decision::Decision,
         decision_engine::{Request, RequestMaker},
-        explain::shadow::Shadowed,
         framework::admission::{booked::Key, FIRST},
         records::{DecisionClock, HeldCells, Live},
         view::{Phase, RequestFacts},
@@ -236,7 +236,7 @@ pub(super) fn decide<'a, 'k>(
     asker: impl Into<Option<&'k hold::Asker>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if own.document.labels_road {
         if own.document.admits {
@@ -306,14 +306,21 @@ pub(super) fn decide<'a, 'k>(
 /// document that turns no admission on tests the word nowhere. An ask that
 /// a controller decides is not sent here: it states its asker, the limits
 /// charge it as under any other document, and no word of the charge is
-/// kept. Ahead of the labels' road stand the limits'
-/// step that keeps the word of the charge ([`admitted::charge_keeping`])
-/// and, at the call's first ask, the judge and the hold, as under any
-/// admission. The word is kept behind the request's pick, under its seed:
-/// with its booking where the hold booked its part
-/// ([`hold::single_charged`]), or alone ([`hold::charged`]), as behind a
-/// booking of lines that read the tokens left to prefill. The end of the
-/// request's lease trues the limits up by it.
+/// kept.
+///
+/// Ahead of the labels' road stand the limits' step that keeps the word
+/// of the charge ([`admitted::charge_keeping`]) and, at the call's first
+/// ask, the judge and the hold, as under any admission. A request whose
+/// word names a limit of tokens says so in `said` ([`Beside::Kept`]): the
+/// word is kept behind its pick, under its seed, with its booking where
+/// the hold booked its part ([`hold::single_charged`]) or alone
+/// ([`hold::charged`]), as behind a booking of lines that read the tokens
+/// left to prefill. The pass that issues the decision issues that pick
+/// a lease whatever else the document hears of one, and the lease's end
+/// trues the limits up by the word. Every other request keeps nothing and
+/// takes the lease its document gives it: one whose admission states no
+/// limit of tokens, one whose binding names no admission, and one that no
+/// limit of tokens took.
 ///
 /// A later ask of a call and a retry charge nothing and take the word
 /// made again, so the request is trued up at the end of whichever of its
@@ -325,7 +332,7 @@ pub(super) fn decide<'a, 'k>(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a request with no cells takes, and the word its shadow said"
+    reason = "what the decision of a request with no cells takes, and the word it leaves beside itself"
 )]
 fn decide_settling<'a>(
     own: Loaded<'_, '_>,
@@ -335,25 +342,33 @@ fn decide_settling<'a>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     let stated = super::place::body_tokens(late);
     let word = match admitted::charge_keeping(own, &request.facts, stated, FIRST, late, now) {
         Ok(word) => word,
         Err(refused) => return refused,
     };
+    let charged = word.any();
     if super::place::first_ask(late) {
         let judged = admitted::judge(own, &request.facts, &[members], loads, now);
         if let Some(lines) = judged {
-            return hold::single_charged(
+            let decision = hold::single_charged(
                 own, lines, request, members, maker, late, loads, now, said, word,
             );
+            if charged {
+                Beside::keep(said);
+            }
+            return decision;
         }
     }
     let decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, Unstepped,
     );
-    hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
+    if charged {
+        hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
+        Beside::keep(said);
+    }
     decision
 }
 
@@ -392,7 +407,7 @@ pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;

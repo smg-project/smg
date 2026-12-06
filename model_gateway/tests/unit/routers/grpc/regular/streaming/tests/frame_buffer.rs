@@ -38,7 +38,7 @@ fn open_stream<'a>(
         processor,
         dispatch,
         Arc::new(CharacterTokenizer::default()),
-        (None, None, false, false, false),
+        false,
         spec,
         tx,
         None,

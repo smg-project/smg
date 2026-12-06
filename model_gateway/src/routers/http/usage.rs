@@ -21,13 +21,16 @@
 //! states the stream's tokens by it. A client that did not ask for the
 //! frame reads the stream without it ([`StreamUsageObserver::read`]).
 
-use std::sync::Arc;
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 use axum::response::Response;
 use bytes::Bytes;
 use openai_protocol::event_types::ResponseEvent;
-use serde::Deserialize;
-use serde_json::{value::RawValue, Map, Value};
+use serde::{
+    de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use serde_json::value::RawValue;
 
 use super::tenant_rate_limit::usage_from_body;
 use crate::{
@@ -327,37 +330,29 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
     }
 
     let raw_usage = serde_json::from_slice::<UsageOnly<'_>>(body).ok()?.usage?;
-    let usage: Value = serde_json::from_str(raw_usage.get()).ok()?;
+    let usage = read_usage(raw_usage.get()).ok()??;
     parse_route_usage(route, &usage)
 }
 
-fn parse_route_usage(route: &str, usage: &Value) -> Option<ReportedUsage> {
-    let map = usage.as_object()?;
+fn parse_route_usage(route: &str, usage: &UsageCounts) -> Option<ReportedUsage> {
     match route {
         CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => parse_openai_usage(
-            map,
-            "prompt_tokens",
-            "completion_tokens",
-            "prompt_tokens_details",
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.prompt_cached,
         ),
         RESPONSES_ROUTE => {
-            parse_openai_usage(map, "input_tokens", "output_tokens", "input_tokens_details")
+            parse_openai_usage(usage.input_tokens, usage.output_tokens, usage.input_cached)
         }
-        MESSAGES_ROUTE => parse_messages_usage(map),
+        MESSAGES_ROUTE => parse_messages_usage(usage),
         _ => None,
     }
 }
 
-fn parse_openai_usage(
-    usage: &Map<String, Value>,
-    input_key: &str,
-    output_key: &str,
-    details_key: &str,
-) -> Option<ReportedUsage> {
-    let input_tokens = usage.get(input_key)?.as_u64()?;
-    let output_tokens = usage.get(output_key)?.as_u64()?;
-    let cached_tokens = optional_nested_u64(usage, details_key, "cached_tokens")?
-        .map(|cached| cached.min(input_tokens));
+fn parse_openai_usage(input: Count, output: Count, cached: Count) -> Option<ReportedUsage> {
+    let input_tokens = input.required()?;
+    let output_tokens = output.required()?;
+    let cached_tokens = cached.optional()?.map(|cached| cached.min(input_tokens));
     Some(ReportedUsage {
         input_tokens,
         output_tokens,
@@ -366,11 +361,11 @@ fn parse_openai_usage(
     })
 }
 
-fn parse_messages_usage(usage: &Map<String, Value>) -> Option<ReportedUsage> {
-    let raw_input = usage.get("input_tokens")?.as_u64()?;
-    let output_tokens = usage.get("output_tokens")?.as_u64()?;
-    let cache_read = optional_u64(usage, "cache_read_input_tokens")?;
-    let cache_write = optional_u64(usage, "cache_creation_input_tokens")?;
+fn parse_messages_usage(usage: &UsageCounts) -> Option<ReportedUsage> {
+    let raw_input = usage.input_tokens.required()?;
+    let output_tokens = usage.output_tokens.required()?;
+    let cache_read = usage.cache_read_input_tokens.optional()?;
+    let cache_write = usage.cache_creation_input_tokens.optional()?;
     let input_tokens = raw_input
         .checked_add(cache_read.unwrap_or(0))?
         .checked_add(cache_write.unwrap_or(0))?;
@@ -382,22 +377,239 @@ fn parse_messages_usage(usage: &Map<String, Value>) -> Option<ReportedUsage> {
     })
 }
 
-fn optional_nested_u64(
-    map: &Map<String, Value>,
-    nested_key: &str,
-    field_key: &str,
-) -> Option<Option<u64>> {
-    match map.get(nested_key) {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::Object(details)) => optional_u64(details, field_key),
-        Some(_) => None,
+/// Reads the counts of a usage value from its text: `None` where the value
+/// is not an object. Every value is read whole and checked as a
+/// `serde_json::Value` checks it, so the text a `Value` refuses is refused,
+/// but no tree is built. The one exception: an object whose first key is the
+/// private raw-value token of `serde_json` reads here as a plain object.
+fn read_usage(text: &str) -> serde_json::Result<Option<UsageCounts>> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let Usage(counts) = whole::<Usage>().deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(counts)
+}
+
+/// One count of a usage object, as `serde_json::Value::as_u64` reads it.
+#[derive(Debug, Clone, Copy, Default)]
+enum Count {
+    /// The key is absent or its value is `null`.
+    #[default]
+    Missing,
+    /// A whole number a `u64` holds.
+    Number(u64),
+    /// Any other value.
+    Invalid,
+}
+
+impl Count {
+    /// A count the usage must state.
+    fn required(self) -> Option<u64> {
+        match self {
+            Self::Number(count) => Some(count),
+            Self::Missing | Self::Invalid => None,
+        }
+    }
+
+    /// A count the usage may leave out or state as `null`: any other value
+    /// voids the read.
+    fn optional(self) -> Option<Option<u64>> {
+        match self {
+            Self::Missing => Some(None),
+            Self::Number(count) => Some(Some(count)),
+            Self::Invalid => None,
+        }
     }
 }
 
-fn optional_u64(map: &Map<String, Value>, key: &str) -> Option<Option<u64>> {
-    match map.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(value) => value.as_u64().map(Some),
+/// The counts of a usage object the routes read. A repeated key keeps its
+/// last value, as in a `serde_json::Value`.
+#[derive(Debug, Default)]
+struct UsageCounts {
+    prompt_tokens: Count,
+    completion_tokens: Count,
+    /// The `cached_tokens` of `prompt_tokens_details`.
+    prompt_cached: Count,
+    input_tokens: Count,
+    output_tokens: Count,
+    /// The `cached_tokens` of `input_tokens_details`.
+    input_cached: Count,
+    cache_read_input_tokens: Count,
+    cache_creation_input_tokens: Count,
+}
+
+/// A key of a usage object or of its details.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageKey {
+    PromptTokens,
+    CompletionTokens,
+    PromptTokensDetails,
+    InputTokens,
+    OutputTokens,
+    InputTokensDetails,
+    CacheReadInputTokens,
+    CacheCreationInputTokens,
+    CachedTokens,
+    #[serde(other)]
+    Other,
+}
+
+/// What a usage read keeps of one JSON value: a shape it does not take is
+/// walked to its end and kept as [`Take::OTHER`].
+trait Take: Sized {
+    const OTHER: Self;
+
+    fn null() -> Self {
+        Self::OTHER
+    }
+
+    fn number(_count: u64) -> Self {
+        Self::OTHER
+    }
+
+    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        while map
+            .next_entry_seed(whole::<Skip>(), whole::<Skip>())?
+            .is_some()
+        {}
+        Ok(Self::OTHER)
+    }
+}
+
+/// A value no route reads.
+struct Skip;
+
+impl Take for Skip {
+    const OTHER: Self = Self;
+}
+
+impl Take for Count {
+    const OTHER: Self = Self::Invalid;
+
+    fn null() -> Self {
+        Self::Missing
+    }
+
+    fn number(count: u64) -> Self {
+        Self::Number(count)
+    }
+}
+
+/// The `cached_tokens` of a details object: details absent or `null` read
+/// as [`Count::Missing`], details of any other shape as [`Count::Invalid`].
+struct Details(Count);
+
+impl Take for Details {
+    const OTHER: Self = Self(Count::Invalid);
+
+    fn null() -> Self {
+        Self(Count::Missing)
+    }
+
+    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut cached = Count::Missing;
+        while let Some(key) = map.next_key::<UsageKey>()? {
+            match key {
+                UsageKey::CachedTokens => cached = map.next_value_seed(whole())?,
+                _ => {
+                    map.next_value_seed(whole::<Skip>())?;
+                }
+            }
+        }
+        Ok(Self(cached))
+    }
+}
+
+/// A usage value: its counts where it is an object.
+struct Usage(Option<UsageCounts>);
+
+impl Take for Usage {
+    const OTHER: Self = Self(None);
+
+    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut counts = UsageCounts::default();
+        while let Some(key) = map.next_key::<UsageKey>()? {
+            match key {
+                UsageKey::PromptTokens => counts.prompt_tokens = map.next_value_seed(whole())?,
+                UsageKey::CompletionTokens => {
+                    counts.completion_tokens = map.next_value_seed(whole())?;
+                }
+                UsageKey::PromptTokensDetails => {
+                    counts.prompt_cached = map.next_value_seed(whole::<Details>())?.0;
+                }
+                UsageKey::InputTokens => counts.input_tokens = map.next_value_seed(whole())?,
+                UsageKey::OutputTokens => counts.output_tokens = map.next_value_seed(whole())?,
+                UsageKey::InputTokensDetails => {
+                    counts.input_cached = map.next_value_seed(whole::<Details>())?.0;
+                }
+                UsageKey::CacheReadInputTokens => {
+                    counts.cache_read_input_tokens = map.next_value_seed(whole())?;
+                }
+                UsageKey::CacheCreationInputTokens => {
+                    counts.cache_creation_input_tokens = map.next_value_seed(whole())?;
+                }
+                UsageKey::CachedTokens | UsageKey::Other => {
+                    map.next_value_seed(whole::<Skip>())?;
+                }
+            }
+        }
+        Ok(Self(Some(counts)))
+    }
+}
+
+/// Reads one JSON value whole, as `T` takes it.
+struct Whole<T>(PhantomData<T>);
+
+fn whole<T>() -> Whole<T> {
+    Whole(PhantomData)
+}
+
+impl<'de, T: Take> DeserializeSeed<'de> for Whole<T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, T: Take> Visitor<'de> for Whole<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<T, E> {
+        Ok(T::null())
+    }
+
+    fn visit_u64<E: Error>(self, count: u64) -> Result<T, E> {
+        Ok(T::number(count))
+    }
+
+    fn visit_i64<E: Error>(self, count: i64) -> Result<T, E> {
+        Ok(u64::try_from(count).map_or(T::OTHER, T::number))
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<T, E> {
+        Ok(T::OTHER)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<T, E> {
+        Ok(T::OTHER)
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<T, E> {
+        Ok(T::OTHER)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+        while seq.next_element_seed(whole::<Skip>())?.is_some() {}
+        Ok(T::OTHER)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::object(map)
     }
 }
 
@@ -428,15 +640,15 @@ struct MessagesStreamState {
 }
 
 impl MessagesStreamState {
-    fn apply_usage(&mut self, usage: &Value, require_input: bool) {
-        let Some(map) = usage.as_object() else {
+    fn apply_usage(&mut self, usage: Option<&UsageCounts>, require_input: bool) {
+        let Some(usage) = usage else {
             self.invalid = true;
             return;
         };
-        let input = optional_u64(map, "input_tokens");
-        let output = optional_u64(map, "output_tokens");
-        let cache_read = optional_u64(map, "cache_read_input_tokens");
-        let cache_write = optional_u64(map, "cache_creation_input_tokens");
+        let input = usage.input_tokens.optional();
+        let output = usage.output_tokens.optional();
+        let cache_read = usage.cache_read_input_tokens.optional();
+        let cache_write = usage.cache_creation_input_tokens.optional();
 
         let (Some(input), Some(output), Some(cache_read), Some(cache_write)) =
             (input, output, cache_read, cache_write)
@@ -699,11 +911,14 @@ impl SseUsageTracker {
                 let Some(raw_usage) = frame.usage else {
                     return;
                 };
-                if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
-                    if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
+                if let Ok(usage) = read_usage(raw_usage.get()) {
+                    if let Some(parsed) = usage
+                        .as_ref()
+                        .and_then(|usage| parse_route_usage(CHAT_COMPLETIONS_ROUTE, usage))
+                    {
                         *latest = Some(parsed);
                     }
-                    *alone = usage.is_object() && frame.choices.is_none_or(|held| held.is_empty());
+                    *alone = usage.is_some() && frame.choices.is_none_or(|held| held.is_empty());
                 }
             }
             RESPONSES_ROUTE => {
@@ -735,7 +950,7 @@ impl SseUsageTracker {
                 let Some(raw_usage) = resp.usage else {
                     return;
                 };
-                if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                if let Ok(Some(usage)) = read_usage(raw_usage.get()) {
                     if let Some(parsed) = parse_route_usage(RESPONSES_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
@@ -769,18 +984,18 @@ impl SseUsageTracker {
                         let Some(raw_usage) = msg.usage else {
                             return;
                         };
-                        if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                        if let Ok(usage) = read_usage(raw_usage.get()) {
                             messages.saw_start = true;
-                            messages.apply_usage(&usage, true);
+                            messages.apply_usage(usage.as_ref(), true);
                         }
                     }
                     Some("message_delta") => {
                         let Some(raw_usage) = frame.usage else {
                             return;
                         };
-                        if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                        if let Ok(usage) = read_usage(raw_usage.get()) {
                             messages.saw_delta = true;
-                            messages.apply_usage(&usage, false);
+                            messages.apply_usage(usage.as_ref(), false);
                         }
                     }
                     Some("message_stop") => {

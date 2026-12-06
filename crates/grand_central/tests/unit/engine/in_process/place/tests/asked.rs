@@ -697,6 +697,61 @@ async fn a_controllers_refusal_under_a_limit_is_read_as_a_limits() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
+/// A controller's refusal under a limit names its amount to the request's
+/// host. The asked call writes the amount that the shed states in the cell
+/// the request lends ([`PlaceRequest::refusal_amount`]), as the engine's
+/// own limits do. A limit's shed that states none, as a controller older
+/// than the field sends it, writes none over what the cell held. A shed
+/// under another name writes nothing there.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_refusal_under_a_limit_names_its_amount() {
+    use crate::engine::LimitAmount;
+
+    // A window for the case's four asks.
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let lacking = Cell::new(None);
+    let mut request = host.request();
+    request.refusal_amount_kept = Some(&lacking);
+    for (name, sent, read) in [
+        (
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Tokens,
+            Some(LimitAmount::Tokens),
+        ),
+        // Another name's shed leaves the cell as the limit's shed wrote it.
+        (
+            "capacity",
+            proto::LimitAmount::Requests,
+            Some(LimitAmount::Tokens),
+        ),
+        (
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+            Some(LimitAmount::Requests),
+        ),
+        (ADMISSION_LIMIT, proto::LimitAmount::Unspecified, None),
+    ] {
+        let shed = proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: name.to_owned(),
+            retry_after_secs: 7,
+            amount: sent.into(),
+            ..proto::Shed::default()
+        };
+        let told = Answer::Decision(proto::Decision {
+            outcome: Some(Told::Shed(shed)),
+            ..proto::Decision::default()
+        });
+        let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+        assert!(asked.place(&request).is_err(), "a shed");
+        assert_eq!(request.refusal_amount(), read, "{name}: {sent:?}");
+    }
+    assert_eq!(host.request().refusal_amount(), None, "no cell is lent");
+    assert!(silent(&mut peer), "a refusal holds no lease");
+}
+
 /// The word of an answer given up is said of an answer that picked, and
 /// of no other. A controller's shed and its queue, a controller that gave
 /// no answer, a request the call does not ask and one asked while no

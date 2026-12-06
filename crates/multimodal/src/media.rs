@@ -4772,7 +4772,7 @@ async fn decode_video_with_ffmpeg_png(
     for png in pngs {
         let image = if let Some(budget) = budget {
             let mut limits = image::Limits::default();
-            let mut decoder = PngDecoder::with_limits(std::io::Cursor::new(png), limits.clone())?;
+            let mut decoder = PngDecoder::with_limits(PngInput::new(png), limits.clone())?;
             let bytes = decoder.total_bytes();
             limits.reserve(bytes)?;
             decoder.set_limits(limits)?;
@@ -4785,7 +4785,10 @@ async fn decode_video_with_ffmpeg_png(
             budget.admit(pixel_storage, output.stdout.capacity())?;
             image::DynamicImage::from_decoder(decoder)?
         } else {
-            image::load_from_memory(png)?
+            image::ImageReader::new(PngInput::new(png))
+                .with_guessed_format()
+                .map_err(image::ImageError::IoError)?
+                .decode()?
         };
         let frame_size = rawvideo_frame_size(image.width(), image.height())?;
         decoded_bytes = decoded_bytes.checked_add(frame_size).ok_or_else(|| {
@@ -6392,6 +6395,32 @@ pub(crate) fn decode_frame_bytes(
                     // metadata chunk, read as the fallback decoder reads it.
                     oriented(image, webp_orientation(bytes))
                 }
+                None if bytes.starts_with(&PNG_SIGNATURE) => {
+                    // A PNG goes to its decoder directly, as it reads it
+                    // (`PngInput`), reserved and decoded as by the arm below.
+                    let mut decoder =
+                        PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+                    let (width, height) = decoder.dimensions();
+                    reject_zero_dimensions(width, height, Some(image::ImageFormat::Png))?;
+                    let mut limits = image::Limits::default();
+                    limits.reserve(decoder.total_bytes())?;
+                    decoder.set_limits(limits)?;
+                    let orientation = decoder
+                        .orientation()
+                        .unwrap_or(image::metadata::Orientation::NoTransforms);
+                    oriented(eight_bit_into_pool(decoder, false)?, orientation)
+                }
+                None if bytes.starts_with(&ICO_SIGNATURE) => {
+                    // An icon goes to the crate's decoder as it reads it
+                    // (`PngInput::icon`), or as a cursor where nothing of it
+                    // is left out.
+                    let input = PngInput::icon(bytes);
+                    if input.entry.is_some() {
+                        decoded_icon(input)?
+                    } else {
+                        decoded_icon(std::io::Cursor::new(bytes))?
+                    }
+                }
                 None => match decode_heif(bytes) {
                     Some(result) => result?,
                     None => {
@@ -6399,7 +6428,6 @@ pub(crate) fn decode_frame_bytes(
                             .with_guessed_format()
                             .map_err(MediaConnectorError::Io)?;
                         let format = reader.format();
-                        let is_png = format == Some(image::ImageFormat::Png);
                         let is_bmp = format == Some(image::ImageFormat::Bmp);
                         let mut decoder = reader.into_decoder()?;
                         let (width, height) = decoder.dimensions();
@@ -6426,17 +6454,13 @@ pub(crate) fn decode_frame_bytes(
                         } else {
                             None
                         };
-                        let image = if is_png {
-                            // The PNG decoder writes every byte of the image
-                            // it reports.
-                            eight_bit_into_pool(decoder, false)?
-                        } else if let Some(image) = plain_bmp {
+                        let image = if let Some(image) = plain_bmp {
                             image
                         } else {
-                            // No other decoder is held to that (a GIF pixel
-                            // beyond its colour table is never written): its
-                            // buffer arrives zeroed, as the crate's own vector
-                            // does.
+                            // No decoder here is held to write every byte of
+                            // the image it reports (a GIF pixel beyond its
+                            // colour table is never written): its buffer
+                            // arrives zeroed, as the crate's own vector does.
                             eight_bit_into_pool(decoder, true)?
                         };
                         oriented(image, orientation)
@@ -6454,6 +6478,24 @@ pub(crate) fn decode_frame_bytes(
     image = apply_transparency(image, bytes, transparency);
     image = apply_max_long_side_pixel(image, max_long_side_pixel);
     Ok(image)
+}
+
+/// An icon file read through `input` by the crate's decoder, reserved,
+/// decoded and oriented as the general arm of [`decode_frame_bytes`] does.
+fn decoded_icon<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+) -> Result<image::DynamicImage, MediaConnectorError> {
+    let mut decoder =
+        image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, Some(image::ImageFormat::Ico))?;
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok(oriented(eight_bit_into_pool(decoder, true)?, orientation))
 }
 
 /// What `DynamicImage::from_decoder` returns for an image of an eight-bit
@@ -6812,6 +6854,221 @@ fn png_colour_type(bytes: &[u8]) -> Option<u8> {
         bytes.get(25).copied()
     } else {
         None
+    }
+}
+
+/// The first colour profile chunk from the chunk that starts at `at` on, of
+/// the PNG that starts at `start` in `bytes`: its chunks are walked by their
+/// lengths up to the image data, and a chunk whose length runs past the input
+/// ends the walk.
+fn next_profile(bytes: &[u8], start: usize, mut at: usize) -> Option<std::ops::Range<usize>> {
+    let header = start.checked_add(PNG_SIGNATURE.len())?;
+    if !bytes
+        .get(start..)
+        .is_some_and(|png| png.starts_with(&PNG_SIGNATURE))
+    {
+        return None;
+    }
+    while let Some(&[l0, l1, l2, l3, k0, k1, k2, k3]) = bytes.get(at..at.checked_add(8)?) {
+        let kind = [k0, k1, k2, k3];
+        if (at == header && &kind != b"IHDR") || &kind == b"IDAT" || &kind == b"IEND" {
+            return None;
+        }
+        // The length, the type, the data and the CRC.
+        let end = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3]))
+            .ok()
+            .and_then(|length| at.checked_add(12)?.checked_add(length))
+            .filter(|&end| end <= bytes.len())?;
+        if &kind == b"iCCP" {
+            return Some(at..end);
+        }
+        at = end;
+    }
+    None
+}
+
+/// The offset of the entry the `image` crate's ICO decoder picks (see
+/// [`PngInput::icon`]); `None` when the bytes are not an ICO or that decoder
+/// refuses the directory before it seeks.
+fn ico_decoder_entry(bytes: &[u8]) -> Option<usize> {
+    const DIRECTORY_HEADER: usize = 6;
+    const ENTRY: usize = 16;
+    if !bytes.starts_with(&ICO_SIGNATURE) {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?));
+    let directory = bytes.get(DIRECTORY_HEADER..DIRECTORY_HEADER.checked_add(count * ENTRY)?)?;
+    // The depth and the area as that decoder reads them: a plane count or a
+    // depth above 256 fails the directory; a zero side stands for 256.
+    let score = |entry: &[u8; ENTRY]| {
+        let planes = u16::from_le_bytes([entry[4], entry[5]]);
+        let depth = u16::from_le_bytes([entry[6], entry[7]]);
+        let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+        (planes <= 256 && depth <= 256).then(|| (depth, side(entry[0]) * side(entry[1])))
+    };
+    let (last, rest) = directory.as_chunks::<ENTRY>().0.split_last()?;
+    let mut best = last;
+    let mut best_score = score(last)?;
+    for entry in rest {
+        let entry_score = score(entry)?;
+        if entry_score > best_score {
+            best = entry;
+            best_score = entry_score;
+        }
+    }
+    usize::try_from(u32::from_le_bytes([best[12], best[13], best[14], best[15]])).ok()
+}
+
+/// An encoded image as the PNG decoder reads it: in place, with each colour
+/// profile chunk ahead of the image data left out.
+///
+/// The decoder inflates the first profile it meets while it parses the
+/// header, and nothing here reads a profile; leaving out one profile would
+/// hand it the next. Each is found by a walk of the chunks that goes on
+/// behind it as the reading passes it, so the reader holds one chunk and four
+/// offsets whatever the input. Every other byte reads as it stands. An icon
+/// file ([`PngInput::icon`]) reads so for the PNG entry its decoder picks.
+struct PngInput<'a> {
+    bytes: &'a [u8],
+    /// Where the PNG starts whose profile chunks are left out.
+    png: Option<usize>,
+    /// The next profile chunk ahead of `at`, left out.
+    next: Option<std::ops::Range<usize>>,
+    /// The offset in `bytes` of the next byte read; never the start of a
+    /// left-out chunk.
+    at: usize,
+    /// The position in the bytes as read.
+    position: u64,
+    /// For an icon file: where the PNG entry its decoder picks starts, where
+    /// that entry holds a profile chunk; its chunks are left out once the
+    /// decoder seeks there.
+    entry: Option<usize>,
+}
+
+impl<'a> PngInput<'a> {
+    /// `bytes` as the PNG decoder reads them. Where they are a PNG, its
+    /// chunks are walked from the header up to the image data and each
+    /// profile chunk met is left out; a chunk whose length runs past the
+    /// input ends the walk, and it and all behind it read as they stand.
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            png: Some(0),
+            next: next_profile(bytes, 0, PNG_SIGNATURE.len()),
+            at: 0,
+            position: 0,
+            entry: None,
+        }
+    }
+
+    /// An icon file as the `image` crate's ICO decoder reads it. That decoder
+    /// reads its whole directory, picks the entry of the most bits per pixel,
+    /// then of the largest area (the last listed where it ties the best, else
+    /// the first of the best), and seeks to it; a PNG entry runs from there to
+    /// the end of the file. Every byte reads as it stands until that seek, and
+    /// the entry's PNG reads from it on as [`PngInput::new`] reads a PNG.
+    fn icon(bytes: &'a [u8]) -> Self {
+        let entry = ico_decoder_entry(bytes).filter(|&start| {
+            next_profile(bytes, start, start.saturating_add(PNG_SIGNATURE.len())).is_some()
+        });
+        Self {
+            bytes,
+            png: None,
+            next: None,
+            at: 0,
+            position: 0,
+            entry,
+        }
+    }
+
+    /// The first left-out chunk from the chunk that starts at `at` on, or
+    /// from the PNG's header.
+    fn left_out_from(&self, at: Option<usize>) -> Option<std::ops::Range<usize>> {
+        let png = self.png?;
+        next_profile(
+            self.bytes,
+            png,
+            at.unwrap_or_else(|| png.saturating_add(PNG_SIGNATURE.len())),
+        )
+    }
+
+    /// Moves `at` past each left-out chunk that starts at or ahead of it,
+    /// the walk going on behind each.
+    fn pass_left_out(&mut self) {
+        while let Some(chunk) = self.next.clone().filter(|chunk| chunk.start <= self.at) {
+            self.at = self.at.saturating_add(chunk.len());
+            self.next = self.left_out_from(Some(chunk.end));
+        }
+    }
+
+    /// The bytes from `at` up to the next left-out chunk.
+    fn readable(&self) -> &'a [u8] {
+        let end = self
+            .next
+            .as_ref()
+            .map_or(self.bytes.len(), |chunk| chunk.start);
+        self.bytes.get(self.at..end).unwrap_or_default()
+    }
+}
+
+impl std::io::Read for PngInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let readable = self.readable();
+        let n = readable.len().min(buf.len());
+        buf[..n].copy_from_slice(&readable[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for PngInput<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(self.readable())
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let amount = amount.min(self.readable().len());
+        self.at += amount;
+        self.position += amount as u64;
+        self.pass_left_out();
+    }
+}
+
+impl std::io::Seek for PngInput<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            std::io::SeekFrom::Start(position) => Some(position),
+            std::io::SeekFrom::End(offset) => {
+                let mut left_out = 0;
+                let mut next = self.left_out_from(None);
+                while let Some(chunk) = next {
+                    left_out += chunk.len();
+                    next = self.left_out_from(Some(chunk.end));
+                }
+                ((self.bytes.len() - left_out) as u64).checked_add_signed(offset)
+            }
+            std::io::SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        // An icon's PNG entry starts ahead of every chunk of it left out, so
+        // a position there reads the same before and behind its chunks go.
+        if self.entry.is_some_and(|start| start as u64 == position) {
+            self.png = self.entry.take();
+        }
+        self.at = usize::try_from(position).unwrap_or(usize::MAX);
+        self.next = self.left_out_from(None);
+        self.pass_left_out();
+        self.position = position;
+        Ok(position)
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        Ok(self.position)
     }
 }
 
@@ -7174,6 +7431,35 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             heif_peak_decode_bytes: Some(info.peak_decode_bytes),
         });
     }
+    // A PNG goes to its decoder directly, as it reads it (`PngInput`), with
+    // the limits the image reader gives it.
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        let mut decoder = PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+        let (width, height) = decoder.dimensions();
+        reject_zero_dimensions(width, height, Some(image::ImageFormat::Png))?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        return Ok(ImageHeader {
+            size: (width, height),
+            orientation,
+            color: decoder.color_type(),
+            coefficient_bytes: Some(0),
+            decode_frame: None,
+            four_components: false,
+            heif_peak_decode_bytes: None,
+        });
+    }
+    // An icon goes to the crate's decoder as it reads it (`PngInput::icon`),
+    // or as a cursor where nothing of it is left out.
+    if bytes.starts_with(&ICO_SIGNATURE) {
+        let input = PngInput::icon(bytes);
+        return if input.entry.is_some() {
+            icon_header(input)
+        } else {
+            icon_header(std::io::Cursor::new(bytes))
+        };
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
@@ -7247,6 +7533,29 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         coefficient_bytes,
         decode_frame: decode_frame((width, height)),
         four_components,
+        heif_peak_decode_bytes: None,
+    })
+}
+
+/// The [`ImageHeader`] of an icon file read through `input` by the crate's
+/// decoder, with the limits the image reader gives it.
+fn icon_header<R: std::io::BufRead + std::io::Seek>(
+    input: R,
+) -> Result<ImageHeader, MediaConnectorError> {
+    let mut decoder =
+        image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, Some(image::ImageFormat::Ico))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok(ImageHeader {
+        size: (width, height),
+        orientation,
+        color: decoder.color_type(),
+        coefficient_bytes: Some(0),
+        decode_frame: None,
+        four_components: false,
         heif_peak_decode_bytes: None,
     })
 }

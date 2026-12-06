@@ -106,8 +106,11 @@ impl InProcess {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
+        // The call takes no estimate of the request's uncached tokens: its
+        // maker states the count the guard keeps of the pair's first call.
         let mut made = Made {
             decode_alone: true,
+            held_first: held.held_blocks(),
             ..Made::new(engine, request, &[])
         };
         // A request that hands no pair's lists is decided over no worker.

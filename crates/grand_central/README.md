@@ -259,7 +259,7 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on a `pd-pair` or an `epd` binding.
+- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on an `epd` binding.
 
 - A match on that estimate beside `override: allowed`.
 
@@ -286,7 +286,7 @@ It still calls the policy spec "the policy document".
 
 - A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- Under the `epd` plan, an admission that holds requests through the standalone service, and a `sent.` term on a line of the encoders' pool.
+- Under the `epd` plan, a `sent.` term on a line of the encoders' pool.
 
 - An admission's line that reads `sent.uncached_tokens` under a standalone service, or on a side of a `pd-pair` or an `epd` binding.
 
