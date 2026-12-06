@@ -1,3 +1,4 @@
+mod deepseek_ocr;
 mod deepseek_v41;
 mod dots_ocr;
 mod gemma4;
@@ -25,6 +26,7 @@ mod step3_vl;
 mod traits;
 pub mod transcription;
 
+use deepseek_ocr::DeepseekOcrSpec;
 use deepseek_v41::DeepseekV41VisionSpec;
 pub use deepseek_v41::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use dots_ocr::DotsOcrSpec;
@@ -67,6 +69,8 @@ impl ModelRegistry {
             specs: vec![
                 // DeepSeek-V4.1 matches only its own model_type / id, so it can lead.
                 LazySpec::new(|| Box::new(DeepseekV41VisionSpec)),
+                // deepseek_ocr matches its own architecture only.
+                LazySpec::new(|| Box::new(DeepseekOcrSpec)),
                 // dots_ocr matches its own model_type only.
                 LazySpec::new(|| Box::new(DotsOcrSpec)),
                 // Gemma 4 matches its own model_type / id only.
