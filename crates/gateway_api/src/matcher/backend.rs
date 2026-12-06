@@ -20,7 +20,7 @@ pub enum AppProtocol {
 pub enum BackendTarget {
     /// A Kubernetes Service port.
     Service {
-        /// The Service's namespace, always the route's own.
+        /// The Service's namespace (the route's own, or permitted by a ReferenceGrant).
         namespace: String,
         /// The Service's name.
         name: String,
@@ -31,7 +31,7 @@ pub enum BackendTarget {
     },
     /// An `InferencePool`, whose endpoints the gateway picks among itself.
     InferencePool {
-        /// The pool's namespace, always the route's own.
+        /// The pool's namespace (the route's own, or permitted by a ReferenceGrant).
         namespace: String,
         /// The pool's name.
         name: String,

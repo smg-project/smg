@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector, Time};
 use kube::ResourceExt;
 
-use super::conditions::{condition, reasons, types};
+use super::{
+    conditions::{condition, reasons, types},
+    reference_grants::ReferenceGrantIndex,
+};
 use crate::{
     crds::{
         Gateway, GatewayStatus, GatewayStatusAddress, Listener, ListenerStatus, RouteGroupKind,
@@ -95,6 +98,7 @@ fn http_route_kind() -> RouteGroupKind {
 fn resolve_secret(
     reference: &SecretObjectReference,
     namespace: &str,
+    grants: &ReferenceGrantIndex,
     invalid_reason: &'static str,
 ) -> Result<ObjectKey, (&'static str, String)> {
     let group = reference.group.as_deref().unwrap_or(CORE_GROUP);
@@ -105,13 +109,20 @@ fn resolve_secret(
             format!("{group}/{kind} {} is not a Secret", reference.name),
         ));
     }
-    match reference.namespace.as_deref() {
-        Some(other) if other != namespace => Err((
+    let target_ns = reference.namespace.as_deref().unwrap_or(namespace);
+    if !grants.is_allowed(
+        (GATEWAY_API_GROUP, "Gateway", namespace),
+        (CORE_GROUP, "Secret", target_ns, &reference.name),
+    ) {
+        return Err((
             reasons::REF_NOT_PERMITTED,
-            format!("Secret {other}/{} is in another namespace", reference.name),
-        )),
-        _ => Ok(ObjectKey::new(namespace, &reference.name)),
+            format!(
+                "Secret {target_ns}/{} is in another namespace without a matching ReferenceGrant",
+                reference.name
+            ),
+        ));
     }
+    Ok(ObjectKey::new(target_ns, &reference.name))
 }
 
 struct ListenerCheck {
@@ -134,6 +145,7 @@ fn plan_listener(
     listener: &Listener,
     namespace: &str,
     frontend_validation: bool,
+    grants: &ReferenceGrantIndex,
 ) -> (ListenerPlan, ListenerCheck) {
     let port = u16::try_from(listener.port).ok().filter(|p| *p != 0);
     let protocol = match listener.protocol.as_str() {
@@ -234,7 +246,12 @@ fn plan_listener(
                 }
                 let mut certificate_refs = Vec::new();
                 for reference in refs {
-                    match resolve_secret(reference, namespace, reasons::INVALID_CERTIFICATE_REF) {
+                    match resolve_secret(
+                        reference,
+                        namespace,
+                        grants,
+                        reasons::INVALID_CERTIFICATE_REF,
+                    ) {
                         Ok(key) => certificate_refs.push(key),
                         Err(e) => {
                             resolved = Err(e);
@@ -274,7 +291,12 @@ fn plan_listener(
 /// Validate a Gateway the controller owns. `external` holds, by listener
 /// index, the conflicts with listeners of other Gateways
 /// ([`cross_gateway_conflicts`]); a missing entry is no conflict.
-pub(crate) fn plan_gateway(gateway: &Gateway, now: &Time, external: &[Conflict]) -> GatewayPlan {
+pub(crate) fn plan_gateway(
+    gateway: &Gateway,
+    grants: &ReferenceGrantIndex,
+    now: &Time,
+    external: &[Conflict],
+) -> GatewayPlan {
     let namespace = gateway.namespace().unwrap_or_default();
     let key = ObjectKey::new(&namespace, gateway.name_any());
     let generation = gateway.metadata.generation;
@@ -283,7 +305,7 @@ pub(crate) fn plan_gateway(gateway: &Gateway, now: &Time, external: &[Conflict])
     let mut checks = Vec::new();
     let mut listeners = Vec::new();
     for listener in &gateway.spec.listeners {
-        let (plan, check) = plan_listener(listener, &namespace, frontend_validation);
+        let (plan, check) = plan_listener(listener, &namespace, frontend_validation, grants);
         listeners.push(plan);
         checks.push(check);
     }
@@ -489,6 +511,7 @@ pub(crate) fn plan_gateway(gateway: &Gateway, now: &Time, external: &[Conflict])
         match resolve_secret(
             reference,
             &namespace,
+            grants,
             reasons::INVALID_CLIENT_CERTIFICATE_REF,
         ) {
             Ok(key) => {
