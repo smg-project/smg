@@ -1072,7 +1072,8 @@ fn report(
     // after the opening of a take of a record with no holder to wait for,
     // one renew deadline after that take's write. The elector says which
     // take it made: after a slow step the fence reads closed here as well,
-    // with no wait to name, and the next renewal leads.
+    // with no wait to name. Such a take holds the lease and leads nothing
+    // until a renewal lands under the deadline: it says so in one line.
     match tick {
         // A take that started no term says no line of a lead: the loop
         // leaves it in this step. Where the loop keeps the lease, the next
@@ -1088,6 +1089,12 @@ fn report(
                         identity = elector.identity(),
                         term,
                         "took a lease with no holder to wait for; leading one renew deadline after the take"
+                    );
+                } else if matches!(tick, TickOutcome::Acquired { .. }) {
+                    warn!(
+                        identity = elector.identity(),
+                        term,
+                        "took the lease by a write that returned past the renew deadline; nobody leads until a renewal under the deadline lands"
                     );
                 }
             }
