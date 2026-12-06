@@ -341,6 +341,34 @@ fn a_request_states_its_band_to_an_admission_that_is_on() {
     assert_eq!(answer, stated);
 }
 
+/// A spec that writes `tenants` has its engine cut a request's band by its
+/// tenant, so a request states both facts under such a spec though no
+/// binding matches by either: its tenant's fingerprint, and its band as
+/// its header asks it. The cut is the engine's: the band stated here
+/// stands over its tenant's highest. Under the same spec with the section
+/// empty a request states no caller.
+#[test]
+fn a_request_states_its_tenant_and_its_band_to_a_spec_that_writes_tenants() {
+    let reading = |tenants: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "tenants":{{{tenants}}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        );
+        read_off(&text, Class::System)
+    };
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let headers = asking("interactive");
+    let stated = Stated::of_limit(Some(64));
+    let own = fingerprint(OWN_TENANT.as_bytes());
+    let bound = reading(r#""auth:acme":{"max_priority":0}"#);
+    let answer = bound.states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated.of_caller(own, 100));
+    let answer = reading("").states(stated, Some(&headers), Some(&meta));
+    assert_eq!(answer, stated);
+}
+
 /// The band a request states is the class of its priority header under
 /// its tenant's highest class, by its number: no header lifts a request
 /// over its tenant's clamp, and an unknown word is `default`'s. With no

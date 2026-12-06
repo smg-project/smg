@@ -2096,7 +2096,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
 
    Built so far: `bands`, with a band's `queue_size` and `queue_timeout_ms`, and the section `tenants`, in the engine that a host runs in its own process and that a controller runs.
    The gateway's cases hold a band's wait and cap alone, and under a controller its wait and the cap of the gateway's own tickets.
-   No case of the gateway reads a spec's `tenants` yet.
+   The gateway's cases hold a tenant's highest band for a `single` request: alone, where no controller answers, and under a controller that holds.
+   None reads it for a pair, or over gRPC under a controller.
 
 9. **`first-fit`**, behind the ageing of piece 8.
 

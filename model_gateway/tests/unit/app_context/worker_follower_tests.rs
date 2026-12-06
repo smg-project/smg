@@ -83,7 +83,7 @@ use crate::{
             pair_index::PdWire,
             placement::{
                 self,
-                hold::{banded_spec, holding_spec, holding_spec_by},
+                hold::{banded_spec, holding_spec, holding_spec_by, tenant_bound_spec},
                 select_pair, PlacementFailure, PlacementInputs, Stated,
             },
             snapshot::{RoutingPool, WorkerRegistryExt},
@@ -2705,6 +2705,41 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
+/// A spec's `tenants` cuts a request's band where its gateway decides
+/// alone. The spec holds every band up to zero for three tenths of a
+/// second, and holds one tenant to the band zero ([`tenant_bound_spec`]).
+/// No controller answers. That tenant's request asks the class
+/// `interactive`, the band 100, and the gateway's own engine cuts it to
+/// zero: it takes a ticket of the gateway's own, waits its whole wait and
+/// is answered 429 under the wait's own code. No byte of it reaches the
+/// worker. Another tenant's request of the same class is held by nothing:
+/// the gateway's own engine places it, and the worker answers it.
+#[tokio::test]
+async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
+    let settings = RouterConfig {
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let spec = tenant_bound_spec(300, FLEET_TENANT, false);
+    let app = gateway_no_controller_answers(settings, spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let refusal = generate_asking(&router, "interactive").await;
+    let waited = asked.elapsed();
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+    let other = generate_asking_as(&router, "auth:other", "interactive").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 1, "the worker answers the other tenant's request");
+}
+
 /// A request its controller holds waits its band's own longest wait. The
 /// controller's spec holds every band up to zero for a minute, and its
 /// entry of `bands` gives the band -100 one second ([`banded_spec`]). The
@@ -2742,6 +2777,54 @@ async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
     assert_eq!(placement::hold::read(&refusal), late);
     let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
     assert!(at_its_time, "the band's own wait: {waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+    drop(ahead);
+    apart.stopped().await;
+}
+
+/// Under a controller a request states its band as it asks it, and the
+/// controller cuts it by its own spec. The controller's spec holds every
+/// band up to zero for a second, and holds one tenant to the band zero
+/// ([`tenant_bound_spec`]). The gateway takes that spec. A placement ahead
+/// keeps the worker's one send, so that tenant's request of the class
+/// `interactive` is cut to the band zero and takes a ticket: the
+/// controller's, or one of the gateway's own where the controller's
+/// answer came late. Either reads the cut band. The request waits its
+/// wait, its route answers 429 under the wait's own code, and no byte of
+/// it reaches the worker.
+#[tokio::test]
+async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
+    let spec = tenant_bound_spec(1_000, FLEET_TENANT, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (url, sent) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+    let settings = RouterConfig {
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let app = gateway_of(settings, apart.address, &url).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let ahead = kept_by_the_controller(&app).await;
+    let through = || {
+        let asked = Instant::now();
+        let answered = generate_asking(&router, "interactive");
+        Box::pin(async move { (answered.await, asked.elapsed()) })
+    };
+    let (_, held) = until_one_waits(through).await;
+    let answered = tokio::time::timeout(WITHIN, held).await;
+    let (refusal, waited) = answered.expect("the request's wait ends");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
+    assert!(at_its_time, "the request's wait: {waited:?}");
     let reached = sent.load(Ordering::SeqCst);
     assert_eq!(reached, 0, "a held request is sent nowhere");
     drop(ahead);
@@ -3064,19 +3147,28 @@ fn fleet_spec() -> PolicySpec {
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// The answer to one `/generate` request of [`MODEL`] that asks the class
-/// `class`, through the gateway's regular HTTP router.
-async fn generate_asking(router: &Router, class: &'static str) -> Response {
+/// The tenant of [`generate_asking`]'s requests.
+const FLEET_TENANT: &str = "auth:fleet";
+
+/// The answer to one `/generate` request of [`MODEL`] that the tenant
+/// `tenant` sends and that asks the class `class`, through the gateway's
+/// regular HTTP router.
+async fn generate_asking_as(router: &Router, tenant: &str, class: &'static str) -> Response {
     let mut headers = HeaderMap::new();
     let class = HeaderValue::from_static(class);
     headers.insert(PRIORITY_HEADER, class);
-    let caller = RouteRequestMeta::new(TenantKey::new("auth:fleet"));
+    let caller = RouteRequestMeta::new(TenantKey::new(tenant));
     let request: GenerateRequest =
         serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
             .expect("a generate request");
     router
         .route_typed_request(Some(&headers), Some(&caller), request, "/generate", MODEL)
         .await
+}
+
+/// [`generate_asking_as`] for the tenant [`FLEET_TENANT`].
+async fn generate_asking(router: &Router, class: &'static str) -> Response {
+    generate_asking_as(router, FLEET_TENANT, class).await
 }
 
 /// The status of one such request that asks the class `interactive`.
