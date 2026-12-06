@@ -33,6 +33,12 @@
 //! port is one of the pairs' own numbers ([`pair::ports`]): the leader's
 //! own bind takes it, where nothing holds it on the standby's address
 //! ([`pair::free`]).
+//!
+//! Each pair's lease file stands in a folder of its own, in memory where
+//! the host has a place for one (`replicas::lease_dir`). A renewal and a
+//! take are synced writes, and a sync that the host's disk holds counts on
+//! the election's clock: these cases hold what crosses a take, not a
+//! disk's speed.
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,
@@ -228,15 +234,35 @@ async fn document(
 /// dial that is refused, or told another leader, is made again inside the
 /// room.
 async fn session_at(replica: &Replica) -> Result<Client, String> {
+    session_within(replica, ROOM).await
+}
+
+/// [`session_at`] behind the kill of the leader of a pair that runs
+/// `timings`. A standby takes a dead leader's lease once the record stood
+/// unchanged for the lease's duration by the standby's own clock, and no
+/// sooner. That time is the lease's own: it is waited ahead of the room.
+async fn session_behind_a_kill(
+    replica: &Replica,
+    timings: ElectionSettings,
+) -> Result<Client, String> {
+    session_within(replica, timings.duration + ROOM).await
+}
+
+/// The gateway's session at `replica`, opened once the replica leads: a
+/// dial that is refused, or told another leader, is made again inside
+/// `wait`. A refusal past it carries the replica's log, which says when it
+/// took the lease, or that it took none.
+async fn session_within(replica: &Replica, wait: Duration) -> Result<Client, String> {
     let asked = Instant::now();
     loop {
         match Client::connect(&format!("http://{}", replica.gateway), GATEWAY).await {
             Ok(client) => return Ok(client),
-            Err(_) if asked.elapsed() < ROOM => tokio::time::sleep(PACE).await,
+            Err(_) if asked.elapsed() < wait => tokio::time::sleep(PACE).await,
             Err(refused) => {
                 return Err(format!(
-                    "{} does not lead inside the room: {refused}",
-                    replica.id
+                    "{} does not lead inside the wait of {wait:?}: {refused}: {}",
+                    replica.id,
+                    replica.log()
                 ))
             }
         }
@@ -452,7 +478,8 @@ const CASE: Duration = Duration::from_secs(180);
 async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let flags = flags(&spec);
@@ -655,8 +682,9 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         // The standby takes the lease when the dead leader's hold of it
         // runs out, and the gateway that turns to it is welcomed there.
-        // That hold is the slower timing's lease of 15 s, half the room.
-        let mut gateway = session_at(&standby)
+        // That hold is the slower timing's lease of 15 s: the wait counts
+        // it ahead of the room.
+        let mut gateway = session_behind_a_kill(&standby, slower())
             .await
             .expect("the standby leads once the dead leader's hold runs out");
         assert_eq!(gateway.welcome().controller_id, "fleet-standby");
@@ -809,7 +837,8 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 async fn a_replica_that_starts_over_another_document_follows_its_leader() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let own = dir.path().join("standby.yaml");
@@ -922,7 +951,8 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
 async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let own = dir.path().join("standby.yaml");
@@ -980,9 +1010,9 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
         drop(gateway);
         leader.kill().expect("the kill");
         leader.exited().expect("a killed leader is gone");
-        let gateway = session_at(&standby)
+        let gateway = session_behind_a_kill(&standby, slower())
             .await
-            .expect("the standby leads inside the room");
+            .expect("the standby leads inside the room behind the dead leader's hold");
         tokio::time::sleep(3 * POLL).await;
         let held = document(&mut door)
             .await
@@ -1015,7 +1045,8 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
 async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let flags = flags(&spec);
@@ -1121,7 +1152,8 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
 async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let flags = flags(&spec);
@@ -1300,7 +1332,8 @@ const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  side:\n    filter:
 async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, PAIRED).expect("the leader's file");
         let flags = flags(&spec);
@@ -1540,7 +1573,8 @@ async fn sent_to(link: &Link, id: String, key: u64) -> Result<u64, String> {
 async fn a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, KEYED).expect("the leader's file");
         let flags = flags(&spec);
