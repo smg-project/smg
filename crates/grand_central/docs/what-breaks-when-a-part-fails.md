@@ -17,7 +17,7 @@ Read [Run the service](service.md) first for the controller's parts.
 | A worker fails | The controller's circuit breaker for that worker opens, and the `healthy` filter keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | A `single` binding tries again, and lets in workers that are over their load thresholds. | Set the binding's `overload.shed_when_all_vetoed` to refuse instead. |
 | The load reports stop | With `view.max_report_age_ms` set, each load stage treats a worker whose report is older as unreported ([Old reports](route-by-load.md#old-reports)); without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. |
+| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1: the controller's series, where there is one. |
 | A plugin fails | Its stage keeps its workers, or refuses the request, as the plugin's `failure` setting says. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -48,6 +48,7 @@ The sections below give each row's rules.
 - When it connects again, it asks the controller for the changes to that list.
 - From the first such ask, the controller answers every request `Busy` until its new list is proven, so each gateway still decides by itself.
 - A [held request](#a-held-request) is not decided that way: it keeps waiting, and its gateway asks the controller again.
+- With no lease flag, the restarted controller reads that ask as a new arrival: the request keeps no place from before the restart.
 - A request that reaches the controller before the first such ask is decided over the workers registered again by then.
 - With no worker registered yet for its model, the controller refuses that request, and the gateway answers 503 with the code `no_available_workers` and a `Retry-After` header.
 - The list is proven once it has a worker, and no worker still waits for its health probes.
