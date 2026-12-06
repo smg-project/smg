@@ -3,6 +3,11 @@
 //! the transcription's selection and the streamed relay's. The spec in
 //! force gives one tenant a profile of its own, and the bands over
 //! `default` another.
+//!
+//! The case of the module `under_controller` states a typed request's
+//! headers to a served controller. The spec's two bindings state a routing
+//! key each, and the controller places a chat by the key of the binding
+//! that takes it.
 
 use openai_protocol::model_card::ModelCard;
 use serde_json::json;
@@ -306,5 +311,152 @@ async fn a_handlers_taken_meta_leaves_the_request() {
         let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], answer.as_bytes(), "{tenant:?}");
+    }
+}
+
+/// The case of a typed request whose headers its route states to a served
+/// controller. It stands on the two targets that build the controller's
+/// client.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_controller {
+    use std::collections::BTreeSet;
+
+    use smg_grand_central::document::PolicySpec;
+
+    use super::{
+        super::realtime_under_controller::{gateway, tell, under_a_controller, Served},
+        *,
+    };
+    use crate::{
+        app_context::worker_follower_tests::{link, until, MODEL},
+        observability::cache_trace,
+    };
+
+    /// How long the wait for a controller's own answer may take: far more
+    /// than a busy machine needs.
+    const WITHIN: Duration = Duration::from_secs(20);
+
+    /// A spec whose two `single` bindings state a routing key each, told
+    /// apart by a header of the request. A chat under `x-tier: talk` is
+    /// keyed by the header `x-talk`, and every other chat by `x-chat`. Each
+    /// binding places by the hash ring over its key.
+    const KEYED: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier","x-talk","x-chat"]},
+        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+            {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
+             "profile":"ring","routing_key":{"sources":[{"header":"x-talk"}]}},
+            {"match":{"model":"*"},
+             "profile":"ring","routing_key":{"sources":[{"header":"x-chat"}]}}]}"#;
+
+    /// The headers of the chat `n` of a row: the row's value of `x-tier`
+    /// where it has one, one value under the header `kept`, the same for
+    /// the whole row, and a value of the chat's own under `varied`.
+    fn stating(
+        tier: Option<&'static str>,
+        kept: &'static str,
+        varied: &'static str,
+        n: usize,
+    ) -> HeaderMap {
+        let mut stated = HeaderMap::new();
+        if let Some(tier) = tier {
+            stated.insert("x-tier", HeaderValue::from_static(tier));
+        }
+        stated.insert(kept, HeaderValue::from_static("one"));
+        let own = format!("{varied}-{n}");
+        stated.insert(varied, own.parse().expect("a header value"));
+        stated
+    }
+
+    /// One chat of [`MODEL`] under `stated`, through the route: the worker
+    /// that took it, and whether its controller's answer placed it. The
+    /// chat's decision record says both. Its one row names the worker, and
+    /// the policy `controller` for a controller's placement.
+    async fn keyed_chat(router: &Router, stated: &HeaderMap) -> (String, bool) {
+        let written = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        let request: ChatCompletionRequest =
+            serde_json::from_value(written).expect("a chat request");
+        let meta = caller("auth:other");
+        let chat = router.route_chat(Some(stated), &meta, Arc::new(request), MODEL);
+        cache_trace::scope(true, async {
+            drop(chat.await);
+            let rows = cache_trace::captured_selections();
+            let [row] = rows.as_slice() else {
+                panic!("a chat is placed once: {rows:?}");
+            };
+            let worker = row["worker"].as_str().expect("the worker placed");
+            (worker.to_owned(), row["policy"] == "controller")
+        })
+        .await
+    }
+
+    /// Asks chats ([`keyed_chat`]) until the controller's answer places
+    /// one, [`WITHIN`] at most, and answers that chat's worker. An answer
+    /// that comes behind the wait leaves its chat to the gateway's own
+    /// engine, which is no fault: the case asks again. A wait that runs out
+    /// says the last chat's answer.
+    async fn the_controller_places(router: &Router, stated: &HeaderMap) -> String {
+        let mut last = None;
+        let asked = async {
+            loop {
+                match keyed_chat(router, stated).await {
+                    (worker, true) => break worker,
+                    other => last = Some(other),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let placed = tokio::time::timeout(WITHIN, asked).await;
+        placed.unwrap_or_else(|_| {
+            panic!("timed out waiting for a chat of the controller's: last {last:?}")
+        })
+    }
+
+    /// Under a controller whose spec states a routing key on each of two
+    /// `single` bindings, beside a match on a header of the request, the
+    /// controller places a chat of the regular route by the key of the
+    /// chat's own binding. The gateway's ask states that key, read under
+    /// the binding's own header: the controller derives none. Every chat
+    /// carries a value under both key headers. Sixteen chats of one key
+    /// keep one worker, whatever the other header says, and sixteen keys
+    /// take more than one. Each counted chat is placed by the controller's
+    /// answer.
+    #[tokio::test]
+    async fn a_controller_places_a_chat_by_the_key_of_its_own_binding() {
+        let spec: PolicySpec = serde_json::from_str(KEYED).expect("a policy spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let spec = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            for _ in 0..3 {
+                let chats = ["/v1/chat/completions"];
+                let (url, _hits) = fixed_status_upstream(&chats, StatusCode::OK).await;
+                tell(&served, &url, false);
+            }
+            let (app, router) = gateway(served.address, 3).await;
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let in_force = || engine.spec().digest() == Some(pushed);
+            until("the controller's spec in force", in_force).await;
+
+            let rows = [
+                (Some("talk"), "x-talk", "x-chat"),
+                (None, "x-chat", "x-talk"),
+            ];
+            for (tier, own, other) in rows {
+                for (kept, varied) in [(own, other), (other, own)] {
+                    let mut keyed = BTreeSet::new();
+                    for n in 0..16 {
+                        let stated = stating(tier, kept, varied, n);
+                        keyed.insert(the_controller_places(&router, &stated).await);
+                    }
+                    let row = format!("x-tier: {tier:?}, one value of {kept}");
+                    assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
+                }
+            }
+            assert!(link(&app).stands(), "the session stood throughout");
+        };
+        under_a_controller(&spec, case).await;
     }
 }

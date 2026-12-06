@@ -15,9 +15,9 @@
 //! profile the request names.
 //!
 //! Under a spec whose bindings state a routing key each, beside a match on
-//! the request, the controller decodes a request by the key of its own
-//! binding, which the gateway's ask states: an encode request, and a pair
-//! of the pair mode.
+//! the request, the controller places a request by the key of its own
+//! binding, which the gateway's ask states: the decode of an encode request
+//! and of a pair of the pair mode, and a single request's worker.
 //!
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
@@ -941,18 +941,23 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
 /// A spec whose two bindings of `plan` state a routing key each, told
 /// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
 /// by the header `x-talk`, and every other request by `x-chat`. Each
-/// binding decodes by `ring`, which reads the hash ring by the request's
-/// key, and takes its other workers in turn.
+/// binding places by `ring`, which reads the hash ring by the request's
+/// key: a `single` binding its one worker, and a pair's binding its decode,
+/// with its other workers in turn.
 fn keyed_by_size(plan: &str) -> PolicySpec {
-    let encode = if plan == "epd" {
-        r#""encode":"turns","#
+    let sides = if plan == "single" {
+        r#""profile":"ring""#.to_owned()
     } else {
-        ""
+        let encode = if plan == "epd" {
+            r#""encode":"turns","#
+        } else {
+            ""
+        };
+        format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"turns","decode":"ring"}}"#)
     };
     let binding = |size: &str, header: &str| {
         format!(
-            r#"{{"match":{{"model":"*"{size}}},"plan":"{plan}",
-                "profiles":{{{encode}"prefill":"turns","decode":"ring"}},
+            r#"{{"match":{{"model":"*"{size}}},{sides},
                 "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
         )
     };
@@ -1030,17 +1035,18 @@ async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() 
     served.stopped().await;
 }
 
-/// One turn of a pair stage for a generate request of [`MODEL`] whose
-/// prompt is `tokens` token ids and which carries `stated`
-/// ([`accepted_now`]). For a pair the stage placed the answer is the
-/// pair's decode, and whether its controller's answer placed the pair
-/// ([`turn_counted`]). A refusal answers nothing.
-async fn pair_turn(
+/// One turn of `stage` for a generate request of [`MODEL`] whose prompt is
+/// `tokens` token ids and which carries `stated` ([`accepted_now`]). For a
+/// request the stage placed the answer is the worker its key places, a
+/// pair's decode or a single request's worker, and whether its controller's
+/// answer placed it ([`turn_counted`]). For one the stage refused it is the
+/// refusal's status.
+async fn keyed_turn(
     stage: &WorkerSelectionStage,
     app: &AppContext,
     tokens: usize,
     stated: &HeaderMap,
-) -> Option<(String, bool)> {
+) -> Result<(String, bool), StatusCode> {
     let mut ctx = accepted_now(app);
     ctx.state.preparation = Some(PreparationOutput::Generate {
         original_text: None,
@@ -1048,51 +1054,66 @@ async fn pair_turn(
     });
     ctx.input.headers = Some(stated.clone());
     let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
-    executed.ok()?;
-    let placed = ctx.state.workers.as_ref().expect("a selection");
-    let decode = placed.decode().expect("the pair's decode");
-    Some((decode.url().to_owned(), by_controller))
+    executed.map_err(|refusal| refusal.status())?;
+    let keyed = match ctx.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Single { worker } => worker,
+        WorkerSelection::Disaggregated { decode, .. } => decode,
+    };
+    Ok((keyed.url().to_owned(), by_controller))
 }
 
-/// Asks turns of the pair stage ([`pair_turn`]) until the controller's
-/// answer places a pair, [`WITHIN`] at most, and answers that pair's
-/// decode. An answer that comes behind the wait leaves its pair to the
-/// gateway's own engine, which is no fault: the case asks again.
-async fn the_controller_places_a_pair(
+/// Asks turns of `stage` ([`keyed_turn`]) until the controller's answer
+/// places a request, [`WITHIN`] at most, and answers the worker that
+/// request's key places. An answer that comes behind the wait leaves its
+/// request to the gateway's own engine, which is no fault: the case asks
+/// again. A wait that runs out says the last turn's answer.
+async fn the_controller_places_keyed(
     stage: &WorkerSelectionStage,
     app: &AppContext,
     tokens: usize,
     stated: &HeaderMap,
 ) -> String {
+    let mut last = None;
     let asked = async {
         loop {
-            match pair_turn(stage, app, tokens, stated).await {
-                Some((decode, true)) => break decode,
-                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            match keyed_turn(stage, app, tokens, stated).await {
+                Ok((keyed, true)) => break keyed,
+                other => last = Some(other),
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(WITHIN, asked)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for a pair of the controller's"))
+    let placed = tokio::time::timeout(WITHIN, asked).await;
+    placed.unwrap_or_else(|_| {
+        panic!("timed out waiting for a placement of the controller's: last {last:?}")
+    })
 }
 
 /// Under a controller whose spec states a routing key on each of two
-/// `pd-pair` bindings, beside a match on the prompt's size, the controller
-/// decodes a pair of the pair mode by the key of the pair's own binding,
-/// as it decodes an encode request
-/// ([`a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding`]).
-/// The gateway's ask states the key, sixteen pairs of one key keep one
-/// decode, and sixteen keys take more than one. Each counted pair is
-/// placed by the controller's answer.
-#[tokio::test]
-async fn a_controller_decodes_a_pair_by_the_key_of_its_own_binding() {
-    let document = keyed_by_size("pd-pair");
+/// bindings, beside a match on the prompt's size, the controller places a
+/// request by the key of the request's own binding, in a stage of `mode`:
+/// a pair's decode in the pair mode, and a single request's worker. The
+/// gateway's ask states the key, read under the binding's own header: the
+/// controller derives none. Sixteen requests of one key keep one worker,
+/// whatever the other header says, and sixteen keys take more than one.
+/// Each counted request is placed by the controller's answer.
+async fn a_request_is_placed_by_the_key_of_its_own_binding(mode: WorkerSelectionMode) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let document = keyed_by_size(if pair { "pd-pair" } else { "single" });
     let pushed = document.digest().expect("the spec's digest");
     let served = served_under(document).await;
-    served.tell(fit(9230, WorkerType::Prefill).as_ref());
-    for port in [9231, 9232, 9233] {
-        served.tell(fit(port, WorkerType::Decode).as_ref());
+    // The key is placed over three workers: a pair's decodes, or a single
+    // request's workers.
+    let roles: &[Role] = if pair {
+        &[Role::Prefill, Role::Decode, Role::Decode, Role::Decode]
+    } else {
+        &[Role::Single; 3]
+    };
+    let first: u16 = if pair { 9230 } else { 9240 };
+    for (port, role) in (first..).zip(roles) {
+        let url = format!("grpc://127.0.0.1:{port}");
+        let (store, holder) = (&served.store, &served.holder);
+        tell_over(store, holder, &url, *role, MODEL, WireModes::GRPC);
     }
     let config = RouterConfig {
         grand_central: true,
@@ -1101,30 +1122,46 @@ async fn a_controller_decodes_a_pair_by_the_key_of_its_own_binding() {
     };
     let app = AppContext::from_config(config, 60, None, None).await;
     let app = app.expect("the gateway starts");
-    joined(&app, 4).await;
+    joined(&app, roles.len()).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
     let held = || engine.spec().digest() == Some(pushed);
     until("the controller's spec in force", held).await;
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
-    let mode = WorkerSelectionMode::PrefillDecode;
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
 
     for (tokens, own, other) in [(1024, "x-talk", "x-chat"), (8, "x-chat", "x-talk")] {
         for (kept, varied) in [(own, other), (other, own)] {
-            let mut decodes = BTreeSet::new();
+            let mut keyed = BTreeSet::new();
             for n in 0..16 {
                 let stated = stating(kept, varied, n);
-                let decode = the_controller_places_a_pair(&stage, &app, tokens, &stated).await;
-                decodes.insert(decode);
+                keyed.insert(the_controller_places_keyed(&stage, &app, tokens, &stated).await);
             }
             let row = format!("{tokens} token ids, one value of {kept}");
-            assert_eq!(decodes.len() == 1, kept == own, "{row}: {decodes:?}");
+            assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
         }
     }
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+/// A controller decodes a pair of the pair mode by the key of the pair's
+/// own binding ([`a_request_is_placed_by_the_key_of_its_own_binding`]), as
+/// it decodes an encode request
+/// ([`a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding`]).
+#[tokio::test]
+async fn a_controller_decodes_a_pair_by_the_key_of_its_own_binding() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_is_placed_by_the_key_of_its_own_binding(mode)).await;
+}
+
+/// A controller places a single request by the key of the request's own
+/// `single` binding ([`a_request_is_placed_by_the_key_of_its_own_binding`]).
+#[tokio::test]
+async fn a_controller_places_a_single_request_by_the_key_of_its_own_binding() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_is_placed_by_the_key_of_its_own_binding(mode)).await;
 }
 
 /// A retry of an encode request is asked of its controller, as a pair's
