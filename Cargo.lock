@@ -7535,6 +7535,7 @@ dependencies = [
  "wasmtime-wasi",
  "wat",
  "wfaas",
+ "x509-parser",
  "xxhash-rust",
  "zeromq",
  "zip",
