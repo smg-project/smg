@@ -2323,3 +2323,102 @@ fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_mod
         "the arena or the slab ran out"
     );
 }
+
+/// The words of the arena in use: what its bump pointer passed less what its free lists keep.
+fn words_in_use(index: &ChainIndex) -> usize {
+    let stats = index.stats();
+    stats.arena_bytes - stats.arena_free_bytes
+}
+
+/// A store declined at the end of the run slab takes no run id and gives back the two arrays
+/// it took for the run: the slab counts the ids it had and the words in use stand as they did.
+#[test]
+fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let words = words_in_use(&index);
+    let second: Vec<ContentHash> = (0..4).map(|p| content(2, p)).collect();
+    assert!(matches!(
+        index.apply_stored(w, &blocks_of(&second), None, &mut map),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(
+        index.stats().runs_allocated,
+        RUN_DIR * RUN_CHUNK,
+        "no id taken"
+    );
+    assert_eq!(words_in_use(&index), words, "the arrays went back");
+}
+
+/// A hole at the end of the run slab cannot split off its tail: the split gives back the
+/// tables it took, so once the worker is forgotten the words in use stand as they did, and the
+/// other holder keeps the run.
+#[test]
+fn a_split_declined_at_the_end_of_the_slab_gives_back_its_tables() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let words = words_in_use(&index);
+    index.apply_removed(a, &[blocks[3].seq_hash], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert_eq!(scores(&index, &chain), vec![(b, 8)]);
+    assert_eq!(words_in_use(&index), words, "the tables went back");
+}
+
+/// One removal reaches two runs of a worker, a hole the slab has no run id left to split off
+/// in one and a tail in the other: the worker is forgotten whichever run the removal reads
+/// first, so its map names no place the index no longer holds for it.
+#[test]
+fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
+    for (hole, tail) in [(0, 1), (1, 0)] {
+        for hole_listed_first in [true, false] {
+            let index = ChainIndex::with_max_workers(8);
+            let w = index.intern_worker("w").expect("id");
+            let mut map = ChainBlockMap::default();
+            let chains: Vec<_> = (1..=2)
+                .map(|stream| {
+                    let chain: Vec<ContentHash> = (0..8).map(|p| content(stream, p)).collect();
+                    blocks_of(&chain)
+                })
+                .collect();
+            for chain in &chains {
+                index.apply_stored(w, chain, None, &mut map).expect("store");
+            }
+            index
+                .slab
+                .next
+                .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+            let mut gone = vec![chains[hole][3].seq_hash, chains[tail][7].seq_hash];
+            if !hole_listed_first {
+                gone.reverse();
+            }
+            index.apply_removed(w, &gone, &mut map);
+            let case = format!("hole in run {hole}, listed first: {hole_listed_first}");
+            assert_eq!(index.worker_block_count(w), 0, "{case}");
+            assert!(map.is_empty(), "{case}");
+        }
+    }
+}
