@@ -432,6 +432,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
   The request counts as `held` when the ticket is issued, and as `full` or `closed` where it is shed there.
 
+- That ticket makes no load limit: the gateway shows a model's two load limit gauges only once its own engine decides a request of the model.
+  The load limits that hold the fleet's requests stand on the controller's page.
+
 - Such a ticket has one end, by its wait: from its issue, or from its request's first frame where the ticket keeps that ask.
   The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
 

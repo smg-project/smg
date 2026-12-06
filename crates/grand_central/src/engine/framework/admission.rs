@@ -1612,14 +1612,6 @@ impl Admitted {
         (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
-    /// The range `admission` draws a refusal's retry hint from
-    /// (`retry_after_s`): `None` for a place that holds no admission.
-    #[cfg(feature = "follower")]
-    pub(crate) fn retry_range(&self, admission: usize) -> Option<(u16, u16)> {
-        let of = self.admissions.get(admission)?;
-        Some(of.hold.retry_after_s)
-    }
-
     /// The longest wait of `admission` (`queue_timeout_ms`), where it holds
     /// requests of the band `priority` under `enforce`: the word of the
     /// band's entry of `bands`, or the admission's own for a band that no
@@ -1633,6 +1625,30 @@ impl Admitted {
         let own = of.hold.entries.of_band(priority);
         let wait = own.map_or(of.hold.queue_timeout_ms, |entry| entry.queue_timeout_ms);
         holds.then(|| Duration::from_millis(wait.into()))
+    }
+
+    /// What a host's file of tickets reads of `admission`: its name in
+    /// the document, and what the document says of the requests it holds.
+    /// `None` for a place that holds no admission. Read off the
+    /// document's own table, as [`Self::held_wait`] is: no load limit is
+    /// made for it, and no lock taken ([`Self::load_limits`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn hold_of(&self, admission: usize) -> Option<(&str, Hold)> {
+        let of = self.admissions.get(admission)?;
+        Some((&*of.name, of.hold))
+    }
+
+    /// Counts `judged` for a request of the band `priority` that
+    /// `admission` answered by that table alone: a ticket of a host's
+    /// own, or the shed that stands in its place at the cap and behind
+    /// the close. The count is the one the admission's load limits count
+    /// on ([`LoadLimits::count`]). A place that holds no admission counts
+    /// nothing.
+    #[cfg(feature = "follower")]
+    pub(crate) fn judged(&self, admission: usize, priority: i32, judged: Judged) {
+        if let Some(of) = self.admissions.get(admission) {
+            of.counts.load().count(priority, judged);
+        }
     }
 
     /// The load limits of `admission` for `model`, made at the model's first
