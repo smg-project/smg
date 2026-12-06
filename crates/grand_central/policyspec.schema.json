@@ -1537,7 +1537,7 @@
       "additionalProperties": false
     },
     "AdmissionBand": {
-      "description": "One entry of an admission's `bands`: what the admission says of the\ntickets of a range of its bands. Its words are the hold's, so only an\nadmission with a load limit lists an entry. A band that no entry names reads\nthe admission's own words.",
+      "description": "One entry of an admission's `bands`: what the admission says of the\ntickets of a range of its bands, and the share of its load limits that\nthe bands under them leave free. Its words are the hold's, so only an\nadmission with a load limit lists an entry. A band that no entry names\nreads the admission's own words, and reserves nothing.",
       "type": "object",
       "properties": {
         "priority": {
@@ -1563,6 +1563,13 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 3599999
+        },
+        "reserved_share": {
+          "description": "The share of every load limit's ceiling that the bands under the\nentry leave free: from 0 to under 1 (default 0). An admission's\nshares sum under 1, and an entry reserves only where a held band\nlies under it.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "exclusiveMaximum": 1
         }
       },
       "additionalProperties": false,

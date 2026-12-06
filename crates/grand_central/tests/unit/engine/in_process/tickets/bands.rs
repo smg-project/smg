@@ -1,18 +1,21 @@
 //! A band's own words in the file of tickets: the longest wait and the cap
 //! that an entry of an admission's `bands` states for its bands, beside the
-//! admission's own two, and what a later document's entries do to the
-//! tickets on file.
+//! admission's own two, the room that an entry's reserve keeps from the
+//! bands under it, and what a later document's entries do to the tickets
+//! on file.
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
 /// One entry: the bands from `bands.0` to `bands.1`, a cap of `cap`
-/// tickets and a longest wait of `wait_ms` milliseconds.
+/// tickets and a longest wait of `wait_ms` milliseconds. It reserves
+/// nothing.
 fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: wait_ms,
         queue_size: cap,
+        reserved_share: 0.0,
     }
 }
 
@@ -252,4 +255,95 @@ fn an_entrys_cap_counts_its_bands_over_every_model() {
     // The first model's ticket goes: the entry has room for the other's.
     tickets.give_up(first, &spec, now);
     held(tickets.admit(&elsewhere(-100, 4), room, &spec, now));
+}
+
+/// A band's level is the count of entries that reserve a share and lie
+/// wholly over it, by band and not by the list's order. A level's ceiling
+/// is the load limit's ceiling less the reserves of those entries, and the
+/// highest level reads the load limit's own. An entry that reserves
+/// nothing makes no level.
+#[test]
+fn a_bands_level_counts_the_reserves_over_it_and_its_ceiling_leaves_them() {
+    let reserving = |bands: (i32, i32), share: f64| BandTerms {
+        reserved_share: share,
+        ..entry(bands, 3, 10_000)
+    };
+    let entries = BandEntries::of([
+        reserving((0, 0), 0.125),
+        reserving((100, 100), 0.25),
+        reserving((10, 20), 0.0),
+    ]);
+    assert!(entries.reserves());
+    // Over the top entry and inside it, nothing lies above.
+    assert_eq!(entries.level_of(200), 0);
+    assert_eq!(entries.level_of(100), 0);
+    // Under the top entry, down to the next one that reserves: one entry.
+    // The entry between the two reserves nothing.
+    for band in [50, 15, 5, 0] {
+        assert_eq!(entries.level_of(band), 1, "band {band}");
+    }
+    // Under both: two entries.
+    assert_eq!(entries.level_of(-1), 2);
+    assert_eq!(entries.level_of(i32::MIN), 2);
+    assert_eq!(entries.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
+    assert_eq!(entries.ceiling_of(1, 80.0).to_bits(), 60.0_f64.to_bits());
+    assert_eq!(entries.ceiling_of(2, 80.0).to_bits(), 50.0_f64.to_bits());
+
+    // Entries that reserve nothing, and no entry: every band reads the
+    // load limit's own ceiling.
+    let plain = BandEntries::of([entry((0, 0), 3, 10_000)]);
+    assert!(!plain.reserves());
+    assert_eq!(plain.level_of(-5), 0);
+    assert_eq!(plain.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
+    assert!(!BandEntries::NONE.reserves());
+    assert_eq!(BandEntries::NONE.level_of(0), 0);
+}
+
+/// A reserve at a ticket's issue and turn. A band under the reserving
+/// entry takes a ticket at its band's ceiling while places of the room
+/// stand free, and a band of the entry books one of them at once, past
+/// the ticket that waits. The held ticket's turn comes where a place
+/// under its band's ceiling frees.
+#[test]
+fn a_lower_band_waits_at_its_bands_ceiling_while_the_reserve_takes_a_higher_band() {
+    let reserving = BandTerms {
+        reserved_share: 0.5,
+        ..entry((-10, -1), 3, 10_000)
+    };
+    let pool = Pool {
+        entries: BandEntries::of([reserving]),
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let books = |admitted: Admitted| matches!(admitted, Admitted::Arrived { booked: Some(_) });
+    // The bands under the entry fill half the room, and no more.
+    assert!(books(tickets.admit(
+        &asked(-100, 1),
+        spec.pool(),
+        &spec,
+        now
+    )));
+    assert!(books(tickets.admit(
+        &asked(-100, 2),
+        spec.pool(),
+        &spec,
+        now
+    )));
+    let waiting = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    // The entry's own band books into the reserve.
+    assert!(books(tickets.admit(&asked(-5, 4), spec.pool(), &spec, now)));
+    assert!(books(tickets.admit(&asked(-5, 5), spec.pool(), &spec, now)));
+    assert_eq!(spec.pool().booked.get(), 4);
+
+    // Two places free: the room has two, the lower band's ceiling has none.
+    spec.pool().booked.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    let still = stands(&tickets, waiting);
+    assert_eq!(still, None, "no place under its band's ceiling");
+    // One more: the ticket's turn comes, booked under its band's ceiling.
+    spec.pool().booked.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, waiting), Some(Wait::Now));
+    assert_eq!(spec.pool().booked.get(), 2);
 }

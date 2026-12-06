@@ -64,6 +64,22 @@
 //! beside the same run without the switch is what a band's own words cost
 //! a ticket.
 //!
+//! `--reserve 1`: the admission holds band 1 too, and lists an entry of
+//! `bands` for it that reserves a quarter of every load limit. Each request
+//! of the run, of band 0, reads its band's level and is judged under three
+//! quarters of each load limit's ceiling, which no run reaches. A run that
+//! times a ticket keeps the load limit that one request fills: its band's
+//! part of that ceiling is a request and an eighth. The count beside the
+//! same run without the switch is what an entry's reserve costs a request
+//! of a band under it. An admission that holds the requests' band takes
+//! the switch.
+//!
+//! `--reserve 2`: the admission lists that entry for band -1, under the
+//! requests' own. Each request of the run reads its band's level, with no
+//! reserve over it, and is judged under each load limit's whole ceiling.
+//! The count beside the same run without the switch is what the entry
+//! costs a request of a band above every reserve.
+//!
 //! `--line tokens|uncached`: each load limit of the run's admission reads
 //! another term of its side's sends than their number. Under `tokens` it
 //! reads the sends' prompt tokens, each send whole. Under `uncached` it
@@ -166,7 +182,8 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
 /// request's cell, and one that lists an entry of `bands` where it times
-/// no ticket.
+/// no ticket, and one that reserves room where its admission does not hold
+/// the requests' band.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -187,6 +204,10 @@ pub(super) fn fits(run: &Run) {
     assert!(
         !run.bands || run.ticketed != Ticketed::No,
         "--bands: a run that times a ticket"
+    );
+    assert!(
+        run.reserve == 0 || run.admission == Some(true),
+        "--reserve: an admission that holds the requests' band"
     );
     assert!(
         run.line != Term::Uncached || !by_its_file,
@@ -371,14 +392,28 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.shared {
             written.push(r#""share":0.5"#.to_owned());
         }
+        // Under `--reserve 1` the admission holds the band over the
+        // requests' too: its entry reserves room there.
         if held {
-            written.push(r#""priority":{"max":0}"#.to_owned());
+            let most = u8::from(run.reserve == 1);
+            written.push(format!(r#""priority":{{"max":{most}}}"#));
         }
         // An entry for the band of the run's requests, inside the cap and
-        // under the wait that the admission states below.
+        // under the wait that the admission states below. And one for the
+        // band over it, which reserves a quarter of every load limit: the
+        // requests' band reads the rest. Or that one for the band under
+        // it: the requests' band reads the whole.
+        let mut entries = Vec::new();
         if run.bands {
-            let entry = r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#;
-            written.push(format!(r#""bands":[{entry}]"#));
+            entries.push(r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#);
+        }
+        match run.reserve {
+            1 => entries.push(r#"{"priority":{"min":1,"max":1},"reserved_share":0.25}"#),
+            2 => entries.push(r#"{"priority":{"min":-1,"max":-1},"reserved_share":0.25}"#),
+            _ => {}
+        }
+        if !entries.is_empty() {
+            written.push(format!(r#""bands":[{}]"#, entries.join(",")));
         }
         written.push(format!(
             r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{{"min":1,"max":2}}"#,
@@ -557,6 +592,11 @@ pub(super) fn word(run: &Run) -> String {
         None => "",
     };
     let bands = if run.bands { " bands=1" } else { "" };
+    let reserve = match run.reserve {
+        0 => "",
+        1 => " reserve=1",
+        _ => " reserve=2",
+    };
     let load_limit = match (run.admission, run.line) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
@@ -586,5 +626,5 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
         _ => "",
     };
-    format!("{admission}{bands}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
+    format!("{admission}{bands}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
 }
