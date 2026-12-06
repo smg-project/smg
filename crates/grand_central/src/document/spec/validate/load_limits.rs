@@ -33,7 +33,7 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionBand, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, PolicySpec, SpecError, MAX_ADMISSION_BANDS,
+        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_BANDS,
     },
     engine::framework::{
         admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
@@ -220,8 +220,8 @@ pub(super) fn admitted_of(
             let queue_timeout_ms = admission.queue_timeout_ms.unwrap_or(0);
             let queue_size = admission.queue_size.unwrap_or(0);
             // An entry of `bands` reads the admission's word where it
-            // states none of its own. The admission states no age: an
-            // entry that states none does not age.
+            // states none of its own. The admission states no age and no
+            // order: an entry that states none does not age, and is `fifo`.
             let entry = |entry: &AdmissionBand| BandTerms {
                 bands: (
                     entry.priority.min.unwrap_or(i32::MIN),
@@ -232,13 +232,16 @@ pub(super) fn admitted_of(
                 queue_size: entry.queue_size.unwrap_or(queue_size),
                 reserved_share: entry.reserved_share,
             };
+            let entries = BandEntries::of(admission.bands.iter().map(entry));
+            let orders = admission.bands.iter().map(|entry| entry.queue_order);
+            let orders = orders.map(|order| order == Some(QueueOrder::FirstFit));
             let hold = Hold {
                 enforce,
                 share: if reads_share { admission.share } else { 1.0 },
                 queue_timeout_ms,
                 queue_size,
                 retry_after_s: (least, most.max(least)),
-                entries: BandEntries::of(admission.bands.iter().map(entry)),
+                entries: entries.choosing(orders),
             };
             admitted.admit(name, bands, rules, hold, places());
         }

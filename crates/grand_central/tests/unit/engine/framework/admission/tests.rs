@@ -419,12 +419,14 @@ fn a_part_over_a_load_limits_whole_ceiling_fits_at_its_reopen_mark() {
     assert!(fits(&room.load_limits, large(499)), "a part that fits");
 }
 
-/// One rule judges a part with it booked and with nothing booked
-/// ([`LoadLimits::book`], [`LoadLimits::fits`]). Over load limits that
-/// nobody books, both give the same answer, mark the same crossing, leave
-/// the same use and count alike: a request of an admission that keeps no
-/// booking is judged as one that keeps it. The rule's body stands once in
-/// the source, and each of the two hands it its own word.
+/// One rule judges a part with it booked, with nothing booked, and at a
+/// look ([`LoadLimits::book`], [`LoadLimits::fits`],
+/// [`LoadLimits::candidate`]). Over load limits that nobody books, the
+/// three give the same answer, mark the same crossing, leave the same use
+/// and count alike: a request of an admission that keeps no booking is
+/// judged as one that keeps it, and a look says what the booking behind
+/// it would. The rule's body stands once in the source, and each of the
+/// three hands it its own words.
 #[test]
 fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     // A load limit of 1000 tokens that clears at 500: what was sent ahead, the
@@ -439,7 +441,8 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         (1000, 1, false),
     ];
     for (sent, tokens, holds) in table {
-        let judged = |booking: bool| {
+        // The three ways: a booking, a judgment with nothing booked, a look.
+        let judged = |way: u8| {
             let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
             let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
             let room = room(vec![rule], 1);
@@ -452,14 +455,16 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 tokens,
                 uncached: 0,
             };
-            let answer = if booking {
-                let booked = room.load_limits.book(part, FIRST);
-                if booked {
-                    room.load_limits.unbook(part, FIRST);
+            let answer = match way {
+                0 => {
+                    let booked = room.load_limits.book(part, FIRST);
+                    if booked {
+                        room.load_limits.unbook(part, FIRST);
+                    }
+                    booked
                 }
-                booked
-            } else {
-                room.load_limits.fits(part, FIRST)
+                1 => room.load_limits.fits(part, FIRST),
+                _ => room.load_limits.candidate(part, FIRST),
             };
             let judged = if answer {
                 Judged::Passed
@@ -472,8 +477,9 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 .counts(|count| counts.push((count.band, count.result, count.count)));
             (answer, room.load_limits.open(), room.first(), counts)
         };
-        let (booked, free) = (judged(true), judged(false));
+        let (booked, free, looked) = (judged(0), judged(1), judged(2));
         assert_eq!(booked, free, "{sent} sent, {tokens} asked");
+        assert_eq!(booked, looked, "{sent} sent, {tokens} asked: the look");
         assert_eq!(free.0, holds, "{sent} sent, {tokens} asked");
     }
     // One body: no copy of the rule stands beside it.
@@ -481,10 +487,38 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     let load_limits = include_str!("../../../../../src/engine/framework/admission.rs");
     let stands = |text: &str| booking.matches(text).count() + load_limits.matches(text).count();
     assert_eq!(stands("fn holds_booked("), 1, "one body");
-    assert_eq!(stands("self.holds_booked(part, pools, true)"), 1);
-    assert_eq!(stands("self.holds_booked(part, pools, false)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
     assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
     assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+}
+
+/// A look judges a part beside every part that stands booked, and writes
+/// no sum ([`LoadLimits::candidate`]). The judgment of an admission that
+/// keeps no booking reads no booked part ([`LoadLimits::fits`]), so it is
+/// no look. A second look says what the first said, and the booking
+/// behind a look that said yes holds.
+#[test]
+fn a_look_judges_beside_every_booked_part_and_writes_no_sum() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    assert!(room.load_limits.book(of(600), FIRST), "600 of 1000");
+
+    assert!(!room.load_limits.candidate(of(500), FIRST), "600 and 500");
+    assert!(room.load_limits.fits(of(500), FIRST), "no booked part read");
+    for _ in 0..3 {
+        assert!(room.load_limits.candidate(of(400), FIRST), "600 and 400");
+    }
+    assert!(room.load_limits.book(of(400), FIRST), "no look wrote");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "it is full");
 }
 
 #[test]

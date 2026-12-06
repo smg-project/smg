@@ -1580,11 +1580,52 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 3599998
+        },
+        "queue_order": {
+          "description": "The order of the waiting tickets of each of the entry's bands:\n`fifo`, or `first-fit`, which needs the entry's\n`starvation_threshold_ms`. `best-fit`, `smallest-first` and\n`tenant-fair` are listed, and refused until a build has them. Left\nout, it is `fifo`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QueueOrder"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
         "priority"
+      ]
+    },
+    "QueueOrder": {
+      "description": "The order in which the waiting tickets of one band take their turns\nwhere room opens, as an entry of an admission's `bands` states it.\nBands stay strict among themselves, but for a starved ticket.",
+      "oneOf": [
+        {
+          "description": "The earliest ticket goes, and no ticket passes it.",
+          "type": "string",
+          "const": "fifo"
+        },
+        {
+          "description": "The earliest of the band's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "type": "string",
+          "const": "first-fit"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "best-fit"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "smallest-first"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "tenant-fair"
+        }
       ]
     },
     "AdmissionRateLimit": {

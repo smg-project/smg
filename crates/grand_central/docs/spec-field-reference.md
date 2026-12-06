@@ -183,9 +183,10 @@ Every other load limit refuses it.
 | `queue_timeout_ms` | integer | 1 to 3599999 | The admission's | The longest a held request of the entry's bands waits. |
 | `reserved_share` | number | 0 to under 1; an admission's shares sum under 1; above 0 only where a held band lies under the entry | `0` | The share of every load limit's ceiling that the bands under the entry leave free. |
 | `starvation_threshold_ms` | integer | 1 to under the longest wait of the entry's bands | Unset: no ageing | The age at which the first waiting request of the entry's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
+| `queue_order` | string | `fifo` or `first-fit`; `first-fit` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first one, or the earliest that fits where the first one does not. |
 
 A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`, and reserves nothing.
-It does not age.
+It does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
 

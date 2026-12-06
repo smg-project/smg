@@ -70,13 +70,17 @@
 //! band of theirs. `--admission enforced-issue` and `--admission
 //! enforced-turn` time a ticket under such an admission, whose one load
 //! limit a single request fills: a request that takes a ticket and gives it
-//! up, and a ticket's turn taken up. One caller asks the one call (`--entry
+//! up, and a ticket's turn taken up. `--admission enforced-stopped` times
+//! an order that is woken while that load limit is full, and stops at its
+//! first ticket. One caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list an entry of `bands` for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
 //! and is counted under its entry. `--bands 2` has that entry state the age
 //! at which its first ticket is starved too: no ticket of the run waits so
-//! long, and each turn asks. `--reserve 1` has an admission that
+//! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
+//! filing takes a look at its part, and an order that stops reads on
+//! through its first ticket's band. `--reserve 1` has an admission that
 //! holds the requests' band list an entry of `bands` over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
@@ -1949,6 +1953,9 @@ struct Run {
     /// Whether that entry states the age at which its first ticket is
     /// starved, too (`--bands 2`).
     ages: bool,
+    /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
+    /// under `--bands 2`.
+    first_fit: bool,
     /// Where the cell's admission lists an entry of `bands` that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
@@ -2050,6 +2057,7 @@ fn run() -> Run {
         elsewhere_encoders: false,
         bands: false,
         ages: false,
+        first_fit: false,
         reserve: 0,
         callers: 1,
         canary: 0,
@@ -2099,15 +2107,17 @@ fn run() -> Run {
                 run.elsewhere = value.starts_with("elsewhere");
                 run.elsewhere_encoders = value == "elsewhere-encoders";
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
-                        Some(true)
-                    }
+                    "held" | "enforced" | "shared" => Some(true),
+                    _ if run.ticketed != admitted::Ticketed::No => Some(true),
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     "elsewhere" | "elsewhere-encoders" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }
-            "--bands" => (run.bands, run.ages) = (number() != 0, number() == 2),
+            "--bands" => {
+                let entry = number();
+                (run.bands, run.ages, run.first_fit) = (entry != 0, entry >= 2, entry == 3);
+            }
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),

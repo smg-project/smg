@@ -26,6 +26,7 @@ mod estimate;
 mod gateways;
 mod host_calls;
 mod leader_terms;
+mod order;
 mod ticket_ends;
 mod turned;
 
@@ -71,6 +72,11 @@ struct Pool {
     /// The most tokens a part may state and still fit: every part's, but
     /// in the cases of a ticket that room opens for and that does not fit.
     largest: Cell<u32>,
+    /// The looks taken at a part so far ([`Room::candidate`]).
+    looks: Cell<u32>,
+    /// How many bookings fail next, whatever fits: the room a look saw
+    /// went to another request. None, but in the cases of such a look.
+    loses: Cell<u32>,
     unstaffed: Cell<bool>,
     /// The word that no list of the pool stands: taken at its read.
     unlisted: Cell<bool>,
@@ -91,6 +97,8 @@ impl Pool {
             free: Cell::new(free),
             booked: Cell::new(0),
             largest: Cell::new(u32::MAX),
+            looks: Cell::new(0),
+            loses: Cell::new(0),
             unstaffed: Cell::new(false),
             unlisted: Cell::new(false),
             waits: Cell::new(false),
@@ -101,6 +109,16 @@ impl Pool {
             ended: RefCell::default(),
         }
     }
+
+    /// Whether a part of `band` fits now: under the band's own ceiling,
+    /// the room less the reserves of the entries over the band, and no
+    /// larger than the largest part the room takes.
+    fn fits(&self, part: Part, band: i32) -> bool {
+        let level = self.entries.level_of(band);
+        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
+        let room = f64::from(self.booked.get()) < ceiling;
+        room && part.tokens <= self.largest.get()
+    }
 }
 
 impl Room for Pool {
@@ -109,16 +127,20 @@ impl Room for Pool {
     }
 
     fn book(&self, part: Part, _: u8, band: i32) -> bool {
-        // A band's own ceiling: the room, less the reserves of the entries
-        // over the band.
-        let level = self.entries.level_of(band);
-        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        let room = f64::from(self.booked.get()) < ceiling;
-        let fits = room && part.tokens <= self.largest.get();
+        if self.loses.get() != 0 {
+            self.loses.set(self.loses.get() - 1);
+            return false;
+        }
+        let fits = self.fits(part, band);
         if fits {
             self.booked.set(self.booked.get() + 1);
         }
         fits
+    }
+
+    fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
+        self.looks.set(self.looks.get() + 1);
+        self.fits(part, band)
     }
 
     fn unbook(&self, _: Part, _: u8) {

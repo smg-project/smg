@@ -44,6 +44,7 @@ use crate::{
 mod bands;
 mod decode_call;
 mod limits;
+mod order;
 mod signals;
 mod sized;
 

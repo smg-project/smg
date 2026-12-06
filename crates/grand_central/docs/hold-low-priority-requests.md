@@ -20,6 +20,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 7. Held requests wait in order: the higher band first, then the earlier arrival.
    Once the first held request of an entry of `bands` has waited the entry's `starvation_threshold_ms`, it goes ahead of that order where it fits.
 8. When there is room again, the first held request is placed like any other.
+   Where the room is too small for it and its band's entry says `queue_order: first-fit`, the earliest requests of that band that fit go ahead of it.
 9. A request that waits past its longest wait is refused, and so is a new one that finds the hold full.
 10. At a shutdown, the gateway refuses every request that it still holds.
 11. A range of the bands that may wait can keep a longest wait and a cap of its own: [Which requests it holds](#which-requests-it-holds).
@@ -194,6 +195,11 @@ A band that no entry names keeps the admission's `queue_timeout_ms` and `queue_s
 An entry can also state `starvation_threshold_ms`: the age at which its first waiting request is starved.
 Where room opens, a starved request that fits goes ahead of every higher band, and ahead of a request that arrives.
 An entry that states no threshold does not age, and neither does a band that no entry names.
+
+An entry's `queue_order` says which waiting request of a band goes next: `fifo`, the default, or `first-fit`, which needs the entry's `starvation_threshold_ms`.
+Under `first-fit`, where the first held request does not fit, the earliest of its band's first 32 that fits goes, then the next, while room lasts.
+No request passes one that has waited the entry's threshold, and no request of a lower band passes this way.
+A request that arrives takes its place behind the waiting requests of its band, and the order may then choose it.
 [Admissions](policy-spec.md#admissions) has the entry's fields and rules.
 
 This admission holds band 0 too, and gives the bands below 0 a longer wait and a cap of their own:
@@ -483,7 +489,8 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near `queue_size`: the controller's series, where there is one. |
 | A band reaches its entry's `queue_size`. | Its next request is refused the same way and counted as `full` under its band, while the other bands still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms`, and each band's own, under that proxy's idle time. |
-| One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits, with the requests behind it. |
+| One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits. |
+| The first held request does not fit, and smaller ones of its band behind it would. | Under `fifo` they wait. Under `queue_order: first-fit` in the band's entry, those among the band's first 32 pass it, until it has waited the entry's threshold. |
 | Work that nobody marked floods the workers. | The default range does not hold band 0; widen `priority`, or mark the batch work `bulk`. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. Once asked, an old leader's ticket keeps its place: by band, then by number, ahead of the new leader's own. |

@@ -57,6 +57,14 @@
 //! with it ([`turn`]). Such a turn is a pass, two issues, a give-up and a
 //! turn taken up.
 //!
+//! `--admission enforced-stopped` times a ticket too, under the same
+//! admission. Each turn fills the load limit and has two requests take
+//! tickets behind it. It gives the second ticket up while the load limit
+//! is full, which wakes the order: the first ticket does not fit, and the
+//! order stops at it ([`stopped`]). Then it gives the first ticket up and
+//! frees the load limit. Such a turn is a pass, two issues, two give-ups
+//! and an order that stops.
+//!
 //! `--bands 1`: the admission of a run that times a ticket lists one entry
 //! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
 //! wait of half a second: each ticket of the run reads its entry's two
@@ -69,6 +77,12 @@
 //! that holds a ticket is woken, and ahead of an arrival's own booking,
 //! the entry's first ticket is asked its age and the order goes on. The
 //! count beside `--bands 1` is what an entry that ages costs such a turn.
+//!
+//! `--bands 3`: that entry says `first-fit` too (`queue_order`). A ticket's
+//! filing then takes a look at its part, and an order that stops at its
+//! first ticket reads on through that ticket's band. The count beside
+//! `--bands 2` is what the word costs: a look a filing, and under
+//! `enforced-stopped` a pass over the one ticket that waits.
 //!
 //! `--reserve 1`: the admission holds band 1 too, and lists an entry of
 //! `bands` for it that reserves a quarter of every load limit. Each request
@@ -170,12 +184,14 @@ use smg_grand_central::{
 use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
-/// (`enforced-issue`) or its turn (`enforced-turn`).
+/// (`enforced-issue`), its turn (`enforced-turn`) or an order that stops
+/// at it (`enforced-stopped`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ticketed {
     No,
     Issue,
     Turn,
+    Stopped,
 }
 
 /// What the word `value` of `--admission` times of a ticket.
@@ -183,6 +199,7 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
     match value {
         "enforced-issue" => Ticketed::Issue,
         "enforced-turn" => Ticketed::Turn,
+        "enforced-stopped" => Ticketed::Stopped,
         _ => Ticketed::No,
     }
 }
@@ -201,7 +218,7 @@ pub(super) fn fits(run: &Run) {
     let fits = !by_its_file && run.callers == 1 && run.entry == "place";
     assert!(
         run.ticketed == Ticketed::No || fits,
-        "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
+        "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place"
     );
     assert!(
         !run.elsewhere || !run.cell.name.starts_with("pair_"),
@@ -381,7 +398,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let capacity = match run.ticketed {
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
             Ticketed::No => "1e9".to_owned(),
-            Ticketed::Issue | Ticketed::Turn => (1.5 / run.workers as f64).to_string(),
+            Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped => {
+                (1.5 / run.workers as f64).to_string()
+            }
         };
         let term = run.line.word();
         let load_limit =
@@ -410,13 +429,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         }
         // An entry for the band of the run's requests, inside the cap and
         // under the wait that the admission states below. Where it ages,
-        // its threshold stands under its own wait. And one for the
+        // its threshold stands under its own wait. An entry that says
+        // `first-fit` ages too, as the validator asks. And one for the
         // band over it, which reserves a quarter of every load limit: the
         // requests' band reads the rest. Or that one for the band under
         // it: the requests' band reads the whole.
         let mut entries = Vec::new();
         if run.bands {
-            entries.push(if run.ages {
+            entries.push(if run.first_fit {
+                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400,"queue_order":"first-fit"}"#
+            } else if run.ages {
                 r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400}"#
             } else {
                 r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#
@@ -582,12 +604,26 @@ fn turn(host: &Host) {
     drop(placed);
 }
 
+/// One turn of `enforced-stopped`. A request fills the load limit, and two
+/// more take tickets behind it. The last ticket is given up while the load
+/// limit is full, which wakes the order: its first ticket does not fit, and
+/// the order stops at it. That ticket is given up too, and then the first
+/// request ahead of its send, so the next turn finds the load limit free.
+fn stopped(host: &Host) {
+    let filled = asked(host, None).expect("the load limit is free where a turn starts");
+    let (waits, wakes) = (held(host), held(host));
+    host.engine.give_up(wakes, ReleaseReason::ClientGone);
+    host.engine.give_up(waits, ReleaseReason::ClientGone);
+    drop(filled);
+}
+
 /// The turn of a run that times a ticket: `None` for every other run.
 pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     match run.ticketed {
         Ticketed::No => None,
         Ticketed::Issue => Some(issue),
         Ticketed::Turn => Some(turn),
+        Ticketed::Stopped => Some(stopped),
     }
 }
 
@@ -596,6 +632,7 @@ pub(super) fn word(run: &Run) -> String {
     let admission = match run.admission {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
+        Some(_) if run.ticketed == Ticketed::Stopped => " admission=enforced-stopped",
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
@@ -606,10 +643,11 @@ pub(super) fn word(run: &Run) -> String {
         Some(false) => " admission=unheld",
         None => "",
     };
-    let bands = match (run.bands, run.ages) {
-        (true, true) => " bands=2",
-        (true, false) => " bands=1",
-        (false, _) => "",
+    let bands = match (run.bands, run.ages, run.first_fit) {
+        (true, _, true) => " bands=3",
+        (true, true, false) => " bands=2",
+        (true, false, false) => " bands=1",
+        (false, ..) => "",
     };
     let reserve = match run.reserve {
         0 => "",
