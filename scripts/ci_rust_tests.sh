@@ -31,13 +31,13 @@ set -euo pipefail
 # call) fails the caller's assignment instead of shrinking a shard silently.
 shopt -s inherit_errexit
 
-# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
+# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, heif, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
 SHARDS='
 gateway-unit rust-gateway    ffmpeg                 20
 gateway-integration rust-gateway -                 20
 bindings     rust-bindings   -                      20
 tokenizer    rust-tokenizer  -                      20
-multimodal   rust-multimodal golden,ffmpeg,turbojpeg 20
+multimodal   rust-multimodal golden,ffmpeg,turbojpeg,heif 20
 symphony     rust-symphony   -                      20
 agentic      rust-agentic    postgres,wasm-fixtures 20
 protocols    rust-protocols  -                      20
@@ -123,7 +123,8 @@ commands_of() {
             echo "-p llm-tokenizer"
             echo "-p llm-tokenizer --features tokenizers-v1" ;;
         multimodal)
-            echo "-p llm-multimodal" ;;
+            echo "-p llm-multimodal"
+            echo "-p llm-multimodal --lib --features heif :: media::tests::heif" ;;
         symphony)
             # Nothing else in the shard depends on the template crate, so its feature set here is exactly
             # its symphony feature: a second invocation of it alone would build and run the same units again.
@@ -166,7 +167,10 @@ run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands status=0
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
-    while IFS= read -r line; do
+    # Read from fd 3 and detach child stdin (/dev/null, fd 3 closed) so a test
+    # binary or subprocess (e.g. ffmpeg) cannot consume bytes from subsequent
+    # command lines.
+    while IFS= read -r line <&3; do
         [ -n "$line" ] || continue
         cargo_args=${line%% :: *}
         test_args=
@@ -175,7 +179,7 @@ run_commands() {
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            (set -x; cargo test $cargo_args --no-run) </dev/null 3<&-
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
         # fails, and under the script's errexit a failed invocation would end this
@@ -185,12 +189,12 @@ run_commands() {
         # when any binary did.
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) </dev/null 3<&- || status=$?
         else
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args) || status=$?
+            (set -x; cargo test --no-fail-fast $cargo_args) </dev/null 3<&- || status=$?
         fi
-    done <<< "$commands"
+    done 3<<< "$commands"
     return "$status"
 }
 
