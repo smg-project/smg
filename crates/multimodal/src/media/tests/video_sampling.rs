@@ -904,12 +904,12 @@ fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
     assert!(selection.unique_count() > FFMPEG_MAX_SELECT_TERMS);
     assert_eq!(
         selection.select_filter().expect("described"),
-        r"select='eq(n\,max(floor(round(n*200/402)*(402/200))\,eq(round(n*200/402)\,200)*402))'"
+        r"select='eq(n\,max(floor(ceil(n*200/402)*(402/200))\,eq(ceil(n*200/402)\,200)*402))'"
     );
     // The frames that expression picks, read as ffmpeg reads it, are the picks.
     let picked: Vec<usize> = (0..403_usize)
         .filter(|index| {
-            let step = (*index as f64 * 200.0 / 402.0).round();
+            let step = (*index as f64 * 200.0 / 402.0).ceil();
             let pinned = usize::from(step as usize == 200) * 402;
             ((step * (402.0 / 200.0)).floor() as usize).max(pinned) == *index
         })
@@ -921,6 +921,28 @@ fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
         .collect();
     assert_eq!((listed[100], listed.last()), (200, Some(&402)));
     assert_eq!(picked, listed);
+}
+
+/// Every budget past the list cutoff is described, also where the stride is
+/// under 2: there a pick truncation moved one frame down sits more than half
+/// a step below its own, so the truncated spread finds its step by `ceil`
+/// (295 frames under a budget of 162, 337 under 185).
+#[test]
+fn every_budget_past_the_list_cutoff_is_described() {
+    for total in 102..=340 {
+        for max_frames in FFMPEG_MAX_SELECT_TERMS + 1..total {
+            let selection = FrameSelection::from_metadata(
+                metadata(Some(30.0), Some(total)),
+                up_to_cfg(max_frames),
+            )
+            .expect("frame rate and count are known");
+            let filter = selection.select_filter().expect("described");
+            assert!(
+                filter.matches("eq(n\\,").count() <= FFMPEG_SPREAD_EXTRA_TERMS + 1,
+                "total={total} max_frames={max_frames}: listed, not described"
+            );
+        }
+    }
 }
 
 #[test]

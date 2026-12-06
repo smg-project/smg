@@ -5632,7 +5632,10 @@ impl FrameSelection {
     /// for some steps, and ffmpeg evaluates in the same doubles. The truncated
     /// expression floors the same position and takes the last frame itself at
     /// the last step, as numpy does, since the product can fall just short of
-    /// it (`200 * (402 / 200)` is `401.99999999999994`).
+    /// it (`200 * (402 / 200)` is `401.99999999999994`). It finds a frame's
+    /// step by `ceil`, not `round`: a pick truncation moved one frame down sits
+    /// `1 / stride` of a step below its own, more than half a step where the
+    /// stride is under 2, and `round` would land on the step before it.
     fn spread_select_filter(&self) -> Option<String> {
         let unique: Vec<usize> = self.unique_frames.iter().map(|(index, _)| *index).collect();
         let last = self.total_frames.checked_sub(1).filter(|last| *last > 0)?;
@@ -5662,12 +5665,13 @@ impl FrameSelection {
                     (step * stride).floor() as usize
                 }
             };
+            let step = format!("ceil(n*{denom}/{last})");
             let truncated_expr = format!(
-                "eq(n\\,max(floor({x})\\,eq(round(n*{denom}/{last})\\,{denom})*{last})){bound}"
+                "eq(n\\,max(floor({step}*({last}/{denom}))\\,eq({step}\\,{denom})*{last})){bound}"
             );
-            let floored_extra = spread_misses(selected, last, denom, floored);
-            let nearest_extra = spread_misses(selected, last, denom, nearest_to_even);
-            let truncated_extra = spread_misses(selected, last, denom, truncated);
+            let floored_extra = spread_misses(selected, last, denom, floored, f64::round);
+            let nearest_extra = spread_misses(selected, last, denom, nearest_to_even, f64::round);
+            let truncated_extra = spread_misses(selected, last, denom, truncated, f64::ceil);
             match (floored_extra, nearest_extra, truncated_extra) {
                 (Some(extra), _, _) if extra.is_empty() => Some((floored_expr, extra)),
                 (_, Some(extra), _) if extra.is_empty() => Some((nearest_expr, extra)),
@@ -5705,7 +5709,8 @@ impl FrameSelection {
                 let (own_last, own_denom) = (unique[kept - 1], kept - 1);
                 let own_floored =
                     |step: f64| (step * own_last as f64 / own_denom as f64).floor() as usize;
-                let extra = spread_misses(&unique[..kept], own_last, own_denom, own_floored)?;
+                let extra =
+                    spread_misses(&unique[..kept], own_last, own_denom, own_floored, f64::round)?;
                 extra.is_empty().then(|| {
                     (
                         format!(
@@ -5746,16 +5751,18 @@ impl FrameSelection {
 }
 
 /// The frames of `selected` (ascending) that the spread
-/// `eq(n, frame_at(round(n * denom / last)))` over the stream misses, when it
+/// `eq(n, frame_at(step_at(n * denom / last)))` over the stream misses, when it
 /// misses at most [`FFMPEG_SPREAD_EXTRA_TERMS`] of them and picks no frame
 /// outside `selected`; `None` otherwise. Empty when the spread is the selection.
+/// `step_at` is the expression's own step finder (`round` or `ceil`).
 fn spread_misses(
     selected: &[usize],
     last: usize,
     denom: usize,
     frame_at: impl Fn(f64) -> usize,
+    step_at: fn(f64) -> f64,
 ) -> Option<Vec<usize>> {
-    let step_of = |index: usize| (index as f64 * denom as f64 / last as f64).round();
+    let step_of = |index: usize| step_at(index as f64 * denom as f64 / last as f64);
     // A fixed point is by definition something the formula produces, and the
     // formula produces one frame per step, so the candidates are counted by
     // the frames asked for rather than by the frames the file claims to hold.
