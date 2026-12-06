@@ -362,6 +362,10 @@ jobs:
           SOURCE_DATE_EPOCH: "1791979200"
         run: |
           source "$HOME/.cargo/env"
+          # The default feature set, the one production builds ship: under
+          # `smg/tokenizers-v1` the opt-in pipeline serves most models' encodes
+          # and the native encoder goes unchecked against the recorded prompts
+          # (the opt-in pipeline keeps its own lane in scripts/ci_rust_tests.sh).
           cargo test -p llm-tokenizer -p smg -p smg-symphony --test 'bellwether_*' --no-run
           cargo test -p smg-response-template --features symphony --lib --test layout --no-run
           targets=()
