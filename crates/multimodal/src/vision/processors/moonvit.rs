@@ -142,7 +142,7 @@ pub(crate) struct ResizeConfig {
 /// differed by one `f32` ULP on 111 of the 256 levels, which flipped the
 /// bf16 rounding of 0.2-0.3 % of the values on the wire. A table of the 256
 /// values per channel reproduces every rounding at one load per byte.
-fn normalized_levels(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
+pub(super) fn normalized_levels(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
     std::array::from_fn(|channel| {
         let std_inv = 1.0 / std[channel];
         std::array::from_fn(|level| {
@@ -178,7 +178,7 @@ fn normalized_levels(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
 /// carries an alpha channel here only when the gateway decoded it under
 /// `TransparencyPolicy::KeepAlpha` (K3 asks for that through `keeps_alpha`;
 /// otherwise the destination engine's loader rule was applied at the decode).
-fn append_patches(
+pub(super) fn append_patches(
     image: &DynamicImage,
     cfg: &ResizeConfig,
     patch_size: usize,
@@ -242,7 +242,7 @@ fn append_patches(
 /// Append the `[3, patch, patch]` patches of a `grid_w` x `grid_h` grid laid
 /// over interleaved RGB bytes: a byte maps through its channel's table, a
 /// cell beyond the image through the table's entry for a zero byte.
-fn write_patches(
+pub(super) fn write_patches(
     rgb: &[u8],
     (image_w, image_h): (usize, usize),
     (grid_w, grid_h): (usize, usize),
