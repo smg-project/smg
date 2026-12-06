@@ -388,7 +388,7 @@ Its answers may hold 400,000 tokens.
   A record whose lease tells no end stands until the next spec is applied.
 
 - **A spec pushed under a request.**
-  A request sent under an earlier spec is not trued up: it pays the size that it stated.
+  A request sent under an earlier spec is not trued up: it pays the size it stated, as its decision split it, whatever its end.
   Its retry is given nothing back, and neither is a held request that takes its turn behind the push.
 
 ### The three kinds at the end
