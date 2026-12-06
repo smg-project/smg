@@ -57,6 +57,7 @@ impl Fixture {
                 gateways: vec![obj(GATEWAY)],
                 http_routes: vec![obj(ROUTE)],
                 inference_pools: vec![obj(POOL)],
+                reference_grants: Vec::new(),
                 namespace_labels: BTreeMap::new(),
             },
         }
@@ -966,6 +967,241 @@ spec:
         "IncompatibleFilters",
     );
     assert_eq!(select(&state, "/"), None);
+}
+
+#[test]
+fn reference_grant_authorizes_cross_namespace_gateway_secrets() {
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: shared-cert, namespace: certs}]}
+  tls:
+    backend:
+      clientCertificateRef: {name: client-cert, namespace: certs}")];
+
+    // A grant in the wrong (source) namespace or naming a different secret fails closed.
+    f.inputs.reference_grants = vec![
+        obj("
+metadata: {name: wrong-ns, namespace: ml}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret}]"),
+        obj("
+metadata: {name: wrong-name, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret, name: other-cert}]"),
+    ];
+    let state = f.compile();
+    let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
+    let listener = &gw.listeners.as_ref().unwrap()[0];
+    assert_cond(
+        &listener.conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+    assert_cond(
+        gw.conditions.as_deref().unwrap(),
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+    assert!(state.routes.listeners().is_empty());
+    assert_eq!(state.gateways[0].backend_client_certificate, None);
+
+    // Specific-name grant for listener cert + wildcard-name grant for client cert.
+    f.inputs.reference_grants = vec![obj("
+metadata: {name: allow-gw, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret, name: shared-cert}]")];
+    let state = f.compile();
+    assert_eq!(
+        state.routes.listeners()[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .certificate_refs,
+        vec![ObjectKey::new("certs", "shared-cert")]
+    );
+    // client-cert still denied because the grant only named shared-cert.
+    assert_eq!(state.gateways[0].backend_client_certificate, None);
+
+    // Wildcard Secret grant permits both listener cert and backend client cert.
+    f.inputs.reference_grants = vec![obj("
+metadata: {name: allow-all-secrets, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret}]")];
+    let state = f.compile();
+    let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
+    assert_cond(
+        gw.conditions.as_deref().unwrap(),
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    assert_eq!(
+        state.gateways[0].backend_client_certificate,
+        Some(ObjectKey::new("certs", "client-cert"))
+    );
+}
+
+#[test]
+fn reference_grant_must_match_the_referrer() {
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: shared-cert, namespace: certs}]}")];
+    f.inputs.http_routes = vec![obj("
+metadata: {name: chat, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /svc}}]
+    backendRefs: [{name: api, namespace: shared, port: 8080}]")];
+
+    // Each grant gets exactly one referrer or target field wrong.
+    f.inputs.reference_grants = vec![
+        obj("
+metadata: {name: wrong-from-kind, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: ml}]
+  to: [{group: '', kind: Secret}]"),
+        obj("
+metadata: {name: wrong-from-namespace, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: other}]
+  to: [{group: '', kind: Secret}]"),
+        obj("
+metadata: {name: wrong-from-group, namespace: certs}
+spec:
+  from: [{group: example.com, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret}]"),
+        obj("
+metadata: {name: wrong-to-kind, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: ConfigMap}]"),
+        obj("
+metadata: {name: wrong-to-group, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: example.com, kind: Secret}]"),
+        obj("
+metadata: {name: route-wrong-from-kind, namespace: shared}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Service, name: api}]"),
+        obj("
+metadata: {name: route-other-service, namespace: shared}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: ml}]
+  to: [{group: '', kind: Service, name: other}]"),
+    ];
+    let state = f.compile();
+    let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
+    assert_cond(
+        &gw.listeners.as_ref().unwrap()[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // With the listener authorized the route attaches, and its backend
+    // is still refused.
+    f.inputs.reference_grants.push(obj("
+metadata: {name: allow-gw, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: Secret, name: shared-cert}]"));
+    let state = f.compile();
+    assert_eq!(state.routes.listeners().len(), 1);
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+}
+
+#[test]
+fn reference_grant_authorizes_cross_namespace_service_and_pool_backends() {
+    let mut f = Fixture::new();
+    f.inputs.inference_pools.push(obj("
+metadata: {name: llama-shared, namespace: shared}
+spec:
+  selector: {matchLabels: {app: llama-shared}}
+  targetPorts: [{number: 8000}]"));
+    f.inputs.http_routes = vec![obj(
+        "
+metadata: {name: chat, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /svc}}]
+    backendRefs: [{name: api, namespace: shared, port: 8080}]
+  - matches: [{path: {value: /pool}}]
+    backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama-shared, namespace: shared}]",
+    )];
+
+    // Grant permitting only Service (not InferencePool) authorizes /svc but denies /pool.
+    f.inputs.reference_grants = vec![obj("
+metadata: {name: allow-svc, namespace: shared}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: ml}]
+  to: [{group: '', kind: Service, name: api}]")];
+    let state = f.compile();
+    assert_eq!(select(&state, "/svc").as_deref(), Some("shared/api"));
+    assert_eq!(select(&state, "/pool").as_deref(), Some("500:invalid"));
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+
+    // Grant permitting InferencePool too resolves both and records Gateway parent status on the pool.
+    f.inputs.reference_grants.push(obj("
+metadata: {name: allow-pool, namespace: shared}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: ml}]
+  to: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama-shared}]"));
+    let state = f.compile();
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    assert_eq!(select(&state, "/svc").as_deref(), Some("shared/api"));
+    assert_eq!(
+        select(&state, "/pool").as_deref(),
+        Some("shared/llama-shared")
+    );
+    let pool_status = &state.status.inference_pools[&ObjectKey::new("shared", "llama-shared")];
+    assert_eq!(pool_status[0].parent_ref.name, "gw");
+    assert_eq!(pool_status[0].parent_ref.namespace.as_deref(), Some("ml"));
+    assert_cond(
+        &pool_status[0].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
 }
 
 #[test]
