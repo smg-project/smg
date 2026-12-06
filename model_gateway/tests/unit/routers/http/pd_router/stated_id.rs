@@ -2,10 +2,17 @@
 //! engine is stated the body's own id, as the regular route states it, and
 //! derives the request's key of it by its document's rule. The first
 //! case's gateway starts the engine by its own start, under a supplied
-//! document. The others stand with the sticky override on, under the
+//! document. The next three stand with the sticky override on, under the
 //! document the gateway's settings make or one that keeps the lineage.
+//!
+//! The last case keys a pair by a header. Under a supplied document whose
+//! bindings state a routing key each, beside a match on the request, a
+//! pair is decoded by the key of its own binding.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, PoisonError},
+};
 
 use serde_json::json;
 use smg_grand_central::{
@@ -115,6 +122,17 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
         source.rid = true;
         binding.routing_key = Some(RoutingKeySpec::of(vec![source]));
     }
+    pair_router_under(document, Some(stages))
+}
+
+/// A pair router of a gateway that runs Grand Central under the supplied
+/// `document`, and the load monitor its engine reads. The gateway's own
+/// start checks the document and starts the engine, over `stages` or over
+/// the gateway's own table.
+fn pair_router_under(
+    document: PolicySpec,
+    stages: Option<&StageRegistry>,
+) -> (PDRouter, WorkerMonitor) {
     let config = RouterConfig {
         mode: RoutingMode::PrefillDecode {
             prefill_urls: Vec::new(),
@@ -139,12 +157,12 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     );
     AppContextBuilder::start_engine_by_hand(
         &config,
-        Some(stages),
+        stages,
         &router.policy_registry,
         &router.worker_registry,
         &monitor,
     )
-    .expect("the table holds the stage the document names");
+    .expect("the gateway's own start takes the document");
     (router, monitor)
 }
 
@@ -364,4 +382,97 @@ async fn a_pair_keys_turn_by_turn_under_a_document_that_keeps_the_lineage() {
     let classic = router.policy_registry.derive_rid_key(Some(id));
     assert_eq!(classic, Some("conversation-1"));
     assert_eq!(keyed(&router, id, id).await, (1, 1));
+}
+
+// ---- a key of a binding's own, beside a match on the request -------------------------------
+
+/// The rows of the cases that key a pair by its own binding. A row names
+/// what its pairs carry under `x-tier`, or nothing, then the header their
+/// own binding keys them by, then the header the other binding keys by.
+pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
+    (Some("talk"), "x-talk", "x-chat"),
+    (None, "x-chat", "x-talk"),
+];
+
+/// A spec whose two `pd-pair` bindings state a routing key each, told
+/// apart by a header of the request. A pair under `x-tier: talk` is keyed
+/// by the header `x-talk`, and every other pair by `x-chat`. Each binding
+/// decodes by the hash ring over its key, and takes its prefills in turn.
+pub(super) fn keyed_by_binding() -> PolicySpec {
+    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"ring"}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-tier","x-talk","x-chat"]}},
+            "profiles":{{"turns":{{"pick":"round-robin"}},
+                        "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
+                  {sides},"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
+                {{"match":{{"model":"*"}},
+                  {sides},"routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// The headers of the pair `n` of a row: the row's value of `x-tier` where
+/// it has one, one value under the header `kept`, the same for the whole
+/// row, and a value of the pair's own under the header `varied`.
+pub(super) fn stating(
+    tier: Option<&'static str>,
+    kept: &'static str,
+    varied: &'static str,
+    n: usize,
+) -> HeaderMap {
+    let mut stated = HeaderMap::new();
+    if let Some(tier) = tier {
+        stated.insert("x-tier", HeaderValue::from_static(tier));
+    }
+    stated.insert(kept, HeaderValue::from_static("one"));
+    let own = format!("{varied}-{n}");
+    stated.insert(varied, own.parse().expect("a header value"));
+    stated
+}
+
+/// The decode engine of one pair whose request carries `stated`, by its
+/// address. The pair is selected as the route selects it, and let go.
+async fn decode_under(router: &PDRouter, stated: &HeaderMap) -> String {
+    let inputs = PlacementInputs {
+        headers: Some(stated),
+        ..Default::default()
+    };
+    let nothing = placement::Stated::nothing;
+    let selected = router
+        .select_pd_pair_with_admission(UNKNOWN_MODEL_ID, inputs, None, nothing, || None)
+        .await;
+    let ((_, decode), guards) = selected.expect("the engine places the pair");
+    drop(guards);
+    decode.url().to_owned()
+}
+
+/// Under a supplied spec whose two `pd-pair` bindings state a routing key
+/// each, beside a match on a header of the request, the engine decodes a
+/// pair of the pair route by the key of the pair's own binding. The
+/// gateway's own start takes the spec. Every pair carries a value under
+/// both key headers. Sixteen pairs of one key keep one decode, whatever
+/// the other header says, and sixteen keys take more than one.
+#[tokio::test]
+async fn a_pair_is_decoded_by_the_key_of_its_own_binding_beside_a_request_match() {
+    let (router, _monitor) = pair_router_under(keyed_by_binding(), None);
+    let decodes = [
+        "http://decode-1:1",
+        "http://decode-2:1",
+        "http://decode-3:1",
+    ];
+    register_fleet(&router, Shape::Sequential, "http://prefill:1", &decodes);
+    for (tier, own, other) in KEYED_ROWS {
+        for (kept, varied) in [(own, other), (other, own)] {
+            let mut decoded = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(tier, kept, varied, n);
+                decoded.insert(decode_under(&router, &stated).await);
+            }
+            let row = format!("x-tier: {tier:?}, one value of {kept}");
+            assert_eq!(decoded.len() == 1, kept == own, "{row}: {decoded:?}");
+        }
+    }
 }
