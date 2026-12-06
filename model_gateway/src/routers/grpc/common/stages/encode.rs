@@ -701,8 +701,8 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 
 impl PreparedInputPlan {
     /// Per-item routing hashes in prompt occurrence order.
-    pub(crate) fn hashes(&self) -> Vec<Vec<u8>> {
-        self.digests.clone()
+    pub(crate) fn hashes(&self) -> &[Vec<u8>] {
+        &self.digests
     }
 
     /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.

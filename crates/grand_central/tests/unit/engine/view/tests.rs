@@ -487,6 +487,35 @@ fn a_sessions_value_gives_its_keys_fingerprint_back_within_its_model_and_phase()
     assert_eq!((sent, lifted.session().get()), (0xbddd_7c85_982a_9f6f, 1));
 }
 
+/// A caller in the crate that keeps the fingerprint of a model's name
+/// states a key's session by the formula's own entry: the value a
+/// request's facts give, across keys, models and phases, and `1` for the
+/// key the formula lifts there.
+#[test]
+fn a_kept_fingerprint_states_the_session_a_requests_facts_give() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    for (index, phase) in (0..4_000_u32).zip(phases.into_iter().cycle()) {
+        let name = format!("model-{}", index % 7);
+        let key = fingerprint(format!("key-{index}").as_bytes());
+        let stated = RequestFacts {
+            model: &name,
+            session_key: Identity::hashed(key),
+            phase,
+            ..RequestFacts::default()
+        };
+        let kept = ModelFingerprint::of(&name);
+        let by_kept = session_of_key(key, kept.get(), phase);
+        assert_eq!(
+            by_kept,
+            stated.session(),
+            "key-{index} under {name}, {phase:?}"
+        );
+    }
+    let model = ModelFingerprint::of("model-a");
+    let lifted = session_of_key(0x2bb0_c344_f139_5abd, model.get(), Phase::Single);
+    assert_eq!(lifted.get(), 1);
+}
+
 #[test]
 fn a_session_is_one_key_in_one_model_and_phase_whatever_form_the_key_takes() {
     let plain = RequestFacts {

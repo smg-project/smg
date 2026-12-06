@@ -392,6 +392,16 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
                 emptied_by: shed.emptied_by.to_owned(),
                 retry_after_secs: u32::from(shed.retry_after_secs),
                 wait_allowed: shed.wait_allowed,
+                amount: (match shed.amount {
+                    None => proto::LimitAmount::Unspecified,
+                    Some(decision::LimitAmount::Requests) => proto::LimitAmount::Requests,
+                    Some(decision::LimitAmount::Tokens) => proto::LimitAmount::Tokens,
+                    Some(decision::LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
+                    Some(decision::LimitAmount::UncachedTokens) => {
+                        proto::LimitAmount::UncachedTokens
+                    }
+                    Some(decision::LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
+                }) as i32,
             }),
             &shed.trace,
         ),

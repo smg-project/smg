@@ -1527,6 +1527,26 @@ pub(super) fn issued(
     }
 }
 
+/// [`issued`] for the decision of a request that a limit of tokens charged
+/// ([`Beside::Kept`](super::with_shadow::Beside::Kept)): its
+/// pick is issued a lease whatever the document hears of one
+/// ([`leased_by`]). The end of that lease trues the limits up, behind the
+/// door that tells a lease of such a document out of line. The stages hear
+/// the issue where the document takes it, as of any pick.
+pub(super) fn issued_kept(
+    own: Loaded<'_, '_>,
+    decision: Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> DecideOutcome {
+    let lease = leased_by::<true>(own, &decision, request, now);
+    DecideOutcome {
+        decision,
+        lease,
+        decode_session: Session::NONE,
+    }
+}
+
 /// [`issued`], written into `whole` beside `later`, the room the caller of
 /// the pass keeps for its whole decision. The decision is written there
 /// first and once, and its lease is issued over it where it stands
@@ -1554,7 +1574,28 @@ pub(super) fn issued_into(
 /// The lease `decision`'s pick is issued, due a dispatch's time behind
 /// `now`, and `None` for a decision that is issued none ([`issued`]). The
 /// stages that take the issue hear of it here.
+///
+/// Not generic, so it is compiled once, in this crate: every pick that no
+/// limit of tokens charged is issued by this one function. A generic
+/// issue ([`leased_by`]) is compiled into each host's own entry instead,
+/// where a build may lay it out another way.
 fn leased(
+    own: Loaded<'_, '_>,
+    decision: &Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> Option<Leased> {
+    leased_by::<false>(own, decision, request, now)
+}
+
+/// [`leased`], and the lease of a request that a limit of tokens charged.
+///
+/// `KEPT` says that a limit of tokens charged the request
+/// ([`issued_kept`]): its pick is issued a lease whatever the document
+/// hears of one. The word is its caller's, compiled in: the issue of
+/// every other pick tests nothing for it.
+#[inline(always)]
+fn leased_by<const KEPT: bool>(
     own: Loaded<'_, '_>,
     decision: &Decision,
     request: &Request<'_>,
@@ -1564,7 +1605,7 @@ fn leased(
     let document = own.document;
     let noted = decision
         .pick()
-        .filter(|pick| document.hears_leases_of(pick.session_verdict));
+        .filter(|pick| KEPT || document.hears_leases_of(pick.session_verdict));
     let lease = noted.and_then(|pick| {
         let first = pick.targets.first()?;
         Some(Lease {

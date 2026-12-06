@@ -35,17 +35,18 @@
 //!   document the validator refuses, and the fenced text after it ends with
 //!   the validator's words: the guarantees page shows two, and the policy
 //!   spec's page two;
-//! - the three stage tables of the README and of the stages' page, each
-//!   between its `begin` and `end` marks, name the catalog's filters,
-//!   scorers and pickers: every name, no other, in the catalog's order;
+//! - the three stage tables of the stages' page and of the page of
+//!   reference tables, each between its `begin` and `end` marks, name the
+//!   catalog's filters, scorers and pickers: every name, no other, in the
+//!   catalog's order;
 //! - a `yaml` block of the presets' page under `<!-- preset: <name> -->` is
 //!   the crate's preset of that name but for its `generation` line, which
-//!   the page leaves out, and the page shows every preset. The README's
-//!   preset table names every preset too, in the crate's order. A page the
+//!   the page leaves out, and the page shows every preset. A page the
 //!   folder gained that shows a preset under the same mark is held to the
 //!   crate's preset the same way;
 //! - the presets' page's two tables of stages name the scorers and the
-//!   picker each constructor builds, in a file of its own
+//!   picker each constructor builds, the first with a row for each preset
+//!   in the crate's order, in a file of its own
 //!   (`readme_cases/presets.rs`);
 //! - the service's page names, each in a row of its tables, every flag of
 //!   the standalone binary and every call of the controller's contract, and
@@ -67,10 +68,10 @@
 //!   each name the engine keeps and no other, in a file of its own
 //!   (`readme_cases/kept_names.rs`);
 //! - the page of reference tables lists the catalog's stages in its three
-//!   stage tables, as the README does. Its flag table names each flag the
-//!   standalone binary's own command line declares and no other, and its
-//!   refusal names are the ones the engine keeps, in a file of its own
-//!   (`readme_cases/reference_tables.rs`);
+//!   stage tables, as the stages' page does. Its flag table names each
+//!   flag the standalone binary's own command line declares and no other,
+//!   and its refusal names are the ones the engine keeps, in a file of its
+//!   own (`readme_cases/reference_tables.rs`);
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
@@ -105,10 +106,10 @@
 //! - every link of a short page or of the reference to a path of the
 //!   checkout resolves, and a link that names a heading names one its page
 //!   holds;
-//! - each command the README shows names what the checkout holds: this
-//!   package, features and an example of its manifest, a unit test of the
-//!   library, and flags the standalone binary's command line
-//!   declares.
+//! - each command the README, the reference and the service's page show
+//!   names what the checkout holds: this package, features and an example
+//!   of its manifest, a unit test of the library, and flags the standalone
+//!   binary's command line declares.
 //!
 //! The cases of the prose's bounds stand in a file of their own
 //! (`readme_cases/prose_bounds.rs`), and the case of the links in another
@@ -157,7 +158,7 @@ const PRESET: &str = "<!-- preset: ";
 
 /// The documents the README shows running: a walk that reads fewer has lost
 /// a fence, and a document the page gains raises the count.
-const README_DOCUMENTS: usize = 2;
+const README_DOCUMENTS: usize = 1;
 
 /// The documents the reference shows running, counted as the README's are.
 const DOCUMENTS: usize = 2;
@@ -239,8 +240,18 @@ const HOLDS: &str = "<!-- a host that holds requests -->";
 /// of the page of a hold.
 const HOLD_DOCUMENTS: usize = 3;
 
-/// The commands the README shows, counted as its documents are.
-const README_COMMANDS: usize = 4;
+/// The commands the README shows, counted as its documents are: the run of
+/// the example program.
+const README_COMMANDS: usize = 1;
+
+/// The commands the reference shows, counted the same way: the test of one
+/// decision.
+const REFERENCE_COMMANDS: usize = 1;
+
+/// The commands the service's page shows, counted the same way: the
+/// service's build and its start, the build with discovery and a start that
+/// reads a file of workers.
+const SERVICE_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
 /// and four on the policy spec's page.
@@ -711,11 +722,9 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
         ("scorers", catalog.scorers().collect()),
         ("pickers", catalog.pickers().collect()),
     ];
-    // The README's rows are short, the stages' page holds each stage's
-    // rules and the reference tables name each stage's settings: all three
-    // list the same stages.
+    // The stages' page holds each stage's rules and the reference tables
+    // name each stage's settings: both list the same stages.
     for (name, path) in [
-        ("README", readme()),
         ("stages' page", stages()),
         ("page of reference tables", reference_tables()),
     ] {
@@ -788,13 +797,6 @@ fn each_preset_document_is_the_crates_preset() {
             );
         }
     }
-    // The README shows no preset's document: a table names each in a row.
-    let first = fs::read_to_string(readme()).expect("the README is readable");
-    assert_eq!(
-        table(&first, "| Preset |", 1),
-        PRESETS,
-        "the README's preset table names every preset of the crate once, in the crate's order"
-    );
 }
 
 /// The field a line of the command line's declaration names, where it
@@ -1634,23 +1636,31 @@ fn command_faults(command: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_command_of_the_readme_names_what_the_checkout_holds() {
-    let page = fs::read_to_string(readme()).expect("the README is readable");
-    let commands = commands(&page);
-    assert_eq!(
-        commands.len(),
-        README_COMMANDS,
-        "the README shows {README_COMMANDS} commands: a fence was lost, or a new command raises the count"
-    );
-    let faults: Vec<String> = commands
-        .iter()
-        .flat_map(|command| command_faults(command))
-        .collect();
-    assert!(
-        faults.is_empty(),
-        "the README shows commands that name what the checkout does not hold:\n{}",
-        faults.join("\n")
-    );
+fn the_commands_of_three_pages_name_what_the_checkout_holds() {
+    // The README shows the example's run. The reference keeps the test of
+    // one decision, and the service's page the service's build and start.
+    for (name, path, shown) in [
+        ("README", readme(), README_COMMANDS),
+        ("reference", reference(), REFERENCE_COMMANDS),
+        ("service's page", service(), SERVICE_COMMANDS),
+    ] {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        let commands = commands(&page);
+        assert_eq!(
+            commands.len(),
+            shown,
+            "the {name} shows {shown} commands: a fence was lost, or a new command raises the count"
+        );
+        let faults: Vec<String> = commands
+            .iter()
+            .flat_map(|command| command_faults(command))
+            .collect();
+        assert!(
+            faults.is_empty(),
+            "the {name} shows commands that name what the checkout does not hold:\n{}",
+            faults.join("\n")
+        );
+    }
     // The reading itself, on short commands: each names one thing that is
     // gone, and is refused for it in one line.
     for (command, said) in [

@@ -6,7 +6,7 @@ The stock gateway decides in its own process.
 Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker.
 This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
-The [README](../README.md#as-a-standalone-service) has the short start.
+[Run Grand Central as a service](run-as-a-service.md) has the operator's steps.
 [Embed the engine](embedding.md) covers a host that decides in its own process.
 
 ## Start the service
@@ -19,7 +19,7 @@ The service feature uses the worker protocol files from the checkout.
 - Without `controller`, cargo builds no binary and says nothing.
 
 Save a policy spec as `policy.yaml`, then run the following from the checkout root.
-The [README's first spec](../README.md#try-it) will do.
+The [reference's first spec](../REFERENCE.md#first-decision) will do.
 
 ```sh
 cargo build --release --locked -p smg-grand-central --features controller
@@ -1911,6 +1911,9 @@ Its lease stays on file.
 
 - A watch that fails while the session stands opens again on that session, behind the same wait.
   The asks the session carries go on.
+
+- A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.
+  A second such word in a row waits, as does every other watch that ends before it tells an event at a place.
 
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
 

@@ -1635,12 +1635,15 @@ impl Table {
         // model would be the request's own word: nothing is read for it.
         // Under a document a binding of which matches by a request's
         // estimated uncached tokens the list's own table of a single
-        // request's place is read all the same: the estimate asks it for
-        // the deepest prefix a worker of the list holds
-        // ([`Self::deepest_held`]), whatever the place's stages read. A
-        // decision still passes such a table by ([`Self::decide`]), and a
-        // pair's side fills its column from another, its own phase's.
-        let estimates = !LATER && phase == Phase::Single && engine.matches_by_estimate();
+        // request's place is read all the same, and so is the table of a
+        // pair's prefill list: the estimate asks it for the deepest prefix
+        // a worker of the list holds ([`Self::deepest_held`]), whatever
+        // the place's stages read. A single's decision still passes such a
+        // table by ([`Self::decide`]). A pair's prefill side fills its
+        // column from that table where a stage of the phase reads one, and
+        // a decode list's table is read for no estimate.
+        let estimated = matches!(phase, Phase::Single | Phase::Prefill);
+        let estimates = !LATER && estimated && engine.matches_by_estimate();
         let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;
         };
@@ -3582,9 +3585,10 @@ pub(super) fn decide_behind<'p, 'h>(
     )
 }
 
-/// The deepest prefix of a single request that a worker of its list holds
-/// by the model's index of cache events, in blocks of the request: what
-/// the estimate of a request's uncached tokens takes off its prompt's size
+/// The deepest prefix of a request that a worker of its list holds by the
+/// model's index of cache events, in blocks of the request: a single
+/// request's list, or a pair's prefill list. It is what the estimate of a
+/// request's uncached tokens takes off its prompt's size
 /// ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]). `0`
 /// where the index names no worker of the list for the request, and where
 /// the list's table holds no index: its host hands none for the model, or
@@ -3669,7 +3673,10 @@ fn column(
     };
     // The table of a place whose stages read no affinity holds an empty
     // column: the fill is asked for an entry a worker of the list, and
-    // every worker reads as holding nothing, just admitted.
+    // every worker reads as holding nothing, just admitted. A prefill
+    // list's table that was read for a request's estimate holds the
+    // index's entries all the same, and no stage of such a place reads
+    // them.
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
             table.fill(facts, table.side_reader, buffers, column, workers.len())

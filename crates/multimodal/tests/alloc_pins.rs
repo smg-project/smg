@@ -41,15 +41,15 @@ use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
     configure_parallelism,
-    encoder_inputs::{EncoderDtype, EncoderInput, PreprocessedEncoderInputs},
+    encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs},
     jpeg_turbo::turbojpeg_available,
     minimax_resize::SGLANG_RESIZE_KEY,
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
-            nemotron_omni::NemotronGeometry, MiniMaxM3VisionProcessor, NemotronOmniProcessor,
-            Qwen3VLProcessor, Step3VLProcessor,
+            nemotron_omni::NemotronGeometry, Gemma4Processor, MiniMaxM3VisionProcessor,
+            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
@@ -119,6 +119,23 @@ fn a_counted_window_reads_its_own_thread_alone() {
             "a thread beside the window allocated 1,000 times"
         );
     });
+}
+
+/// A slice of a 1-D value allocates its copy of the rows and nothing beside it.
+#[test]
+fn a_one_dim_slice_allocates_its_copy_alone() {
+    let _window = window();
+    let values = [
+        ModelSpecificValue::IntVec(vec![4, 5, 6]),
+        ModelSpecificValue::UintVec(vec![4, 5, 6]),
+        ModelSpecificValue::FloatVec(vec![4.0, 5.0, 6.0]),
+        ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4), (5, 6)]),
+    ];
+    for value in &values {
+        let (sliced, count) = counted(|| value.slice_first_dim(1, 2));
+        let sliced = sliced.unwrap();
+        assert_eq!(count.calls, 1, "{value:?} sliced to {sliced:?}");
+    }
 }
 
 /// The Qwen3-VL family's image preprocessing settings (its checkpoint's
@@ -659,6 +676,39 @@ const VIDEO_CALLS: Calls = Calls {
     avx512: 25,
 };
 const VIDEO_LARGE: usize = 4;
+
+/// A Gemma 4 clip writes every frame straight into the one patch tensor of the clip:
+/// four frames already at the size of the resize rule take no resize, and the one large
+/// buffer the clip allocates is that tensor, with no float buffer a frame beside it.
+#[test]
+fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
+    let _window = window();
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    // 384 x 384 holds 576 patches of the 630 the video budget allows: the rule keeps it.
+    let (side, frames) = (384_usize, 4);
+    let frame_bytes = side * side * 3;
+    let data: Vec<u8> = (0..frame_bytes * frames)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let views: Vec<RgbFrameRef<'_>> = data
+        .chunks_exact(frame_bytes)
+        .map(|data| RgbFrameRef {
+            width: side as u32,
+            height: side as u32,
+            data,
+        })
+        .collect();
+    let (inputs, count) = counted(|| processor.preprocess_video_rgb(&views, &clip).expect("clip"));
+    let tensor = size_of_val(floats(&inputs));
+    assert_eq!(count.large, 1, "the clip tensor alone: {count:?}");
+    assert!(
+        count.bytes < tensor + tensor / 8,
+        "{count:?} for a tensor of {tensor} bytes"
+    );
+}
 
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,

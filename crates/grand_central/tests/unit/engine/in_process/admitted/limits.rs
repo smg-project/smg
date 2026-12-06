@@ -45,6 +45,7 @@ use crate::{
 mod amount;
 mod drawn;
 mod enforced;
+mod narrowed;
 mod trued;
 
 /// The prompt of each request of these cases: four token ids.

@@ -30,6 +30,7 @@ use openai_protocol::{
     },
     generate::GenerateFinishReason,
     profile::ProviderProfile,
+    responses::ReasoningEffort,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -765,16 +766,19 @@ pub(crate) fn insert_tool_choice_kwarg(
 /// switch among the kwargs where the template reads that key, `thinking_key`
 /// being the tokenizer's detected thinking key as the backed plan gates its
 /// mode kwargs, else the typed toggle or the profile's reading of the effort),
-/// and the entry removed when the profile hands the template none. A control
-/// the renderer never reads (`reads`: the tokenizer's
-/// [`Tokenizer::template_reads`]) is left out: it could not reach the prompt,
-/// and a `response_format` carries a schema the copy into the kwarg walks
-/// node by node.
+/// and the entry removed when the profile hands the template none; where the
+/// template takes the effort in three tiers alone (`clamps_effort`, asked only
+/// for an effort outside those tiers), the value it is handed is
+/// [`clamped_effort`]. A control the renderer never reads (`reads`: the
+/// tokenizer's [`Tokenizer::template_reads`]) is left out: it could not reach
+/// the prompt, and a `response_format` carries a schema the copy into the
+/// kwarg walks node by node.
 fn build_chat_template_kwargs(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
     thinking_key: Option<ThinkingKeyName>,
     reads: impl Fn(&str) -> bool,
+    clamps_effort: &dyn Fn() -> bool,
 ) -> HashMap<String, Value> {
     let request_kwargs = request
         .chat_template_kwargs
@@ -821,6 +825,10 @@ fn build_chat_template_kwargs(
     if request.effective_reasoning_effort().is_some() {
         match reasoning_effort {
             Some(reasoning_effort) => {
+                let reasoning_effort = match clamped_effort(reasoning_effort) {
+                    Some(tier) if clamps_effort() => tier,
+                    _ => reasoning_effort,
+                };
                 combined.insert(
                     REASONING_EFFORT_KEY.to_string(),
                     Value::String(reasoning_effort.to_string()),
@@ -832,6 +840,22 @@ fn build_chat_template_kwargs(
         }
     }
     combined
+}
+
+/// The tier a template that knows `low`, `medium` and `high` alone is handed
+/// for `effort`, `None` where `effort` is one of those three: the outer tiers
+/// clamp inward (`none` and `minimal` to `low`, `xhigh` and `max` to `high`),
+/// and a value outside the tiers is the `medium` default.
+fn clamped_effort(effort: &str) -> Option<&'static str> {
+    let tier = match ReasoningEffort::parse(effort) {
+        Some(ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High) => {
+            return None;
+        }
+        Some(ReasoningEffort::None | ReasoningEffort::Minimal) => ReasoningEffort::Low,
+        Some(ReasoningEffort::Xhigh | ReasoningEffort::Max) => ReasoningEffort::High,
+        None => ReasoningEffort::Medium,
+    };
+    Some(tier.as_str())
 }
 
 /// The thinking preference the prompt is rendered with: the typed toggle,
@@ -1802,6 +1826,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
         provider,
         &|| reading::call_turns_of_model(&request.model),
         &|| reading::needs_tool_descriptions_of_model(&request.model),
+        &|| false,
     )
     .map(|(processed, encoding, _)| (processed, encoding))
 }
@@ -1963,17 +1988,17 @@ impl ChatRender {
 /// job the pool ends before it ran (a runtime that shuts down) took the lent
 /// copy with it: the request is narrowed again and rendered in place.
 ///
-/// `call_turns` and `needs_tool_descriptions` are the two askers of the
-/// render, borrowed from the request's task: a render in place is handed
-/// them as they are. A job on the pool borrows nothing of that task, so
-/// `owned_askers` makes the same two over handles of their own; it is called
-/// from the bound on alone, and the job asks what it made where a render in
-/// place asks the borrowed two: each once at most.
+/// `call_turns`, `needs_tool_descriptions` and `clamps_effort` are the three
+/// askers of the render, borrowed from the request's task: a render in place
+/// is handed them as they are. A job on the pool borrows nothing of that
+/// task, so `owned_askers` makes the same three over handles of their own; it
+/// is called from the bound on alone, and the job asks what it made where a
+/// render in place asks the borrowed three: each once at most.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the arguments of the render it wraps, and its two askers once more for the pool"
+    reason = "the arguments of the render it wraps, and its three askers once more for the pool"
 )]
-pub(crate) async fn render_chat_blocking<'a, T, D>(
+pub(crate) async fn render_chat_blocking<'a, T, D, E>(
     request: &'a Arc<ChatCompletionRequest>,
     rendered: &mut std::borrow::Cow<'a, ChatCompletionRequest>,
     tokenizer: &Arc<dyn Tokenizer>,
@@ -1982,11 +2007,13 @@ pub(crate) async fn render_chat_blocking<'a, T, D>(
     provider: ProviderProfile,
     call_turns: &(dyn Fn() -> CallTurns + Sync),
     needs_tool_descriptions: &(dyn Fn() -> bool + Sync),
-    owned_askers: impl FnOnce() -> (T, D),
+    clamps_effort: &(dyn Fn() -> bool + Sync),
+    owned_askers: impl FnOnce() -> (T, D, E),
 ) -> Result<ChatRenderResult, PromptError>
 where
     T: Fn() -> CallTurns + Send + 'static,
     D: Fn() -> bool + Send + 'static,
+    E: Fn() -> bool + Send + 'static,
 {
     if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
         return render_or_prepare_chat(
@@ -1997,6 +2024,7 @@ where
             provider,
             call_turns,
             needs_tool_descriptions,
+            clamps_effort,
         )?
         .finish(tokenizer.as_ref(), placeholder_tokens)
         .await;
@@ -2010,7 +2038,7 @@ where
         Arc::clone(tokenizer),
         placeholder_tokens.cloned(),
     );
-    let (turns_on_pool, descriptions_on_pool) = owned_askers();
+    let (turns_on_pool, descriptions_on_pool, effort_on_pool) = owned_askers();
     // The semaphore is never closed, so a permit is always handed.
     let permit = encode_permits().acquire().await.ok();
     let span = tracing::Span::current();
@@ -2027,6 +2055,7 @@ where
             provider,
             &turns_on_pool,
             &descriptions_on_pool,
+            &effort_on_pool,
         );
         (render, narrowed)
     }));
@@ -2054,6 +2083,7 @@ where
                     provider,
                     call_turns,
                     needs_tool_descriptions,
+                    clamps_effort,
                 )
             }
         },
@@ -2061,6 +2091,10 @@ where
     render.finish(tokenizer.as_ref(), placeholder_tokens).await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of the render, and the three askers of the table that reads the model"
+)]
 fn render_or_prepare_chat(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -2069,6 +2103,7 @@ fn render_or_prepare_chat(
     provider: ProviderProfile,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
+    clamps_effort: &dyn Fn() -> bool,
 ) -> Result<ChatRender, PromptError> {
     let prepared = prepare_chat_template(
         request,
@@ -2078,6 +2113,7 @@ fn render_or_prepare_chat(
         provider,
         call_turns,
         needs_tool_descriptions,
+        clamps_effort,
     )?;
     if tokenizer.python_chat_renderer().is_some() {
         return Ok(ChatRender::Python(prepared));
@@ -2107,6 +2143,15 @@ fn render_or_prepare_chat(
 /// declares a tool with no description, which is then handed with the empty
 /// text. A caller that holds no worker's cards answers by the table that
 /// reads the model's name alone, and no for a model no table reads.
+/// `clamps_effort` answers whether that template takes the reasoning effort
+/// in three tiers alone, `low`, `medium` and `high` (the gpt-oss table's); it
+/// is asked only for an effort outside those tiers, which then reaches the
+/// template clamped to them. A caller that holds no worker's cards says no,
+/// and the effort reaches the template as the provider profile hands it on.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of the render, and the three askers of the table that reads the model"
+)]
 pub(crate) fn process_chat_messages_with_kept_calls(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -2115,6 +2160,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
     provider: ProviderProfile,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
+    clamps_effort: &dyn Fn() -> bool,
 ) -> Result<ChatRenderResult, PromptError> {
     prepare_chat_template(
         request,
@@ -2124,6 +2170,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
         provider,
         call_turns,
         needs_tool_descriptions,
+        clamps_effort,
     )?
     .render_sync(tokenizer, placeholder_tokens)
 }
@@ -2172,6 +2219,10 @@ impl PreparedChat {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of the render, and the three askers of the table that reads the model"
+)]
 fn prepare_chat_template(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -2180,6 +2231,7 @@ fn prepare_chat_template(
     provider: ProviderProfile,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
+    clamps_effort: &dyn Fn() -> bool,
 ) -> Result<PreparedChat, PromptError> {
     let content_format =
         tokenizer.chat_template_content_format_for_request(request.tools.is_some());
@@ -2205,10 +2257,13 @@ fn prepare_chat_template(
         .map(prepare_tools_with_calls)
         .transpose()?
         .unzip();
-    let mut kwargs =
-        build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
-            tokenizer.template_reads(name)
-        });
+    let mut kwargs = build_chat_template_kwargs(
+        request,
+        provider,
+        tokenizer.thinking_key_name(),
+        |name| tokenizer.template_reads(name),
+        clamps_effort,
+    );
     if tokenizer
         .python_chat_renderer()
         .is_some_and(|renderer| !renderer.declares(REASONING_EFFORT_KEY))

@@ -1264,6 +1264,24 @@ fn test_chat_template_state_set() {
     assert_eq!(state.content_format(), ChatTemplateContentFormat::String);
 }
 
+/// The root and developer steps find a message's role wherever it stands
+/// among the message's entries, not only first.
+#[test]
+fn a_role_after_the_content_still_renders_as_the_system_message() {
+    let template = "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                    {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>{% endif %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    let messages = vec![
+        serde_json::json!({"content": "Rules.", "role": "root"}),
+        serde_json::json!({"content": "Be terse.", "role": "developer"}),
+        serde_json::json!({"content": "hi", "role": "user"}),
+    ];
+    let rendered = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(rendered, "<sys>Rules.\n\nBe terse.</sys><usr>hi</usr>");
+}
+
 #[test]
 fn developer_message_renders_as_system_when_the_template_has_no_developer_branch() {
     // The template names system/user/assistant only: a developer message
@@ -2907,6 +2925,45 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     assert_eq!(owned, converted);
     assert_eq!(converted.0, "ny");
+}
+
+/// An entry of a message that owns its JSON converts at its first read, by a
+/// key or by a walk of the pairs, to the value the serializer makes of it,
+/// whatever its kind: the same value, kind, safe flag and text.
+#[test]
+fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
+    let message = serde_json::json!({
+        "short": "Be brief.",
+        "empty": "",
+        "long": "lorem ipsum ".repeat(40),
+        "wide": "\u{4f60}\u{597d} \u{1f600}",
+        "negative": -3,
+        "positive": 7,
+        "float": 1.5,
+        "flag": true,
+        "none": null,
+        "list": ["a", 1],
+        "map": {"key": "value"},
+    });
+    let fields = message.as_object().unwrap();
+    let read = OwnedMessage::value(message.clone());
+    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
+        .as_object()
+        .unwrap()
+        .try_iter_pairs()
+        .unwrap()
+        .collect();
+    assert_eq!(walked.len(), fields.len());
+    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+        assert_eq!(walked_key.as_str(), Some(key.as_str()));
+        let expected = Value::from_serialize(json);
+        for value in [read.get_attr(key).unwrap(), walked_value] {
+            assert_eq!(value, expected, "{key}");
+            assert_eq!(value.kind(), expected.kind(), "{key}");
+            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
+            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+        }
+    }
 }
 
 /// Messages handed over render the prompt of the borrowed slice whichever

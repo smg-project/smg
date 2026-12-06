@@ -9848,7 +9848,9 @@ impl Engine {
 
     /// The words the document takes of a pick its session table has no
     /// word for ([`SessionVerdict::None`]: [`Self::dispatched_table`]
-    /// passes it by): a stage's, and a count of sends at a dispatch.
+    /// passes it by): a stage's, and a count of sends at a dispatch. They
+    /// stand as under the same document with no limit of tokens
+    /// ([`Self::hears_untrued`]).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(
@@ -9857,7 +9859,7 @@ impl Engine {
         )
     )]
     pub(crate) fn hears_beside_table(&self) -> EventSet {
-        self.with_sends(self.stages_hear)
+        self.with_counts(self.stages_hear)
     }
 
     /// Whether a count of sends is all that takes a word of a lease under
@@ -9884,12 +9886,12 @@ impl Engine {
     /// document's, and one that credits. A decision with no request made
     /// states no holding.
     ///
-    /// A limit of tokens takes a lease's end ([`Self::trues_up`]): under
-    /// a document that states one a count of sends is not all, and the
-    /// pick of a request whose binding names an admission keeps its lease.
+    /// The word stands under a limit of tokens too ([`Self::trues_up`]).
+    /// A request that such a limit charged keeps its lease all the same,
+    /// by the word of its own charge: that lease's end trues the limit up.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0 && !self.trues_up()
+        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
     }
 
     /// [`Self::owes_sends_alone`] but for the lines of an admission:
@@ -9980,18 +9982,17 @@ impl Engine {
         hears
     }
 
-    /// What the engine hears and what stands beside its session table
-    /// ([`Lifecycle::hears`], [`Self::hears_beside_table`]) but for a
-    /// limit's true-up: the two as under the same document with no limit
-    /// of tokens. No limit charges the request of a place that one pick
-    /// decides, so no end trues it up, and these say whether that place
-    /// is its request's whole answer.
+    /// What the engine hears ([`Lifecycle::hears`]) but for a limit's
+    /// true-up: the words as under the same document with no limit of
+    /// tokens. The engine over worker lists reads its roads by them: a
+    /// limit of tokens charges the requests of its own admission's
+    /// bindings alone, and a request that it charged keeps its lease by
+    /// the word of that charge, whatever these say. So a request that no
+    /// such limit charges is placed and leased as under a document that
+    /// states none.
     #[cfg(feature = "in-process")]
-    pub(crate) fn hears_untrued(&self) -> (EventSet, EventSet) {
-        (
-            self.with_counts(self.hears),
-            self.with_counts(self.stages_hear),
-        )
+    pub(crate) fn hears_untrued(&self) -> EventSet {
+        self.with_counts(self.hears)
     }
 
     /// [`Self::with_sends`] but for a limit's true-up: `hears` with what

@@ -711,19 +711,17 @@ fn check_matcher(
 ///
 /// The estimate is one number a request, taken at its first call: the
 /// request's own first send moves the record it is read of. A pair's decode
-/// decided again finds its request's binding by a call of its own, which
-/// holds no number of the first yet. So the field stands on a binding of
-/// the `single` plan alone, and a binding of a plan of several sides is
-/// refused in words that name its plan.
+/// decided again finds its request's binding by a call of its own, and
+/// states the number its pair's guard keeps of the first. An encode
+/// request's three lists are estimated by no call yet. So the field stands
+/// on a binding of the `single` plan and of the `pd-pair` plan, and a
+/// binding of the `epd` plan is refused in words that name its plan.
 fn estimate_lacks(estimates: bool, plan: PlanName) -> Option<&'static str> {
     if !estimates {
         return Some("the uncached-tokens matcher");
     }
     match plan {
-        PlanName::Single => None,
-        PlanName::PdPair => Some(
-            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan",
-        ),
+        PlanName::Single | PlanName::PdPair => None,
         PlanName::Epd => {
             Some("a match by a request's estimated uncached tokens on a binding of the epd plan")
         }
@@ -2619,8 +2617,7 @@ impl PolicySpec {
         let admitted = {
             let sent = |settings| build.count_sent(settings);
             let shared = catalog.reads_share();
-            let frames = catalog.states_places_by_frames();
-            lines::admitted_of(self, &signal_columns, sent, shared, frames, &mut deferred)?
+            lines::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
         };
         #[cfg(feature = "in-process")]
         if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {

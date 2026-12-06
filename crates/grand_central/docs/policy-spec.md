@@ -429,7 +429,7 @@ At `queue_size` tickets the next request is shed under `admission`.
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
-On an `epd` binding the service still refuses a line under `enforce`: no frame with an item takes a ticket there.
+It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
 
 A request that passes books its part on the lines until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -549,9 +549,6 @@ An admission that is on is refused as not in this build in these cases:
 - `mode: enforce`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
-
-- Through the standalone service, a binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
-  No frame with an item takes a ticket there yet.
 
 - A line of the `encode` pool whose `used` names a `sent.` term.
   No count takes an encoder's send.
@@ -759,6 +756,9 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 - The estimate is the prompt's size less the deepest prefix that a worker of the request's list holds.
   The engine reads that prefix in the model's index of cache events, in whole blocks.
 
+- A pair's estimate reads its prefill list: a prefill computes the prompt.
+  What a decode holds is not read.
+
 - Where the index names no worker of the list, the estimate is the whole prompt.
   So it is for a prompt of text, and for a model whose host hands no such index.
   A request with no prompt has the estimate 0.
@@ -774,6 +774,10 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   A ticket issued under a spec with no such match keeps the depth zero.
   Where a spec pushed while it waits states the field, its request's estimate at its turn is the whole prompt.
 
+- A pair's decode that is picked after its prefill takes no estimate.
+  Its call is decided by the depth that the pair's first call read, whatever the pair's own prefill stored since.
+  A pair placed under a spec with no such match keeps the depth zero, as a ticket does.
+
 - The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
@@ -788,12 +792,12 @@ An SMG gateway says that sum.
 Every other host refuses the field as not in this build.
 The standalone controller is one: no frame carries an estimate.
 
-In this build the field stands on a `single` binding.
+In this build the field stands on a `single` and on a `pd-pair` binding.
 The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, beside each of these:
 
 | Beside the field | Why |
 |---|---|
-| The `pd-pair` or the `epd` plan, on its own binding. | A pair's later decode is decided in a second call, which holds no number of the first. |
+| The `epd` plan, on its own binding. | No call estimates an encode request's three lists yet. |
 | `override: allowed`, on its binding or on one the same request can take. | The name's lookup finds the request's binding a second time. |
 
 The match's estimate reads the index of cache events alone in this build.
@@ -1054,9 +1058,10 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` or `epd` can state any request field but `match.uncached_tokens`.
+A binding under `pd-pair` can state any request field, and one under `epd` any but `match.uncached_tokens`.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
+`match.uncached_tokens` needs a host whose engine takes the estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1

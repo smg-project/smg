@@ -164,6 +164,8 @@ A request with no media items needs no encoder, and is placed as its pair alone.
   Where the encoders push their encoded output to the prefill, it can also state one key over all the hashes, which places the items together.
 - Images and videos need an encoder that accepts images, and a request can also need a decode worker that accepts them.
 - Every choice is made before anything is sent.
+- An [admission](admission.md) holds an encode request as it holds a pair's, with an item or with none: a held request takes no encoder until its turn.
+  [What works where](what-works-where.md) lists the programs.
 
 ## What the gateway's spec binds
 
@@ -182,7 +184,5 @@ To see the spec your own flags build, run the gateway with `--print-policy-spec`
 
 ## Limits
 
-- An [admission](admission.md) holds an encode request in a gateway that runs with no controller, and in a program that links the crate.
-  The standalone service does not yet: it refuses `enforce` on an `epd` binding with a pressure line.
 - A sessions rule places no encode item.
 - A canary on an `epd` binding is refused in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes): its prompt size, tenant, priority or a header.

@@ -72,7 +72,7 @@ use crate::{
         spec::AppliedSpec,
     },
     engine::{
-        decision::{Decision, ShedReason, Target},
+        decision::{Decision, LimitAmount, ShedReason, Target},
         demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::{
@@ -1075,6 +1075,7 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
             emptied_by: shed.emptied_by.to_owned(),
             retry_after_secs: u32::from(shed.retry_after_secs),
             wait_allowed: shed.wait_allowed,
+            amount: limit_amount(shed.amount).into(),
         }),
         Decision::Queue(queue) => Outcome::Queue(proto::Queue {
             ticket: queue.ticket,
@@ -1106,6 +1107,19 @@ const fn shed_reason(reason: ShedReason) -> proto::ShedReason {
         ShedReason::NoEndpoints => proto::ShedReason::NoEndpoints,
         ShedReason::PolicyDeclined => proto::ShedReason::PolicyDeclined,
         ShedReason::Deadline => proto::ShedReason::Deadline,
+    }
+}
+
+/// The amount a shed names as the wire says it: a limit's shed names the
+/// first amount that had no room, and every other shed names none.
+const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
+    match amount {
+        None => proto::LimitAmount::Unspecified,
+        Some(LimitAmount::Requests) => proto::LimitAmount::Requests,
+        Some(LimitAmount::Tokens) => proto::LimitAmount::Tokens,
+        Some(LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
+        Some(LimitAmount::UncachedTokens) => proto::LimitAmount::UncachedTokens,
+        Some(LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
     }
 }
 

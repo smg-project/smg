@@ -40,7 +40,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
 | [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
 | `match.priority` | Yes | Not yet proved | Yes | `stating_priorities` |
-| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding. Not beside `override: allowed` | No | No | `asking_by_placing_calls`, on a `single` binding. Not beside `override: allowed` |
+| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding. On a `pd-pair` binding: not yet proved. Not beside `override: allowed` | No | No | `asking_by_placing_calls`, on a `single` or a `pd-pair` binding. Not beside `override: allowed` |
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
@@ -53,7 +53,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `log-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
-| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | No: the controller refuses the spec | No: it refuses the spec | `holding_requests` |
+| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's line of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Not yet proved | No | No | Yes |
 | A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
@@ -97,7 +97,5 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A dry run of an audit.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
-- The amount in a rate limit's refusal, where the controller decides the request: that 429 names none.
-  A gateway or a library program names it for a request that it decides by itself: `requests` or `tokens`.
 
 [The whole list](../REFERENCE.md#what-is-not-built-yet) describes each case in full, with what refuses it and where it runs.

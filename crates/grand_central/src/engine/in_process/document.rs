@@ -92,13 +92,6 @@ pub(super) enum PairBeside {
     /// and its document takes this word too. What this module says of a
     /// document that holds requests, on the road of a pair and on the
     /// road of a lease's words, it says of such a document as well.
-    ///
-    /// A document that states a limit of tokens says this word too,
-    /// whether or not an admission of it keeps a booking
-    /// ([`InForce::settles`]). Its every pair's first decision takes a
-    /// road of its own, which charges and judges the pair, holds it where
-    /// an admission holds its band, and keeps what the limits charged it
-    /// behind its issue ([`super::pair::decided`]).
     Holds,
 }
 
@@ -123,6 +116,16 @@ pub(in crate::engine) struct InForce {
     /// place and lands ([`Decided::Alone`](crate::engine::Decided::Alone)). A
     /// decision asks it by one kind ([`Self::takes`]) or of a lease's four
     /// ([`Self::hears_leases`]).
+    ///
+    /// The kinds stand as under the same document with no limit of tokens
+    /// ([`Engine::hears_untrued`](crate::engine::Engine::hears_untrued)),
+    /// and so does every word of the document that is read of them. A
+    /// limit's true-up takes the end of a lease, and of no lease but the
+    /// one of a request that the limit charged: that request keeps its
+    /// lease by the word of its own charge
+    /// ([`Beside::Kept`](super::with_shadow::Beside::Kept)),
+    /// whatever these kinds say. A leased placement tells its end by a
+    /// word of its own ([`Self::tells_ends`]).
     hears: EventSet,
     /// The kinds the document takes of a pick its session table has no
     /// word for: [`Self::hears`] without the table's own, read once, here.
@@ -141,21 +144,7 @@ pub(in crate::engine) struct InForce {
     /// asks neither it is the whole answer behind that test. Under one whose
     /// table alone takes a word, a place is the whole answer all the same
     /// ([`Self::hears_beside_table`]).
-    ///
-    /// The word stands as under the same document with no limit of tokens
-    /// ([`Engine::hears_untrued`](crate::engine::Engine::hears_untrued)).
-    /// A limit's true-up takes the end of a lease, and no limit charges
-    /// the request of a place that one pick decides: its binding names no
-    /// admission. So that place stays its request's whole answer under a
-    /// limit of tokens, and the request pays nothing at its end.
     pub(super) leases_or_samples: bool,
-    /// Whether a stage, a count of sends or the session table takes a word
-    /// on the lease of a place one pick decided, and whether a stage or a
-    /// count does beside the table: [`Self::hears_leases`] and
-    /// [`Self::hears_leases_of`] for a pick the table has no word for, as
-    /// under the same document with no limit of tokens
-    /// ([`Self::leases_or_samples`]). Read once, here.
-    pub(super) place_hears_leases: (bool, bool),
     /// Whether a count of sends is all that takes a word of a lease under
     /// the document, which keeps no sample
     /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone)),
@@ -283,10 +272,12 @@ pub(in crate::engine) struct InForce {
     /// request whose list's word names such a place, and no other request
     /// pays for it.
     ///
-    /// A document that states a limit of tokens says no
-    /// ([`Self::settles`]): the charge ahead of a pick keeps no word, and
-    /// the end of such a request's lease trues it up by one. Its request
-    /// is made and charged at its whole decision.
+    /// A place whose admission states a limit of tokens is none of these
+    /// places, under either word
+    /// ([`Engine::picks_charged`](crate::engine::Engine::picks_charged)):
+    /// the charge ahead of a pick keeps no word, and the end of such a
+    /// request's lease trues it up by one. Its request is made and charged
+    /// at its whole decision.
     pub(super) notes_charged: bool,
     /// Whether a labelled place of the document is charged ahead of its
     /// pick ([`Engine::charges_labelled`](crate::engine::Engine::charges_labelled)),
@@ -305,6 +296,16 @@ pub(in crate::engine) struct InForce {
     /// no profile for the request's model, where a request ends at a
     /// whole decision under any other document.
     pub(super) draws_charged: bool,
+    /// Whether the ask of a key that the call makes first
+    /// ([`SingleFirst::Key`]) lets a request that states one follow its
+    /// key's settled pin with no request made: a single place of the
+    /// document is its sessions rule's by assignment for a request with no
+    /// key, under a rule that holds no cap of a key's requests
+    /// ([`Engine::follows_settled`](crate::engine::Engine::follows_settled)).
+    /// Read once, here: the call reads it behind a short path that left a
+    /// keyed request to its rule, and under any other document such a
+    /// request is made at once.
+    pub(super) follows_settled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -346,22 +347,33 @@ pub(in crate::engine) struct InForce {
     /// Whether an admission of the document that is on states a limit of
     /// tokens
     /// ([`Admitted::trues_up`](crate::engine::framework::admission::Admitted::trues_up)),
-    /// read once, here. Such a document keeps what each request was
-    /// charged until its lease's end, in a host's own process, and each
-    /// of its requests takes a road of its own for it. A made single
-    /// request tests the word in its admission's arm
-    /// ([`super::signals::decide`]): at a call's first ask behind the
-    /// word that a limit stands ([`Self::charges`]), at a later ask
-    /// behind the word that an admission is on. Two more places test it,
-    /// each once: a pair's first decision under a
-    /// document that turns an admission on, atop that arm and ahead of
-    /// its judge ([`super::pair::decided`]), and the decode call of a
-    /// pair behind a lease told apart, where it issues the side. A
-    /// request of a document that turns no admission on tests it nowhere. A
-    /// lease's word tests it behind the compare that tells another
-    /// document's lease ([`Self::tells_own`]), so a word of a lease of a
-    /// document that states no limit of tokens tests it nowhere.
+    /// read once, here. Such a document keeps what such a limit charged a
+    /// request until its lease's end, in a host's own process, and a
+    /// request that one charged takes a road of its own for it. A request
+    /// that none charged keeps the road of a document that states no
+    /// limit of tokens: its binding names no admission, or one whose
+    /// limits count no token. A made single request tests the word in its
+    /// admission's arm ([`super::signals::decide`]): at a call's first ask
+    /// behind the word that a limit stands ([`Self::charges`]), at a later
+    /// ask behind the word that an admission is on. Two more places test
+    /// it, each once: a pair's first decision under a document that turns
+    /// an admission on, ahead of its judge ([`super::pair::decided`]), and
+    /// the decode call of a pair behind a lease told apart, where it
+    /// issues the side. A request of a document that turns no admission on
+    /// tests it nowhere. A lease's word tests it behind the compare that
+    /// tells another document's lease ([`Self::tells_own`]), so a word of
+    /// a lease of a document that states no limit of tokens tests it
+    /// nowhere.
     pub(super) settles: bool,
+    /// Whether a leased placement of the document tells its end
+    /// ([`Loaded::tells_ends`]): a stage or the session table takes the
+    /// end of a lease ([`Self::takes`]), or the document states a limit of
+    /// tokens ([`Self::settles`]), whose true-up takes the end of a lease.
+    /// Read once, here. Under a limit of tokens the word is the
+    /// document's, and no one lease's: every leased placement of such a
+    /// document tells its end, and the limits take that of a request they
+    /// charged.
+    tells_ends: bool,
     /// The generation whose leases the engine tells their words in line
     /// ([`DecisionEngine::say`]): the document's own. A word of a lease
     /// that bears another number takes the door out of line, as a lease of
@@ -555,9 +567,13 @@ pub(super) enum SingleFirst {
     /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
     /// The table has no word for a request that states no key, so its pick
     /// is the whole of what the document asks of it, and nothing of it is
-    /// built. A request that states a key is its rule's: it is made with
-    /// the key that test derived, and decided. A request that is not plain,
-    /// or that states a route's rule, is asked a decision.
+    /// built. A request that states a key is its rule's. Where the rule's
+    /// assignment decides a request with no key and the rule holds no cap,
+    /// it follows its key's settled pin, with no request made either
+    /// ([`InForce::follows_settled`]): its placement owes the table the
+    /// request's dispatch under no lease. Any other is made with the key
+    /// that test derived, and decided. A request that is not plain, or that states a
+    /// route's rule, is asked a decision.
     ///
     /// It stands between the two words beside it: the call's out-of-line
     /// arm reads the three by one comparison with the middle one
@@ -726,8 +742,13 @@ impl InForce {
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
-        let hears = spec.engine().hears();
+        // The two words of a lease stand as under no limit of tokens: a
+        // request that such a limit charged keeps its lease by the word
+        // of its own charge. The end of a lease is the true-up's all the
+        // same, so a leased placement tells it under such a limit.
+        let hears = spec.engine().hears_untrued();
         let hears_beside_table = spec.engine().hears_beside_table();
+        let tells_ends = spec.engine().hears().contains(EventKind::Completed);
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
@@ -746,14 +767,6 @@ impl InForce {
             && !samples
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
-        // What a place one pick decided reads: the same words but for a
-        // limit's true-up, which no request of such a place is owed.
-        let (untrued, untrued_beside_table) = engine.hears_untrued();
-        let place_hears_leases = (
-            untrued.intersects(EventSet::LEASE),
-            untrued_beside_table.intersects(EventSet::LEASE),
-        );
-        let place_leases_or_samples = place_hears_leases.0 || samples;
         let owes_sends_alone = engine.owes_sends_alone();
         let owes_sends_unadmitted = engine.owes_sends_unadmitted();
         let draws = owes_sends_alone && !spec.names_key_source();
@@ -785,21 +798,14 @@ impl InForce {
         // And no binding names a source of a routing value: a request
         // made states its key, which its placement names, and a pick
         // names none.
-        //
-        // Both words read what a place one pick decided reads: a limit's
-        // true-up is owed to no request of such a place. So under a limit
-        // of tokens the call still asks a place first, and a place of a
-        // binding that names no admission is picked as ever. The pick
-        // ahead names no charged place, and no charged pick stands there
-        // (`picks_charged`): such a request takes its whole decision.
-        let picked_by_request = !place_leases_or_samples
+        let picked_by_request = !leases_or_samples
             && !estimates
             && engine.singles_alone_by_request()
             && spec.view_headers().next().is_none()
             && !spec.names_key_source();
         let single_first = if spec.names_target() {
             SingleFirst::Target
-        } else if picked_by_request || (!place_leases_or_samples && engine.singles_alone()) {
+        } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {
             SingleFirst::Place
         } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
@@ -828,8 +834,7 @@ impl InForce {
         Self {
             hears,
             hears_beside_table,
-            leases_or_samples: place_leases_or_samples,
-            place_hears_leases,
+            leases_or_samples,
             owes_sends_alone,
             owes_sends_unadmitted,
             single_first,
@@ -839,24 +844,26 @@ impl InForce {
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,
             holds_labels,
-            picks_labelled: !place_leases_or_samples && engine.picks_labelled(),
+            picks_labelled: !leases_or_samples && engine.picks_labelled(),
             picks_charged: !leases_or_samples && engine.picks_charged(),
-            notes_charged: leases_or_samples && !samples && !settles && engine.picks_charged(),
+            notes_charged: leases_or_samples && !samples && engine.picks_charged(),
             charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
+            follows_settled: single_first == SingleFirst::Key && engine.follows_settled(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
-            pair_beside: match (held_bands.is_some() || settles, admits, any_shadow) {
-                (true, _, _) => PairBeside::Holds,
-                (false, true, _) => PairBeside::Judges,
-                (false, false, true) => PairBeside::Shadows,
-                (false, false, false) => PairBeside::Nothing,
+            pair_beside: match (held_bands, admits, any_shadow) {
+                (Some(_), _, _) => PairBeside::Holds,
+                (None, true, _) => PairBeside::Judges,
+                (None, false, true) => PairBeside::Shadows,
+                (None, false, false) => PairBeside::Nothing,
             },
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
             settles,
+            tells_ends,
             tells_in_line: spec.generation(),
             tells_own: spec.generation(),
             unborne: None,
@@ -880,8 +887,9 @@ impl InForce {
     /// that no document of the engine bears, where one is known
     /// ([`Self::unborne`]).
     ///
-    /// Under a document one of whose admissions holds requests, or states
-    /// a limit of tokens ([`Self::pair_beside`] says either), no lease
+    /// Under a document one of whose admissions holds requests
+    /// ([`Self::pair_beside`]), or states a limit of tokens
+    /// ([`Self::settles`]), no lease
     /// is told in line ([`Self::tells_in_line`]): the word stands at the
     /// number above the document's own, which no lease told under the
     /// document bears. Each document's number is above the one before.
@@ -910,7 +918,7 @@ impl InForce {
         };
         let unborne = self.unborne;
         let apart = |own: u64| own.checked_add(1).or(unborne).unwrap_or(own);
-        if self.pair_beside == PairBeside::Holds {
+        if self.pair_beside == PairBeside::Holds || self.settles {
             self.tells_in_line = apart(own);
         }
         if self.settles {
@@ -918,7 +926,7 @@ impl InForce {
         }
         let named = self.named.iter_mut();
         for named in named.filter_map(|named| named.document.as_mut()) {
-            if named.pair_beside == PairBeside::Holds {
+            if named.pair_beside == PairBeside::Holds || named.settles {
                 named.tells_in_line = apart(named.spec.generation());
             }
             if named.settles {
@@ -1423,14 +1431,16 @@ impl Deref for Loaded<'_, '_> {
 }
 
 impl<'d> Loaded<'_, 'd> {
-    /// Whether the document this decision runs under takes events of
-    /// `kind` ([`InForce::takes`]): what the call that places a
-    /// request states of its placement, for the split that keeps something
-    /// for a word of that kind
-    /// ([`Placement::sides`](crate::tracking::Placement::sides)).
+    /// Whether a leased placement of the document this decision runs under
+    /// tells its end ([`InForce::tells_ends`]): what the call that places
+    /// a request states of its placement, for the split that keeps
+    /// something for that word
+    /// ([`Placement::sides`](crate::tracking::Placement::sides)). A stage
+    /// or the session table takes a lease's end, or the document states a
+    /// limit of tokens, whose true-up takes the end of a lease.
     #[inline]
-    pub(crate) fn takes(self, kind: EventKind) -> bool {
-        self.document.takes(kind)
+    pub(crate) fn tells_ends(self) -> bool {
+        self.document.tells_ends
     }
 
     /// What hears a word of a lease issued under `generation`, by the

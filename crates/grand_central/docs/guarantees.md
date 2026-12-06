@@ -1037,6 +1037,10 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - `InProcess::place` can give a single request no lease where tallies of sends alone take that word: its placement owes its send.
   Every tally of sends in force counts that send once, a tally built since too.
 
+- `InProcess::place` can give a single request with a session key no lease where the session table alone takes that word.
+  It follows its key's pin, and its placement owes the table its send.
+  The table hears it once, as a lease's dispatch, whatever spec is in force then.
+
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
 
 - A pair whose request states a later decode holds its lease under either spec.

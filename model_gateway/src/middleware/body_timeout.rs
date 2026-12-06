@@ -12,7 +12,8 @@
 //! admission or a slow handler never trips them. A read the payload limit
 //! ended is answered here too, as 413: the limit layers sit outside this
 //! wrapper, which boxes their error once more, past where the JSON
-//! extractor's own 413 branch looks for it.
+//! extractor's own 413 branch looks for it. Under `stall_only` the
+//! handler's own answer to such a read stands.
 
 use std::{
     future::Future,
@@ -78,6 +79,9 @@ pub struct RequestBodyTimeouts {
     stall: Option<Duration>,
     /// Longest read overall (`request_timeout_secs`).
     total: Duration,
+    /// Whether a body that crosses the payload limit is answered 413 here;
+    /// where not, the handler's own answer to the cut body stands.
+    answers_too_large: bool,
 }
 
 impl RequestBodyTimeouts {
@@ -88,6 +92,20 @@ impl RequestBodyTimeouts {
                 secs => Some(Duration::from_secs(secs)),
             },
             total: Duration::from_secs(config.request_timeout_secs),
+            answers_too_large: true,
+        }
+    }
+
+    /// The stall clock alone, with no bound on the read overall: for a body
+    /// that may be long and still live (an upload), where only a client that
+    /// stops sending is ended. A total no instant can hold is a deadline that
+    /// never comes ([`deadline_from_now`]). A body over the payload limit
+    /// keeps the handler's own answer to it.
+    pub(crate) fn stall_only(self) -> Self {
+        Self {
+            total: Duration::MAX,
+            answers_too_large: false,
+            ..self
         }
     }
 }
@@ -129,7 +147,7 @@ fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response
                 format!("Request body was not complete after {timeout_secs} seconds"),
             )
         }
-        TOO_LARGE => request_body_too_large_response(),
+        TOO_LARGE if timeouts.answers_too_large => request_body_too_large_response(),
         _ => response,
     }
 }
@@ -299,7 +317,7 @@ impl Drop for UploadWait {
 
 /// `body` under the upload wait this layer's body measures, for a reader
 /// outside the layer: the WASM request hook, which reads the body ahead of
-/// it, and the multipart routes, which stand under no body deadline.
+/// it.
 pub(crate) fn upload_measured(body: Body) -> Body {
     Body::new(UploadMeasured {
         inner: body,

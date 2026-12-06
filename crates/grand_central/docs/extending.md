@@ -117,7 +117,7 @@ This holds there in this build:
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
   A request that states none is charged one request and no token.
 
-- A limit of tokens trues a request up at its lease's end, so under such a spec a pick takes a lease.
+- A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
   A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
 
@@ -132,8 +132,11 @@ This holds there in this build:
 - A retry is given no tokens back, and pays what it used beyond the size it states.
   So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
 
-- A request whose binding names no admission keeps the place that one pick decides, under a limit of tokens too.
-  It holds no lease for the limit, and pays nothing at its end.
+- A request that no limit of tokens charges is placed and leased as under a spec that states none.
+  Its binding names no admission, or one whose limits count no token.
+  It keeps its pick or its draw ahead of a request's making, and holds no lease for the limit.
+
+- A request that follows its key's settled pin ahead of its making is one of them: its binding names no admission that is on.
 
 - The charge of a single request is kept under its seed until that end.
   A host that makes its own requests states a seed of its own for each, `RequestFacts::seed`: two requests under one seed at once share one record.

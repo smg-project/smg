@@ -3,7 +3,7 @@
 A profile of a policy spec names its stages: some filters, some scorers and one picker.
 This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
 
-The [README](../README.md#built-in-stages) has the short tables.
+[The reference tables](reference-tables.md) have the short tables.
 The [policy spec's page](policy-spec.md) shows where a profile names its stages.
 
 ## Filters

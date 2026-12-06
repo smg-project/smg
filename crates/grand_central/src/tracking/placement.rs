@@ -73,7 +73,7 @@ use smg_worker::registry::Generation;
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
-    lease::{EventKind, Outcome, Side},
+    lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -82,7 +82,7 @@ use crate::{
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
         in_process::{InProcess, Loaded},
         records::worker_id,
-        view::WorkerId,
+        view::{Session, WorkerId},
         Overlap, PlaceRequest, Unplaced,
     },
     store::GatewayId,
@@ -112,7 +112,8 @@ pub(crate) type DecodeParts<'p> = (
 /// The same pointer holds two things more, which are no encoder: what a
 /// placement the host's own engine made under a controller tells that
 /// controller (`Asked::place`), and the send a placement owes its engine's
-/// counts of sends under no lease ([`InProcess::place`]). A placement is no
+/// counts of sends under no lease ([`InProcess::place`]), or its session
+/// table where the request followed its key's pin. A placement is no
 /// wider for either, and the encoders read as they do without them: none
 /// for a request with no item.
 #[derive(Debug, Default)]
@@ -120,7 +121,7 @@ pub struct Encoders(Option<Box<Named>>);
 
 /// What a placement keeps behind its one pointer, in one room: what an
 /// encode request's placement names of its encoders, and the send a
-/// placement owes under no lease ([`SendOwed`]). A placement that owes
+/// placement owes under no lease ([`Owed`]). A placement that owes
 /// its send allocates this room and no other, as a lease's guard is one
 /// room. The tell of a placement its controller did not place
 /// (`Placement::tells`, under the feature `follower`) rides the pointer
@@ -129,7 +130,7 @@ pub struct Encoders(Option<Box<Named>>);
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
-    send: Option<SendOwed>,
+    send: Option<Owed>,
     #[cfg(feature = "follower")]
     tell: Option<Box<Tell>>,
 }
@@ -231,6 +232,82 @@ impl SendOwed {
     }
 }
 
+/// What the call that placed a request states of the pin it followed with
+/// no request made ([`InProcess::place`]): what a lease of the request
+/// would state of it to the session table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Followed {
+    /// The key's session.
+    pub(crate) key: Session,
+    /// The pin's worker, by the id the table holds it under.
+    pub(crate) worker: WorkerId,
+    /// The follow's instant on its engine's clock: the instant a lease of
+    /// the request is issued at.
+    pub(crate) at_micros: u64,
+}
+
+/// The send a placement owes its engine's session table under no lease:
+/// the placement of a request that followed its key's settled pin with no
+/// request made ([`Encoders::following`]). Its send tells the table what a
+/// lease's dispatch tells it ([`InProcess::pin_sent`]). The table reads
+/// that word as it stands then: where a claim took the pin's place since
+/// the follow, the worker joins the key's pins again. The send rides the
+/// pointer of the placement's encoders, in the slot of a send owed to the
+/// counts ([`Owed`]), and its states are that send's ([`Owes`]).
+struct PinOwed {
+    door: &'static InProcess,
+    stated: Followed,
+    owes: Owes,
+}
+
+impl fmt::Debug for PinOwed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut send = f.debug_struct("PinOwed");
+        send.field("stated", &self.stated).field("owes", &self.owes);
+        send.finish_non_exhaustive()
+    }
+}
+
+impl PinOwed {
+    /// The request went out: the session table is told the dispatch, once.
+    /// A second word says nothing, as a lease's second dispatch says
+    /// nothing. Out of line: the word of a send owed to the counts keeps
+    /// the body it had ([`Encoders::send_said`]).
+    #[inline(never)]
+    fn sent(&mut self) {
+        if self.owes != Owes::Send {
+            return;
+        }
+        self.owes = Owes::End;
+        self.door.pin_sent(self.stated);
+    }
+
+    /// The side ended with an outcome. A send never said is said first, as
+    /// a lease's end with no dispatch says its dispatch first: a request
+    /// whose send failed was sent. Out of line, as its send is.
+    #[inline(never)]
+    fn ended(&mut self) {
+        self.sent();
+        self.owes = Owes::Nothing;
+    }
+}
+
+/// The send a placement owes under no lease, in the one slot its room has
+/// for it ([`Named`]): to its engine's counts of sends, or to its session
+/// table. A placement owes one of the two or neither, and the slot is as
+/// wide as the wider of them: the room is no wider for the second.
+///
+/// Each reader of the slot asks for a send owed to the counts first, and
+/// for one owed to the session table behind it, whose words stand out of
+/// line ([`PinOwed::sent`]).
+#[derive(Debug)]
+enum Owed {
+    /// To the counts of sends ([`Encoders::owing`]).
+    Counts(SendOwed),
+    /// To the session table ([`Encoders::following`]).
+    Table(PinOwed),
+}
+
 impl Encoders {
     /// The encoders the call that placed a request read for it: `workers`
     /// in the placed keys' order, and whether the items were placed as
@@ -242,7 +319,7 @@ impl Encoders {
 
     /// The room behind the pointer: the encoders named, the send owed
     /// where one is, and no tell yet.
-    fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<SendOwed>) -> Box<Named> {
+    fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<Owed>) -> Box<Named> {
         Box::new(Named {
             workers,
             one,
@@ -273,7 +350,7 @@ impl Encoders {
         stated: Unleased,
         decided: Instant,
     ) -> Self {
-        let send = SendOwed {
+        let send = Owed::Counts(SendOwed {
             door,
             worker: rank.0,
             dp_rank: rank.1,
@@ -281,7 +358,7 @@ impl Encoders {
             decided,
             owes: Owes::Send,
             share: Share::default(),
-        };
+        });
         Self(Some(Self::room(Box::default(), false, Some(send))))
     }
 
@@ -291,10 +368,25 @@ impl Encoders {
     #[inline]
     #[must_use]
     pub(crate) fn stating(mut self, share: Share) -> Self {
-        if let Some(send) = self.send() {
+        if let Some(Owed::Counts(send)) = self.send() {
             send.share = share;
         }
         self
+    }
+
+    /// No encoder, and one send owed to the session table under no lease,
+    /// behind the pointer: the one room of a placement that followed its
+    /// key's settled pin with no request made ([`PinOwed`]). `door` is the
+    /// engine that followed the pin, and `stated` what its call states of
+    /// it. The call that places a request makes it.
+    #[inline]
+    pub(crate) fn following(door: &'static InProcess, stated: Followed) -> Self {
+        let pin = Owed::Table(PinOwed {
+            door,
+            stated,
+            owes: Owes::Send,
+        });
+        Self(Some(Self::room(Box::default(), false, Some(pin))))
     }
 
     /// Whether a send owed or a tell rides the pointer: one test for a
@@ -308,27 +400,34 @@ impl Encoders {
 
     /// The send owed behind the pointer, for a placement that owes one.
     #[inline]
-    fn send(&mut self) -> Option<&mut SendOwed> {
+    fn send(&mut self) -> Option<&mut Owed> {
         self.0.as_deref_mut()?.send.as_mut()
     }
 
     /// `side` of a request placed under no lease went out: a send owed
     /// behind the pointer is counted, at the clock read here
-    /// ([`SendOwed::sent`]). An encode side's word counts nothing, as it
-    /// says nothing under a lease. Out of line: the send of a leased
+    /// ([`SendOwed::sent`]), and one owed to the session table is told
+    /// there ([`PinOwed::sent`]). An encode side's word counts nothing, as
+    /// it says nothing under a lease. Out of line: the send of a leased
     /// placement keeps its body.
     #[inline(never)]
     fn send_said(&mut self, side: Side) {
-        if let Some(send) = self.send().filter(|_| side != Side::Encode) {
+        let Some(named) = self.0.as_deref_mut().filter(|_| side != Side::Encode) else {
+            return;
+        };
+        if let Some(Owed::Counts(send)) = named.send.as_mut() {
             send.sent(Instant::now());
+        } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
+            pin.sent();
         }
     }
 
     /// `side` ended with an outcome: what rides the pointer hears it. A
     /// tell is told `told` ([`Tell::ended`]). A send owed under no lease
-    /// ends ([`SendOwed::ended`]), under any side but an encode's, which
-    /// ends no side of the request. Out of line, and one call for both:
-    /// the end of a placement keeps the body it had beside a tell alone.
+    /// ends ([`SendOwed::ended`], [`PinOwed::ended`]), under any side but
+    /// an encode's, which ends no side of the request. Out of line, and
+    /// one call for both: the end of a placement keeps the body it had
+    /// beside a tell alone.
     #[inline(never)]
     fn riders_end(&mut self, side: Side, told: Option<&Outcome>, at: impl FnOnce() -> Instant) {
         let Some(named) = self.0.as_deref_mut() else {
@@ -340,19 +439,31 @@ impl Encoders {
         }
         #[cfg(not(feature = "follower"))]
         let _ = told;
-        if let Some(send) = named.send.as_mut().filter(|_| side != Side::Encode) {
+        if side == Side::Encode {
+            return;
+        }
+        if let Some(Owed::Counts(send)) = named.send.as_mut() {
             send.ended(at);
+        } else if let Some(Owed::Table(pin)) = named.send.as_mut() {
+            pin.ended();
         }
     }
 
     /// Whether what rides the pointer still owes a word: a send or its
-    /// end ([`SendOwed`]), or a side's end to tell ([`Self::owes_tell`]).
-    /// One test for a placement that names nothing here.
+    /// end ([`SendOwed`], [`PinOwed`]), or a side's end to tell
+    /// ([`Self::owes_tell`]). One test for a placement that names nothing
+    /// here.
     #[inline]
     fn owes(&self) -> bool {
         self.0.as_deref().is_some_and(|named| {
             let send = named.send.as_ref();
-            let owes = send.is_some_and(|send| send.owes != Owes::Nothing);
+            let owes = if let Some(Owed::Counts(send)) = send {
+                send.owes != Owes::Nothing
+            } else if let Some(Owed::Table(pin)) = send {
+                pin.owes != Owes::Nothing
+            } else {
+                false
+            };
             #[cfg(feature = "follower")]
             let owes = owes || named.tell.as_deref().is_some_and(Tell::owes);
             owes
@@ -360,10 +471,17 @@ impl Encoders {
     }
 
     /// The id of the worker a send owed behind the pointer goes to: the
-    /// target's, as its decision knew it. `None` for a placement that
-    /// owes no send under no lease.
+    /// target's, as its decision knew it, or the pin's that the request
+    /// followed. `None` for a placement that owes no send under no lease.
     fn sends_to(&self) -> Option<WorkerId> {
-        self.0.as_deref()?.send.as_ref().map(|send| send.worker)
+        let send = self.0.as_deref()?.send.as_ref();
+        if let Some(Owed::Counts(send)) = send {
+            Some(send.worker)
+        } else if let Some(Owed::Table(pin)) = send {
+            Some(pin.stated.worker)
+        } else {
+            None
+        }
     }
 
     /// The tell behind the pointer, for a placement that tells: one test
@@ -555,7 +673,10 @@ pub struct Placement<'a> {
     /// it, and one line of `std::mem::take` does that. The placement then
     /// tells its controller nothing, and its send is not counted: the
     /// count of sends reads its worker one send short until that worker's
-    /// next report. Such a placement answers that no event is owed
+    /// next report. The send of a request that followed its key's settled
+    /// pin is then not told to the session table either: where a claim
+    /// took that pin's place since the follow, the worker stays out of the
+    /// key's pins. Such a placement answers that no event is owed
     /// ([`Self::owes_events`]). Where it owed its send under no lease, its
     /// id ([`Self::id`]) is then the fingerprint of the worker's address:
     /// another id where the host states ids of its own.
@@ -732,7 +853,7 @@ impl Placement<'_> {
                 // lease goes to the stages that stood at its issue,
                 // whatever document is in force when the placement is
                 // split.
-                held.set_takes_end(engine.takes(EventKind::Completed));
+                held.set_takes_end(engine.tells_ends());
                 held.take(index)?;
                 Encoders::default()
             }
@@ -807,6 +928,19 @@ impl Placement<'_> {
             named: None,
             held,
         })
+    }
+
+    /// Keeps `blocks` with a pair's lease: the count its placing call took
+    /// for the request's estimated uncached tokens
+    /// ([`DecisionGuard::keep_held_blocks`]), which the pair's decode
+    /// decided again states ([`Self::decode_again`]). The call that places
+    /// a pair says it, under a spec a binding of which matches by that
+    /// estimate. A placement that holds no lease keeps nothing: no decode
+    /// of it is decided again.
+    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+        if let Some(held) = self.held.guard_mut() {
+            held.keep_held_blocks(blocks);
+        }
     }
 
     /// The request's items go out to their encoders from here, ahead of
@@ -944,7 +1078,9 @@ impl Placement<'_> {
     /// Three things are owed. A side placed under a lease that has not
     /// ended: the engine's stages hear its words. A send the placement
     /// owes the engine's counts of sends under no lease
-    /// ([`InProcess::place`]), until the side's end is said, as under a lease.
+    /// ([`InProcess::place`]), until the side's end is said, as under a lease:
+    /// so too the send of a request that followed its key's settled pin
+    /// with no request made, which the engine's session table hears.
     /// And a side whose end the host's controller is still to be told: of
     /// a placement the host's own engine made of a request that
     /// controller was to place (`Asked::place`), under a lease or under
@@ -963,6 +1099,13 @@ impl Placement<'_> {
             Some(held) => held.owes(),
             None => self.encoders.owes(),
         }
+    }
+
+    /// Whether the placement holds a lease's guard, for the cases: the word
+    /// of [`Self::owes_events`] does not say it.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn leased(&self) -> bool {
+        self.held.guard().is_some()
     }
 
     /// Whether the pair's decode stands chosen, as the lease's guard says
@@ -1353,7 +1496,9 @@ impl Placement<'_> {
     ///
     /// A placement that owes its send under no lease ([`InProcess::place`])
     /// counts it here, once, in every count of sends in force: under any
-    /// side but an encode's, as a single request's lease goes out.
+    /// side but an encode's, as a single request's lease goes out. One
+    /// that followed its key's settled pin tells the session table its
+    /// dispatch here, once, as its lease would.
     pub fn sent(&mut self, side: Side) {
         let Some(held) = self.held.guard_mut() else {
             self.encoders.send_said(side);
@@ -1391,8 +1536,8 @@ impl Placement<'_> {
     /// first, at the same instant: the stages hear a request's events in
     /// their order, and one that times a request from its dispatch reads a
     /// span of zero for it. A placement that owes its send under no lease
-    /// ([`InProcess::place`]) counts a send never said the same way, and owes
-    /// nothing from here.
+    /// ([`InProcess::place`]) counts a send never said the same way, or
+    /// tells it to the session table, and owes nothing from here.
     pub fn ended(&mut self, side: Side, outcome: Outcome) {
         self.end(side, outcome, Instant::now);
     }

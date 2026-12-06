@@ -1049,7 +1049,8 @@ impl StageRegistry {
     ///
     /// The validator takes over this catalog a binding that matches by the
     /// estimate (`match.uncached_tokens`), on a binding of the `single`
-    /// plan. Over any other it refuses the field as not in this build, by
+    /// plan or of the `pd-pair` plan: a pair is estimated over its prefill
+    /// list. Over any other it refuses the field as not in this build, by
     /// its path: under a host that states no estimate such a binding would
     /// take no request, or every one. So it does over the standalone
     /// controller's catalog, whose requests are made of frames
@@ -1172,12 +1173,6 @@ impl StageRegistry {
     /// own text, a frame that names a profile states that place alone. The
     /// validator takes them as over a catalog that lends no ring, which
     /// the controller's says.
-    ///
-    /// Over this catalog the validator refuses an admission under
-    /// `enforce` with a line, on a binding of the plan `epd`, as it
-    /// refuses a match by the estimate. A frame with an item is decided at
-    /// the entry that issues no lease, which takes no step: no hold would
-    /// take that request.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;

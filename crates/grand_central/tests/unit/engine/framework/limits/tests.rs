@@ -1,4 +1,7 @@
-use std::{mem::size_of, thread};
+use std::{
+    mem::{align_of, size_of, size_of_val},
+    ptr, thread,
+};
 
 use super::*;
 
@@ -315,6 +318,47 @@ fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     let bytes = limit.slots() * (32 + 1) + SHARDS * 16;
     assert_eq!(bytes, 4_325_632, "sixteen tables of 8,192 slots each");
     assert_eq!(bytes / TENANTS, 66);
+}
+
+/// Where `part` begins inside `whole`, in bytes.
+fn begins_in<W, P>(whole: &W, part: &P) -> usize {
+    ptr::from_ref(part) as usize - ptr::from_ref(whole) as usize
+}
+
+#[test]
+fn a_charged_request_writes_one_cache_line_of_its_lock() {
+    assert_eq!(
+        (size_of::<State>(), align_of::<State>()),
+        (128, 128),
+        "the state begins on a cache line of its own and fills its lines"
+    );
+    let state = State::new(LimitBy::Admission);
+    let Counters::Admission(lock) = &state.counters else {
+        panic!("a limit by admission keeps one lock");
+    };
+    let data = lock.lock();
+    let (counter, judged) = &*data;
+    let data_at = begins_in(&state, &*data);
+    assert!(
+        begins_in(&state, lock) < data_at,
+        "the lock's byte lies ahead of its data"
+    );
+    let written = [
+        data_at,
+        begins_in(&state, counter) + size_of_val(counter),
+        begins_in(&state, &judged.passed) + size_of_val(&judged.passed),
+    ];
+    assert!(
+        written.iter().all(|&end| end <= 64),
+        "the lock's byte, the counter and the pass count lie on the first line: {written:?}"
+    );
+    let shard = Shard::<2>::default();
+    let counted = shard.0.lock();
+    let passed = begins_in(&shard, &counted.judged.passed) + size_of_val(&counted.judged.passed);
+    assert!(
+        passed <= 64,
+        "a shard's pass count lies on its first line: {passed}"
+    );
 }
 
 #[test]

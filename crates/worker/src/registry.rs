@@ -323,6 +323,10 @@ pub struct WorkerRegistry<G> {
     /// the entries a reader of the map can see.
     retry_overrides_allowing: AtomicUsize,
 
+    /// The entries of `model_retry_configs`, moved by the same writes as
+    /// `retry_overrides_allowing`: a read that finds none asks no map.
+    retry_overrides_stored: AtomicUsize,
+
     /// Per model, the members that entered as imports from a peer.
     /// Written with the members themselves, inside the guard of the model's
     /// index entry, so it names exactly the imports the entry holds. An
@@ -427,6 +431,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 MODEL_MAP_SHARDS,
             )),
             retry_overrides_allowing: AtomicUsize::new(0),
+            retry_overrides_stored: AtomicUsize::new(0),
             worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
             import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // Sized for fleet-scale bursts (startup registration, probe
@@ -1224,6 +1229,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// When retries are disabled for the group, the stored `max_retries` is
     /// always 1.
     pub fn get_retry_config(&self, model_id: &str) -> Option<RetryConfig> {
+        if self.retry_overrides_stored.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.model_retry_configs
             .get(model_id)
             .map(|entry| entry.value().config.clone())
@@ -1237,11 +1245,21 @@ impl<G: Generation> WorkerRegistry<G> {
         self.retry_overrides_allowing.load(Ordering::Relaxed) > 0
     }
 
-    /// Keep the count of overrides that allow a retry in step with one write
-    /// of `model_retry_configs`: `before` is the entry the write replaces or
-    /// removes, `after` the entry it stores. Called inside the guard of that
-    /// entry, so no other write of it falls between the map and the count.
+    /// Keep the counts of stored overrides and of those that allow a retry
+    /// in step with one write of `model_retry_configs`: `before` is the entry
+    /// the write replaces or removes, `after` the entry it stores. Called
+    /// inside the guard of that entry, so no other write of it falls between
+    /// the map and the counts.
     fn count_retry_allowance(&self, before: Option<&ModelRetry>, after: Option<&ModelRetry>) {
+        match (before.is_some(), after.is_some()) {
+            (false, true) => {
+                self.retry_overrides_stored.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.retry_overrides_stored.fetch_sub(1, Ordering::Relaxed);
+            }
+            (false, false) | (true, true) => {}
+        }
         let allows =
             |entry: Option<&ModelRetry>| entry.is_some_and(|stored| stored.config.max_retries > 1);
         match (allows(before), allows(after)) {

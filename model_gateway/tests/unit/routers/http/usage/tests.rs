@@ -126,6 +126,84 @@ fn buffered_usage_distinguishes_explicit_zero_from_absent_and_rejects_malformed(
 }
 
 #[test]
+fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
+    let read = |usage: &str| {
+        extract_buffered_usage(
+            CHAT_COMPLETIONS_ROUTE,
+            format!(r#"{{"usage":{usage}}}"#).as_bytes(),
+        )
+    };
+    let counts = |input_tokens, output_tokens, cached_tokens| {
+        Some(ReportedUsage {
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            cache_write_tokens: None,
+        })
+    };
+    // A repeated key keeps its last value, in the usage and in its details.
+    assert_eq!(
+        read(r#"{"prompt_tokens":"x","completion_tokens":1,"prompt_tokens":5}"#),
+        counts(5, 1, None)
+    );
+    assert_eq!(
+        read(r#"{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens":"x"}"#),
+        None
+    );
+    assert_eq!(
+        read(
+            r#"{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":4,"cached_tokens":2}}"#
+        ),
+        counts(5, 1, Some(2))
+    );
+    assert_eq!(
+        read(
+            r#"{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":4},"prompt_tokens_details":null}"#
+        ),
+        counts(5, 1, None)
+    );
+    // A key is read by its decoded text.
+    let backslash = char::from(92);
+    assert_eq!(
+        read(&format!(
+            r#"{{"prompt{backslash}u005ftokens":5,"completion_tokens":1}}"#
+        )),
+        counts(5, 1, None)
+    );
+    // A count is a whole number a u64 holds; details are null or an object.
+    for count in [
+        r#""5""#,
+        "5.0",
+        "-1",
+        "18446744073709551616",
+        "null",
+        "[5]",
+        r#"{"n":5}"#,
+    ] {
+        let usage = format!(r#"{{"prompt_tokens":{count},"completion_tokens":1}}"#);
+        assert_eq!(read(&usage), None, "{usage}");
+    }
+    for details in ["3", r#""x""#, "[]", "true"] {
+        let usage = format!(
+            r#"{{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens_details":{details}}}"#
+        );
+        assert_eq!(read(&usage), None, "{usage}");
+    }
+    // A value no route reads is still read whole: a text a JSON value refuses
+    // (a number past the range of a float, a lone surrogate, a nesting past
+    // the depth bound) reads none.
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for refused in ["1e400".to_owned(), format!(r#""{backslash}ud800""#), nested] {
+        let usage = format!(r#"{{"prompt_tokens":5,"completion_tokens":1,"other":{refused}}}"#);
+        assert_eq!(read(&usage), None, "{usage}");
+    }
+    // A usage that is not an object reads none.
+    for usage in ["5", "[1]", r#""usage""#] {
+        assert_eq!(read(usage), None, "{usage}");
+    }
+}
+
+#[test]
 fn sse_chat_tracker_handles_arbitrary_splits_continuous_usage_and_unreported() {
     let stream = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
@@ -481,6 +559,75 @@ fn sse_tracker_allocates_nothing_for_events_that_lie_whole_in_their_chunks() {
             ),
             (0, 0, 0),
             "{route}: bytes allocated over 192 events, then the bytes the line buffer and the event buffer hold"
+        );
+    }
+}
+
+/// A usage read builds no tree of the usage object: from a whole answer and
+/// from a stream's usage event alike, it allocates less than the usage text
+/// it reads.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_usage_read_allocates_less_than_the_usage_text_it_reads() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let chat = r#"{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20,"prompt_tokens_details":{"cached_tokens":4}}"#;
+    let responses = r#"{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":20}"#;
+    let messages = r#"{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":4,"output_tokens":8}"#;
+    let reads = [
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            chat,
+            format!(
+                r#"{{"id":"chatcmpl-1","choices":[{{"index":0,"message":{{"role":"assistant","content":"hi"}}}}],"usage":{chat}}}"#
+            ),
+            format!(r#"data: {{"id":"chatcmpl-1","choices":[],"usage":{chat}}}"#),
+        ),
+        (
+            RESPONSES_ROUTE,
+            responses,
+            format!(r#"{{"id":"resp-1","output":[],"usage":{responses}}}"#),
+            format!(
+                r#"data: {{"type":"response.completed","response":{{"id":"resp-1","usage":{responses}}}}}"#
+            ),
+        ),
+        (
+            MESSAGES_ROUTE,
+            messages,
+            format!(
+                r#"{{"id":"msg-1","content":[{{"type":"text","text":"hi"}}],"usage":{messages}}}"#
+            ),
+            format!(
+                r#"data: {{"type":"message_start","message":{{"id":"msg-1","usage":{messages}}}}}"#
+            ),
+        ),
+    ];
+    for (route, usage, answer, event) in reads {
+        let mut whole_read = None;
+        let whole = bytes_allocated_during(|| {
+            whole_read = extract_buffered_usage(route, answer.as_bytes());
+        });
+        let event = format!("{event}\n\n");
+        let mut tracker = SseUsageTracker::new(route);
+        let streamed = bytes_allocated_during(|| tracker.feed(event.as_bytes()));
+        tracker.feed(b"data: {\"type\":\"message_stop\"}\n\n");
+        assert!(
+            whole_read.is_some(),
+            "{route}: the whole answer states its usage"
+        );
+        assert_eq!(
+            tracker.finish_clean(),
+            whole_read.map_or(UsageOutcome::Unreported, UsageOutcome::Reported),
+            "{route}: the stream states the usage of the whole answer"
+        );
+        let bound = u64::try_from(usage.len()).unwrap_or(u64::MAX);
+        assert!(
+            whole < bound && streamed < bound,
+            "{route}: reading a usage text of {bound} bytes allocated {whole} bytes from a whole answer and {streamed} from a stream event"
         );
     }
 }

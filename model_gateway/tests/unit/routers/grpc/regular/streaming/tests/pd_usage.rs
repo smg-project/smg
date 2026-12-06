@@ -87,7 +87,7 @@ async fn stream_pd(
             decode,
             &dispatch(),
             Arc::new(CharacterTokenizer::default()),
-            (None, None, false, false, false),
+            false,
             &mut spec(continuous_usage),
             &tx,
             pd_timing(),

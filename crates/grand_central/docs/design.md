@@ -2,7 +2,7 @@
 
 How Grand Central is built: its parts, the data it reads and keeps, and what happens to a request.
 It is written for a reader who knows the gateway and has not followed the work.
-The README beside this folder is the user's first page (how a decision works, how to run the service).
+The README beside this folder is the user's first page (the gateway's three modes, how a decision works).
 A policy document's fields stand on a page of their own, `crates/grand_central/docs/policy-spec.md`, and `crates/grand_central/REFERENCE.md` holds the rest of the guide.
 This file is the design.
 
@@ -305,10 +305,13 @@ It then takes a request where every field it states holds, and the first binding
 The estimate is matched under a host whose engine takes it: the placing calls do, and their sum says so (`StageRegistry::asking_by_placing_calls`).
 The call that places a request takes one estimate for the match, where the request's facts are first stated (`Made::held_blocks`).
 It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
+A pair's list is its prefill list: a prefill computes the prompt, and no decode is asked.
 The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
 A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_blocks`).
 The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket.
+A pair's lease keeps the count while the pair's decode stands chosen (`DecisionGuard::held_blocks`).
+The decode decided again states that count and asks no list, so its decision finds the binding that the pair's first decision found.
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
@@ -1321,7 +1324,7 @@ The gateway keeps the trees it lends the engine in the same type **[built]**.
 | Structure | Written by | Read by classic | Read by the engine |
 |---|---|---|---|
 | a model's worker list | the registry, at each membership change | yes | yes, the same list |
-| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count; every other decision over a list whose workers have all published so writes its rows ready too, and reads each count of the worker's own state |
+| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count; every other decision over a list whose workers have all published so writes its rows ready too, and reads each count of the worker's own state; the follow of a key's settled pin on the short path reads its worker's object |
 | `LoadSnapshot` | the load monitor | `least_load`, `cache_aware`, `power_of_two` | yes, the latest snapshot; a controller's deciding thread gives it with each request, where the document keeps no report |
 | the index of cache events | the workers' event streams | `cache_aware` | yes, through `CacheIndex`; a controller lends its engine the index in its worker host's KV tables (`worker_host/kv_read.rs`) |
 | the two trees | the deciding policy: classic's, or the engine inside the tree's walk | `cache_aware` | the host's own trees, lent: the token tree **[built]**, the string tree **[built]** |
@@ -1886,6 +1889,20 @@ A profile whose picker leaves the placement to its binding's sessions rule is de
 The pick is the `random` picker's draws (the table below): they come from the calling thread's sequence, where the assignment's draw on the full path reads the decision's seed.
 Under any other assignment such a request takes the full path.
 
+At such a place a request that states a key takes the short path too while its key's pin stands.
+The place allows it where the rule holds no cap of a key's requests.
+The one call for a request (`InProcess::place`) asks it where the document has it ask a key first (step 2): such a document keeps no sample, and nothing beside its session table takes a lease event.
+The call derives the key ahead of the request's making and reads the key's pins.
+It follows the first pin whose worker stands in the list and reads eligible, the worker the full path follows.
+It follows only a *settled* key: one that holds a pin, on which no claim stands and none was withdrawn whose pin a send may yet put back.
+A dispatch on a pin of such a key writes nothing in the table.
+A key that is not settled costs that one read ahead of its making, and no clock read.
+The key is renewed as the full path's follow renews it.
+No request is built, no pick is written and no lease exists.
+The placement names the key and owes its send all the same, as under a lease: the send tells the table the request's dispatch.
+That word writes nothing while the key stands settled, and puts the worker back among the key's pins where a claim took the pin's place since the follow.
+A key that is not settled, a pin that is not eligible, a request under any other document and a host's own maker take the full path, where the rule places the request under a lease.
+
 A profile that one pick decides under no rule is decided by one pick under a sessions rule too, for a request that states no key of the rule, where its binding names no shadow and no canary.
 The rule places no such request: it pins a key and counts a key's requests, and the full path runs the profile for a request with no key as under no rule.
 The pick is the profile's own picker's (the table's first four rows).
@@ -1989,13 +2006,16 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.
    Where the session table alone takes them, that is all too: the table is told nothing of such a pick, whose binding states no sessions rule or whose request states no key.
+   A settled key's pin followed on the short path builds no request and holds no lease either: the clock is read once, for the key's renewal, and the placement owes the table its send (the short path, above).
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends, session table or limit of tokens takes a lease's events and no sample is kept.
+   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   A place whose admission states a limit of tokens is answered no pick there: its request is built, and takes its whole decision.
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
-   One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
+   One that states a key follows its key's settled pin there, where the rule's assignment decides its place's request with no key and the rule holds no cap (the short path, above).
+   Any other one that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
    Where the counts of sends, with an admission's lines, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
    It does so where one pick decides a single place for every request and the request of every other single place is built.
    So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
@@ -2300,6 +2320,7 @@ A request the call built keeps its lease there, as a request whose binding names
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).
+A request that follows its key's settled pin on the short path has none either: its placement owes its send, which tells the table what a lease's dispatch tells (section 5.6).
 A pair's first pick has one where a stage or a count of sends takes a lease event, where the session table takes one and the request states a session key, or where its request states a later decode.
 An encode request's pick always has one.
 On a controller every pick it answers has one on file: the leases on file are its count of requests in flight (section 4.2).
@@ -3498,7 +3519,8 @@ What a placement holds, and so what these calls do, depends on the request:
 
 - **A single request.**
   Its placement holds a lease only where its pick has one (section 6).
-  With no lease, `sent` and `ended` tell the engine nothing, but for a placement that owes its send (section 6): its `sent` counts the send once, an `ended` with no send before it counts it first, and `owes_events` answers yes until its end is said, as under a lease.
+  With no lease, `sent` and `ended` tell the engine nothing, but for a placement that owes its send (section 6): its `sent` says the send once, an `ended` with no send before it says it first, and `owes_events` answers yes until its end is said, as under a lease.
+  The send is counted by every count of sends in force, or told to the session table where the request followed its key's settled pin (section 5.6).
   `decode_again` refuses a single request with a lease or without one: it has no decode side.
 
 - **A pair.**
@@ -3779,7 +3801,7 @@ request ──> route (HTTP or gRPC, any family)
   The engine is asked for it once ahead of its turn: no classic line and no second ask follow the miss.
   One with no item is a pair's, and waits as a pair does.
   A gateway under a controller holds a request too: its route asks the controller again with the ticket, at the turn the controller tells.
-  The standalone service still refuses `enforce` on an `epd` binding: no frame with an item takes a ticket there.
+  The standalone service holds an encode request of an `epd` binding the same way: a frame with an item takes a ticket there, and no encoder until its turn.
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
   A request that has a ticket keeps it, and the gateway asks again.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
@@ -5370,7 +5392,7 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
   under a binding whose own profile places a routing key by its own text a named request's frame states that key's place alone, and the controller's own ring places a prompt named to `prefix_hash` there;
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
-  a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `pd-pair` and `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
+  a match by the estimate (`match.uncached_tokens`) is built on a `single` and on a `pd-pair` binding, in a host that asks by the placing calls, off the model's index of cache events alone, a pair's over its prefill list, whose decode decided again states the count of the pair's first call, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
   built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
@@ -5414,7 +5436,7 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
   a gateway beside its priority scheduler refuses `enforce` at its `mode`;
   the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held;
-  on an `epd` binding the service still refuses `enforce`, where no frame with an item takes a ticket
+  on an `epd` binding the service holds an encode request so too: a frame with an item takes a ticket
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
@@ -5739,7 +5761,7 @@ A document that writes any other `canary` is refused: no engine runs it.
 An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
 Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
 The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-On an `epd` binding it still refuses that mode: no frame with an item takes a ticket there.
+On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.

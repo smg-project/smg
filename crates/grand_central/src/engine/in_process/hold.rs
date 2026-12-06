@@ -99,13 +99,13 @@ use super::{
     place::{first_ask, Made, Ticket},
     single,
     tickets::{self, Asked},
+    with_shadow::Beside,
     Loaded, PoolMembers,
 };
 use crate::{
     engine::{
         decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecideOutcome, Request, RequestMaker},
-        explain::shadow::Shadowed,
         framework::{
             admission::{
                 booked::{Booked, Key, Left},
@@ -123,9 +123,9 @@ use crate::{
 /// What a request's host says of the admission step beside the request.
 /// A host's own process says it by its placing call ([`Self::own`]). A
 /// controller says it of each ask of a gateway, at its own entries: a
-/// single request's and a pair's
+/// single request's (`decide_without_lease_asked`), a pair's
 /// ([`Loaded::decide_without_lease_beside`]), and an encode request's
-/// ([`Loaded::decide_encode_without_lease`]), whose word bears no ticket.
+/// ([`Loaded::decide_encode_without_lease`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Asker {
     /// The number of the ticket the request hands back.
@@ -350,7 +350,8 @@ impl Booking<'_> {
     }
 
     /// [`Self::keep_pair`] behind the decision of a pair whose host files
-    /// the lease itself, a controller. The booking is kept under the
+    /// the lease itself, a controller, and behind an encode request's
+    /// there, whose lease is its pair's. The booking is kept under the
     /// request's seed, as a single's is, and that host moves it under the
     /// lease it files. Both parts book on: no count of sends holds the
     /// decode ahead of the filing. That host ends the decodes' part behind
@@ -807,7 +808,7 @@ pub(super) fn single<'a>(
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if lines.sized() {
         return single_sized(
@@ -891,7 +892,7 @@ fn single_sized<'a>(
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if request.facts.attempt != 0 || !first_ask(late) {
         let unstepped = single::Unstepped;
@@ -960,7 +961,7 @@ pub(super) fn single_charged<'a>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     word: Charged,
 ) -> Decision {
     if lines.sized() {

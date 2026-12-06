@@ -317,8 +317,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
   A line may name `encode` too, and reads the encoders' pool.
-  An admission holds requests there as under a pair's plan, in a host's own process.
-  The standalone service still refuses `enforce` there.
+  An admission holds requests there as under a pair's plan, in a host's own process and in the standalone service.
 
 - **An encode request.**
   It is judged as its pair is: once, at its call's first decision, with an item or with none.
@@ -635,7 +634,6 @@ It also refuses these:
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, and a pair's line that names none. |
-| `bindings[N].admission` | Under the standalone service, an admission with a line under `enforce` on an `epd` binding: no frame with an item takes a ticket there. |
 | `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
@@ -1020,7 +1018,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Reader | The workers it reads over | What it does with the fact |
 |---|---|---|
 | A line | Its binding's: the naming that the binding's profile makes. | It sizes a held request's part, on the term `sent.uncached_tokens`. |
-| A match, by `match.uncached_tokens` | The model's: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
+| A match, by `match.uncached_tokens` | The model's, and for a pair its prefills alone: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
 | A limit | Its binding's, as a line's. | Where a limit counts tokens by kind, it charges its cached and its uncached budget by the fact, at the first decision. |
 
 - The fact is an estimate wherever it is read.
@@ -1040,9 +1038,10 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | In the crate's bench a single request 3 instructions at the most, a pair 9, an encode request 10, or 18 under a lent ring. [Cost](#cost) names the causes. |
+| Neither the match nor a line that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
+| The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The line's new term alone | A held band's request: its binding's naming, earlier, and 398 to 1,171 instructions more than on a line of `sent.tokens`. A request that is not held takes no estimate. |
 | The line's new term, for a pinned key's request of a held band | The whole pass behind its step: 1,700 instructions more at 8 workers and 5,963 at 64. |
@@ -1267,8 +1266,8 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
 
-- **Not built yet: a hold under `epd` at the standalone service.**
-  A frame with an item takes no ticket there, so the service refuses a spec that holds requests on an `epd` binding.
+- **A hold under `epd` at the standalone service.**
+  An encode request's frame takes a ticket there as a pair's does, with an item or with none, and no encoder until its turn.
 
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:
@@ -1553,7 +1552,7 @@ Log lines come at an edge, and none at a request:
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
 
-- **That price**, by `decide_stream`: 161 instructions more for a single and 100 for a pair, summed over the crate's functions and the copies.
+- **That price**, by `decide_stream`: 196 instructions more for a single and 134 for a pair, summed over the crate's functions and the copies.
 
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary.
   An admission of limits and no line may leave a plain request its one pick or its draw ([Cost](rate-limit.md#cost)).
@@ -1649,13 +1648,23 @@ Log lines come at an edge, and none at a request:
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
   [One fact, three readers](#one-fact-three-readers) counts what that costs.
 
+- **A pair's match** takes that lookup over its prefills alone, once a call.
+  No cell counts it over an index that names holders, and none counts a pair's decode decided again.
+
+- **The pair's road costs a single request's match 8 instructions**, at 8 workers: 7 where the estimate is taken and 1 in its ask.
+
 - **A spec without the field** pays for each copy of a request's facts, which moves the field.
-  In the crate's bench at 8 workers a single request pays 3 instructions at the most, a pair 8, an encode request 10, or 18 under a lent ring.
+  Each request's maker also sets a field for the count that a pair's decode decided again states, and a pair's ask tests the spec's byte.
+
+- **In the crate's bench at 8 workers** a single request pays 4 instructions at the most, a pair 9, an encode request 15, or 23 under a lent ring.
+  A pair beside a decode ring pays 10: the lookup of its binding costs it 1 more.
+
+- **An encode request pays 5 of its 15 in its ask**, where its call is handed to the lookup of its decode's label.
 
 - **Under a lent ring an encode request copies its facts once for each item** whose key it places there.
   The bench's request holds four items, and one that holds more pays more.
 
-- **Under such a spec a lookup of a request's binding reads nothing of the estimate**, whatever its bindings match on.
+- **Under a spec without the field a lookup of a request's binding reads nothing of the estimate**, whatever its bindings match on.
   In the crate's bench the lookup costs what it costs without the field, but for 1 instruction of a pair beside a decode ring.
 
 - **The price of depth.**
@@ -1679,11 +1688,12 @@ Log lines come at an edge, and none at a request:
 | `sent_cost` | 3.0 by the placing call. |
 | `cache_aware_held_credited` | At 8 workers, 8.0 by the placing call and 4.0 by `decide_at`. At 64, 13.6 by `decide_at`. |
 | `least_load` under a shadow or a canary | 3.0 by the placing call. |
-| A single a controller serves, by `decide_stream` | 161 at 64 members, summed by function. |
-| A pair a controller serves, by `decide_stream` | 100 at 64 members, summed by function. |
+| A single a controller serves, by `decide_stream` | 196 at 64 members, summed by function. |
+| A pair a controller serves, by `decide_stream` | 134 at 64 members, summed by function. |
 
 A pair cell is counted by the placing call.
 Each row was counted with Callgrind, the `in_process` cells at 8 and 64 workers, for the change that landed the lines.
+The two rows by `decide_stream` add two counts up: the change that landed that price, and a later one that takes 121 instructions from a single.
 That count is older than one test on the send of a placement that holds no lease.
 `cache_aware_held_credited` runs that test, so its row reads low by it.
 
@@ -1994,7 +2004,7 @@ Pieces 8 to 14 are proposed with their sections, and pieces 11 and 12 are built 
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
    So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
    So are the gateway's hold and its ask again.
-   The standalone service takes `enforce`, but not on an `epd` binding.
+   The standalone service takes `enforce`, on an `epd` binding too.
 
 7. **A cluster proof.**
    A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without.
@@ -2012,10 +2022,12 @@ Pieces 8 to 14 are proposed with their sections, and pieces 11 and 12 are built 
 11. **The estimate and its match.**
     The fact, the field `match.uncached_tokens` and its lookup of the depth, in a host's own process.
 
-    Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` plan.
+    Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` or the `pd-pair` plan.
     So is the WARN of a read depth of 256 hashes or fewer.
+    A pair's lookup reads its prefill list, and its decode decided again states the count that the pair's first call took.
+
     The field stands beside an `enforce` admission that states a line: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
-    In this build the validator refuses the field under the `pd-pair` and the `epd` plan, and beside `override: allowed`.
+    In this build the validator refuses the field under the `epd` plan, and beside `override: allowed`.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A line's new term**, with a request's part by the estimate and its bench cells.

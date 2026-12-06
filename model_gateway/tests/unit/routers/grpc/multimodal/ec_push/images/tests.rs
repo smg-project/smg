@@ -104,15 +104,15 @@ fn complete(groups: &mut [ImageGroup]) {
 
 #[test]
 fn grouped_images_restore_text_order_grids_and_duplicate_transfers() {
-    let (request, assignments) = fixture();
-    let mut groups = split(&request, &assignments, 9).unwrap();
+    let (mut request, assignments) = fixture();
+    let mut groups = split(&mut request, &assignments, 9).unwrap();
     assert_eq!(
         groups.iter().map(|g| g.indices.clone()).collect::<Vec<_>>(),
         vec![vec![0], vec![1, 2]]
     );
     complete(&mut groups);
     groups.reverse(); // Encoder completion order must not affect prompt order.
-    let ProtoGenerateRequest::Vllm(merged) = merge(&request, &groups, Some(9)).unwrap() else {
+    let ProtoGenerateRequest::Vllm(merged) = merge(&mut request, &groups, Some(9)).unwrap() else {
         panic!()
     };
     assert_eq!(
@@ -156,8 +156,8 @@ fn grouped_images_restore_text_order_grids_and_duplicate_transfers() {
 
 #[test]
 fn pull_handles_from_different_encoders_are_merged_without_push_ids() {
-    let (request, assignments) = fixture();
-    let mut groups = split(&request, &assignments, 9).unwrap();
+    let (mut request, assignments) = fixture();
+    let mut groups = split(&mut request, &assignments, 9).unwrap();
     complete(&mut groups);
     for group in &mut groups {
         let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
@@ -168,7 +168,7 @@ fn pull_handles_from_different_encoders_are_merged_without_push_ids() {
         handles.as_object_mut().unwrap().remove("ec_items");
         child.ec_transfer_params_json = Some(handles.to_string());
     }
-    let ProtoGenerateRequest::Vllm(merged) = merge(&request, &groups, Some(9)).unwrap() else {
+    let ProtoGenerateRequest::Vllm(merged) = merge(&mut request, &groups, Some(9)).unwrap() else {
         panic!()
     };
     let handles: serde_json::Value =
@@ -180,8 +180,8 @@ fn pull_handles_from_different_encoders_are_merged_without_push_ids() {
 
 #[test]
 fn incompatible_prompt_edits_leave_the_original_request_intact() {
-    let (request, assignments) = fixture();
-    let mut groups = split(&request, &assignments, 9).unwrap();
+    let (mut request, assignments) = fixture();
+    let mut groups = split(&mut request, &assignments, 9).unwrap();
     complete(&mut groups);
     let ProtoGenerateRequest::Vllm(child) = &mut groups[0].request else {
         panic!()
@@ -190,21 +190,21 @@ fn incompatible_prompt_edits_leave_the_original_request_intact() {
         panic!()
     };
     input.input_ids[0] = 77;
-    assert!(merge(&request, &groups, Some(9)).is_none());
+    assert!(merge(&mut request, &groups, Some(9)).is_none());
     assert!(request.has_vllm_media_refs());
 }
 
 #[test]
 fn single_encoder_and_mixed_modalities_keep_the_whole_prompt() {
-    let (request, mut assignments) = fixture();
+    let (mut request, mut assignments) = fixture();
     assignments[0].worker = assignments[1].worker.clone();
-    assert!(split(&request, &assignments, 9).is_none());
+    assert!(split(&mut request, &assignments, 9).is_none());
     let (mut request, assignments) = fixture();
     let ProtoGenerateRequest::Vllm(original) = &mut request else {
         panic!()
     };
     original.media_refs.as_mut().unwrap().items[1].modality = Modality::Video as i32;
-    assert!(split(&request, &assignments, 9).is_none());
+    assert!(split(&mut request, &assignments, 9).is_none());
 }
 
 /// A group cut out of a whole copy of the request keeps the room of that
@@ -212,8 +212,8 @@ fn single_encoder_and_mixed_modalities_keep_the_whole_prompt() {
 /// copies into its groups.
 #[test]
 fn a_split_gives_each_group_room_for_its_own_images_alone() {
-    let (request, assignments) = fixture();
-    let groups = split(&request, &assignments, 9).unwrap();
+    let (mut request, assignments) = fixture();
+    let groups = split(&mut request, &assignments, 9).unwrap();
     let (mut items, mut ids) = (0, 0);
     for group in &groups {
         let ProtoGenerateRequest::Vllm(child) = &group.request else {
@@ -251,13 +251,76 @@ fn a_split_copies_each_image_once_and_the_rest_once_a_group() {
         item.url = "u".repeat(1 << 20);
     }
     let bytes = bytes_allocated_during(|| {
-        assert_eq!(split(&request, &assignments, 9).unwrap().len(), 2);
+        assert_eq!(split(&mut request, &assignments, 9).unwrap().len(), 2);
     });
     // Three images of 1 MiB and 1 MiB of other fields over two encoders: the
     // images once and the other fields twice are 5 MiB, where two whole
     // copies of the request are 8 MiB.
     assert!(
         (5 * mib..5 * mib + (64 << 10)).contains(&bytes),
+        "one split allocated {bytes} bytes"
+    );
+}
+
+/// A merge leaves the references out of its copy of the request: the
+/// identity it applies replaces them, so none of their urls is copied.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_merge_copies_none_of_the_reference_urls() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let (mut request, assignments) = fixture();
+    let mut groups = split(&mut request, &assignments, 9).unwrap();
+    complete(&mut groups);
+    let ProtoGenerateRequest::Vllm(original) = &mut request else {
+        panic!()
+    };
+    for item in &mut original.media_refs.as_mut().unwrap().items {
+        item.url = "u".repeat(1 << 20);
+    }
+    let bytes = bytes_allocated_during(|| {
+        assert!(merge(&mut request, &groups, Some(9)).is_some());
+    });
+    // Three references of 1 MiB: a whole copy of the request copies all
+    // three, the merge none.
+    assert!(bytes < 64 << 10, "one merge allocated {bytes} bytes");
+    assert!(request.has_vllm_media_refs());
+}
+
+/// A split sets the prompt's ids and text aside around its one copy of the
+/// request: each group allocates the ids it keeps, and no group the text.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_split_copies_the_ids_once_a_group_and_never_the_text() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let mib = 1_u64 << 20;
+    let (mut request, assignments) = fixture();
+    let ProtoGenerateRequest::Vllm(original) = &mut request else {
+        panic!()
+    };
+    let Some(vllm::generate_request::Input::Tokenized(prompt)) = original.input.as_mut() else {
+        panic!()
+    };
+    prompt.original_text = "t".repeat(1 << 20);
+    let filler = (1 << 18) - prompt.input_ids.len();
+    prompt.input_ids.extend(std::iter::repeat_n(11, filler));
+    let bytes = bytes_allocated_during(|| {
+        assert_eq!(split(&mut request, &assignments, 9).unwrap().len(), 2);
+    });
+    // 1 MiB of ids and 1 MiB of text over two encoders: each group keeps all
+    // ids but the other's anchors, 2 MiB; a whole copy of the prompt adds
+    // 1 MiB of ids and 1 MiB of text.
+    assert!(
+        (2 * mib - 64..2 * mib + (64 << 10)).contains(&bytes),
         "one split allocated {bytes} bytes"
     );
 }

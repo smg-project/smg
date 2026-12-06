@@ -166,8 +166,10 @@ use crate::{
     },
     store::GatewayId,
     tracking::{
-        lease::ReleaseReason, placement::Unleased, rank_credit::SendSize, DecisionGuard, Encoders,
-        Placement,
+        lease::ReleaseReason,
+        placement::{Followed, Unleased},
+        rank_credit::SendSize,
+        DecisionGuard, Encoders, Placement,
     },
 };
 
@@ -802,8 +804,9 @@ impl<'a> PlaceRequest<'a> {
     ///
     /// The call writes the cell at a limit's refusal alone, and nothing
     /// clears it: a cell lent to a later call keeps the amount until a
-    /// limit refuses again. `None` too for a refusal that a controller
-    /// made: the protocol's message has no field for the amount.
+    /// limit refuses again. A refusal that a controller made names the
+    /// amount its message states (`Shed.amount`): `None` under a controller
+    /// older than that field.
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
@@ -932,6 +935,12 @@ pub(super) struct Made<'r, 'a> {
     /// Whether the request is a pair's decode decided again: a target's
     /// prefill was sent already, and its decode alone is asked.
     decode_alone: bool,
+    /// The count a pair's first call took for the request's estimated
+    /// uncached tokens, as the pair's guard keeps it
+    /// ([`DecisionGuard::held_blocks`](crate::tracking::DecisionGuard::held_blocks)):
+    /// the pair's decode decided again states it and takes no estimate of
+    /// its own ([`Self::held_blocks`]). `0` for every other request.
+    held_first: u16,
     /// Whether a stage of the document the request's decisions run under
     /// reads a request's size: a plain pick's lease sizes the text by it
     /// ([`RequestMaker::prompt_chars`]). A call says it ([`Made::asked`]).
@@ -1041,6 +1050,7 @@ impl<'r, 'a> Made<'r, 'a> {
             decodes: Cell::new(Sent::NONE),
             encoders: RefCell::new(Answered(Vec::new())),
             decode_alone: false,
+            held_first: 0,
             sized: false,
             side_trees: false,
             named_decode: None,
@@ -1385,18 +1395,18 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`Self::matched`]), what the request's estimated uncached tokens
     /// read under `spec`, a document a binding of which matches by them
     /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
-    /// prompt that a worker of the request's list holds, the call's one
-    /// count ([`Self::held_blocks`]), and the size those blocks were
-    /// counted with. Where no making hashed the prompt yet it is hashed
-    /// here, into the call's one value and as its making hashes it: whole,
-    /// since the estimate itself reads the list under such a document, and
-    /// placed on no ring. The making behind this borrows the value and the
-    /// count kept with it.
+    /// prompt that a worker of the request's list holds, a pair's prefill
+    /// list, the call's one count ([`Self::held_blocks`]), and the size
+    /// those blocks were counted with. Where no making hashed the prompt
+    /// yet it is hashed here, into the call's one value and as its making
+    /// hashes it: whole, since the estimate itself reads the list under
+    /// such a document, and placed on no ring. The making behind this
+    /// borrows the value and the count kept with it.
     ///
-    /// A request over a pair's lists, or over none, is estimated whole
-    /// with no block hashed: no list is asked for it, and the facts stay
-    /// as they are. So do those of a call that states no prompt, whose
-    /// estimate is zero.
+    /// A request over an encode request's three lists, or over none, is
+    /// estimated whole with no block hashed: no list is asked for it, and
+    /// the facts stay as they are. So do those of a call that states no
+    /// prompt, whose estimate is zero.
     ///
     /// Out of line and cold: a request under any other document runs none
     /// of it.
@@ -1404,8 +1414,9 @@ impl<'r, 'a> Made<'r, 'a> {
     #[inline(never)]
     fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
         let prompt = self.request.prompt;
-        let single = matches!(self.request.lists, WorkerLists::Single(_));
-        if single && (prompt.tokens.is_some() || prompt.text.is_some()) {
+        let lists = &self.request.lists;
+        let listed = matches!(lists, WorkerLists::Single(_) | WorkerLists::Pair(_));
+        if listed && (prompt.tokens.is_some() || prompt.text.is_some()) {
             let hashes = self.hashes_of_call(spec, false);
             facts.block_size = hashes.block_size();
             facts.held_blocks = self.held_blocks(spec, hashes);
@@ -1416,9 +1427,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// list holds by the model's index of cache events
     /// ([`super::overlap::deepest_held`]): what the estimate of the
     /// request's uncached tokens takes off its prompt's size
-    /// ([`RequestFacts::uncached_tokens`]). None where the index names no
-    /// worker for the request, and for a request over a pair's lists or
-    /// over none: such a request is estimated whole.
+    /// ([`RequestFacts::uncached_tokens`]). A pair's list is its prefill
+    /// list: a prefill computes the prompt. None where the index names no
+    /// worker for the request, and for a request over an encode request's
+    /// three lists or over none: such a request is estimated whole.
     ///
     /// One estimate a call. The first count taken is kept with the call's
     /// value of the prompt's hashes (`hashes`), and every later statement
@@ -1435,6 +1447,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// with: the first call's size, but where the model's workers taught
     /// its host another between the two.
     ///
+    /// A pair's decode decided again is asked no list either. It states
+    /// the count its pair's guard keeps of the call that placed the pair
+    /// ([`Self::held_first`]), zero where that call took none: the pair's
+    /// own prefill has moved the record since. So the decode's decision
+    /// finds the binding that the pair's first decision found.
+    ///
     /// The lookup is dated here, on the engine's clock: the list's table
     /// stands by that instant, as it does by a decision's.
     ///
@@ -1446,14 +1464,21 @@ impl<'r, 'a> Made<'r, 'a> {
         if let Some(taken) = hashes.held_blocks() {
             return taken;
         }
-        if let Some(kept) = self.held_blocks_of_ticket() {
+        let kept = if self.decode_alone {
+            Some(self.held_first)
+        } else {
+            self.held_blocks_of_ticket()
+        };
+        if let Some(kept) = kept {
             hashes.keep_held_blocks(kept);
             return kept;
         }
-        let members = match &self.request.lists {
-            WorkerLists::Single(lent) => self.engine.members_under(spec, *lent),
-            _ => None,
+        let lent = match &self.request.lists {
+            WorkerLists::Single(lent) => Some(*lent),
+            WorkerLists::Pair(lists) => Some(lists.prefill),
+            WorkerLists::None | WorkerLists::Encode(_) => None,
         };
+        let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
             let mut facts = matched_of(self.request);
@@ -3825,6 +3850,19 @@ impl Call {
         }
     }
 
+    /// The count the call took for its request's estimated uncached tokens
+    /// ([`Made::held_blocks`]), as the call's value of the prompt's hashes
+    /// keeps it: zero where no statement of the request took one. A pair's
+    /// ask reads it for the pair's lease ([`pair::ask`]). Out of line and
+    /// cold: a call under a document no binding of which matches by the
+    /// estimate runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn held_taken(&self) -> u16 {
+        let taken = self.hashes.get().and_then(PromptHashes::held_blocks);
+        taken.unwrap_or(0)
+    }
+
     /// What an ask answers where no target of its decision can be sent to:
     /// the answer of `ask`, the call's next ask, while the call has an ask
     /// left, and no worker for the request ([`Unplaced::NoWorkers`]) behind
@@ -4466,9 +4504,10 @@ fn charged_ahead(
 
 /// Writes in the cell that `request` lends the amount that `refused`
 /// names, a limit's shed ([`PlaceRequest::refusal_amount_kept`]): the word of a
-/// request that the limits' step refused ahead of a making. No made
-/// request stood there for the step to write the amount by
-/// ([`Made::refused_for`]), and the shed it answered carries it.
+/// request that the limits' step refused ahead of a making, and of one
+/// that a controller's limit refused. No made request stood under this
+/// engine's own step there to write the amount by
+/// ([`Made::refused_for`]), and the shed that answered carries it.
 fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
     if let (Some(kept), Decision::Shed(shed)) = (request.refusal_amount_kept, refused) {
         kept.set(shed.amount);
@@ -4683,6 +4722,17 @@ fn drawn_ahead<'a>(
 /// maker's own word ([`Made::said`]), and derives no key again.
 type KeyAhead<'a> = Option<Option<(DerivedKey<'a>, &'a str)>>;
 
+/// What the ask of [`key_ahead`] answered under the engine's catch.
+enum KeyAnswer {
+    /// The short path's own answer ([`super::single::alone_by`]).
+    Ahead(Ahead),
+    /// The place of the pin a request that states a key follows with no
+    /// request made, behind a short path that left the request to its rule
+    /// ([`Loaded::follow_ahead`](super::Loaded::follow_ahead)), and what
+    /// the request's send tells the session table of it.
+    Followed(AlonePick, Followed),
+}
+
 /// The first ask of a call for a single request over `list`, under a
 /// document that asks first whether such a request states a key
 /// ([`SingleFirst::Key`]). The place of a plain request that states no
@@ -4702,17 +4752,31 @@ type KeyAhead<'a> = Option<Option<(DerivedKey<'a>, &'a str)>>;
 /// under a sessions rule and nowhere else ([`super::single::alone_by`]):
 /// a request of a binding that states no rule pays no read of a header.
 ///
-/// A request that states a key is its rule's. Its first decision is asked
-/// behind the word ([`behind_key`]) and is made with the key the word
-/// derived: no source is read a second time. So is the decision of a
-/// request whose pick keeps nobody, and it asks no pick again. Every other
-/// request is asked as under any document ([`single`]): one that is not
-/// plain, and one that states a rule.
+/// A request that states a key is its rule's. Under a document that names
+/// a place whose rule lets a key's pin be followed
+/// ([`InForce::follows_settled`](super::document::InForce::follows_settled)),
+/// it follows its key's pin behind the short path's answer, while the key
+/// stands settled and the pin's worker reads eligible
+/// ([`Loaded::follow_ahead`](super::Loaded::follow_ahead)): the worker its
+/// decision would follow. No request is made and no lease is issued. The
+/// placement owes its send all the same, as under a lease: that send tells
+/// the session table the request's dispatch ([`Encoders::following`]),
+/// which writes nothing while the key stands settled and puts the pin back
+/// where a claim took its place since the follow. The placement names the
+/// routing value the key leaves in the clear, as a request made names it
+/// ([`Made::key`]).
 ///
-/// The pick runs under the engine's catch, as a decision does. A request
-/// that states a budget has the budget's instant read ahead of the pick
-/// ([`Call::left`]): the decision behind the word counts the budget from
-/// there.
+/// Any other request that states a key has its first decision asked
+/// behind the word ([`behind_key`]), made with the key the word derived:
+/// no source is read a second time. So is the decision of a request whose
+/// pick keeps nobody, and it asks no pick again. Every other request is
+/// asked as under any document ([`single`]): one that is not plain, and
+/// one that states a rule.
+///
+/// The pick runs under the engine's catch, as a decision does, and so does
+/// the follow. A request that states a budget has the budget's instant
+/// read ahead of the pick ([`Call::left`]): the decision behind the word
+/// counts the budget from there.
 ///
 /// Out of line, behind [`first_ahead`].
 #[inline(never)]
@@ -4727,7 +4791,7 @@ fn key_ahead<'a>(
     };
     let began = (request.budget_micros != 0).then(Instant::now);
     let mut said: KeyAhead<'a> = None;
-    let pick = engine.caught(|| {
+    let asked = engine.caught(|| {
         let members = engine.members_of(list);
         let states_key = |spec: &AppliedSpec, at: Option<u32>, _| {
             let sources = match at {
@@ -4739,20 +4803,37 @@ fn key_ahead<'a>(
             said = Some(session);
             session.is_some()
         };
-        Ok(super::single::alone_by(
-            engine,
-            request.model,
-            plain,
-            members,
-            states_key,
-        ))
+        let ahead = super::single::alone_by(engine, request.model, plain, members, states_key);
+        // A request left to its rule follows its key's settled pin, under
+        // a document that names a place whose rule lets it.
+        if matches!(ahead, Ahead::Made) && engine.document.follows_settled {
+            let follow = || {
+                let (derived, _) = said??;
+                engine.follow_ahead(request.model, derived.key, members)
+            };
+            if let Some((pick, sent)) = follow() {
+                return Ok(KeyAnswer::Followed(pick, sent));
+            }
+        }
+        Ok(KeyAnswer::Ahead(ahead))
     });
-    if let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? {
+    let placed = |pick: AlonePick| {
         let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
         let label = engine.label_at(pick.profile);
-        return Ok(Placement::alone(Arc::clone(worker), label));
+        Ok(Placement::alone(Arc::clone(worker), label))
+    };
+    match asked.map_err(Unplaced::Refused)? {
+        KeyAnswer::Ahead(Ahead::Place(pick)) => placed(pick),
+        KeyAnswer::Followed(pick, sent) => {
+            let mut placement = placed(pick)?;
+            // The table is owed the request's dispatch, under no lease.
+            placement.encoders = Encoders::following(engine.object, sent);
+            let key = said.flatten();
+            placement.routing_key = key.and_then(|(derived, _)| derived.key.plain);
+            Ok(placement)
+        }
+        KeyAnswer::Ahead(_) => behind_key(engine, request, list, began, said),
     }
-    behind_key(engine, request, list, began, said)
 }
 
 /// The first decision of a call behind the word [`key_ahead`] asked, over

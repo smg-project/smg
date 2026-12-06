@@ -33,14 +33,14 @@
 //! and under `in-process` the engine's field `born`, its method
 //! `heard_on` and the method `profile` of [`StagePlace`].
 
+#[cfg(feature = "in-process")]
+use super::admission::booked::pool_of;
 // `Takers` is named only by doc links of this module.
 #[cfg(doc)]
 use super::Takers;
 use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
-#[cfg(feature = "in-process")]
-use crate::engine::lease_events::pool_of;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
 // `DispatchCredit` is named only by doc links of this module.

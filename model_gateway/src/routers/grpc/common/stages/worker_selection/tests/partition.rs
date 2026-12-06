@@ -504,6 +504,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
     first.set_status(WorkerStatus::NotReady);
 
     let routing = RoutingSnapshot {
+        prefill_image_prefix: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         rid: None,
