@@ -64,7 +64,13 @@
 //!   decision reads by default: the controller's own tree of sent prefixes
 //!   decides it, by the blocks it shares with the prompts sent). The mode
 //!   `hashed-text` is that cell with each prompt hashed by windows of its
-//!   text, a window of 64 bytes. A run's
+//!   text, a window of 64 bytes. The mode `limited` is the `stream` cell
+//!   under a limit of tokens: the document's one admission states a budget
+//!   of tokens a minute in `enforce` that no run spends. Each request
+//!   states its body's 64 tokens, and its lease ends by a good end with
+//!   its worker's counts, 64 tokens in and 16 out, so each end takes the
+//!   answer's tokens in the limit's counter: the cell reads what a
+//!   request pays where a limit counts it, from its charge to its end. A run's
 //!   instructions are read from outside it (`perf stat -e instructions:u`): two
 //!   runs of different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
@@ -330,17 +336,27 @@ enum Road {
     /// [`Self::Hashed`] with each prompt hashed by windows of its text: a
     /// window of as many bytes as a block's tokens stand for.
     HashedText,
+    /// [`Self::Single`] under a limit of tokens: the document's one
+    /// admission states a budget of tokens a minute in `enforce` that no
+    /// run spends. Each request states the size of its body, and its lease
+    /// ends by a good end that states its worker's counts.
+    Limited,
 }
 
 impl Road {
     /// Whether the row runs under the pair plan.
     fn pair(self) -> bool {
-        !matches!(self, Self::Single) && !self.hashed()
+        matches!(self, Self::Pair | Self::Later | Self::Call)
     }
 
     /// Whether a request of the row carries a prompt's hashes.
     fn hashed(self) -> bool {
         matches!(self, Self::Hashed | Self::HashedText)
+    }
+
+    /// Whether the row's document states a limit of tokens.
+    fn limited(self) -> bool {
+        matches!(self, Self::Limited)
     }
 
     /// Whether a request of the row states that its decode is sent later.
@@ -743,10 +759,11 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "call" => Road::Call,
         "hashed" => Road::Hashed,
         "hashed-text" => Road::HashedText,
+        "limited" => Road::Limited,
         _ => {
             return writeln!(
                 out,
-                "a count row's mode is stream, pair, later, call, hashed or hashed-text"
+                "a count row's mode is stream, pair, later, call, hashed, hashed-text or limited"
             )
         }
     };
@@ -891,9 +908,9 @@ fn main() -> io::Result<()> {
     let all = rows.is_empty();
     if quick && all {
         // A count cell takes any fleet, and one under three members has
-        // no third row to trace. A pair's cell, each of its two roads and
-        // the two cells of hashed prompts run once: no other row of the
-        // bench asks them.
+        // no third row to trace. A pair's cell, each of its two roads, the
+        // two cells of hashed prompts and the cell under a limit of tokens
+        // run once: no other row of the bench asks them.
         let cells = [
             "stream:1:200",
             "stream:2:200",
@@ -902,6 +919,7 @@ fn main() -> io::Result<()> {
             "call:2:200",
             "hashed:2:200",
             "hashed-text:2:200",
+            "limited:2:200",
         ];
         for cell in cells {
             count(cell, &mut out)?;

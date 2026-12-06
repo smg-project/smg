@@ -19,6 +19,8 @@ use crate::{
     },
 };
 
+mod trued;
+
 /// The document of generation `generation` whose first binding names the
 /// admission `batch`, written as `admission`: a single request's document
 /// that decides by turns, or the pair plan's by seeded draws.

@@ -471,3 +471,52 @@ fn a_decode_call_that_takes_no_decode_keeps_the_word_for_the_chosen_decode() {
     assert_eq!(kept(engine), (0, 0), "the prefill's last word takes it");
     spent(engine, 13.0);
 }
+
+/// A single request that a controller asks for keeps no word of its charge
+/// under its seed, where its booking stands. The word waits with the
+/// thread that decided the request, and is taken there once. A request
+/// that the limits refuse leaves none.
+#[test]
+fn a_controllers_single_request_leaves_its_word_with_its_thread() {
+    use crate::engine::in_process::hold::take_unfiled;
+
+    // Two workers of two sends each: the load limit's ceiling is four.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // A request of the held band that states `body_tokens` tokens, as a
+    // controller asks for it under the seed `seed`.
+    let asked = |seed: u64, body_tokens: u32| {
+        let asker = Asker {
+            ticket: None,
+            wait_left: None,
+            minted_under: 3 << LeaseId::MINTED_UNDER,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens,
+        };
+        let mut request = stated();
+        request.facts.priority = -100;
+        request.facts.seed = seed;
+        let asks = Asks {
+            members: WorkerLists::Single(members.lent()),
+            ..Asks::of(request, None)
+        };
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let picked = asked(7, 40);
+    assert!(picked.pick().is_some(), "{picked:?}");
+    assert_eq!(kept(engine), (1, 0), "the part under its seed, and no word");
+    spent(engine, 40.0);
+    assert!(take_unfiled().any(), "the word waits with this thread");
+    assert!(!take_unfiled().any(), "and is taken once");
+
+    // Thirty more are over the sixty: the refusal leaves no word.
+    let refused = asked(8, 30);
+    assert!(refused.pick().is_none(), "{refused:?}");
+    assert!(!take_unfiled().any(), "a refusal leaves no word");
+}

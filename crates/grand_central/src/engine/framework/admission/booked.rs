@@ -856,6 +856,14 @@ impl Admitted {
     /// key that keeps a word already keeps its own, as under a host that
     /// states one seed for two requests: the charge that is not kept is
     /// never trued up.
+    ///
+    /// A controller keeps a single request's word under no seed: the
+    /// seed is its gateway's to state, and two requests of one seed may
+    /// stand between their decisions and their filings at once. The
+    /// word waits with the thread that decided the request, and that
+    /// thread's filing keeps it here under the number of the lease that
+    /// it files. That lease's words find it there
+    /// ([`Self::settled_under`], [`Self::given_up_under`]).
     pub(crate) fn charged(&self, key: Key, charged: Charged) {
         if charged.any() {
             let mut kept = self.bookings.of(key).lock();
@@ -970,11 +978,19 @@ impl Admitted {
     #[inline(never)]
     pub(crate) fn given_up(&self, held: &HeldDecision<'_>) {
         if let Some(key) = key(held.decision, held.lease) {
-            let mut kept = self.bookings.of(key).lock();
-            kept.charged.remove(&key);
-            kept.chosen.remove(&key);
-            kept.asked.remove(&key);
+            self.given_up_under(key);
         }
+    }
+
+    /// [`Self::given_up`] by the key that the word stands under: the word
+    /// of a request's charge ends untrued, wherever it stands. A
+    /// controller's file tells a lease's words under no seed, so it names
+    /// the key itself: the number of the lease that it filed.
+    pub(crate) fn given_up_under(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        kept.charged.remove(&key);
+        kept.chosen.remove(&key);
+        kept.asked.remove(&key);
     }
 
     /// The limits' part of a lease's end: a side of the request `held`
@@ -1010,6 +1026,20 @@ impl Admitted {
         let Some(key) = key(held.decision, held.lease) else {
             return;
         };
+        self.settled_under(key, outcome, now);
+    }
+
+    /// [`Self::settled`] by the key that the word stands under, for the
+    /// end of the side that states the request's tokens: the charge kept
+    /// under `key` is taken, once, and a good end trues its limits up by
+    /// the counts that `outcome` states. An end that failed keeps its
+    /// charge, and a key that keeps no word settles nothing.
+    ///
+    /// A controller's file tells a lease's words under no seed, so it
+    /// names the key itself: the number of the lease that it filed
+    /// ([`Self::charged`]). Its caller hands the end of a single's lease.
+    #[inline]
+    pub(crate) fn settled_under(&self, key: Key, outcome: &Outcome, now: impl FnOnce() -> u64) {
         let taken = {
             let mut kept = self.bookings.of(key).lock();
             let out = kept.charged.remove(&key);

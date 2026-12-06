@@ -55,8 +55,13 @@
 //! decode never went. A decode call that takes no decode leaves the word
 //! with the chosen ones again, as it leaves the pair's part. Such a
 //! document keeps the word here whether or not an admission of it keeps a
-//! booking. An ask that a controller decides keeps none: no end trues its
-//! request up.
+//! booking. A single request that a controller decides keeps no word
+//! under a key here: the word waits with the thread that decided it
+//! ([`charged_unfiled`]), and that thread's filing keeps it under the
+//! lease that it files ([`take_unfiled`]). A seed is its gateway's to
+//! state, so a word that waited under one could be taken by another
+//! request of that seed. A pair's ask and an encode request's that a
+//! controller decides keep none: no end trues such a request up.
 //!
 //! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
@@ -88,6 +93,7 @@
 //! [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 
 use std::{
+    cell::Cell,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -105,7 +111,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
+        decision::{Decision, Pick, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
@@ -385,6 +391,56 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.charged(key, charged);
     }
+}
+
+thread_local! {
+    /// The word of what the limits charged the single request that the
+    /// calling thread decided last for a host that files leases itself, a
+    /// controller, until the thread files that request's pick
+    /// ([`charged_unfiled`], [`take_unfiled`]). The word of no limit where
+    /// none waits.
+    static UNFILED: Cell<Charged> = const { Cell::new(Charged::NONE) };
+}
+
+/// [`charged`] for a single request that a controller decides: `word` is
+/// kept under no key, and waits with the calling thread. The thread that
+/// decides such a request files its pick's lease in the same turn, and
+/// takes the word there ([`take_unfiled`]): its host keeps it under the
+/// lease's number from then on.
+///
+/// A request's seed is its gateway's to state. Two requests of one seed,
+/// decided on two threads, would meet under it between their decisions
+/// and their filings, and one would take the other's word. Each thread
+/// holds its own request's word alone.
+///
+/// A decision that picks no worker leaves no word, as under [`charged`].
+/// The test is the filing's own: a pick that names a first target. So a
+/// word is left for no decision that its host files nothing for. The word
+/// is left as the last step of the request's road.
+pub(super) fn charged_unfiled(decision: &Decision, word: Charged) {
+    let files = |pick: &Pick| pick.targets.first().is_some();
+    if decision.pick().is_some_and(files) {
+        UNFILED.set(word);
+    }
+}
+
+/// Takes the word that the calling thread's last decision of a
+/// controller's single request left with it ([`charged_unfiled`]), once:
+/// none waits behind the take. The word of no limit where the decision
+/// left none.
+///
+/// A controller's filing takes it for each pick under a document that
+/// states a limit of tokens, whether the store files the pick a lease or
+/// refuses it. A frame that faults between its decision and its filing
+/// has it taken where its thread counts the fault. So a word never
+/// outlasts its own request's frame, and the filing of a pick whose
+/// decision left no word finds none.
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(dead_code, reason = "a controller's deciding thread calls it")
+)]
+pub(crate) fn take_unfiled() -> Charged {
+    UNFILED.replace(Charged::NONE)
 }
 
 /// [`Booking::keep_pair`] under a document that states a limit of tokens:
@@ -982,8 +1038,14 @@ fn once<'m>(taken: &mut Option<Step<'m>>, take: impl FnOnce() -> Step<'m>) -> Op
 
 /// [`single()`] under a document that states a limit of tokens: what the
 /// limits charged the request, `word`, is kept behind the same pick, with
-/// its booking ([`Booking::keep_charged`]) or alone ([`charged`]). The
-/// request is a host's own: it hands the step no asker.
+/// its booking ([`Booking::keep_charged`]) or alone ([`charged`]).
+///
+/// `asker` is what a controller says of the ask beside its request, as
+/// [`single()`] takes it. With none the request is a host's own. A
+/// controller's request keeps its booking under its seed here, and its
+/// controller moves it under the lease that it files. Its caller hands
+/// the word of none for it: the word of its charge waits with the
+/// deciding thread, under no seed ([`charged_unfiled`]).
 ///
 /// Load limits that read the tokens left to prefill take the request's step
 /// inside its decision ([`single_sized`]), which keeps its booking
@@ -995,7 +1057,7 @@ fn once<'m>(taken: &mut Option<Step<'m>>, take: impl FnOnce() -> Step<'m>) -> Op
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a made single request takes, its load limits, the word its shadow said and the word of its charge"
+    reason = "what the decision of a made single request takes, its load limits, its host's word of the step, the word its shadow said and the word of its charge"
 )]
 pub(super) fn single_charged<'a>(
     own: Loaded<'_, '_>,
@@ -1004,6 +1066,7 @@ pub(super) fn single_charged<'a>(
     members: &'a PoolMembers,
     maker: &dyn RequestMaker,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Beside>,
@@ -1017,7 +1080,7 @@ pub(super) fn single_charged<'a>(
             members,
             maker,
             late,
-            None,
+            asker,
             loads,
             now,
             said,
@@ -1031,7 +1094,7 @@ pub(super) fn single_charged<'a>(
         &request.facts,
         FIRST,
         late,
-        None,
+        asker,
         now,
         true,
     ) {
