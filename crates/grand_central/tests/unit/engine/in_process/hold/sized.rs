@@ -19,7 +19,7 @@ use super::{
 use crate::{
     document::{spec::RulePlaced, MANUAL_SESSION_HEADER},
     engine::{
-        decision::{Queue, Trace},
+        decision::{Queue, Trace, AFFINITY_COLUMN},
         framework::admission::booked::tests::charged as kept_words,
         in_process::{
             single::tests::{
@@ -28,10 +28,12 @@ use crate::{
             },
             task::tests::{monitor, settle, spawned},
         },
-        view::Identity,
-        CacheIndex, CacheIndexes, Demands, HashSeeds, HeaderRead, PromptEntry, TokenKey,
+        view::{AffinityFacts, Identity},
+        CacheIndex, CacheIndexes, Demands, HashSeeds, HeaderRead, PromptEntry, SessionVerdict,
+        TokenKey,
     },
-    tracking::Placement,
+    policies::consistent_hashing::{self, LentRing},
+    tracking::{DecisionGuard, Placement},
 };
 
 /// A prompt's tokens in these cases: 256 blocks, as many as a request
@@ -382,6 +384,319 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         engine.sweep(Instant::now());
         assert_eq!(held(engine), (vec![sends], 0), "{rule_placed:?}: once");
     }
+}
+
+/// One request of the band `priority` under the session key `talk-1`, for
+/// the prompt `tokens`, found again by `id` among the decisions its engine
+/// keeps.
+fn talking<'a>(
+    engine: &'static InProcess,
+    members: &'a PublishedList,
+    tokens: &'a [u32],
+) -> impl Fn(i32, &'static str) -> Placement<'static> + 'a {
+    move |priority, id| {
+        let entry = Entry(tokens);
+        let talks = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ..stating(priority, None, members, &entry, &talks)
+        };
+        engine.place(&request).expect("a placement").kept()
+    }
+}
+
+/// The pick `engine` kept of the request `id`: its session verdict, and
+/// whether a pass over its list ran for it.
+fn kept_pick(engine: &InProcess, id: &str) -> (SessionVerdict, bool) {
+    let record = engine.explained(id.as_bytes());
+    let pick = *record
+        .expect("the decision is kept")
+        .decision
+        .pick()
+        .expect("a pick");
+    (pick.session_verdict, !pick.trace.drew_first())
+}
+
+/// A request of a pinned key whose step passes is answered by the rows its
+/// key names: its pin, by its one worker's record, with no pass over its
+/// list, under either word of the rule. The step stands first, inside the
+/// decision's naming: the tree that its host lends holds the key's prompt
+/// whole for its worker, so the request books the floor. The pick is
+/// handed on as a pin's that the whole pass follows. Under `told` it
+/// states what its worker holds, and its send counts the floor. Under
+/// `untold` it states nothing, and its send counts whole.
+#[test]
+fn a_pinned_keys_request_whose_step_passes_follows_its_pin_by_one_record() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let mut document = under_sessions(rule_placed);
+        document.explain.sample = 1;
+        let (engine, _tree) = lending(sized(document));
+        let engine = kept(engine);
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let place = talking(engine, &members, &tokens);
+        let whole = f64::from(PROMPT);
+
+        // The key's first request is its profile's: its dispatch makes the
+        // pin, and the tree holds its prompt for its worker from here on.
+        let mut first = place(0, "first");
+        first.sent(Side::Single);
+        assert_eq!(held(engine), (vec![whole], 0), "a miss counts whole");
+
+        let mut again = place(-100, "again");
+        assert!(Arc::ptr_eq(&again.worker, &first.worker), "the pin");
+        assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+        assert_eq!(held(engine), (vec![whole + FLOOR], 1), "its estimate");
+        let told = rule_placed == RulePlaced::Told;
+        let stated = again.overlap;
+        let held_whole = stated.of != 0 && stated.blocks == stated.of;
+        assert_eq!(held_whole, told, "{rule_placed:?}: {stated:?}");
+        again.sent(Side::Single);
+        let sent = if told { FLOOR } else { whole };
+        assert_eq!(held(engine), (vec![whole + sent], 0), "{rule_placed:?}");
+        assert_eq!(
+            kept_pick(engine, "again"),
+            (SessionVerdict::Pinned, false),
+            "{rule_placed:?}: no pass over the list ran"
+        );
+    }
+}
+
+/// `document` with its first binding's profile turned to one that reads no
+/// holder: the fewest requests in flight among the workers that its filters
+/// keep, by a pass over the list.
+fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
+    let plain = json!({
+        "filter": ["healthy", "not-overloaded", "not-tried"],
+        "score": ["least-requests"],
+        "pick": "best",
+    });
+    let plain = serde_json::from_value(plain).expect("a well-formed profile");
+    document.profiles.clear();
+    document.profiles.insert("plain".to_owned(), plain);
+    document.bindings[0].profile = Some("plain".to_owned());
+    document
+}
+
+/// Where no profile of the phase reads holders a decision has no naming,
+/// and its step is taken at the whole prompt. A request of a pinned key
+/// whose step passes follows its pin there too, by its one worker's
+/// record: the pin's worker holds a request in flight, and the profile's
+/// own pass would send to the idle one.
+#[test]
+fn a_pinned_keys_request_follows_its_pin_where_no_profile_reads_holders() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let mut document = reading_no_holder(under_sessions(rule_placed));
+        document.explain.sample = 1;
+        let engine = kept(InProcess::new(sized(document)));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let place = talking(engine, &members, &tokens);
+        let whole = f64::from(PROMPT);
+
+        let mut first = place(0, "first");
+        first.sent(Side::Single);
+        let mut again = place(-100, "again");
+        assert!(Arc::ptr_eq(&again.worker, &first.worker), "the pin");
+        assert_eq!(held(engine), (vec![2.0 * whole], 1), "its whole prompt");
+        again.sent(Side::Single);
+        assert_eq!(held(engine), (vec![2.0 * whole], 0), "{rule_placed:?}");
+        assert_eq!(
+            kept_pick(engine, "again"),
+            (SessionVerdict::Pinned, false),
+            "{rule_placed:?}: no pass over the list ran"
+        );
+    }
+}
+
+/// `document` with its first binding kept for the prompts of these cases
+/// and turned to a profile that reads no holder ([`reading_no_holder`]),
+/// and every shorter prompt under the binding as it stood, whose profile
+/// reads who holds a prompt. The model's requests are then named their
+/// holders by the request, and a request of the first binding is named
+/// none.
+fn beside_a_reader(document: PolicySpec) -> PolicySpec {
+    let (short, profiles) = (document.bindings[0].clone(), document.profiles.clone());
+    let mut document = reading_no_holder(document);
+    document.profiles.extend(profiles);
+    let bound = serde_json::from_value(json!({ "min": PROMPT }));
+    document.bindings[0].matcher.prompt_tokens = Some(bound.expect("a well-formed bound"));
+    document.bindings.push(short);
+    document
+}
+
+/// A request that is named no holder leaves no entry of its prompt, by a
+/// pin followed behind its step as by the whole pass: its profile reads no
+/// holder, beside a profile of its model that reads them. No lookup is
+/// asked for such a request, and the pin is returned as it stands. The
+/// tree that its host lends so holds nothing of the prompt behind either
+/// request, and each send counts whole. The model's other profile then
+/// finds no holder of the prompt, and its own pick is the tree's first
+/// entry.
+#[test]
+fn a_pinned_keys_request_that_is_named_no_holder_leaves_no_entry_of_its_prompt() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let mut document = beside_a_reader(under_sessions(rule_placed));
+        document.explain.sample = 1;
+        let (engine, tree) = lending(sized(document));
+        let engine = kept(engine);
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let place = talking(engine, &members, &tokens);
+        let stored = |tokens: &[u32]| tree.match_prefix_with_counts(tokens).matched_token_count;
+        let whole = f64::from(PROMPT);
+
+        let mut first = place(0, "first");
+        assert_eq!(first.profile, "plain", "a prompt of the first binding");
+        first.sent(Side::Single);
+        let mut again = place(-100, "again");
+        assert!(Arc::ptr_eq(&again.worker, &first.worker), "the pin");
+        assert_eq!(held(engine), (vec![2.0 * whole], 1), "its whole prompt");
+        again.sent(Side::Single);
+        assert_eq!(held(engine), (vec![2.0 * whole], 0), "{rule_placed:?}");
+        assert_eq!(
+            kept_pick(engine, "again"),
+            (SessionVerdict::Pinned, false),
+            "{rule_placed:?}: no pass over the list ran"
+        );
+        assert_eq!(stored(&tokens), 0, "{rule_placed:?}: no entry");
+
+        // One token short, the prompt is the other binding's: its profile
+        // reads holders, is named none, and its pick is kept.
+        let short = &tokens[..tokens.len() - 1];
+        let entry = Entry(short);
+        let other = engine.place(&stating(0, None, &members, &entry, &()));
+        let mut other = other.expect("a placement").kept();
+        assert_eq!(other.profile, "cache_aware", "the binding as it stood");
+        assert_eq!(other.overlap.blocks, 0, "{rule_placed:?}: no holder");
+        other.sent(Side::Single);
+        assert_ne!(stored(short), 0, "{rule_placed:?}: its own pick is kept");
+    }
+}
+
+/// A request that states a place on the ring its caller lends is answered
+/// behind its step by its ring's walk, as a pinned key's request is by its
+/// pin: the profile's one scorer places it, and no pass over its list runs.
+/// The walk hands out the worker that it hands out ahead of a decision with
+/// no step: the one that the lent ring reaches first from the key's place.
+#[test]
+fn a_ring_walked_request_whose_step_passes_is_answered_by_its_walk() {
+    let mut document = stock("consistent_hashing");
+    document.explain.sample = 1;
+    let engine = kept(InProcess::new(sized(document)));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let order = [1, 0];
+    let addresses = order.iter().map(|&at| list[at].url().to_owned());
+    let ring = consistent_hashing::tests::InOrder(addresses.collect());
+    let reached = order[(ring.position("conv-1") % 2) as usize];
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let place = |priority: i32, id: &'static str| {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ring: Some(&ring),
+            ..stating(priority, None, &members, &entry, &keyed)
+        };
+        engine.place(&request).expect("a placement").kept()
+    };
+
+    let first = place(0, "first");
+    assert!(
+        Arc::ptr_eq(&first.worker, &list[reached]),
+        "its ring's owner"
+    );
+    assert!(!kept_pick(engine, "first").1, "ahead, the walk answers");
+    let again = place(-100, "again");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1, "its step");
+    assert!(Arc::ptr_eq(&again.worker, &first.worker), "the same walk");
+    assert!(!kept_pick(engine, "again").1, "no pass over the list ran");
+}
+
+/// A host's own maker reaches the form behind a step too, and may hand its
+/// decision a column of its own. For a request that carries one the key's
+/// rows answer nothing, behind a step as ahead of one: the whole decision
+/// reads the column. So a pinned key's request whose maker hands a column
+/// of another length than its list is refused there, inside the lookup
+/// that names holders, where the same request with no column follows its
+/// pin.
+#[test]
+fn a_pinned_keys_request_whose_maker_hands_a_column_is_the_whole_decisions() {
+    let (engine, _tree) = lending(sized(under_sessions(RulePlaced::Told)));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // One entry over two workers: a column filled for another list.
+    let column = [AffinityFacts::default()];
+    let now = Instant::now();
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.session_key = Identity::hashed(41);
+    // The key's first request is of a band the admission does not hold: its
+    // dispatch makes the pin.
+    let first = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
+    let mut first = first.expect("a decision");
+    let pinned = first.take(0).expect("the first target");
+    first.dispatched(now);
+
+    asks.request.facts.priority = -100;
+    let followed = decided(&engine, &asks).decision;
+    let pick = followed.pick().expect("a pick");
+    assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(pick.targets.first().map(|to| to.id), Some(pinned.id));
+    assert!(pick.trace.drew_first(), "no pass over the list ran");
+
+    asks.request.facts.affinity = &column;
+    let refused = decided(&engine, &asks).decision;
+    let Decision::Shed(shed) = &refused else {
+        panic!("the whole decision refuses the column: {refused:?}");
+    };
+    assert_eq!(
+        (shed.reason, shed.emptied_by),
+        (ShedReason::PolicyDeclined, AFFINITY_COLUMN)
+    );
+    assert_eq!(counted(&engine, AdmissionResult::Passed), 2, "each step");
+}
+
+/// A canary's request of a pinned key is the canary's form's to decide,
+/// behind a step as ahead of one: the rows that a key names would say the
+/// word of the binding's own profile. The canary takes every request of
+/// this binding, so the key's request whose step passes is decided under
+/// the canary's profile, by a pass that follows the pin itself.
+#[test]
+fn a_canarys_request_of_a_pinned_key_is_its_forms_behind_a_step() {
+    let mut document = under_sessions(RulePlaced::Told);
+    document.explain.sample = 1;
+    let next = json!({
+        "filter": ["healthy", "not-overloaded", "not-tried"],
+        "score": ["least-requests"],
+        "pick": "best",
+    });
+    let next = serde_json::from_value(next).expect("a well-formed profile");
+    document.profiles.insert("next".to_owned(), next);
+    let canary = json!({ "profile": "next", "percent": 100 });
+    let canary = serde_json::from_value(canary).expect("a well-formed canary");
+    document.bindings[0].canary = Some(canary);
+    let engine = kept(InProcess::new(sized(document)));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let place = talking(engine, &members, &tokens);
+
+    let mut first = place(0, "first");
+    assert_eq!(first.profile, "next", "the canary takes every request");
+    first.sent(Side::Single);
+    let again = place(-100, "again");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1, "its step");
+    assert!(Arc::ptr_eq(&again.worker, &first.worker), "the pin");
+    assert_eq!(again.profile, "next", "decided under the canary's profile");
+    assert_eq!(
+        kept_pick(engine, "again"),
+        (SessionVerdict::Pinned, true),
+        "the canary's own pass follows the pin"
+    );
 }
 
 /// A ticket keeps the part it was issued for, whoever holds its prompt at
