@@ -1,6 +1,6 @@
 # Grand Central: the design for a host
 
-Sections 8 and 12 of [the design](design.md), on a page of their own: a section number below names a section of that page.
+Sections 8 and 12 of [the design](design.md), on a page of their own: sections 8 and 12 and their parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ## 8. What a host does
 

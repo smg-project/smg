@@ -1,4 +1,4 @@
-//! The WebAssembly plugin host (design section 9): user policies as
+//! The WebAssembly plugin host (design section 12): user policies as
 //! components of the committed `smg:policy` package, run as stages of the
 //! framework.
 //!

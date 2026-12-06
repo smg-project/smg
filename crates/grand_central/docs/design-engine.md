@@ -1,6 +1,6 @@
 # Grand Central: the design of the engine
 
-Section 5 of [the design](design.md), on a page of its own: a section number below names a section of that page.
+Section 5 of [the design](design.md), on a page of its own: section 5 and its parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ## 5. The engine
 

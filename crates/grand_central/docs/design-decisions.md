@@ -1,6 +1,6 @@
 # Grand Central: the design's decisions
 
-Section 15 of [the design](design.md), on a page of its own: a section number below names a section of that page.
+Section 15 of [the design](design.md), on a page of its own: section 15 and its parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ## 15. Decisions
 
@@ -27,10 +27,10 @@ An answer can be as short as the numbers with their letters.
 | 13 | Where a capped sessions rule moves a pair's prefill pin | (a) where the pair forms | rule 6, for a pair under a sessions rule that states a cap, and for an encode request under a sessions rule |
 | 14 | Round robin's order across deciding threads | recorded, the answer is open: (b) every pick takes one step of the counter | rule 6, for `round_robin` where several threads decide |
 | 15 | The workers a session's first request reads | recorded, the answer is open: (a) the workers its turn asks about | rule 6, for a sessions rule that leaves a new key to round robin |
-| 16 | `least_load`'s count of a request that is never sent | decided 2026-11-24: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection |
-| 17 | The pick among workers that tie at the fewest requests | decided 2026-11-25: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
-| 18 | The workers a tree decision reads over a large list | decided 2026-11-26: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
-| 19 | A worker whose card states a context window of 0 | decided 2026-12-03: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
+| 16 | `least_load`'s count of a request that is never sent | decided: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection |
+| 17 | The pick among workers that tie at the fewest requests | decided: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
+| 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
+| 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
 
 ### Decision 1: the name of a cache partition
 
@@ -531,7 +531,7 @@ An answer can differ until the worker's next report.
 | (a) The engine counts a send at its dispatch. | Behind a request that is never sent the engine's picks can differ from classic's until the worker's next report, by this decision. Classic's answers do not move. |
 | (b) The engine credits a pick where it is decided, as classic does. | The two agree. A request that is never sent then weighs on its worker in the engine too, until the worker's next report. |
 
-**Decided 2026-11-24: (a).**
+**Decided: (a).**
 The engine's count stays, and a request that is never sent is not counted.
 
 **Turned for a pair's decode alone: (b).**
@@ -571,7 +571,7 @@ That holds where the policy itself places: for a single request, and for each si
 | (a) The engine draws among the workers that tie. | Where several workers tie, the engine's pick can differ from classic's, by this decision. Classic's answers do not move. |
 | (b) The engine takes the first of them in its list's order, as classic does. | The two agree. Each request that finds its workers at one count then goes to the first of them. |
 
-**Decided 2026-11-25: (a).**
+**Decided: (a).**
 The engine's draw stays.
 
 ### Decision 18: the workers a tree decision reads over a large list
@@ -605,7 +605,7 @@ Where classic decides by events over more than 32 workers with its gate off, it 
 | (a) The engine reads the drawn workers and the named ones. | Over more than 32 workers the engine's pick can differ from classic's, by this decision. A decision made from a draw scores at most 48 workers, however long the list. How far the two picks differ in load on a real fleet is not measured. |
 | (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers, and that cost is not measured. |
 
-**Decided 2026-11-26: (a).**
+**Decided: (a).**
 The engine's draw stays.
 
 ### Decision 19: a worker whose card states a context window of 0
@@ -634,5 +634,5 @@ Stated as the largest number, the demand is met by a worker of that window, and 
 | (a) No field: a window of 0 states none. | The two differ for a card that states 0 itself, by this decision. The gateway's fill writes no window of 0: such a card was given with it. |
 | (b) The wire's field gains presence, and the engine's fact a third state. | The two agree for that card. The contract's field, its generated type and a public field of the engine change: a marked break for a card given with 0. |
 
-**Decided 2026-12-03: (a).**
+**Decided: (a).**
 A window of 0 states none.
