@@ -48,10 +48,10 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Not yet proved | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
-| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` binding at the pair's first decision. A later decode's shadow and an `epd` binding: not yet proved | Yes | Yes |
+| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` or `epd` binding at the pair's first decision. A later decode's shadow, and HTTP: not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
-| A canary by `tenants` | Yes | Yes on a `single` and on a `pd-pair` binding, over gRPC. On an `epd` binding, and over HTTP: not yet proved | Yes | `stating_tenants` |
-| A canary on a `pd-pair` or `epd` binding | Yes | Yes on a `pd-pair` binding by `tenants`, over gRPC, at the pair's first decision. A later decode, an `epd` binding, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
+| A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: not yet proved | Yes | `stating_tenants` |
+| A canary on a `pd-pair` or `epd` binding | Yes | Yes by `tenants`, over gRPC, at the pair's first decision. A later decode, an encode side's own canary profile, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
