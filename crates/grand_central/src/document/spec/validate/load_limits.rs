@@ -151,17 +151,21 @@ pub(super) fn admitted_of(
                 ttl_ms: profile.sent_ttl_ms,
                 report_delay_ms: profile.sent_report_delay_ms,
                 uncached_floor: None,
+                credits_text: false,
             });
             let pool = LoadLimitRule::pool_of(side);
             let tally = settings.filter(|_| counts).map(&mut sent);
             // The side's count for the load limit's own term: the same two
             // settings, under the floor of that profile's mean prefill.
-            // A send stands there at the tokens left to prefill.
+            // A send stands there at the tokens left to prefill, a send of
+            // text too. So it is no profile's count: one that credits
+            // under the same floor leaves a send of text whole.
             let left = profile.filter(|_| uncached != 0.0).map(|profile| {
                 sent(SentSettings {
                     ttl_ms: profile.sent_ttl_ms,
                     report_delay_ms: profile.sent_report_delay_ms,
                     uncached_floor: Some(mean_prefill(profile)),
+                    credits_text: true,
                 })
             });
             // The admissions' own count beside the side's, under the same

@@ -13,6 +13,13 @@
 //! large one, a second large chat is held while the tokens stand over the
 //! limit, and it passes where the first one ends.
 //!
+//! Two more run those steps under the stock `cache_aware` preset's
+//! profile, which names the workers that hold a prompt by the trees of the
+//! prompts this router sent. The second chat begins with three quarters of
+//! the first one's text, which its worker holds. So it counts a quarter of
+//! its prompt, and it passes where its whole prompt would stand over the
+//! limit.
+//!
 //! The cases' worker holds each answer until its case lets one go. Every
 //! wait is for a step of another task ([`until`]), on the runtime's own
 //! clock: the engine's upkeep comes once a second.
@@ -43,7 +50,7 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
-    routers::common::placement::hold::{engine_under, until},
+    routers::common::placement::hold::{engine_under, lending_engine_under, until},
     tenant::TenantKey,
 };
 
@@ -248,25 +255,45 @@ fn size(request: &ChatCompletionRequest) -> u32 {
 /// [`holding_on`] starts one behind a load limit of sends. Its profile names no
 /// holder of a prompt, so a chat is sized at its whole prompt, and its
 /// send counts as much.
-async fn sized_on(router: &Router, capacity: u32) {
-    let written = json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-        "admissions": { "batch": {
-            "enabled": true,
-            "mode": "enforce",
-            "priority": { "max": 0 },
-            "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
-            "queue_timeout_ms": 60_000,
-            "queue_size": 1,
-            "retry_after_s": { "min": 3, "max": 3 },
-        } },
-        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }],
-    });
+///
+/// Where `holders` says so the profile is the stock `cache_aware`
+/// preset's, and the engine is lent the trees of the prompts this router
+/// sent, as a gateway's start lends them. That profile names the workers
+/// that hold a prompt by those trees. So a chat is sized less the part
+/// its deepest holder holds, and its send counts less the part its worker
+/// holds.
+async fn sized_on(router: &Router, capacity: u32, holders: bool) {
+    let (mut written, profile) = if holders {
+        let preset = PolicySpec::preset("cache_aware").expect("a stock preset");
+        let written = serde_json::to_value(preset).expect("the preset's text");
+        (written, "cache_aware")
+    } else {
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        });
+        (written, "p")
+    };
+    written["admissions"] = json!({ "batch": {
+        "enabled": true,
+        "mode": "enforce",
+        "priority": { "max": 0 },
+        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
+        "queue_timeout_ms": 60_000,
+        "queue_size": 1,
+        "retry_after_s": { "min": 3, "max": 3 },
+    } });
+    let binding = json!({ "match": { "model": "*" }, "profile": profile, "admission": "batch" });
+    written["bindings"] = json!([binding]);
     let document: PolicySpec = serde_json::from_value(written).expect("a policy spec");
-    let engine = engine_under(&router.worker_registry, &document);
-    router.policy_registry.set_engine(engine);
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let engine = if holders {
+        lending_engine_under(workers, &document, policies)
+    } else {
+        engine_under(workers, &document)
+    };
+    policies.set_engine(engine);
     tokio::task::yield_now().await;
 }
 
@@ -278,66 +305,113 @@ async fn read_whole(router: &Router, request: ChatCompletionRequest) {
     read.expect("the answer to its end");
 }
 
+/// A token case's three chats, in the order the case sends them, and its
+/// load limit's ceiling.
+struct Chats {
+    /// Each chat's text.
+    texts: [String; 3],
+    /// The tokens this router's engine sizes each chat at, whole.
+    whole: [u32; 3],
+    /// The tokens each chat's send counts on the load limit: its whole size, or
+    /// that less the part its worker holds.
+    counted: [u32; 3],
+    /// The load limit's ceiling a worker, in tokens.
+    capacity: u32,
+    /// Whether the case's profile names the holders of a prompt.
+    holders: bool,
+}
+
+impl Chats {
+    /// Three chats nobody holds a part of: a large one, a small one and a
+    /// second large one, under a limit of one large chat and a half.
+    fn unheld() -> Self {
+        let texts = [("a", 8_000), ("b", 400), ("c", 8_000)];
+        Self {
+            texts: texts.map(|(letter, bytes)| letter.repeat(bytes)),
+            whole: [2_000, 100, 2_000],
+            counted: [2_000, 100, 2_000],
+            capacity: 3_000,
+            holders: false,
+        }
+    }
+
+    /// Three chats under a profile that names holders. The second begins
+    /// with the first three quarters of the first one's text, which its
+    /// worker holds by then: its send counts the quarter left. Nobody
+    /// holds a part of the first or of the third. The limit stands under
+    /// the first two chats' whole prompts.
+    fn held() -> Self {
+        let head = "a".repeat(24_000);
+        let ends = ["a".repeat(8_000), "b".repeat(8_000)];
+        let [first, second] = ends.map(|end| format!("{head}{end}"));
+        Self {
+            texts: [first, second, "c".repeat(20_000)],
+            whole: [8_000, 8_000, 5_000],
+            counted: [8_000, 2_000, 5_000],
+            capacity: 12_000,
+            holders: true,
+        }
+    }
+}
+
 /// A load limit that reads the tokens left to prefill holds a chat while they
-/// stand over its ceiling, and lets it go where they fall. The load limit takes
-/// one large chat and a half a worker. The first large chat is sent, and
-/// the load limit reads its tokens: the bytes of the text this router states
-/// for it, four a token. A small chat passes beside it at once: the load limit
-/// counts tokens, and no sends. A second large chat takes a ticket and
-/// reaches no worker, for the three stand over the limit. The worker then
-/// ends the first large chat, and this router tells the engine that end.
-/// The held chat's turn comes at the engine's next upkeep behind it, and
-/// it reaches the worker: the load limit reads the small chat and the second
-/// large one. With every answer read to its end the load limit reads no token.
+/// stand over its ceiling, and lets it go where they fall. The first chat
+/// is sent, and the load limit reads its tokens: the bytes of the text this
+/// router states for it, four a token. The second chat passes beside it
+/// at once: the load limit counts tokens, and no sends. The third chat takes a
+/// ticket and reaches no worker, for the three stand over the limit. The
+/// worker then ends the first chat, and this router tells the engine that
+/// end. The held chat's turn comes at the engine's next upkeep behind it,
+/// and it reaches the worker: the load limit reads the second chat and the
+/// third. With every answer read to its end the load limit reads no token.
 ///
 /// The wait for the held chat at its worker is the case's proof. An
 /// engine whose load limits take no such term refuses the case's spec, and the
 /// case ends at its start there.
-async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool) {
-    let [first, little, second] = [("a", 8_000), ("b", 400), ("c", 8_000)]
-        .map(|(letter, bytes)| asking(&letter.repeat(bytes), streamed));
-    let [large, less, again] = [size(&first), size(&little), size(&second)];
-    assert_eq!(
-        [large, less, again],
-        [2_000, 100, 2_000],
-        "four bytes a token"
-    );
-    let capacity = large + large / 2;
+///
+/// Under a profile that names holders ([`Chats::held`]) the second chat's
+/// pass is a proof too. Its whole prompt beside the first one's stands
+/// over the limit, so it has room by the part its worker holds alone.
+async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, chats: Chats) {
+    let [first, second, third] = chats.counted;
+    let (whole, capacity) = (chats.whole, chats.capacity);
+    let [opening, passing, waiting] = chats.texts.map(|text| asking(&text, streamed));
+    let sized = [size(&opening), size(&passing), size(&waiting)];
+    assert_eq!(sized, whole, "four bytes a token");
+    let fits_whole = whole[0] + whole[1] <= capacity;
+    assert_ne!(fits_whole, chats.holders, "a held part alone makes room");
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
     let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
-    sized_on(&router, capacity).await;
+    sized_on(&router, capacity, chats.holders).await;
     let at_worker = || taken.load(Ordering::SeqCst);
     let reads = |tokens: u32| [(f64::from(tokens), f64::from(capacity))];
     // The case's own word to its second chat, and then to its third.
     let stage = Cell::new(0);
 
-    let ahead = read_whole(&router, first);
+    let ahead = read_whole(&router, opening);
     let beside = async {
         until("the first chat's readings", || stage.get() >= 1).await;
-        read_whole(&router, little).await;
+        read_whole(&router, passing).await;
     };
     let behind = async {
-        until("the small chat's readings", || stage.get() == 2).await;
-        read_whole(&router, second).await;
+        until("the second chat's readings", || stage.get() == 2).await;
+        read_whole(&router, waiting).await;
     };
     let steps = async {
-        until("the first large chat at its worker", || at_worker() == 1).await;
-        assert_eq!(line(&router), reads(large), "the first chat's tokens");
+        until("the first chat at its worker", || at_worker() == 1).await;
+        assert_eq!(line(&router), reads(first), "the first chat's tokens");
         stage.set(1);
-        until("the small chat at the worker", || at_worker() == 2).await;
-        assert_eq!(line(&router), reads(large + less), "it has room there");
-        assert_eq!(counted(&router), (2, 0), "a small chat passes at once");
+        until("the second chat at the worker", || at_worker() == 2).await;
+        assert_eq!(line(&router), reads(first + second), "it has room there");
+        assert_eq!(counted(&router), (2, 0), "the second chat passes at once");
         stage.set(2);
-        until("the second large chat's ticket", || {
-            counted(&router) == (2, 1)
-        })
-        .await;
+        until("the third chat's ticket", || counted(&router) == (2, 1)).await;
         assert_eq!(at_worker(), 2, "a held chat reaches no worker");
-        assert_eq!(line(&router), reads(large + less), "the two sends alone");
+        assert_eq!(line(&router), reads(first + second), "the two sends alone");
         let_go.notify_one();
         until("the held chat at its worker", || at_worker() == 3).await;
-        let after = reads(less + again);
+        let after = reads(second + third);
         assert_eq!(line(&router), after, "the first chat's tokens fell");
         let_go.notify_one();
         let_go.notify_one();
@@ -351,18 +425,31 @@ async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool) 
 }
 
 /// The chats are answered whole: the worker holds each whole answer
-/// ([`a_load_limit_of_the_tokens_left_holds_a_chat_until_they_fall`]).
+/// ([`a_line_of_the_tokens_left_holds_a_chat_until_they_fall`]).
 #[tokio::test]
 async fn a_line_of_the_tokens_left_holds_a_chat_until_a_whole_answer_ends() {
-    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(false).await;
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(false, Chats::unheld()).await;
 }
 
 /// The chats are answered streams: the worker holds each stream's end
-/// behind its head
-/// ([`a_load_limit_of_the_tokens_left_holds_a_chat_until_they_fall`]).
+/// behind its head ([`a_line_of_the_tokens_left_holds_a_chat_until_they_fall`]).
 #[tokio::test]
 async fn a_line_of_the_tokens_left_holds_a_chat_until_a_stream_ends() {
-    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true).await;
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::unheld()).await;
+}
+
+/// A chat whose worker holds a part of its prompt counts less that part
+/// ([`Chats::held`]), with the chats answered whole.
+#[tokio::test]
+async fn a_line_of_the_tokens_left_counts_a_chat_less_its_held_part() {
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(false, Chats::held()).await;
+}
+
+/// [`a_line_of_the_tokens_left_counts_a_chat_less_its_held_part`], with
+/// the chats answered streams.
+#[tokio::test]
+async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
+    a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::held()).await;
 }
 
 /// The cases of a chat that the admission of a served controller holds.
@@ -434,9 +521,9 @@ mod under_controller {
             )
         }
 
-        /// Waits until the page reads one load limit at `load_limit` and
-        /// `held` tickets ([`Self::load_limit_and_held`]), or panics with
-        /// `what` and the page's last read once twenty seconds have passed.
+        /// Waits until the page reads one load limit at `line` and `held`
+        /// tickets ([`Self::line_and_held`]), or panics with `what` and the
+        /// page's last read once twenty seconds have passed.
         async fn until_reads(&self, what: &str, (line, held): (f64, f64)) {
             let wanted = (vec![line], vec![held]);
             let reads = async {

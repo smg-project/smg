@@ -1133,6 +1133,7 @@ pub(super) fn check_profile(
         ttl_ms: p.sent_ttl_ms,
         report_delay_ms: p.sent_report_delay_ms,
         uncached_floor: uncached_floor(p),
+        credits_text: false,
     };
     // The profile's count of sends, made where a stage's factory first
     // asks for it: a filter's may, ahead of any scorer's. An earlier

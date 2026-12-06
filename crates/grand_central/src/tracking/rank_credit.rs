@@ -176,7 +176,7 @@ impl SendSize {
 
     /// The estimate of a dispatch that stated no size: none for one that
     /// stated its size.
-    const fn estimate(self) -> u32 {
+    pub(crate) const fn estimate(self) -> u32 {
         if self.is_unsized() {
             self.0 & Self::MOST
         } else {
@@ -1765,11 +1765,13 @@ impl RankSend {
     }
 
     /// The tokens of its prompt that the send's decision said its worker
-    /// holds, by the share it states: what a count that credits a send's
-    /// remainder reads of it, and an admission's load limit that reads the
-    /// tokens left to prefill.
+    /// holds, by the share it states of the send's size, stated or
+    /// estimated: what a count that credits a send's remainder reads of
+    /// it, and an admission's load limit that reads the tokens left to
+    /// prefill. A profile's count takes a send of no stated size whole all
+    /// the same ([`DispatchCredit`](super::DispatchCredit)).
     pub(crate) fn held(&self) -> u32 {
-        self.share.held_of(self.size.tokens())
+        self.share.held_of(self.size.read())
     }
 }
 

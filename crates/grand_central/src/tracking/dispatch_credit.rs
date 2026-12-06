@@ -55,7 +55,8 @@ pub struct CreditedDispatches {
 }
 
 /// A profile's settings on its count of sends, as its document writes
-/// them: an unset one is `None`.
+/// them: an unset one is `None`. The last word is no profile's: the count
+/// of an admission's load limit says it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SentSettings {
     /// `sent_ttl_ms`: how long a send counts.
@@ -71,6 +72,13 @@ pub(crate) struct SentSettings {
     /// admission's load limit that reads `sent.uncached_tokens` asks a count
     /// under that floor too, whatever the profile writes.
     pub(crate) uncached_floor: Option<u32>,
+    /// Whether the count credits a send that states no token count too,
+    /// by its text's bytes over four. The count that an admission's load
+    /// limit reads `sent.uncached_tokens` from says so, and no profile's
+    /// does: a profile's own count leaves such a send whole, for each
+    /// reader to price. So the load limit's count stands apart from a
+    /// profile's under the same three settings.
+    pub(crate) credits_text: bool,
 }
 
 /// A profile's count of what its host sent each row since the row's last
@@ -104,6 +112,12 @@ pub(crate) struct SentSettings {
 /// and of `has-room`, and a registered stage. `resident-work` keeps a
 /// count of its own, where each send counts whole. Two profiles that
 /// differ in the word, or in the floor, read two counts.
+///
+/// An admission's load limit that reads `sent.uncached_tokens` keeps a
+/// count of its own under such a floor, apart from a profile's
+/// (`SentSettings::credits_text`). A send of no stated size counts there
+/// by its text's bytes over four less the tokens held, under the same two
+/// bounds: the load limit sizes a request of text by that estimate.
 ///
 /// Where a new document keeps a profile that reads a count, its engine goes
 /// on with that count, and the count built for the document's readers
@@ -258,8 +272,8 @@ impl DispatchCredit {
     /// and this count's reads apply its own ([`Self::pass`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn follow(&self, leader: &Arc<Self>) {
-        let alike = |count: &Self| (count.ttl_micros, count.floor);
-        debug_assert_eq!(alike(self), alike(leader), "one time limit, one floor");
+        let alike = |count: &Self| (count.ttl_micros, count.floor, count.settings.credits_text);
+        debug_assert_eq!(alike(self), alike(leader), "one time limit, one size");
         let delay = self.report_delay_micros == leader.report_delay_micros;
         let whole = self.takes_ends() && self.floor == 0;
         debug_assert!(delay || whole, "one delay, but for a whole count");
@@ -414,14 +428,23 @@ impl DispatchCredit {
     /// count's floor and never over the tokens stated, as the classic
     /// policy credits a pick on a holder. A count with no floor counts the
     /// send whole. So does every count for a decode's send, as a decode
-    /// worker prefills nothing, for a send of no stated size, which each
-    /// reader prices, and for a send that states no holding.
+    /// worker prefills nothing, and for a send that states no holding. A
+    /// send of no stated size counts whole in a profile's count, where
+    /// each reader prices it. The count of a load limit's own term takes
+    /// it by the same rule over its estimate, and keeps it an estimate
+    /// ([`SentSettings::credits_text`]).
     fn remainder(&self, side: Side, size: SendSize, held: u32) -> SendSize {
         let tokens = size.tokens();
-        if self.floor == 0 || held == 0 || tokens == 0 || side == Side::Decode {
+        if self.floor == 0 || held == 0 || side == Side::Decode {
             return size;
         }
-        SendSize::stated(left(tokens, held, self.floor))
+        if tokens != 0 {
+            return SendSize::stated(left(tokens, held, self.floor));
+        }
+        if self.settings.credits_text {
+            return SendSize::estimated(left(size.estimate(), held, self.floor));
+        }
+        size
     }
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {
@@ -582,8 +605,7 @@ impl DispatchCredit {
         present: &impl Fn() -> bool,
         holding: bool,
     ) {
-        let held = sent.share.held_of(sent.size.tokens());
-        let held = if holding { held } else { 0 };
+        let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
         let word = |count: &Self, row: &RankCredit| {
             row.record_marked(sent.at_micros, size, &count.credits().copied)
