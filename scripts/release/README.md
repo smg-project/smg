@@ -110,8 +110,10 @@ job is skipped, and its first step says why when it is reached anyway),
 module tags and its GitHub pre-release. The nightly prerelease and the CI images are unchanged by
 this process.
 
-To backfill the gateway image for an existing release using the current build
-workflow, run this command from the SMG checkout.
+To backfill the gateway image for an existing **final** release (`vX.Y.Z`), use
+the current build workflow. To validate both platforms before publishing, add
+`-f dry_run=true`. For a workflow PR, select its branch with `--ref` when
+running that build-only validation.
 
 ```bash
 gh workflow run release-docker.yml --ref main -f gateway_release_tag=v1.15.0
