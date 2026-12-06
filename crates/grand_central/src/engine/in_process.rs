@@ -112,6 +112,7 @@ use self::{
     lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
+    with_shadow::Beside,
 };
 use super::{
     decision_engine::{
@@ -126,7 +127,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    sticky_sessions::{shards_for_this_host, SessionTable},
+    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 // `Lifecycle` is named only by doc links of this module.
@@ -2112,7 +2113,9 @@ impl Loaded<'_, '_> {
                 }
                 (Phase::Decode | Phase::Encode, _) => Err(DecisionRefused::PairSide),
             };
-            decision.map(|decision| (decision, said))
+            // The entry answers what the shadow said, and nothing of a
+            // charge that is kept: it issues no lease.
+            decision.map(|decision| (decision, said.and_then(Beside::shadow)))
         })
     }
 
@@ -2275,7 +2278,9 @@ impl Loaded<'_, '_> {
     ///
     /// Under a binding that names a shadow, the shadow profile decides
     /// behind the live one ([`with_shadow::decide`]). What it said is
-    /// written into `said`, for the caller to count behind its issue.
+    /// written into `said`, for the caller to count behind its issue. A
+    /// request that a limit of tokens charged says so there too
+    /// ([`Beside::Kept`]).
     /// Under a binding that names a canary, the canary's profile decides
     /// the requests it takes ([`by_canary::decide`]). Under one that
     /// names both, the shadow decides behind the requests the canary
@@ -2310,7 +2315,7 @@ impl Loaded<'_, '_> {
         request: &mut Request<'a>,
         members: &'a PoolMembers,
         now: Instant,
-        said: &mut Option<Shadowed>,
+        said: &mut Option<Beside>,
     ) -> super::decision::Decision {
         let read = self.loads_read(maker);
         let loads = read.snapshot();
@@ -2383,7 +2388,7 @@ impl Loaded<'_, '_> {
         late: Option<&Made<'_, '_>>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
-        said: &mut Option<Shadowed>,
+        said: &mut Option<Beside>,
         stepped: S,
     ) -> super::decision::Decision {
         // Under a document that names a shadow or a canary the list's word
@@ -2415,7 +2420,7 @@ impl Loaded<'_, '_> {
                     let (decision, shadow) = with_shadow::decide(
                         self, request, members, maker, late, loads, now, binding, stepped,
                     );
-                    *said = shadow;
+                    *said = shadow.map(Beside::Shadow);
                     return decision;
                 }
                 Second::Shadow(None) | Second::Canary(_, None) => {}
@@ -2633,6 +2638,14 @@ impl Loaded<'_, '_> {
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
     /// all that takes a word of a lease: its placement owes its send.
+    ///
+    /// A made single request that a limit of tokens charged keeps its
+    /// lease, whatever the document hears of one: the end of that lease
+    /// trues the limit up. The request says so itself, in the word its
+    /// decision leaves beside itself ([`Beside::Kept`]), which the pass
+    /// tests where it tested for a shadow's word. Every other request of
+    /// such a document is placed and leased as under no limit of tokens,
+    /// and the pass of a document that states none runs what it ran.
     // In line in each entry's pass: as a call of its own under the engine's
     // own call it cost a request 10 instructions, counted with Callgrind.
     #[inline(always)]
@@ -2774,10 +2787,7 @@ impl Loaded<'_, '_> {
         };
         if let Some((pick, members, plain)) = found {
             // No stage takes a word of the request and the document keeps
-            // no sample: the place is the whole answer. The three words
-            // asked here stand as under no limit of tokens: no limit
-            // charges the request of a place that one pick decides, and
-            // no end trues it up.
+            // no sample: the place is the whole answer.
             let document = self.document;
             if !document.leases_or_samples {
                 return Ok(Some(pick));
@@ -2785,8 +2795,7 @@ impl Loaded<'_, '_> {
             // A document that keeps a sample and takes no word: the place
             // is the whole answer all the same, counted toward the thread's
             // next sample behind the pick.
-            let (hears_leases, hears_beside_table) = document.place_hears_leases;
-            if !hears_leases {
+            if !document.hears_leases() {
                 sample::place(self, maker, pick, members, clock);
                 return Ok(Some(pick));
             }
@@ -2796,7 +2805,7 @@ impl Loaded<'_, '_> {
             // whole answer with no second read of its worker, as under a
             // document that takes no word. A held request's pick over a
             // list at rest read none, there and here.
-            if !hears_beside_table {
+            if !document.hears_leases_of(SessionVerdict::None) {
                 if document.samples {
                     sample::place(self, maker, pick, members, clock);
                 }
@@ -2854,7 +2863,10 @@ impl Loaded<'_, '_> {
                 let decision =
                     self.decide_made(maker, late, NoAsker, &mut request, members, now, &mut said);
                 drop(lending);
-                // What a shadow said is counted behind the lease's issue.
+                // What the decision left beside itself is settled behind
+                // the lease's issue: what a shadow said is counted there,
+                // and a request that a limit of tokens charged keeps its
+                // lease.
                 if let Some(said) = said {
                     let decided = with_shadow::issued(self, decision, &request, now, said);
                     *whole = Some((decided, later));
