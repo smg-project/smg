@@ -5,7 +5,7 @@
 //! - `execute_tool_loop` - MCP tool loop execution
 //! - `execute_without_mcp` - Simple pipeline execution without MCP
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::response::Response;
 use openai_protocol::responses::{
@@ -90,7 +90,7 @@ pub(super) async fn route_responses_internal(
         ctx.conversation_storage.clone(),
         ctx.conversation_item_storage.clone(),
         ctx.response_storage.clone(),
-        &responses_response,
+        Cow::Borrowed(&responses_response),
         &request,
         tenant.as_deref(),
         ctx.request_context.clone(),

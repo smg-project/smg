@@ -505,7 +505,7 @@ async fn record_departure(
             conversation_storage,
             conversation_item_storage,
             response_storage,
-            &final_response,
+            Cow::Owned(final_response),
             original_request,
             tenant,
             request_context,
@@ -513,7 +513,7 @@ async fn record_departure(
         .await
         {
             debug!(
-                response_id = %final_response.id,
+                response_id = %event_emitter.response_id,
                 error = %e.message,
                 "The record of a stream its client left could not be written"
             );
@@ -674,7 +674,7 @@ async fn process_and_transform_sse_stream(
         conversation_storage,
         conversation_item_storage,
         response_storage,
-        &final_response,
+        Cow::Owned(final_response),
         &original_request,
         tenant.as_deref(),
         request_context,
@@ -695,7 +695,7 @@ async fn process_and_transform_sse_stream(
             .emit_terminal(usage_json, terminal_error.as_ref(), &tx)
             .await?;
         if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+            debug!(response_id = %event_emitter.response_id, error = %e.message, "Response not stored");
         }
     }
 
@@ -1301,7 +1301,7 @@ async fn execute_tool_loop_streaming_internal(
         ctx.conversation_storage.clone(),
         ctx.conversation_item_storage.clone(),
         ctx.response_storage.clone(),
-        &final_response,
+        Cow::Owned(final_response),
         original_request,
         tenant.as_deref(),
         ctx.request_context.clone(),
@@ -1319,7 +1319,7 @@ async fn execute_tool_loop_streaming_internal(
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;
         if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+            debug!(response_id = %emitter.response_id, error = %e.message, "Response not stored");
         }
     }
     Ok(())

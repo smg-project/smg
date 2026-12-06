@@ -233,7 +233,7 @@ async fn the_stored_streamed_object_serializes_responses_api_usage() {
 /// `response.output_item.added` carried (the reasoning item `rs_`, the
 /// message `msg_`, the function call `fc_`), a function call's own id
 /// beside the `call_id` the client echoes, and the terminal event names
-/// the same items.
+/// the same items. The reasoning item keeps the thought it streamed.
 #[tokio::test]
 async fn the_stored_streamed_object_carries_the_items_the_events_announced() {
     let frames = vec![
@@ -254,6 +254,7 @@ async fn the_stored_streamed_object_carries_the_items_the_events_announced() {
         .map(|item| item["type"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["reasoning", "message", "function_call"], "{stored}");
+    assert_eq!(output[0]["content"][0]["text"], "think", "{stored}");
     for (item, prefix) in output.iter().zip(["rs_", "msg_", "fc_"]) {
         let id = item["id"].as_str().unwrap();
         assert!(id.starts_with(prefix), "{item}");
@@ -1535,4 +1536,86 @@ async fn the_next_request_carries_the_thought_and_the_call_of_a_streamed_turn() 
     assert_eq!(carry[1]["name"], "server_tool");
     assert_eq!(carry[1]["arguments"], "{\"q\":1}");
     assert_eq!(carry.as_array().unwrap().len(), 2, "{carry}");
+}
+
+/// A stored streamed turn gives the text it gathered to its record: the
+/// record reads the whole text, and storing the turn costs less, above the
+/// same turn unstored, than the text itself. A copy of the text on its way
+/// to the store made it cost more.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_stored_streamed_turn_gives_its_text_to_the_record_not_a_copy() {
+    const ID: &str = "resp_stored_turn";
+
+    // Bytes this thread allocated while one streamed turn ran to its end,
+    // its store included: the allocator's own counter of the thread (frees
+    // do not subtract). The id is given up front, so the record is read
+    // behind the count from the storage handed back.
+    async fn allocated_by_turn(
+        frames: Vec<String>,
+        store: bool,
+    ) -> (u64, Arc<smg_data_connector::MemoryResponseStorage>) {
+        let counter = tikv_jemalloc_ctl::thread::allocatedp::read().expect("thread.allocatedp");
+        let body = Body::from_stream(futures_util::stream::iter(
+            frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+        ));
+        let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+        let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+        let request = Arc::new(ResponsesRequest {
+            store: Some(store),
+            ..Default::default()
+        });
+        let id = Some(ID.to_string());
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let before = counter.get();
+        let drain = async move { while rx.recv().await.is_some() {} };
+        let run = process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            id,
+            responses.clone(),
+            conversations,
+            items,
+            None,
+            None,
+            tx,
+        );
+        let (result, ()) = tokio::join!(run, drain);
+        let allocated = counter.get() - before;
+        result.expect("the turn streams to its end");
+        (allocated, responses)
+    }
+
+    let delta = format!("{} ", "x".repeat(63));
+    let mut events: Vec<String> = (0..2000)
+        .map(|_| chat_event(json!({ "content": delta }), None))
+        .collect();
+    events.push(chat_event(json!({}), Some("stop")));
+    events.push("data: [DONE]\n\n".to_string());
+    let frames: Vec<String> = events.chunks(50).map(|chunk| chunk.concat()).collect();
+    let text = 2000 * delta.len() as u64;
+
+    // A turn of each kind first: what a process builds once counts on
+    // neither side.
+    allocated_by_turn(frames.clone(), true).await;
+    allocated_by_turn(frames.clone(), false).await;
+    let (stored, storage) = allocated_by_turn(frames.clone(), true).await;
+    let (unstored, _) = allocated_by_turn(frames, false).await;
+
+    let record = stored_record(&storage, ID).await;
+    assert!(
+        record["output"][0]["content"][0]["text"] == delta.repeat(2000),
+        "the record does not read the 2,000 deltas as its message text"
+    );
+    let cost = stored.saturating_sub(unstored);
+    assert!(
+        cost < text,
+        "storing the turn allocated {cost} B above the unstored turn; its text is {text} B"
+    );
 }
