@@ -1665,3 +1665,42 @@ async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tier
         assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{effort:?}");
     }
 }
+
+/// A tool loop over a message with no image whose requests come back behind
+/// each turn folds the items the last turn appended alone: a turn behind the
+/// first copies none of the four texts again, by the allocator's own count of
+/// the calling thread, and each request equals the whole conversion.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
+    use std::sync::Arc;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const TEXT: usize = 1 << 20;
+    let requests = tool_loop_requests(false, TEXT, 5);
+
+    let mut folded = FoldedInput::default();
+    for (turn, request) in requests.iter().enumerate() {
+        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let mut sent = None;
+        let bytes = bytes_allocated_during(|| {
+            sent = Some(
+                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+            );
+        });
+        let sent = Arc::new(sent.expect("a request"));
+        assert_eq!(
+            serde_json::to_value(&whole).expect("a chat request"),
+            serde_json::to_value(&*sent).expect("a chat request"),
+        );
+        if turn > 0 {
+            assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
+        }
+        folded.take_back(sent);
+    }
+}

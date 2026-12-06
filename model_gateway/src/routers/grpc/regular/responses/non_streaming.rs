@@ -239,8 +239,9 @@ pub(super) async fn execute_tool_loop(
         });
 
         // Execute chat pipeline (errors already have proper HTTP status codes)
+        let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat_for_responses(
-            Arc::new(chat_request),
+            Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -250,6 +251,7 @@ pub(super) async fn execute_tool_loop(
             Some(entered) => entered.scope(generation).await,
             None => generation.await,
         }?;
+        folded.take_back(chat_request);
 
         state.record_usage(chat_response.usage.as_ref());
 
