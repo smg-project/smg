@@ -1424,6 +1424,8 @@ impl CliArgs {
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
             );
+        #[cfg(feature = "gateway-api")]
+        let builder = builder.gateway_api(self.gateway_api.to_config());
 
         builder.build()
     }

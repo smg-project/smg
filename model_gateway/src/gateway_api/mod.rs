@@ -5,3 +5,9 @@
 pub mod dispatcher;
 pub mod listeners;
 pub mod service_proxy;
+pub mod config;
+
+pub use config::{
+    GatewayApiArgs, GatewayApiConfig, GatewayRef, DEFAULT_GATEWAY_CLASS_NAME,
+    DEFAULT_GATEWAY_CONTROLLER_NAME, DEFAULT_LEASE_NAME_PREFIX,
+};
