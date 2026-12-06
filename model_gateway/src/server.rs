@@ -1561,9 +1561,10 @@ pub fn build_apps(
                 ),
         );
     // Tokenize / Detokenize and the Realtime REST endpoints: the same
-    // protection without the three stream-and-body layers of the typed
-    // routes (none of these routes answers an SSE stream; this change keeps
-    // the set of layers each route had and adds none).
+    // protection and the same body clocks, without the two stream layers of
+    // the typed routes (none of these routes answers an SSE stream). Each
+    // handler reads its whole body, so a body that stops is ended as it is
+    // on the typed routes instead of holding its admission.
     let plain_protected_routes = Router::new()
         .route("/v1/tokenize", post(v1_tokenize))
         .route("/v1/detokenize", post(v1_detokenize))
@@ -1583,7 +1584,11 @@ pub fn build_apps(
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
                 .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone())),
+                .layer(InertLayer(legacy_limit.clone()))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
         );
     let protected_routes = typed_routes.merge(plain_protected_routes);
 
@@ -1605,8 +1610,9 @@ pub fn build_apps(
     // The WASM OnRequest phase buffers the full body into a `Vec<u8>` subject
     // to the WASM manager's `max_body_size` (10MB default). Audio uploads
     // routinely exceed that, so WASM middleware would reject them with 400
-    // before reaching the handler. No request-body deadline either: the
-    // innermost layer only measures how long the read of the upload waited
+    // before reaching the handler. The innermost layer holds the read of the
+    // upload to the stall clock alone, with no bound on the read overall (an
+    // upload may be long and still live), and measures how long it waited
     // for the client, for the dispatch wait counted without the upload.
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
@@ -1616,9 +1622,11 @@ pub fn build_apps(
                 .layer(tenant_resolution_state.layer())
                 .layer(InertLayer(priority_admission))
                 .layer(InertLayer(legacy_limit))
-                .layer(tower::util::MapRequestLayer::new(|request: Request| {
-                    request.map(middleware::body_timeout::upload_measured)
-                })),
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .stall_only()
+                        .layer(),
+                ),
         );
 
     // A gateway under a controller polls no worker's load, and its two loads
@@ -4293,6 +4301,10 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
 #[cfg(test)]
 #[path = "../tests/unit/server/beside_a_controller_tests.rs"]
 mod beside_a_controller_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/server/body_clock_tests.rs"]
+mod body_clock_tests;
 
 #[cfg(test)]
 mod tests {
