@@ -18,7 +18,8 @@ function fixture() {
     }},
     issues: {listComments: 'comments', createComment: async ({body, issue_number}) => {
       assert.equal(issue_number, pr.number);
-      comments.push({body, user: {login: 'github-actions[bot]', type: 'Bot'},
+      comments.push({body, html_url: `https://github.com/smg-project/smg/pull/42#issuecomment-${comments.length + 1}`,
+        user: {login: 'github-actions[bot]', type: 'Bot'},
         created_at: new Date(start).toISOString()});
     }},
     pulls: {list: 'pulls', get: async () => ({data: pr}), update: async ({pull_number, state}) => {
@@ -37,16 +38,19 @@ test('existing and new fork PRs get one full week from the bot warning, includin
   for (const event of ['schedule', 'pull_request_target']) {
     const f = fixture();
     f.context.eventName = event;
-    await f.run(start);
+    assert.deepEqual(await f.run(start), []);
     assert.equal(f.pr.state, 'open');
     assert.match(f.comments[0].body, /@author.*replacement PR/s);
     assert.match(f.comments[0].body, /seven days/);
     f.pr.updated_at = new Date(start + week - 1).toISOString();
-    await f.run(start + week - 1);
+    assert.deepEqual(await f.run(start + week - 1), []);
     assert.equal(f.pr.state, 'open');
-    await f.run(start + week);
+    assert.deepEqual(await f.run(start + week), [f.pr.number]);
     assert.equal(f.pr.state, 'closed');
-    assert.equal(f.comments.length, 1);
+    assert.equal(f.comments.length, 2);
+    assert.ok(f.comments[1].body.includes(f.comments[0].html_url));
+    assert.deepEqual(await f.run(start + week), []);
+    assert.equal(f.comments.length, 2);
     assert.deepEqual(f.failures, []);
   }
 });
