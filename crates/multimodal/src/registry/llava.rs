@@ -23,11 +23,11 @@ pub(super) struct LlavaNextSpec;
 const IMAGE_TOKEN: &str = "<image>";
 /// The image tokens of the Pixtral tower: one per patch, a break after every
 /// row of patches, an end after the last row.
-const PIXTRAL_IMAGE_TOKEN: &str = "[IMG]";
+pub(super) const PIXTRAL_IMAGE_TOKEN: &str = "[IMG]";
 const PIXTRAL_IMAGE_BREAK_TOKEN: &str = "[IMG_BREAK]";
 const PIXTRAL_IMAGE_END_TOKEN: &str = "[IMG_END]";
 /// The patch size of the Pixtral tower when `vision_config` leaves it out.
-const PIXTRAL_PATCH_SIZE: u32 = 16;
+pub(super) const PIXTRAL_PATCH_SIZE: u32 = 16;
 
 /// The vision tower a LLaVA checkpoint pairs with its language model, read
 /// from `vision_config.model_type` as the serving engine reads it: the tower
@@ -62,24 +62,22 @@ impl VisionTower {
 /// both produce: for every row of the patch grid, one `[IMG]` per patch and
 /// then `[IMG_BREAK]`, with `[IMG_END]` in place of the last row's break.
 /// The grid is the processor's `image_sizes` (the resized height and width)
-/// over the tower's patch size, and it must hold exactly the feature tokens
-/// the processor counted: the tower's patch size comes from `config.json`
+/// over `patch`, the side one token covers, and it must hold exactly the
+/// feature tokens the processor counted: `patch` comes from `config.json`
 /// and the processor's from the preprocessor config, so a checkpoint whose
 /// two files disagree is refused here rather than handed to the engine with
 /// the wrong number of `[IMG]` positions. Only the `[IMG]` positions carry
 /// encoder features, which the gateway finds by the placeholder id.
-fn pixtral_replacements(
+pub(super) fn pixtral_replacements(
     metadata: &ModelMetadata,
     preprocessed: &PreprocessedEncoderInputs,
+    patch: usize,
     token: &str,
     token_id: TokenId,
 ) -> RegistryResult<Vec<PromptReplacement>> {
     let break_id = metadata.token_id(PIXTRAL_IMAGE_BREAK_TOKEN)?;
     let end_id = metadata.token_id(PIXTRAL_IMAGE_END_TOKEN)?;
-    let patch = metadata
-        .config_u32(&["vision_config", "patch_size"])
-        .unwrap_or(PIXTRAL_PATCH_SIZE)
-        .max(1) as usize;
+    let patch = patch.max(1);
     let counts = &preprocessed.feature_token_counts;
     let sizes = match preprocessed.model_specific.get("image_sizes") {
         Some(ModelSpecificValue::IntTensor { data, shape })
@@ -222,7 +220,12 @@ impl ModelProcessorSpec for LlavaSpec {
                 token_id,
                 &preprocessed.feature_token_counts,
             )),
-            VisionTower::Pixtral => pixtral_replacements(metadata, preprocessed, &token, token_id),
+            VisionTower::Pixtral => {
+                let patch = metadata
+                    .config_u32(&["vision_config", "patch_size"])
+                    .unwrap_or(PIXTRAL_PATCH_SIZE) as usize;
+                pixtral_replacements(metadata, preprocessed, patch, &token, token_id)
+            }
         }
     }
 

@@ -12,6 +12,7 @@ mod lfm2_vl;
 mod llama4;
 mod llava;
 mod minimax_m3;
+mod mistral3;
 mod muse_spark;
 mod nemotron_omni;
 mod nemotron_transcribe;
@@ -39,6 +40,7 @@ use lfm2_vl::Lfm2VlSpec;
 use llama4::Llama4Spec;
 use llava::{LlavaNextSpec, LlavaSpec};
 use minimax_m3::MiniMaxM3VisionSpec;
+use mistral3::Mistral3Spec;
 use muse_spark::MuseSparkSpec;
 use nemotron_omni::NemotronOmniSpec;
 use nemotron_transcribe::NemotronTranscribeSpec;
@@ -82,6 +84,8 @@ impl ModelRegistry {
                 LazySpec::new(|| Box::new(KimiK25VisionSpec)),
                 LazySpec::new(|| Box::new(Llama4Spec)),
                 LazySpec::new(|| Box::new(MiniMaxM3VisionSpec)),
+                // Mistral 3 matches its own model_type only.
+                LazySpec::new(|| Box::new(Mistral3Spec)),
                 // Muse Spark matches its own model_type / architecture / id only.
                 LazySpec::new(|| Box::new(MuseSparkSpec)),
                 // Nemotron-H Omni matches its own model_type only.
