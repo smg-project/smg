@@ -215,7 +215,12 @@ const IN_GATEWAY_DOCUMENTS: usize = 0;
 
 /// The design's pages under `docs/`: each is held to one sentence a row,
 /// and no other walk of this file reads it.
-const DESIGN: [&str; 3] = ["admission.md", "design.md", "rate-limit.md"];
+const DESIGN: [&str; 4] = [
+    "admission.md",
+    "design-decisions.md",
+    "design.md",
+    "rate-limit.md",
+];
 
 /// The mark by which a page the folder gained states the documents it
 /// shows running, up to the count. A page without the mark shows none.
