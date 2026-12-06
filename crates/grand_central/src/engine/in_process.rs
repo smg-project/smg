@@ -72,6 +72,7 @@ pub mod overlap;
 pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
+pub(super) mod request;
 pub(super) mod request_hold;
 mod sample;
 mod series;
@@ -1324,7 +1325,7 @@ impl InProcess {
     #[must_use]
     pub fn named_profile<'a>(
         &self,
-        headers: &'a dyn place::HeaderRead,
+        headers: &'a dyn request::HeaderRead,
         header: &http::HeaderName,
     ) -> &'a [u8] {
         // A document writes a profile's name as text: no name holds this

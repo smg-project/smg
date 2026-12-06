@@ -13,7 +13,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         framework::admission::edges::tests::logged,
-        in_process::{place::Ticket, WorkerLists},
+        in_process::{request::Ticket, WorkerLists},
         PlaceRequest,
     },
     store::GatewayId,

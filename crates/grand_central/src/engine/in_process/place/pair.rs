@@ -49,7 +49,6 @@
 //! pair across them, and this walk tests no pair again.
 
 use std::{
-    fmt,
     sync::{Arc, OnceLock},
     time::Instant,
 };
@@ -66,6 +65,7 @@ use crate::{
         in_process::{
             lists::LentList,
             pair::{shed_over, Turnless},
+            request::{RuleCell, Taken},
             Loaded,
         },
         prefills_full,
@@ -924,86 +924,6 @@ fn read_kept<'w>(
         }),
         takes_of_both: true,
         nobody: false,
-    }
-}
-
-/// The places of a list a rule takes, as [`taken_ahead`] answers them:
-/// `None` where it refuses no worker of the list.
-type Taken = Option<Box<[u32]>>;
-
-/// The cell beside a route's rule ([`PlaceRequest::admits_kept`]): empty
-/// where its host makes it, and from the rule's first ask over a pair's
-/// lists on, the places of each list the rule takes.
-///
-/// A host keeps one for each rule it states so, in its value of a
-/// membership generation, beside the two lists the rule is asked of, as
-/// it keeps a list's cell ([`ListCell`](crate::engine::ListCell)). What
-/// the cell holds falls with that value: a membership change publishes
-/// the next lists beside an empty cell.
-///
-/// The cell is read for a pair and for an encode request that names no
-/// worker, under a pair binding either of whose pickers takes turns,
-/// where the caller states no place of either list
-/// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
-/// the rule is asked of both lists ahead of the call's first decision
-/// ([`PlaceRequest::admits`]). The first request that lends the cell
-/// asks the rule of each list, as every such request does with no cell,
-/// and the cell keeps the places it takes. A later request asks the rule
-/// of neither list ahead: it is held to the kept places, and a list of
-/// which the rule refused no worker costs it nothing. The rule is asked
-/// of each pick's two workers all the same, and of the kept places again
-/// behind a first decision none of whose picks can be sent to. A first
-/// decision that sheds such a request or says its wait answers the call,
-/// as it does with no cell ([`PlaceRequest::admits`]). Where the kept
-/// places leave no prefill that pairs with a decode, or no decode, the
-/// request's first decision takes no turn of a list, as with no cell.
-///
-/// # The host's promise
-///
-/// Every request that lends one cell states one rule, over the two lists
-/// of one generation, and that rule answers of a worker's construction
-/// alone: of nothing of the request, of the hour or of the worker's
-/// state. The engine cannot hold a host to it. A rule that turns under
-/// its cell is still asked of each pick's two workers, so no request is
-/// sent to a worker it refuses then. Where it still takes a kept place,
-/// the host loses the evenness of its turns. Where it takes none, the
-/// request is shed with no endpoint, though the rule takes a worker the
-/// cell does not keep. A build with debug assertions asks the rule of
-/// the two lists again at every request, and panics where it takes other
-/// places than the cell keeps.
-///
-/// Two requests that fill a cell at once both ask the rule, and one
-/// answer stays: no request waits for another's asks.
-#[derive(Default)]
-pub struct RuleCell {
-    /// The places of the prefills the rule takes, once it was asked.
-    prefills: OnceLock<Taken>,
-    /// The places of the decodes the rule takes, once it was asked.
-    decodes: OnceLock<Taken>,
-}
-
-impl RuleCell {
-    /// An empty cell.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            prefills: OnceLock::new(),
-            decodes: OnceLock::new(),
-        }
-    }
-}
-
-impl fmt::Debug for RuleCell {
-    /// How many places the cell keeps of each list: `None` for a list
-    /// the rule was not asked of yet, and `Some(None)` for one of which
-    /// it refused no worker.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kept =
-            |side: &OnceLock<Taken>| side.get().map(|taken| taken.as_deref().map(<[u32]>::len));
-        f.debug_struct("RuleCell")
-            .field("prefills", &kept(&self.prefills))
-            .field("decodes", &kept(&self.decodes))
-            .finish()
     }
 }
 
