@@ -156,9 +156,8 @@ use super::{
     admitted,
     document::PairBeside,
     hold::{self, Step},
-    overlap,
-    place::Made,
-    signals, single, InProcess, Loaded, PoolMembers,
+    made::Made,
+    overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 // What a decision's room holds ahead of its decision is the engine's own
 // value: a pair's decision is written into a room that its caller lends

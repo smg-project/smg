@@ -41,7 +41,7 @@ use std::{sync::Arc, time::Instant};
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    place::Made,
+    made::Made,
     single::{self, Stepped, WholeDecision},
     Loaded, PoolMembers,
 };

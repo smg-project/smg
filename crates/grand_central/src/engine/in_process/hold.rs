@@ -101,8 +101,9 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    admitted, binding_labels, overlap,
-    place::{first_ask, Made},
+    admitted, binding_labels,
+    made::{first_ask, Made},
+    overlap,
     request::Ticket,
     single,
     tickets::{self, Asked},
@@ -161,7 +162,7 @@ impl Asker {
     /// whose admission holds requests is refused for a host that does not
     /// say so, so the step asks no second time. It states no size here:
     /// the limits' step reads a host's own off its placing call
-    /// ([`body_tokens`](super::place::body_tokens)).
+    /// ([`body_tokens`](super::made::body_tokens)).
     pub(crate) fn own(carried: Option<Ticket>) -> Self {
         Self {
             ticket: carried.map(|ticket| ticket.id),

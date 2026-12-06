@@ -93,9 +93,7 @@ use smg_worker::{
     registry::Generation,
 };
 
-use super::{
-    admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced,
-};
+use super::{admitted, picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -103,8 +101,8 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            document::InForce, encode::EncodeLists, lists::LentList, pair::PairLists, InProcess,
-            WorkerLists,
+            document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
+            pair::PairLists, InProcess, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},

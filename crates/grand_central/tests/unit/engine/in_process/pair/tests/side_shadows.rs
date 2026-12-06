@@ -18,7 +18,7 @@ use crate::{
         explain::shadow::{ShadowSide, Shadowed, SHADOW_FLOOR},
         framework::DecisionScope,
         in_process::{
-            place::Made,
+            made::Made,
             request::PlaceRequest,
             with_shadow::tests::{Heard, Rule, Takes},
         },

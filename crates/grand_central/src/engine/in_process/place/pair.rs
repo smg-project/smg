@@ -54,8 +54,8 @@ use std::{
 };
 
 use super::{
-    decide, hold_to_rule, raise, ready, ready_by, sendable, taken_ahead, walk_naming_side, Call,
-    Made, PlaceRequest, Sent, Sides, Unplaced,
+    decide, hold_to_rule, raise, ready, sendable, taken_ahead, walk_naming_side, Call, Made,
+    PlaceRequest, Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
@@ -64,6 +64,7 @@ use crate::{
         framework::{ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
+            made::ready_by,
             pair::{shed_over, Turnless},
             request::{RuleCell, Taken},
             Loaded,

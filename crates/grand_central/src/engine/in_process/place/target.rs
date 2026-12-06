@@ -92,7 +92,7 @@ use std::{iter, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{admitted, hold_to_rule, Call, PlaceRequest, Unplaced, WorkerRule, ASKS};
+use super::{admitted, hold_to_rule, Call, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
@@ -100,7 +100,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         framework::{EncodeItems, ShedOver},
-        in_process::{lists::LentList, pair::shed_over, Loaded},
+        in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
         view::Role,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
