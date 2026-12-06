@@ -2818,7 +2818,7 @@ impl Loaded<'_, '_> {
         let (loads, late) = (read.snapshot(), Some(made));
         let unmade = single::Unmade;
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
-        single::issued_bare(self, decision, &request, now, whole);
+        single::issued_bare(self, decision, &request, made, now, whole);
         sample::whole(self, made, &request, now, whole.as_ref(), None);
     }
 
@@ -3205,7 +3205,12 @@ impl Loaded<'_, '_> {
                 // the decision says its worker holds to a count that
                 // credits a send's remainder. A host's own maker holds the
                 // decision and no placement: its pick keeps its lease.
-                if late.is_some() && self.document.owes_sends_alone {
+                //
+                // The request made keeps the decision's instant with the
+                // count its facts state of it, the two a lease would carry
+                // ([`made::Dated`]): the placement's send reads them there.
+                if let Some(made) = late.filter(|_| self.document.owes_sends_alone) {
+                    made.dated.keep(now, request.facts.now_micros);
                     single::unleased(decision, later, whole);
                 } else {
                     single::issued_into(self, decision, &request, now, later, whole);

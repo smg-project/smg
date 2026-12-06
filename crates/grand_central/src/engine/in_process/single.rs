@@ -1856,18 +1856,26 @@ fn leased_by<const KEPT: bool>(
 /// decision is. Either way it is written into `whole`, the room its
 /// caller keeps, once and with no later decode ([`issued_into`]).
 ///
+/// `made` is the request as its call states it. Where the pick is issued
+/// no lease it keeps the decision's instant with the count the bare facts
+/// state of it, the two a lease would carry ([`Dated`]): the placement's
+/// send reads them there.
+///
 /// [`InForce::owes_sends_unadmitted`]: super::document::InForce
+/// [`Dated`]: super::made::Dated
 #[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
+    made: &Made<'_, '_>,
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
     if !own.document.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
+    made.dated.keep(now, request.facts.now_micros);
     unleased(decision, false, whole);
 }
 

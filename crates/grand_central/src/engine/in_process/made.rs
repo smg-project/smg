@@ -2,7 +2,8 @@
 //! ([`Made`]): the one place a fact of a request is made.
 //!
 //! Beside it stand what a call keeps of the places it asked ([`Sent`],
-//! [`Answered`]), what a request states of a ring its caller lends
+//! [`Answered`]), the instant of a decision that is issued no lease
+//! ([`Dated`]), what a request states of a ring its caller lends
 //! ([`Stated`], [`Words`], [`Places`]), whether a worker can be sent to now
 //! ([`ready`], [`ready_by`]) and two reads of a made request that the
 //! deciders ask ([`first_ask`], [`body_tokens`]).
@@ -144,6 +145,10 @@ pub(super) struct Made<'r, 'a> {
     /// ([`RequestMaker::sends_to_encoder`]): the call takes these answers,
     /// and reads none of those encoders again.
     pub(super) encoders: RefCell<Answered>,
+    /// The instant of the request's decision with its count on the
+    /// engine's clock, where that decision is issued no lease ([`Dated`]):
+    /// the send its placement owes states the two.
+    pub(super) dated: Dated,
     /// Whether the request is a pair's decode decided again: a target's
     /// prefill was sent already, and its decode alone is asked.
     pub(super) decode_alone: bool,
@@ -231,6 +236,36 @@ impl Answered {
     }
 }
 
+/// The instant of a made request's decision that is issued no lease, with
+/// that instant on the engine's clock in microseconds, as the decision wrote
+/// it into its request's facts ([`RequestFacts::now_micros`]): the number a
+/// lease of the decision carries as its issue. The send that the decision's
+/// placement owes states the lease's number and reads it here
+/// (`place::single::owing`), so the instant is counted on the clock once a
+/// decision.
+///
+/// The pass keeps the two where it writes a decision with no lease, and
+/// nowhere else: a decision that keeps its lease pays nothing for them.
+pub(super) struct Dated(Cell<Option<(Instant, u64)>>);
+
+impl Dated {
+    /// Keeps `now`, the instant of a decision issued no lease, with
+    /// `micros`, the count its facts state of it.
+    #[inline]
+    pub(super) fn keep(&self, now: Instant, micros: u64) {
+        self.0.set(Some((now, micros)));
+    }
+
+    /// The count kept for `now`. `None` for any other instant, and where
+    /// no decision kept one: the reader then counts the instant on the
+    /// clock itself.
+    #[inline]
+    pub(super) fn micros_at(&self, now: Instant) -> Option<u64> {
+        let (at, micros) = self.0.get()?;
+        (at == now).then_some(micros)
+    }
+}
+
 impl<'r, 'a> Made<'r, 'a> {
     /// `request` for a decision of `engine` that leaves `missed` out.
     pub(super) const fn new(
@@ -261,6 +296,7 @@ impl<'r, 'a> Made<'r, 'a> {
             sent: Cell::new(Sent::NONE),
             decodes: Cell::new(Sent::NONE),
             encoders: RefCell::new(Answered(Vec::new())),
+            dated: Dated(Cell::new(None)),
             decode_alone: false,
             held_first: 0,
             sized: false,

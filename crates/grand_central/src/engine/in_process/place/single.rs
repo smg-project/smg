@@ -16,7 +16,7 @@
 //!
 //! [`InProcess::place`]: crate::engine::in_process::InProcess::place
 
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 use smg_worker::runtime::RoutingState;
 
@@ -65,18 +65,32 @@ use crate::{
 /// asks it while the call's record of its misses is lent. Out of line, in
 /// one call: the ask of a request whose placement owes no send keeps its
 /// body.
+///
+/// `counted` is `now` on the engine's clock as the decision wrote it into
+/// its facts, where its caller holds that count: the number a lease of the
+/// decision would carry, and the one the clock counts of `now`, made once
+/// ([`Dated`]). `None` counts the instant here. Counted here for every send
+/// owed, the clock's subtraction alone ran 36 instructions a decision,
+/// counted with Callgrind.
+///
+/// [`Dated`]: crate::engine::in_process::made::Dated
 #[inline(never)]
 pub(super) fn owing(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
     now: Instant,
+    counted: Option<u64>,
     rank: (WorkerId, u16),
 ) -> Encoders {
+    debug_assert!(
+        counted.is_none_or(|counted| counted == engine.clock.micros(now)),
+        "a decision's facts state its instant as the engine's clock counts it"
+    );
     let prompt = request.prompt;
     let tokens = prompt_tokens_of(prompt.tokens);
     let stated = Unleased {
         size: SendSize::stating(tokens, prompt_bytes_of(prompt.tokens, prompt.text)),
-        issued_micros: engine.clock.micros(now),
+        issued_micros: counted.unwrap_or_else(|| engine.clock.micros(now)),
     };
     Encoders::owing(engine.object, rank, stated, now)
 }
@@ -126,7 +140,9 @@ fn placed_owing<'a, const RULE: bool>(
     let now = dated.unwrap_or_else(Instant::now);
     let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
     placement.routing_key = key;
-    placement.encoders = owing(engine, request, now, (id, worker_rank(worker.as_ref())));
+    // A place dated no records: its instant is counted here.
+    let rank = (id, worker_rank(worker.as_ref()));
+    placement.encoders = owing(engine, request, now, None, rank);
     Ok(placement)
 }
 
@@ -722,6 +738,10 @@ pub(super) fn drawn_ahead<'a>(
     let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
         return single(engine, request, Some(list), &mut Call::default());
     };
+    // The draw's instant on the engine's clock, as the draw wrote it into
+    // its facts: the send owed states that count, and the instant is
+    // counted no second time.
+    let counted = Cell::new(None);
     let drawn = engine.caught(|| {
         let members = engine.members_of(list);
         // Every single place of such a document is drawn and none names a
@@ -775,6 +795,7 @@ pub(super) fn drawn_ahead<'a>(
             return Ok(None);
         };
         let first = engine.place_drawn(members, profile, &mut facts, now);
+        counted.set(Some(facts.now_micros));
         Ok(Some((first, profile, now)))
     });
     let Some((first, profile, now)) = drawn.map_err(Unplaced::Refused)? else {
@@ -784,7 +805,8 @@ pub(super) fn drawn_ahead<'a>(
     let worker = list.workers.get(target.position as usize);
     let worker = worker.ok_or(Unplaced::NoWorkers)?;
     let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(profile.0));
-    placement.encoders = owing(engine, request, now, (target.id, target.dp_rank));
+    let rank = (target.id, target.dp_rank);
+    placement.encoders = owing(engine, request, now, counted.get(), rank);
     Ok(placement)
 }
 
@@ -1073,9 +1095,14 @@ where
             // the load limits of an admission too: a decision over a request's
             // bare facts holds none there. The walk asks behind its own
             // test of the lease: a leased decision reads nothing here.
+            //
+            // The send states `now` on the engine's clock as the decision
+            // in this room kept it beside the request ([`Dated`]): read
+            // where a send is owed, of the one cell and nothing else of the
+            // request's making, whose call lends its misses to the walk.
             let owes = |rank| {
                 if engine.document.owes_sends_unadmitted {
-                    owing(engine, request, now, rank)
+                    owing(engine, request, now, made.dated.micros_at(now), rank)
                 } else {
                     Encoders::default()
                 }
