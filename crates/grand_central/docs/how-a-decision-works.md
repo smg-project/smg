@@ -15,11 +15,11 @@ Here is what happened to that request:
 | Binding | Read the bindings in order; the first one takes every model (`'*'`). | Profile `round_robin`, plan `single`. |
 | Filters | Ran `healthy`, `not-overloaded` and `not-tried` over both workers. | Both workers stay. |
 | Scorer | `consistent-hash` rated each worker by the key `alice`. | 39411 scored 1.0, 39412 scored 0.75. |
-| Picker | `best` chose the highest score. | 39411 first, 39412 as its alternate. |
+| Picker | `best` chose the highest score. | 39411 first, and 39412 as its alternate, in case 39411 cannot take the request. |
 | Outcome | A pick. | The request went to 39411. |
 
-The decision record of that request shows each of these results.
-It shows the two scores under `top`, the two workers under `targets`, and the names of the profile's stages.
+That request's *decision record* is what Grand Central kept of the decision, read at `/policy/explain/{id}`.
+It shows each of these results: the two scores under `top`, the two workers under `targets`, and the names of the profile's stages.
 So this is the model to keep in mind: a binding chooses a profile, and the profile filters, scores and picks.
 The rest of the page names each step and its rules.
 
@@ -31,25 +31,27 @@ A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
 A binding can match on the model, the phase, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
 A request that no binding takes is refused.
-A spec with one profile and no bindings sends every request that takes one worker to that profile, whatever its model.
+A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 
 ### 2. Rate limits, where the binding names an admission
 
 An *admission* is a named block of the spec that a binding can point to.
 It can hold rate limits, a hold, or both.
-Rate limits are checked first, once, at the request's first decision.
+Rate limits are checked first, and once: the first time a worker is sought for the request, and not at the gateway's own retry of it.
 A request over an enforced limit is refused at once, with a retry hint.
 
 ### 3. The hold, where the admission has one
 
 A hold queues low-priority requests while the workers are too busy.
-It applies only to a request whose priority band the admission holds, and by default those are the bands below 0.
+The admission's `load_limits` measure how busy they are.
+Each request has a *priority band*, a number for how urgent it is, and the admission lists the bands that may wait: by default, the bands below 0.
 A request that states no priority is in band 0, so by default it is never held.
 A held request waits for its turn, then goes on to step 4 like any other.
-The hold acts only when the admission is on and its mode is `enforce`; in `count-only` mode it only counts.
 
+The hold acts only when the admission is on and its mode is `enforce`; in `count-only` mode it only counts.
 A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
-Under a standalone service the service keeps the queue: the request waits at its gateway, and the gateway asks the service again at the request's turn.
+Under a standalone Grand Central service, which other pages call the *controller*, the service keeps the queue.
+The request waits at its gateway, and the gateway asks the service again at the request's turn.
 [Admissions](policy-spec.md#admissions) names every field, and what a gateway's start refuses.
 
 ### 4. The plan says how many workers to pick
@@ -98,12 +100,13 @@ The five built-in filters:
 |---|---|---|
 | `healthy` | Hard | Workers that are not ready, are draining, or have an open circuit breaker, among others. |
 | `not-overloaded` | Hard | Workers over their overload thresholds. |
-| `has-capacity` | Hard | Prefill workers with no free slot. |
-| `has-room` | Soft | Workers with no room in the decode window, or with no room by a rule in the spec. |
+| `has-capacity` | Hard | Prefill workers at the gateway's limit of prefill requests in flight (`--prefill-max-inflight-requests-per-worker`). |
+| `has-room` | Soft | Decode workers that cannot run one more request now, by the number they report they run at once, or workers with no room by a spec's rule. |
 | `not-tried` | Soft | Workers an earlier attempt of this request already tried. |
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.
+A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
 ## The three outcomes
 
@@ -116,10 +119,14 @@ Every decision ends in one of three outcomes:
 | A hold | The request waits in the admission's queue for its turn. | Nothing until the turn; 429 if the wait runs out. |
 
 The docs and the metrics call a refusal a *shed*.
-A refusal names its reason and, as a rule, the stage or check that stopped the decision.
+A refusal names its reason, and the stage or the check that stopped the decision.
+Where the request had no worker to choose from, so that no stage removed one, that name is `none`.
+A kept decision record shows both, as `reason` and `emptied_by` under `decision.shed`.
 The gateway's answers:
 
-- A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503 `worker_overload_protection_shed`.
+- A request no worker can take answers 503 `no_available_workers`.
+  Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`.
+  Both carry `Retry-After`.
 - A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
@@ -146,7 +153,8 @@ When the profile itself removes every worker, the refusal as a rule names the fi
 A `single` plan does not refuse at once when its filters leave no worker.
 It runs the filters again, first ignoring the overload check.
 If that still leaves nobody, it runs them once more, and also lets in workers that only look unresponsive.
-In that fallback it prefers, as a rule, the worker with the fewest requests in flight.
+In that fallback it prefers the worker with the fewest requests in flight.
+A request with a routing key can keep its key's worker instead, while that worker is overloaded: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 
 Some workers stay out even then:
 
@@ -157,11 +165,14 @@ Some workers stay out even then:
 
 ## In remote mode
 
-Under a standalone service, the service makes most decisions, by the same steps.
-The gateway waits 5 ms for its answer: the wait is fixed, and no flag changes it.
-An ask that states a ticket waits as long as the ticket has left.
+Under a standalone service (the controller), the service makes most decisions, by the same steps.
+The gateway asks the service and waits 5 ms for its answer: the wait is fixed, and no flag changes it.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
-A request in a band that an enforced hold covers waits on a ticket instead: the ticket keeps an ask still out, and the gateway asks again where none is.
+
+A held request waits at its gateway with a *ticket* from the service: its place in the queue.
+At the ticket's turn the gateway asks the service again, and waits for that answer as long as the ticket has time left.
+A request in a band that an enforced hold covers is not decided by its gateway when the first answer does not come in time.
+The gateway holds it on a ticket of its own: it waits for an answer that is still due, or asks again where none is, until the ticket's wait ends.
 
 ## Terms on this page
 
@@ -184,11 +195,13 @@ A request in a band that an enforced hold covers waits on a ticket instead: the 
 | turn | The moment a held request may go on to its profile. |
 | priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's load limits: each compares the summed load of one pool of workers with its ceiling, the pool's capacity less its headroom. |
+| `load_limits` | An admission's load limits: each compares how busy the workers of one model are with a capacity that the spec writes. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
-| overload veto | The check that keeps an overloaded worker out of the filters' result. |
+| overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
+| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |
 | fallback | Running the filters again with the overload check, then the liveness check, ignored. |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. |
 | routing key | A value in the request, such as a header, that keeps related requests on one worker. |
 | in process | Grand Central running inside the gateway's own program. |
+| controller | The standalone Grand Central service that gateways ask for decisions; this page calls it the service. |
 | remote mode | Gateways asking a standalone Grand Central service for most decisions. |
