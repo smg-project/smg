@@ -101,6 +101,9 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::Ro
 
 pub(crate) use self::document::Loaded;
 pub use self::document::SpecHandle;
+// The one type the crate's own cases hand their makers through.
+#[cfg(test)]
+use self::handed::Handed;
 // The count of a request that names its worker, for a controller's served
 // decision: the one the one call counts by.
 #[cfg(feature = "controller")]
@@ -1980,14 +1983,21 @@ impl InProcess {
     /// beside it. A place that is kept as a sample ([`Self::explained`])
     /// reads the clock for its record.
     ///
+    /// In the crate's own test program the maker comes in behind `dyn` and
+    /// goes on as one type. The cases' many maker types then share one copy
+    /// of the decision, where each compiled a copy of its own.
+    ///
     /// # Errors
     ///
     /// [`DecisionRefused`]: the engine made no decision for the request.
     pub fn decide_at(
         &self,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
+        #[cfg(test)]
+        let maker = &Handed(maker);
         let mut whole = None;
         let document = self.in_force();
         let alone =
@@ -2028,6 +2038,11 @@ impl Loaded<'_, '_> {
     /// the catch, once: a host's maker answers it
     /// ([`RequestMaker::plain`]), and the engine's own call says what its
     /// ask found ([`place::decide`]).
+    ///
+    /// In the crate's own test program `plain` and `clock` go on behind
+    /// `dyn`. A closure bears the types of the function that wrote it, so
+    /// each caller's closure would compile the decision behind this entry
+    /// once more.
     fn decide_into(
         self,
         maker: &impl LendsLists,
@@ -2036,6 +2051,15 @@ impl Loaded<'_, '_> {
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
+        // Each is asked once at the most, as its type above says: a second
+        // ask of `plain` would say nothing, and of `clock` read the clock.
+        #[cfg(test)]
+        let (mut plain, mut clock) = (Some(plain), Some(clock));
+        #[cfg(test)]
+        let plain: &mut dyn FnMut() -> Option<Plain> = &mut || plain.take().and_then(|asks| asks());
+        #[cfg(test)]
+        let clock: &mut dyn FnMut() -> Instant =
+            &mut || clock.take().map_or_else(Instant::now, |reads| reads());
         self.caught(|| self.placed_or(maker, late, plain, clock, whole))
     }
 }
@@ -2155,19 +2179,24 @@ impl Loaded<'_, '_> {
     /// shed, ahead of that step.
     ///
     /// In line in its callers: [`Self::decide_without_lease`] keeps the
-    /// code it had.
+    /// code it had. In the crate's own test program the entry stands out of
+    /// line and takes its maker behind `dyn`, as [`InProcess::decide_at`]
+    /// does and for its reason.
     ///
     /// # Errors
     ///
     /// Those of [`Self::decide_without_lease`].
-    #[inline(always)]
+    #[cfg_attr(not(test), inline(always))]
     pub(crate) fn decide_without_lease_beside(
         self,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         asker: Option<&Asker>,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
+        #[cfg(test)]
+        let maker = &Handed(maker);
         let own = self;
         self.caught(|| {
             let mut request = own.made(maker);
@@ -2352,19 +2381,25 @@ impl Loaded<'_, '_> {
     /// Out of line, unlike [`Self::decide_without_lease_beside`]: laid in a
     /// decode call's function, it cost that call more than a call to it.
     ///
+    /// In the crate's own test program the entry takes its maker behind
+    /// `dyn`, as [`InProcess::decide_at`] does and for its reason.
+    ///
     /// # Errors
     ///
     /// Those of [`Self::decide_decode_without_lease`].
     #[inline(never)]
     pub(crate) fn decide_decode_without_lease_beside(
         self,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         held: &super::decision::Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<super::decision::Decision, DecisionRefused> {
+        #[cfg(test)]
+        let maker = &Handed(maker);
         let own = self;
         self.caught(|| {
             let mut request = own.made(maker);
@@ -2793,7 +2828,10 @@ impl Loaded<'_, '_> {
     /// and the pass of a document that states none runs what it ran.
     // In line in each entry's pass: as a call of its own under the engine's
     // own call it cost a request 10 instructions, counted with Callgrind.
-    #[inline(always)]
+    // The crate's own test program calls it: there each caller's closure
+    // makes an entry's pass of its own (`decide_into`), and a body in line
+    // would be laid in every one of them.
+    #[cfg_attr(not(test), inline(always))]
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -3172,14 +3210,21 @@ impl InProcess {
     /// placement's call hands it (`InProcess::decode_placed`): the pair's
     /// decision reads that decode by it ([`pair::decided_again`]). The
     /// entry a guard asks states no key.
-    #[inline(always)]
+    ///
+    /// In the crate's own test program the entry stands out of line and
+    /// takes its maker behind `dyn`, as [`Self::decide_at`] does and for
+    /// its reason.
+    #[cfg_attr(not(test), inline(always))]
     fn decode_decided(
         &self,
         document: &InForce,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
+        #[cfg(test)]
+        let maker = &Handed(maker);
         let own = self.under(document);
         self.caught(|| {
             let mut request = own.made(maker);
@@ -3601,6 +3646,12 @@ const fn finalized(mut z: u64) -> u64 {
 const fn mixed(count: u64) -> u64 {
     finalized(count.wrapping_mul(GOLDEN))
 }
+
+// The one type the crate's own cases hand their makers through: its
+// module's doc says why.
+#[cfg(test)]
+#[path = "../../tests/unit/engine/in_process/handed.rs"]
+mod handed;
 
 #[cfg(test)]
 #[path = "../../tests/unit/engine/in_process/tests.rs"]
