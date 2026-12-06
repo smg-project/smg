@@ -1847,7 +1847,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
    Built so far: `bands`, with a band's `queue_size` and `queue_timeout_ms`, and the section `tenants`, in the engine that a host runs in its own process and that a controller runs.
    With no controller the gateway's cases hold a band's wait and cap, and under a controller its wait and the cap of the gateway's own tickets.
-   No case of the gateway reads a spec's `tenants` yet.
+   The gateway's cases hold a tenant's highest band for a `single` request: alone, where no controller answers, and under a controller that holds.
+   None reads it for a pair or an encode request, or over gRPC under a controller.
 
    Built too: a band's reserve, `reserved_share`, in that engine.
    Under a controller one case of the gateway holds it, under `enforce`.
