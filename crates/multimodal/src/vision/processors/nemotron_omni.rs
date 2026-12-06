@@ -333,14 +333,37 @@ fn clip_storage(
     })
 }
 
-/// The engine's tile grid candidates `(columns, rows)` for up to `max_tiles`
-/// tiles, by area (`get_internvl_target_ratios`).
-fn target_ratios(max_tiles: usize) -> Vec<(usize, usize)> {
+/// The engine's tile grid candidates `(columns, rows)` of `min_tiles` to
+/// `max_tiles` tiles, by area (`get_internvl_target_ratios`).
+fn target_ratios(min_tiles: usize, max_tiles: usize) -> Vec<(usize, usize)> {
     let mut ratios: Vec<_> = (1..=max_tiles)
         .flat_map(|columns| (1..=max_tiles / columns).map(move |rows| (columns, rows)))
+        .filter(|(columns, rows)| columns * rows >= min_tiles)
         .collect();
     ratios.sort_by_key(|(columns, rows)| columns * rows);
     ratios
+}
+
+/// The `(columns, rows)` grid of `min_tiles` to `max_tiles` tiles of `side`
+/// pixels for an image (`find_closest_aspect_ratio`): the candidate whose
+/// aspect is closest to the image's, a later equally close one when the
+/// image covers more than half its tiles.
+pub(crate) fn closest_tile_grid(
+    (width, height): (u32, u32),
+    side: usize,
+    (min_tiles, max_tiles): (usize, usize),
+) -> (usize, usize) {
+    let aspect = f64::from(width) / f64::from(height);
+    let area = f64::from(width) * f64::from(height);
+    let side = side as f64;
+    let mut best = (f64::INFINITY, (1, 1));
+    for (columns, rows) in target_ratios(min_tiles, max_tiles) {
+        let diff = (aspect - columns as f64 / rows as f64).abs();
+        if diff < best.0 || (diff == best.0 && area > 0.5 * side * side * (columns * rows) as f64) {
+            best = (diff, (columns, rows));
+        }
+    }
+    best.1
 }
 
 /// The tensors the pixels leave in (see the module docs).
@@ -565,22 +588,12 @@ impl NemotronOmniProcessor {
     }
 
     /// The `(columns, rows)` tile grid of an image (`find_closest_aspect_ratio`):
-    /// the candidate whose aspect is closest to the image's, a later equally
-    /// close one when the image covers more than half its tiles.
+    /// the candidate of one to `max_num_tiles` tiles whose aspect is closest to
+    /// the image's, a later equally close one when the image covers more than
+    /// half its tiles.
     pub fn plan_tiles(&self, width: u32, height: u32) -> (usize, usize) {
-        let aspect = f64::from(width) / f64::from(height);
-        let area = f64::from(width) * f64::from(height);
-        let side = self.geometry.image_size as f64;
-        let mut best = (f64::INFINITY, (1, 1));
-        for (columns, rows) in target_ratios(self.geometry.max_num_tiles) {
-            let diff = (aspect - columns as f64 / rows as f64).abs();
-            if diff < best.0
-                || (diff == best.0 && area > 0.5 * side * side * (columns * rows) as f64)
-            {
-                best = (diff, (columns, rows));
-            }
-        }
-        best.1
+        let max_tiles = self.geometry.max_num_tiles;
+        closest_tile_grid((width, height), self.geometry.image_size, (1, max_tiles))
     }
 
     /// Tiles of an image, its thumbnail included.

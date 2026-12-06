@@ -26,6 +26,7 @@
 //!   read from the checkpoint's configs, as packed patch rows (Nemotron-H Omni) or in the reference tensor layout
 //! - **Step3-VL** (`step3_vl`): a 728px global view and 504px sliding-window crops with CLIP normalization
 
+pub(crate) mod deepseek_ocr;
 pub mod deepseek_v41;
 pub(crate) mod gemma4;
 pub(crate) mod glm53_flash;
@@ -49,6 +50,7 @@ pub(crate) mod qwen3_vl;
 pub mod qwen_vl_base;
 pub mod step3_vl;
 
+pub(crate) use deepseek_ocr::DeepseekOcrProcessor;
 pub use deepseek_v41::DeepseekV41Processor;
 pub use gemma4::Gemma4Processor;
 pub use glm53_flash::Glm53FlashProcessor;
