@@ -468,6 +468,12 @@ pub trait Scorer: Lifecycle + Debug {
     /// whole pool hands out, in its order. `0` where it places nothing by
     /// itself or its rule ran out: the profile's run decides. It reads no
     /// value of the seed's stream. The default places nothing.
+    ///
+    /// The engine reaches this hook through the one held to its most
+    /// ([`Self::own_by_place_most`]), which as provided is this one: a
+    /// scorer written before that bound keeps working, and a scorer writes
+    /// one of the two. A scorer that states this hook by the other writes
+    /// the other too: as provided, each would ask the other without end.
     fn own_by_place(
         &self,
         _facts: &RequestFacts<'_>,

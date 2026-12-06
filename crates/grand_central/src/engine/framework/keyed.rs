@@ -5,8 +5,11 @@
 //! them pays for each row it writes, and a keyed request asks about few of
 //! them: its key's pin is one row, and a ring's walk is the key's owner and
 //! the workers behind it. Here such a request is decided over rows its host
-//! reads when the decision asks for one ([`PoolRows`]), and no other row is
-//! read.
+//! reads when the decision asks for one ([`PoolRows`]). They are the rows its
+//! key names, and on one road a few more: beside a key kept on a worker that
+//! is over its thresholds, the places next to that worker's in the pool are
+//! read for the overload veto's word ([`BESIDE`] of them at the most),
+//! whether a scorer named them or not. No other row is read.
 //!
 //! The answer is the whole decision's: the same targets in the same order,
 //! the same session verdict and the same mark of a lifted veto. Its trace
@@ -28,6 +31,12 @@ use crate::{
     },
     stages::{filters::NotOverloaded, pickers::target_of},
 };
+
+/// The most places read beside a kept key's worker for the overload veto's
+/// word ([`Engine::walk_ring`]). A walk of every target reads as many rows
+/// behind the one it hands out, [`MAX_TARGETS`] less one: the read keeps
+/// that walk's bound.
+const BESIDE: u32 = MAX_TARGETS as u32 - 1;
 
 /// A pool's rows as a keyed decision reads them: one at a time, by place,
 /// from wherever their host keeps them.
@@ -298,15 +307,16 @@ impl Engine {
     /// and the rows kept handed out in the walk's order. The trace scores
     /// each a step under the one before it, by the scorer's share of the
     /// profile's weights: the whole decision's scores of the stock ring's
-    /// walk, to the bit. How many rows are read is the scorer's rule: the
-    /// stock ring's walk reads eleven at most.
+    /// walk, to the bit. How many rows the walk reads is the scorer's rule:
+    /// the stock ring's walk reads eleven at most.
     ///
     /// `kept` is the form of a key kept on its worker over the overload
     /// veto ([`Engine::keep`]): the filters read that veto as lifted. The
     /// whole decision then marks a pick the lift alone made possible, which
-    /// it knows by a pass over every row. A row handed out here that stands
-    /// under the veto as it is says the pool was not emptied, and the pick
-    /// carries no mark. Where none does, the whole decision answers.
+    /// it knows by a pass over every row. A row here that the filters keep
+    /// and that stands under the veto as it is says the pool was not
+    /// emptied, and the pick carries no mark. Where none does, the whole
+    /// decision answers.
     ///
     /// `FIRST` is the word of a caller that reads the first target and no
     /// other ([`Self::decide_keyed_among`]). Under it the first row kept
@@ -314,13 +324,20 @@ impl Engine {
     /// walk is asked for that one row ([`Scorer::own_by_place_most`]). A
     /// scorer that ends its walk there asks about no place behind it. One
     /// whose walk goes on by its own rule has the rows it names behind
-    /// that row counted as kept and not read. Under `kept`, a first row
-    /// that stands under the veto as it is ends the walk too. One the
-    /// lifted veto alone kept does not: the walk is asked again, for every
-    /// target, and the rows behind that row are read until one stands
-    /// under the veto as it is, for that word alone. The kept key's form
-    /// is the plain ring's alone: no scorer of a host is asked twice for
-    /// one request.
+    /// that row counted as kept and not read.
+    ///
+    /// Under `kept` that one row may be over its thresholds, kept by the
+    /// lifted veto alone, and the veto's word is then owed of another row.
+    /// The word is the pool's and not the ring's: any row the filters keep
+    /// that stands under the veto says it. So the walk's own question is
+    /// put to the places next to the handed row's, in the pool's order and
+    /// round its end, [`BESIDE`] of them at the most and each once, until
+    /// one says it. A place asked there names no target: it is read for
+    /// the word alone. A place the filters refuse counts among them. So
+    /// does one the walk refused ahead of the handed row: it is asked
+    /// there as any other. The kept key's form is the plain ring's alone,
+    /// whose walk ends at its one row: the scorer is asked once, and no
+    /// ring is walked a second time for the word.
     ///
     /// The word is a constant of the walk, which is compiled once for
     /// each: a caller that reads every target runs no step of the other's.
@@ -348,32 +365,19 @@ impl Engine {
         let test = self.row_test_at(index, facts, if kept { &lifted } else { cx })?;
         let mut targets = Targets::new();
         let mut steps = [(WorkerId(0), 0.0); MAX_TARGETS];
-        // Whether a row handed out stands under the veto as it is.
+        // Whether a row the filters keep stands under the veto as it is.
         let stands = Cell::new(false);
-        // The place of the row handed out last, which is the one row a
-        // caller of the first target is handed; whether the walk is asked
-        // a second time; and whether that ask has come to that row again.
-        let mut first_place = 0;
-        let (again, passed) = (Cell::new(false), Cell::new(false));
+        // The place of the row handed out last: the one row a caller of
+        // the first target is handed.
+        let first_place = Cell::new(0);
         let mut keep = |place: u32| {
-            // The one target its caller reads is named: a row behind it is
-            // the walk's to count, and is read for the veto's word alone.
+            // The one target its caller reads is named. A place asked
+            // behind it names no target: it is counted as kept and not
+            // read, or, where the kept key's word is still owed, read for
+            // that word alone.
             let behind = FIRST && !targets.is_empty();
-            if behind {
-                if !kept || stands.get() {
-                    return true;
-                }
-                // The walk asked again names the places the first ask met,
-                // in its order: each is answered as it was, unread. One
-                // place is the whole memory: the first ask ended at its
-                // first row kept, so every place it met ahead of that row
-                // was refused. A walk that never comes to that place again
-                // is answered no throughout and hands out nothing: the
-                // whole decision answers.
-                if again.get() && !passed.get() {
-                    passed.set(place == first_place);
-                    return passed.get();
-                }
+            if behind && (!kept || stands.get()) {
+                return true;
             }
             let Some(row) = rows.read(place) else {
                 return false;
@@ -391,24 +395,28 @@ impl Engine {
             }
             targets.push(target_of(&row));
             if FIRST {
-                first_place = place;
+                first_place.set(place);
             }
             true
         };
         let place_of = |id| rows.place_of(id);
         // One row is the whole of what a caller of the first target reads.
         let most = if FIRST { 1 } else { MAX_TARGETS };
-        let mut handed = stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep);
-        // The kept key's word is read of the rows behind a first row the
-        // lifted veto alone kept: a walk that ended at that one row is
-        // asked again, for every target. The kept key's form is the plain
-        // ring's alone ([`Marks::KEYED`]), and that walk names the same
-        // places in the same order: no row the first ask met is read
-        // again, and the rows behind the one it kept are read until one
-        // stands.
+        let handed = stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep);
+        // The kept key's word, where the one row handed out is over its
+        // thresholds: the walk's own question is put to the places next to
+        // that row's, in the pool's order and round its end, never its own
+        // again, until a row says the word. Each is read once here. A
+        // place the walk refused may be one of them: it is asked as any
+        // other and counts among them.
         if FIRST && kept && handed == 1 && !stands.get() {
-            again.set(true);
-            handed = stage.own_by_place_most(facts, rows.len(), MAX_TARGETS, &place_of, &mut keep);
+            let (len, first) = (rows.len() as u32, first_place.get());
+            for step in 1..len.min(BESIDE + 1) {
+                keep((first + step) % len);
+                if stands.get() {
+                    break;
+                }
+            }
         }
         // The rows handed out are the rows kept; behind a first row handed
         // out alone the walk counted rows it did not read. A walk that
