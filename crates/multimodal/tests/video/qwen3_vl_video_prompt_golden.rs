@@ -4,13 +4,19 @@
 //! with those frames' times and wraps it in its own markers. The golden
 //! (`tests/fixtures/golden/qwen3_vl_video_prompt.json`) is written by
 //! `scripts/generate_qwen3_vl_video_prompt_golden.py` from the reference
-//! processors themselves.
+//! processors themselves, as is the text of a few prompts with each video's
+//! block put in place: a pad the chat template wraps in its markers is
+//! replaced together with them, a bare pad alone. The prompts are compared as
+//! text, the layout the spec declares; how the text splits into tokens is the
+//! tokenizer's.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::collections::HashMap;
 
 use llm_multimodal::{
     media::sampled_frame_indices, MediaItemInfo, Modality, ModelMetadata, ModelRegistry,
-    ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TokenId, Tokenizer,
-    VideoFetchConfig, VideoSamplingInfo,
+    ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TokenId,
+    Tokenizer, VideoFetchConfig, VideoSamplingInfo,
 };
 use serde::Deserialize;
 
@@ -59,6 +65,16 @@ impl Tokenizer for MarkerTokenizer {
 struct Golden {
     sampling: Sampling,
     cases: Vec<Case>,
+    prompts: Vec<Prompt>,
+}
+
+#[derive(Deserialize)]
+struct Prompt {
+    name: String,
+    text: String,
+    /// The clip of each video in the prompt, in order, by case name.
+    videos: Vec<String>,
+    expanded: String,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +128,60 @@ fn render(tokens: &[TokenId]) -> String {
     text
 }
 
+/// The prompt's tokens: markers by name, everything else by byte.
+fn tokenize(text: &str) -> Vec<TokenId> {
+    const MARKERS: [&str; 4] = [
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|video_pad|>",
+        "<|image_pad|>",
+    ];
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(marker) = MARKERS.iter().find(|marker| rest.starts_with(**marker)) {
+            let id = MarkerTokenizer.token_to_id(marker).expect("a marker");
+            tokens.push(TokenId::try_from(id).unwrap());
+            rest = &rest[marker.len()..];
+        } else {
+            let ch = rest.chars().next().expect("non-empty text");
+            let (text, tail) = rest.split_at(ch.len_utf8());
+            let ids = MarkerTokenizer.encode_text(text).expect("plain text");
+            tokens.extend(ids.into_iter().map(|id| TokenId::try_from(id).unwrap()));
+            rest = tail;
+        }
+    }
+    tokens
+}
+
+/// Puts each video's replacement in the prompt as its `wrapper` declares: a
+/// pad between the wrapper's markers is replaced together with them, any
+/// other pad alone.
+fn expand(prompt: &[TokenId], replacements: &[&PromptReplacement]) -> Vec<TokenId> {
+    let video_pad = TokenId::try_from(VIDEO_PAD).unwrap();
+    let mut videos = replacements.iter();
+    let mut expanded = Vec::new();
+    let mut index = 0;
+    while index < prompt.len() {
+        if prompt[index] != video_pad {
+            expanded.push(prompt[index]);
+            index += 1;
+            continue;
+        }
+        let replacement = videos.next().expect("a replacement for every pad");
+        let wrapped = replacement.wrapper.is_some_and(|(start, end)| {
+            index > 0 && prompt[index - 1] == start && prompt.get(index + 1) == Some(&end)
+        });
+        if wrapped {
+            expanded.pop();
+        }
+        expanded.extend(&replacement.tokens);
+        index += if wrapped { 2 } else { 1 };
+    }
+    assert!(videos.next().is_none(), "a pad for every replacement");
+    expanded
+}
+
 #[test]
 fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
     let golden = golden();
@@ -148,6 +218,7 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
         loader_fps: None,
     };
 
+    let mut replacements_by_case = HashMap::new();
     for case in &golden.cases {
         // The reference pads its picks to whole temporal groups by repeating
         // the last frame; the connector leaves that repeat to the processor's
@@ -197,7 +268,7 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
                 frame_indices: indices,
             }),
         }];
-        let replacements = spec
+        let mut replacements = spec
             .prompt_replacements_with_media(
                 &metadata,
                 &preprocessed,
@@ -223,8 +294,34 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
             "{}: the video placeholder differs from the reference's",
             case.name
         );
-        // The replacement is the placeholder range, as on the reference, with
-        // the chat template's outer markers around it.
+        // The replacement is the placeholder range, as on the reference; it
+        // takes the place of the chat template's outer markers, so none is
+        // folded into the range.
         assert_eq!(replacements[0].structural_prefix, 0, "{}", case.name);
+        assert_eq!(
+            replacements[0].wrapper,
+            Some((
+                TokenId::try_from(VISION_START).unwrap(),
+                TokenId::try_from(VISION_END).unwrap()
+            )),
+            "{}",
+            case.name
+        );
+        replacements_by_case.insert(case.name.as_str(), replacements.remove(0));
+    }
+
+    for prompt in &golden.prompts {
+        let replacements: Vec<&PromptReplacement> = prompt
+            .videos
+            .iter()
+            .map(|video| &replacements_by_case[video.as_str()])
+            .collect();
+        let expanded = expand(&tokenize(&prompt.text), &replacements);
+        assert_eq!(
+            render(&expanded),
+            prompt.expanded,
+            "{}: the expanded prompt differs from the reference's",
+            prompt.name
+        );
     }
 }

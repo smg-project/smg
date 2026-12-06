@@ -6,7 +6,11 @@ video processor picks the frames (``sample_frames`` at its 2 fps rate, 4 to 768
 frames, never more than the clip has, the last pick repeated up to a whole
 temporal group) and the reference processor expands the bare ``<|video_pad|>``
 into one stamped, marker-wrapped block per temporal group
-(``replace_video_token``). Nothing is downloaded: both processors are
+(``replace_video_token``). For a few prompts it also records the reference's
+text with each video's block in place (``get_text_with_replacements``): from
+Transformers 5.25 a pad the chat template wraps in ``<|vision_start|>`` and
+``<|vision_end|>`` is replaced with its wrapper, so the per-group markers are
+the only ones left, and a bare pad is replaced alone. Nothing is downloaded: both processors are
 built locally from the family's preprocessor values, with a tokenizer that
 knows only the marker tokens. The Rust test
 ``tests/video/qwen3_vl_video_prompt_golden.rs`` checks the media connector's frame
@@ -57,6 +61,20 @@ CASES = [
     ("9_frames_2_5fps", 9, 2.5, (2, 2)),
     ("1000_frames_29_97fps", 1000, 29.97, (2, 2)),
     ("16_frames_8fps", 16, 8.0, (2, 2)),
+]
+
+
+# (name, prompt, the clips of its videos in order, by case name).
+WRAPPED = "<|vision_start|><|video_pad|><|vision_end|>"
+PROMPTS = [
+    ("wrapped", f"<|im_start|>user\n{WRAPPED}Describe it.<|im_end|>", ["1s_24fps"]),
+    ("bare", "<|im_start|>user\n<|video_pad|>Describe it.<|im_end|>", ["1s_24fps"]),
+    ("two_wrapped_back_to_back", f"{WRAPPED}{WRAPPED}Compare.", ["1s_24fps", "16_frames_8fps"]),
+    (
+        "wrapped_then_bare",
+        f"First {WRAPPED} then <|vision_start|><|video_pad|>.",
+        ["5s_24fps", "1s_24fps_small_grid"],
+    ),
 ]
 
 
@@ -114,6 +132,14 @@ def case(
     }
 
 
+def prompt(
+    processor: Qwen3VLProcessor, cases: dict[str, dict], name: str, text: str, videos: list[str]
+) -> dict:
+    blocks = [cases[video]["placeholder"] for video in videos]
+    (expanded,), _ = processor.get_text_with_replacements([text], videos_replacements=blocks)
+    return {"name": name, "text": text, "videos": videos, "expanded": expanded}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--golden", default=GOLDEN, help="where to write the JSON")
@@ -135,6 +161,8 @@ def main() -> None:
         },
         "cases": [case(processor, *shape) for shape in CASES],
     }
+    by_name = {entry["name"]: entry for entry in golden["cases"]}
+    golden["prompts"] = [prompt(processor, by_name, *shape) for shape in PROMPTS]
     out = Path(args.golden)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(golden, indent=1) + "\n")

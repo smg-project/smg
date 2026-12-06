@@ -1,5 +1,5 @@
 {
- "transformers": "5.17.0",
+ "transformers": "5.25.1",
  "sampling": {
   "fps": 2,
   "min_frames": 4,
@@ -1637,6 +1637,42 @@
     "1.6"
    ],
    "placeholder": "<0.3 seconds><|vision_start|><|video_pad|><|vision_end|><1.6 seconds><|vision_start|><|video_pad|><|vision_end|>"
+  }
+ ],
+ "prompts": [
+  {
+   "name": "wrapped",
+   "text": "<|im_start|>user\n<|vision_start|><|video_pad|><|vision_end|>Describe it.<|im_end|>",
+   "videos": [
+    "1s_24fps"
+   ],
+   "expanded": "<|im_start|>user\n<0.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><0.8 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>Describe it.<|im_end|>"
+  },
+  {
+   "name": "bare",
+   "text": "<|im_start|>user\n<|video_pad|>Describe it.<|im_end|>",
+   "videos": [
+    "1s_24fps"
+   ],
+   "expanded": "<|im_start|>user\n<0.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><0.8 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|>Describe it.<|im_end|>"
+  },
+  {
+   "name": "two_wrapped_back_to_back",
+   "text": "<|vision_start|><|video_pad|><|vision_end|><|vision_start|><|video_pad|><|vision_end|>Compare.",
+   "videos": [
+    "1s_24fps",
+    "16_frames_8fps"
+   ],
+   "expanded": "<0.2 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><0.8 seconds><|vision_start|><|video_pad|><|video_pad|><|video_pad|><|video_pad|><|vision_end|><0.3 seconds><|vision_start|><|video_pad|><|vision_end|><1.6 seconds><|vision_start|><|video_pad|><|vision_end|>Compare."
+  },
+  {
+   "name": "wrapped_then_bare",
+   "text": "First <|vision_start|><|video_pad|><|vision_end|> then <|vision_start|><|video_pad|>.",
+   "videos": [
+    "5s_24fps",
+    "1s_24fps_small_grid"
+   ],
+   "expanded": "First <0.3 seconds><|vision_start|><|video_pad|><|vision_end|><1.4 seconds><|vision_start|><|video_pad|><|vision_end|><2.5 seconds><|vision_start|><|video_pad|><|vision_end|><3.6 seconds><|vision_start|><|video_pad|><|vision_end|><4.7 seconds><|vision_start|><|video_pad|><|vision_end|> then <|vision_start|><0.2 seconds><|vision_start|><|video_pad|><|vision_end|><0.8 seconds><|vision_start|><|video_pad|><|vision_end|>."
   }
  ]
 }
