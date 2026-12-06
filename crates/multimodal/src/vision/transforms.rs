@@ -4571,6 +4571,27 @@ pub(crate) fn resize_bicubic_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Fresh)
+}
+
+/// [`resize_bicubic_torch_aa`] with the result and the passes' band buffers
+/// taken from the crate's pool on x86-64, for a caller that offers the image
+/// back to the pool once it has read it.
+pub(crate) fn resize_bicubic_torch_aa_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Pooled)
+}
+
+/// [`resize_bicubic_torch_aa`] with its buffers from `buffers`.
+fn resize_bicubic_torch_aa_in(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    buffers: Buffers,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,
@@ -4579,7 +4600,7 @@ pub(crate) fn resize_bicubic_torch_aa(
         out_w,
         out_h,
         PilResizeFilter::Bicubic,
-        Buffers::Fresh,
+        buffers,
     );
     #[expect(
         clippy::expect_used,
