@@ -2856,6 +2856,98 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
     .await;
 }
 
+/// [`holding_spec`] behind a line of two sends a worker, at a `share` of
+/// one half: a host that reads the share may use half of that room, one
+/// send.
+fn holding_spec_at_half_a_share() -> PolicySpec {
+    let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    let batch = &mut text["admissions"]["batch"];
+    batch["lines"][0]["capacity"] = 2.into();
+    batch["share"] = 0.5.into();
+    serde_json::from_value(text).expect("a policy spec")
+}
+
+/// A controller judges an admission's line at the whole `share`, whatever
+/// its spec states: it keeps one room for every gateway. Its spec holds a
+/// request behind two sends on a worker at a `share` of one half
+/// ([`holding_spec_at_half_a_share`]), and the gateway takes that spec. A
+/// host that reads the share holds a request behind one send there. The
+/// controller places two requests and holds both leases at once: each
+/// placement keeps its send. The next request is answered the
+/// controller's ticket and waits on it, and no byte of it reaches the
+/// worker. Once one placement is let go the controller tells the turn,
+/// and the worker answers the request.
+///
+/// A placement that is kept waits for its dispatch, and its lease ends at
+/// that deadline. So a controller that held the second request would
+/// place it once the first lease had ended: the case reads both leases
+/// on the controller's file together.
+#[tokio::test]
+async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
+    let spec = holding_spec_at_half_a_share();
+    let pushed = spec.digest().expect("the spec's digest");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    // The control listener takes the case's name as told too: it reads
+    // the leases there.
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let app = gateway_following(address, &url).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", taken).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        // The line's whole room: two placements of the controller's, whose
+        // leases stand on its file together.
+        let first = kept_by_the_controller(&app).await;
+        let second = kept_by_the_controller(&app).await;
+        let both = |rows: &[LeaseRow]| (rows.len() >= 2).then_some(());
+        leases_the_controller_holds(control, "two leases at once", both).await;
+        let through = || Box::pin(generate(&router));
+        let (_, held) = until_one_waits(through).await;
+        let before = sent.load(Ordering::SeqCst);
+        drop(first);
+        let answered = tokio::time::timeout(WITHIN, held).await;
+        let answered = answered.expect("the controller tells the turn");
+        assert_eq!(answered, StatusCode::OK);
+        let at_its_turn = sent.load(Ordering::SeqCst) - before;
+        assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
+        drop(second);
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
 /// The spec of a fleet's controller: [`holding_spec`] with a ticket's
 /// longest wait at two seconds and a queue of 512 tickets, the cap of the
 /// whole fleet's held requests.
