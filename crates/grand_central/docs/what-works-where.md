@@ -47,9 +47,9 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Not yet proved | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes over gRPC. On a `pd-pair` binding over HTTP: not yet proved | Yes over gRPC. On a `pd-pair` binding over HTTP: not yet proved | Yes | `keying_by_binding` |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
-| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Not yet proved | Yes | Yes |
-| A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Not yet proved | Yes | Yes |
-| A canary by `tenants` | Yes | Not yet proved | Yes | `stating_tenants` |
+| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes on a `single` binding, over gRPC. On a side of a `pd-pair` or `epd` binding: not yet proved | Yes | Yes |
+| A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
+| A canary by `tenants` | Yes | Yes on a `single` binding, over gRPC. On a `pd-pair` or `epd` binding, and over HTTP: not yet proved | Yes | `stating_tenants` |
 | A canary on a `pd-pair` or `epd` binding | Yes | Not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
@@ -57,7 +57,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A band's own queue in an admission's hold, [`bands`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes under a profile that names no holders, where a request counts whole. Not yet proved under a profile that names holders | No | No | Yes |
-| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `count-only` | Yes | Yes |
+| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes over gRPC, by admission. Over HTTP and by tenant: not yet proved | Yes | Yes |
 | A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | No: the controller refuses the spec | No: it refuses the spec | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
