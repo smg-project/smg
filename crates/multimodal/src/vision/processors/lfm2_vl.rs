@@ -19,6 +19,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
+        scratch,
         transforms::{self, TransformError},
     },
 };
@@ -377,10 +378,10 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         }
         let tiles: usize = layouts.iter().map(Self::tile_count).sum();
         let features = self.patch * self.patch * 3;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(tiles * self.max_patches() * features)
-            .map_err(|error| {
+        // From the thread's float pool, where the tensor a sent request
+        // wrote out went back.
+        let mut values =
+            scratch::try_take_f32_cap(tiles * self.max_patches() * features).map_err(|error| {
                 TransformError::ReserveRefused(format!(
                     "cannot reserve {tiles} lfm2_vl tiles: {error}"
                 ))
@@ -605,5 +606,30 @@ mod tests {
         }
         let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
         assert!(processor.preprocess(&[&empty]).is_err());
+    }
+
+    #[test]
+    fn the_output_takes_the_float_storage_the_thread_gave_back() {
+        // On a thread of its own: the float pool is the thread's.
+        std::thread::spawn(|| {
+            let processor = processor();
+            let image = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 48, |x, y| {
+                Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+            }));
+            let len = processor
+                .preprocess(&[&image])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .len();
+            // The storage a sent request gives back to the pool.
+            let given = scratch::take_f32_cap(len);
+            let storage = given.as_ptr();
+            scratch::give_f32(given);
+            let out = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(out.encoder_input.as_f32().as_ptr(), storage);
+        })
+        .join()
+        .unwrap();
     }
 }
