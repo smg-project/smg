@@ -605,7 +605,7 @@ An admission's fields:
 | `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a line |
 | `share` | The part of a line's room one host may use, where several hosts decide alone. Under `log-only` a value below 1 keeps a pass booked until its send. | Above 0, at most 1. | 1 |
-| `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's four words. | At most 4. | None |
+| `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
 
 **An admission states `lines`, `limits` or both.**
 With no line it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten.

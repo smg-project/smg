@@ -1268,6 +1268,9 @@ struct Limited {
     /// Whether a limit of the list states an amount of tokens
     /// ([`Limit::counts_tokens`]): said once, where the list is turned on.
     trues: bool,
+    /// Whether a limit of the list states a kind's budget
+    /// ([`Limit::counts_by_kind`]): said once, as the word above is.
+    by_kind: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -1356,6 +1359,7 @@ impl Admitted {
             name: name.into(),
             enforces: limits.iter().any(Limit::enforces),
             trues,
+            by_kind: limits.iter().any(Limit::counts_by_kind),
             limits: limits.into(),
         });
     }
@@ -1381,16 +1385,21 @@ impl Admitted {
 
     /// The place, among the admissions that state a limit, of the one the
     /// binding at `at` names: what the word of a charge names its limits
-    /// by ([`Self::limits_at`]).
+    /// by ([`Self::trued_at`]).
     pub(crate) fn limited_place_of(&self, at: u32) -> Option<usize> {
         self.limited_of_binding.get(at as usize).copied().flatten()
     }
 
     /// The limits of the admission at `place` among those that state a
-    /// limit ([`Self::limited_place_of`]): none past the last of them.
-    pub(crate) fn limits_at(&self, place: usize) -> &[Limit] {
-        let limited = self.limited.get(place);
-        limited.map_or(&[], |limited| &limited.limits)
+    /// limit ([`Self::limited_place_of`]), none past the last of them, and
+    /// whether one of them states a kind's budget: what a lease's end
+    /// trues a request up by ([`limits::true_up`]). A list with no such
+    /// limit reads the one number its limits count.
+    pub(crate) fn trued_at(&self, place: usize) -> (&[Limit], bool) {
+        match self.limited.get(place) {
+            Some(limited) => (&limited.limits, limited.by_kind),
+            None => (&[], false),
+        }
     }
 
     /// What the limits' step that keeps the word of a charge reads of the
@@ -2046,7 +2055,8 @@ impl Admitted {
     /// admission's name, the limit's place in its list, and what it has
     /// counted ([`limits::Counts`]): its counts in the order of
     /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
-    /// first amount with no room, and the counters it holds now.
+    /// first amount with no room, the counters it holds now, and under a
+    /// limit that states a kind the tokens its ends told, by kind.
     pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {

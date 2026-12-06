@@ -872,12 +872,13 @@ impl AppliedSpec {
     }
 
     /// Whether an admission of this generation that is on states a limit
-    /// of tokens, decided when the document was applied: a budget that a
-    /// request is charged against by the size of its body. A host that
-    /// hands the engine less than a body as the prompt states that size
-    /// apart (`Stated::sized`) for every request while this generation
-    /// stands, and reads a body that it would send on unread. An admission
-    /// no binding names counts too.
+    /// of tokens, decided when the document was applied: a budget of
+    /// tokens of every kind together, or of one kind. A request is charged
+    /// against it by the size of its body, and by its end's counts. A host
+    /// that hands the engine less than a body as the prompt states that
+    /// size apart (`Stated::sized`) for every request while this
+    /// generation stands, and reads a body that it would send on unread.
+    /// An admission no binding names counts too.
     ///
     /// A host that counts no limit holds no such generation: its
     /// validator refuses an admission that is on and states a limit.
@@ -955,9 +956,9 @@ impl AppliedSpec {
 }
 
 /// Whether one of `admissions` is on and states a limit of tokens: a limit
-/// that writes `tokens_per_minute`.
+/// that writes `tokens_per_minute`, or the budget of one kind of token.
 fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
-    let of_tokens = |limit: &AdmissionLimit| limit.tokens_per_minute.is_some();
+    let of_tokens = AdmissionLimit::counts_tokens;
     admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
 }
 

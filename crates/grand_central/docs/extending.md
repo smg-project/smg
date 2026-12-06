@@ -111,7 +111,7 @@ This holds there in this build:
   Such a request is judged at the first ask of its own call.
 
 - A limit charges a request ahead of its admission's judge and hold, in the same call and once.
-  `InProcess::render_series` writes a limit's two families beside the others.
+  `InProcess::render_series` writes a limit's three families beside the others.
   The engine's sweep drops the counters that have filled again, and says a limit's warnings.
 
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
@@ -154,6 +154,8 @@ This holds there in this build:
   Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
+  Nor is it charged a token at its decision: that call states no size of its body.
+  So no budget of tokens takes anything of it, of every kind or of one.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.

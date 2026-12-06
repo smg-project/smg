@@ -1401,9 +1401,10 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
 }
 
 /// A generation limits tokens where an admission that is on writes a limit
-/// of `tokens_per_minute`. A limit of requests alone is none, and neither
-/// is a limit of an admission that is off. A preset's generation says no,
-/// as the generation no document was applied to does.
+/// of `tokens_per_minute`, or of one kind of token. A limit of requests
+/// alone is none, and neither is a limit of an admission that is off. A
+/// preset's generation says no, as the generation no document was applied
+/// to does.
 #[test]
 fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
     let limits = |admissions: &[&str]| {
@@ -1417,6 +1418,11 @@ fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit(
     let off = r#"{"limits":[{"tokens_per_minute":9000}]}"#;
     assert!(limits(&[of_tokens]));
     assert!(limits(&[of_requests, off, of_tokens]));
+    for kind in ["uncached", "cached", "output"] {
+        let of_a_kind =
+            format!(r#"{{"enabled":true,"limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
+        assert!(limits(&[of_requests, &of_a_kind]), "{kind}");
+    }
     assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
     assert!(!limits(&[]));
 

@@ -73,6 +73,19 @@ const ENFORCED_UNDER_ONE: &str = "a limit in `enforce` whose amount times `share
 /// limit by tenant would count nobody there.
 const BY_TENANT_WITH_NO_TENANT: &str = "a limit by tenant, under a host that states no tenant";
 
+/// What this build lacks under a host whose requests are made of frames:
+/// its limits correct no kind at a request's end, so a kind's budget would
+/// be charged each body whole and never corrected.
+const KIND_BY_FRAMES: &str =
+    "a limit's budget of one kind of token, under a host whose requests are made of frames";
+
+/// What this build lacks for an admission that a binding of the plan `epd`
+/// names: a request with an item to encode is charged and not trued up, so
+/// a kind's budget would be charged its body whole and take nothing of
+/// what its end tells.
+const KIND_ON_EPD: &str =
+    "a limit's budget of one kind of token, in an admission that a binding of the plan `epd` names";
+
 /// What a word of the hold that has no default is held to in an admission
 /// with no line: such an admission holds no request.
 const HOLD_WORD_WITH_NO_LINE: &str =
@@ -85,6 +98,10 @@ const HOLD_DEFAULT_WITH_NO_LINE: &str =
 
 /// What an amount of a limit is held to.
 const LIMIT_AMOUNT: &str = "a whole number from 1 to 4294967295";
+
+/// What a limit is held to: one of its five amounts is written.
+const NO_AMOUNT: &str =
+    "a limit that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
 
 /// The one word two bindings of one plan state apart: each names another
 /// admission. Two names would keep two orders over one pool.
@@ -112,14 +129,18 @@ pub(super) struct Host {
     /// host's own process. A line of such a host takes the name of the
     /// line's own term ([`AdmissionLine::UNCACHED_TOKENS`]).
     pub(super) sizes_by_estimate: bool,
+    /// Whether the host's requests are made of frames: the limits of such
+    /// a host correct no kind at a request's end.
+    pub(super) asks_by_frames: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, then by a limit in `enforce` whose budget is under
-/// one request or one token, then by a limit where the build counts none,
-/// and last by the lack of a build without the engine over worker lists.
+/// by what `host` says, by a kind's budget that no end corrects, then by a
+/// limit in `enforce` whose budget is under one request or one token,
+/// then by a limit where the build counts none, and last by the lack of a
+/// build without the engine over worker lists.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -158,6 +179,25 @@ pub(super) fn check_admissions(
             let path = format!("{}.limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
+        // A kind's budget is corrected at each request's end. A host of
+        // frames corrects no kind there, and no host trues up a request
+        // with an item to encode, which a binding of the plan `epd` takes:
+        // the first such word is named.
+        let kinds = admission.limits.iter().map(AdmissionLimit::first_kind);
+        let unheard = kinds
+            .enumerate()
+            .find_map(|(index, kind)| Some((index, kind?)));
+        if let Some((index, kind)) = unheard {
+            let lacks = if host.asks_by_frames {
+                Some(KIND_BY_FRAMES)
+            } else {
+                named_by_epd(spec, name).then_some(KIND_ON_EPD)
+            };
+            if let Some(lacks) = lacks {
+                let path = format!("{}.limits[{index}].{kind}", at.0);
+                deferred.note(path, lacks);
+            }
+        }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
         // token, would refuse them all: an outage written in a spec.
@@ -165,8 +205,9 @@ pub(super) fn check_admissions(
             amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
         };
         let starved = |limit: &AdmissionLimit| {
+            let amounts = limit.amounts();
             limit.mode == AdmissionMode::Enforce
-                && (under_one(limit.requests_per_minute) || under_one(limit.tokens_per_minute))
+                && amounts.iter().any(|(_, amount)| under_one(*amount))
         };
         if let Some(index) = admission.limits.iter().position(starved) {
             let path = format!("{}.limits[{index}].mode", at.0);
@@ -180,6 +221,18 @@ pub(super) fn check_admissions(
         }
     }
     Ok(())
+}
+
+/// Whether a binding of the plan `epd` names the admission `name`: such a
+/// binding takes the requests with an item to encode.
+fn named_by_epd(spec: &PolicySpec, name: &str) -> bool {
+    spec.bindings.iter().any(|binding| {
+        let names = matches!(
+            &binding.admission,
+            Some(BindingAdmission::Named(named)) if named == name
+        );
+        names && binding.plan == Some(PlanName::Epd)
+    })
 }
 
 /// One admission's fields, in the order the policy spec page lists them.
@@ -260,15 +313,12 @@ fn check_limits(limits: &[AdmissionLimit], at: &At) -> Result<(), SpecError> {
     }
     for (index, limit) in limits.iter().enumerate() {
         let at = At::new(format!("{}.limits[{index}]", at.0));
-        let amounts = [
-            ("requests_per_minute", limit.requests_per_minute),
-            ("tokens_per_minute", limit.tokens_per_minute),
-        ];
+        let amounts = limit.amounts();
         if amounts.iter().all(|(_, amount)| amount.is_none()) {
             return Err(SpecError::BadField {
                 path: at.0,
                 value: "no amount".to_owned(),
-                reason: "a limit that states `requests_per_minute`, `tokens_per_minute` or both",
+                reason: NO_AMOUNT,
             });
         }
         for (name, amount) in amounts {

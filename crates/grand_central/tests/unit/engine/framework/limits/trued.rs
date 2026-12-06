@@ -5,14 +5,38 @@ use std::{cell::Cell, mem::size_of};
 
 use super::*;
 
+impl<const N: usize> Counters<N> {
+    /// How many tenants the shard of `tenant` has passed uncounted past
+    /// the table's bound: none for the one counter of a limit by
+    /// admission.
+    fn uncounted_beside(&self, tenant: u64) -> u64 {
+        match self {
+            Self::Admission(_) => 0,
+            Self::Tenants(tenants) => tenants.shard(tenant).0.lock().past_bound,
+        }
+    }
+
+    /// What the counter of `tenant` has spent of each amount it keeps, as
+    /// it stands, read with no refill.
+    fn spent(&self, tenant: u64) -> Option<[f64; N]> {
+        match self {
+            Self::Admission(counter) => Some(counter.lock().0.spent),
+            Self::Tenants(tenants) => {
+                let shard = tenants.shard(tenant).0.lock();
+                shard.counters.get(&tenant).map(|counter| counter.spent)
+            }
+        }
+    }
+}
+
 impl Limit {
     /// How many tenants the shard of `tenant` has passed uncounted past
     /// the table's bound: none under a limit by admission, which holds one
     /// counter.
     fn uncounted_beside(&self, tenant: u64) -> u64 {
         match &self.state().counters {
-            Counters::Admission(_) => 0,
-            Counters::Tenants(tenants) => tenants.shard(tenant).0.lock().past_bound,
+            Slot::Plain(counters) => counters.uncounted_beside(tenant),
+            Slot::ByKind(counters) => counters.uncounted_beside(tenant),
         }
     }
 
@@ -21,14 +45,38 @@ impl Limit {
     /// `None` for a tenant the table does not hold. The cases of an end
     /// that reaches a limit through the engine read it too.
     pub(crate) fn spent(&self, tenant: u64) -> Option<f64> {
+        self.spent_of(tenant, LimitAmount::Tokens)
+    }
+
+    /// What the counter of `tenant` has spent of `amount` as it stands
+    /// ([`Self::spent`]): `None` for an amount that the limit's counters
+    /// do not keep too.
+    pub(crate) fn spent_of(&self, tenant: u64, amount: LimitAmount) -> Option<f64> {
+        let at = amount as usize;
         match &self.state().counters {
-            Counters::Admission(counter) => Some(counter.lock().0.spent[1]),
-            Counters::Tenants(tenants) => {
-                let shard = tenants.shard(tenant).0.lock();
-                shard.counters.get(&tenant).map(|counter| counter.spent[1])
-            }
+            Slot::Plain(counters) => counters.spent(tenant)?.get(at).copied(),
+            Slot::ByKind(counters) => counters.spent(tenant)?.get(at).copied(),
         }
     }
+}
+
+/// The true-up of the end of a request that `limits` charged, where the
+/// end states `tokens_in` and `tokens_out` and no cached part: the word
+/// of a limit by kind is the list's own.
+fn true_up(
+    limits: &[Limit],
+    charged: Charged,
+    tokens_in: u32,
+    tokens_out: u32,
+    now: impl FnOnce() -> u64,
+) {
+    let counts = EndCounts {
+        tokens_in,
+        tokens_out,
+        tokens_cached: 0,
+    };
+    let by_kind = limits.iter().any(Limit::counts_by_kind);
+    super::super::true_up(limits, by_kind, charged, counts, now);
 }
 
 /// One limit by admission of `tokens` tokens a minute, which enforces.
@@ -447,9 +495,9 @@ fn a_word_takes_sixteen_bytes() {
 /// refunds and a full bucket.
 #[test]
 fn a_counter_settles_by_the_gateway_limiters_rule() {
-    let budget = Budget::of([None, Some(600)], 1.0);
-    let whole = budget.0[1].whole;
-    let left = |counter: &Counter<2>| whole - counter.spent[1];
+    let budget = Budget::of([None, Some(600), None, None, None], 1.0);
+    let [_, tokens, ..] = budget.0;
+    let left = |counter: &Counter<PLAIN>| tokens.whole - counter.spent[1];
     let mut counter = Counter::default();
     assert!(counter.charge(&budget, 100.0, 0));
     assert_eq!(left(&counter), 500.0);
@@ -460,13 +508,13 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
 
     for spent in [0.0, 50.0, 100.0, 600.0, 700.0] {
         for delta in [-1_000.0, -50.0, 0.0, 50.0, 1_000.0] {
-            let mut counter = Counter {
+            let mut counter = Counter::<PLAIN> {
                 spent: [0.0, spent],
                 refilled_at: 0,
             };
             counter.true_up(&budget, delta, 0);
-            let available = whole - spent;
-            let settled = (available - delta).min(whole);
+            let available = tokens.whole - spent;
+            let settled = (available - delta).min(tokens.whole);
             assert_eq!(left(&counter), settled, "spent {spent}, delta {delta}");
         }
     }

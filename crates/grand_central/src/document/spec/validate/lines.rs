@@ -185,9 +185,11 @@ pub(super) fn admitted_of(
             // each budget there is the limit's whole amount.
             let share = if reads_share { admission.share } else { 1.0 };
             let built = |limit: &AdmissionLimit| {
-                let (requests, tokens) = (limit.requests_per_minute, limit.tokens_per_minute);
+                let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
+                let kinds = kinds.map(|(_, amount)| amount);
                 let enforces = limit.mode == AdmissionMode::Enforce;
-                Limit::new(limit.by, requests, tokens, share).enforcing(enforces)
+                let limit = Limit::new(limit.by, requests, tokens, share);
+                limit.with_kinds(kinds, share).enforcing(enforces)
             };
             admitted.limit(name, admission.limits.iter().map(built).collect(), places());
         }

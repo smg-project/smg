@@ -199,6 +199,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A pressure line's limit: the use at which the line is crossed. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
+| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
 | `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 

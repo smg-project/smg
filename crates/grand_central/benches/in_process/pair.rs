@@ -1036,6 +1036,13 @@ pub(super) fn runs(run: &Run) -> bool {
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
         if decode_side.ring.is_some() {
+            // The ring's cell asks the one call and keeps its sides: a run
+            // that hands them to another thread would be measured without
+            // the handing.
+            assert!(
+                !handed::stated(run),
+                "the cell beside a decode ring takes no handed entry"
+            );
             measure(run, &host, upkeep, publish, converted, |_| {
                 decode_side.called::<false, true>(&host, rule, named)
             });
