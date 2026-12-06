@@ -1,0 +1,34 @@
+name: Fork PR policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+  schedule:
+    - cron: '23 * * * *'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  enforce:
+    if: >-
+      github.repository == 'smg-project/smg' &&
+      (github.event_name == 'schedule' ||
+       (github.event.pull_request.head.repo.id && github.event.pull_request.head.repo.id != github.event.repository.id))
+    # Serialize the check and comment across PR events and the hourly sweep.
+    concurrency:
+      group: fork-pr-policy
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts/fork_pr_policy.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: await require('./scripts/fork_pr_policy.cjs')({github, context, core});
