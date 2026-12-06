@@ -7,7 +7,9 @@
 //! reads none of the places. A request may name the profile too, under a
 //! binding that lets it: the ring then places both of its sides. A pair
 //! another binding's canary took walks the ring where its decode is
-//! decided again under the binding that names the profile.
+//! decided again under the binding that names the profile. Under a host
+//! that keys a request by the request's own binding, a side that reads the
+//! ring by the routing key walks it from the key of that binding.
 //!
 //! The last cases hold a second such profile. A pair's two sides may name
 //! two of one rule: one list of places is both sides'. Two pair bindings
@@ -185,11 +187,11 @@ fn both_sides_of_a_pair_walk_the_lent_ring_beside_a_request_match() {
     assert!(walks(&ring) > 0, "the two sides walk the ring");
 }
 
-/// The profile may place by the routing key's own text. A pair's binding
-/// states no routing key beside a match on the request, so the key is a
-/// sessions rule's, stated alike on the model's bindings. A long prompt's
-/// decode is the first decode the ring's walk reaches from where its key
-/// stands, and the keys spread over the decodes.
+/// The profile may place by the routing key's own text. Over the stock
+/// catalog a pair's binding states no routing key beside a match on the
+/// request, so the key is a sessions rule's, stated alike on the model's
+/// bindings. A long prompt's decode is the first decode the ring's walk
+/// reaches from where its key stands, and the keys spread over the decodes.
 #[test]
 fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_match() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -207,6 +209,73 @@ fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_ma
         homes.insert(decode);
     }
     assert!(homes.len() > 1, "eight keys on one decode: {homes:?}");
+}
+
+/// A routing key that a pair's binding states beside a match on the
+/// request places the binding's ring side, under a host that keys a
+/// request by the request's own binding. Here the decode side of both
+/// bindings reads the ring by the key's own text. A long prompt's key is
+/// the value of `x-talk`, and every other request's the value of `x-chat`.
+/// A pair's decode is the first decode the ring's walk reaches from where
+/// its own binding's key stands, at its first decision and where its
+/// decode is decided again. A decode call that states a prompt of the
+/// other binding walks from that binding's key. The keys spread over the
+/// decodes.
+#[test]
+fn a_pairs_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
+    let sides = r#""prefill":"turns","decode":"ring""#;
+    let mut document = by_ring("pd-pair", BY_KEY, [sides, sides], "");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.headers.push("x-chat".to_owned());
+    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
+        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
+        let block = serde_json::from_str(&block).expect("a routing key");
+        binding.routing_key = Some(block);
+    }
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let lists = Lists::of(2, 3);
+    let classes = lists.every();
+    let order = [2, 0, 1];
+    let ring = owned_by(&order.map(|at| &lists.decodes[at]));
+    let home = |key: &str| order[(ring.0.position(key) % 3) as usize];
+    let lent: &dyn LentRing = &ring;
+    let mut homes = BTreeSet::new();
+    for turn in 1..=8 {
+        let (talk, chat) = (format!("t-{turn}"), format!("c-{turn}"));
+        let (talk, chat) = (talk.as_str(), chat.as_str());
+        let headers = [("x-talk", talk), ("x-chat", chat)];
+        let sized = |tokens: &'static [u32]| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(lent),
+            decode_again: true,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        // The prompt each call states, and the key each call reads.
+        for (first, again, keys) in [
+            (LONG, LONG, [talk, talk]),
+            (SHORT, SHORT, [chat, chat]),
+            (LONG, SHORT, [talk, chat]),
+            (SHORT, LONG, [chat, talk]),
+        ] {
+            let sizes = (first.len(), again.len());
+            let mut placement = engine.place(&sized(first)).expect("a placement");
+            let decode = lists.places(&placement).1;
+            assert_eq!(decode, home(keys[0]), "turn {turn}, {sizes:?}: the first");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+            let decode = lists.places(&placement).1;
+            assert_eq!(decode, home(keys[1]), "turn {turn}, {sizes:?}: the later");
+            homes.insert(decode);
+        }
+    }
+    assert!(homes.len() > 1, "sixteen keys on one decode: {homes:?}");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
 /// A request may name the profile that reads the ring, under a binding
