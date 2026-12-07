@@ -125,7 +125,7 @@ profiles:                          # required; 1 to 65535 profiles
 |---|---|
 | Filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
 | Scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, or a plugin's name |
-| Picker | `best`, `best-with-temperature`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual` |
+| Picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
 
 [Stages](stages.md) says what each one does.
 
@@ -183,10 +183,42 @@ The other scorers and two pickers have the settings below, each written as the f
 | `consistent-hash` | `bounded_load.abs_margin` | `10` | The absolute part of the bounded-load rule, in requests. |
 | `resident-work` | `request_tokens` | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
-| `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score. |
-| `least-cost` | `unreported` | Unset | What a worker costs when a value is missing. |
+| `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score: a number, or a map of `absolute` and `relative`. |
+| `least-cost` | `unreported` | Unset | What a worker costs when a value is missing: `missing-as-zero`, or `over-least` with `request_cost`. A term that reads a report or a signal requires it. |
 | `best`, a picker | `sample` | Required when the map is written | How many workers the picker scores as a random sample; 1 to 64. |
 | `best-with-temperature`, a picker | `temperature` | Required | The temperature of the random pick by score; 0 picks as `best` does. |
+
+A spec writes a stage's settings in a map under the stage's name.
+A dotted name of the table, such as `spill.abs`, is a key of a map inside that one.
+
+```text
+score:
+  - prefix-affinity:               # a scorer's settings: a map under its name
+      weight: 1                    # every scorer takes weight; above 0
+      threshold: 0.3
+      spill:                       # the table's spill.abs is the key abs of this map
+        abs: 64
+        rel: 1.5
+        prefix_margin_tokens: 0
+        uncached_credit: false
+  - consistent-hash:
+      bounded_load:                # the table's bounded_load.factor, written the same way
+        factor: 1.25
+        abs_margin: 10
+  - least-cost:
+      terms:                       # required; value names with their coefficients
+        load.queued: 1
+        sent.requests: 1
+      margin:                      # a number, or this map
+        absolute: 0
+        relative: 0
+      unreported:                  # unset; missing-as-zero, or this map
+        over-least:
+          request_cost: 13         # required in over-least; an example
+pick:
+  best:                            # a picker's setting, written the same way
+    sample: 16                     # required when the map is written; 1 to 64
+```
 
 ## 7. `admissions`: rate limits, load limits and the queue
 
@@ -197,7 +229,7 @@ It can state rate limits, load limits with their queue, or both.
 admissions:                        # at most 16
   batch:                           # example name
     enabled: false                 # the switch
-    mode: count-only               # count-only | enforce: hold requests, or only judge and count
+    mode: count-only               # count-only | enforce: only judge and count, or hold requests
     priority:                      # the priority bands the admission may hold
       max: -1                      # by default every band under 0; min is unset
     share: 1                       # the part of the room and of the budgets one host may use; above 0 to 1
@@ -238,7 +270,7 @@ admissions:                        # at most 16
         uncached_tokens_per_minute:  # input tokens that the worker computes
         cached_tokens_per_minute:  # input tokens that the worker takes from its cache
         output_tokens_per_minute:  # tokens of the answer
-        mode: count-only           # count-only | enforce: refuse, or only judge and count
+        mode: count-only           # count-only | enforce: only judge and count, or refuse
 ```
 
 The admission's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
