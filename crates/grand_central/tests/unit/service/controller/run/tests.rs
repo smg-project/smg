@@ -1255,10 +1255,12 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 /// too, match by a tenant or by a priority band, or name a canary: the
 /// service states both of every request, a pair's too, and hands a decode
 /// decided again its pair's first decision. An `epd` binding stands there
-/// as a pair's does. What every host refuses under such a plan ends the
+/// as a pair's does. A binding of one profile beside the pair may name a
+/// target source in its key: a frame's number is read off the binding its
+/// own facts find. What every host refuses under such a plan ends the
 /// start on the refusal's words, by its own path: an `epd` binding's
-/// canary. So does a target source in the key of a binding of one profile
-/// beside the pair, by the source's path.
+/// canary. So does a target source in a document a binding of which
+/// matches by the estimated uncached tokens, by the source's path.
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     const BESIDE: &str = "in a document that matches by a fact of the request";
@@ -1285,8 +1287,11 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         "      priority:\n        min: 100\n",
     );
     let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
+    // A binding of one profile, keyed with a target source.
+    let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
     for served in [
         paired,
+        format!("{head}{long}    {pair}  - {pair}{named}"),
         format!("{head}{long}    {pair}{rule}  - {pair}"),
         format!("{head}{long}{tenant}    {pair}  - {pair}"),
         format!("{head}{long}{band}    {pair}  - {pair}"),
@@ -1301,10 +1306,10 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 
-    // A binding of one profile behind the pair's two, keyed with a target
-    // source: the key is taken there, and the source stays refused.
-    let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
-    let sourced = format!("a target source {BESIDE}");
+    // That binding ahead of two of one profile, the first of which matches
+    // by the estimated uncached tokens: the source stays refused there.
+    let estimated =
+        "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
     let under_epd = format!("a canary on a binding of the epd plan {BESIDE}");
     for (refused, path, what) in [
         (
@@ -1313,9 +1318,9 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
             under_epd.as_str(),
         ),
         (
-            format!("{head}{long}    {pair}  - {pair}{named}"),
-            "bindings[2].routing_key.sources[1].target",
-            sourced.as_str(),
+            format!("{head}{named}{estimated}"),
+            "bindings[0].routing_key.sources[1].target",
+            "a target source in a document that matches by the estimated uncached tokens",
         ),
     ] {
         std::fs::write(&file, &refused).expect("the file");

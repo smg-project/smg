@@ -19,6 +19,15 @@
 //! reaches cannot take the request after all, the request is shed under a
 //! name of its own ([`TARGET_WORKER`]).
 //!
+//! The request's binding is the one that takes the request ([`number`]):
+//! the one binding that answers for its model, or, under a document one of
+//! whose bindings matches by a fact of the request, the binding the
+//! request's own facts find. That binding's key answers the number. For a
+//! pair its two profiles say which sides read it, and its rule for workers
+//! that are all vetoed counts it. No other binding of the model answers
+//! any of them: a request whose own binding names no target source names
+//! no worker.
+//!
 //! Where no worker of the list can be sent to, there is no worker to
 //! count. The request then leaves its worker's hold and is placed by the
 //! document as a request that names none, by the binding's rule for
@@ -92,13 +101,13 @@ use std::{iter, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{admitted, hold_to_rule, Call, PlaceRequest, Unplaced};
+use super::{admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
-    document::spec::AppliedSpec,
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
+        decision_engine::DecisionRefused,
         framework::{EncodeItems, ShedOver},
         in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
         view::Role,
@@ -330,7 +339,7 @@ pub(crate) fn reached(
 ///
 /// # Errors
 ///
-/// A fault ([`DecisionRefused::Faulted`](crate::engine::decision_engine::DecisionRefused::Faulted)),
+/// A fault ([`DecisionRefused::Faulted`]),
 /// counted as a decision's is, where the count's read of the list's
 /// records panicked: a list lent with facts of another count than its
 /// workers is refused where its value is made.
@@ -353,7 +362,7 @@ pub(super) fn single<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call::default();
     let spec = &engine.document.spec;
-    let Some(named) = number(spec, request) else {
+    let Some((named, _)) = number(engine, request).map_err(Unplaced::Refused)? else {
         return super::single(engine, request, Some(list), &mut call);
     };
     // The places of the workers that meet the request's hard demands,
@@ -389,32 +398,103 @@ pub(super) fn single<'a>(
     held(super::single(engine, request, Some(list), &mut call), None)
 }
 
+/// What a request names its worker by ([`number`]): the number, `None`
+/// where the header's text is no number, and the place of the request's
+/// binding where the request found it ([`taken`]), `None` where the
+/// model's own lookup answered.
+pub(super) type Named = (Option<u32>, Option<u32>);
+
 /// The number `request` names its worker by, read once in its headers
-/// under the target source its binding has in `spec`: `None` where it
-/// names none, and `Some(None)` where its text is no number
+/// under the target source of the binding that takes it under the
+/// engine's document: `None` where it names none
 /// ([`KeySources::target`](crate::document::KeySources::target)).
-pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
-    let sources = spec.key_sources_by_lookup(request.model, request.phase())?;
-    sources.target_by(&super::ByKeptName::of(request))
+///
+/// The model's own lookup answers for the binding first, and a lookup that
+/// finds one runs nothing else. Where it finds none, under a document a
+/// binding of which matches by a fact of the request, no one binding
+/// answers for the model: the number is read off the key of the binding
+/// that takes the request ([`taken`]), and off no other binding's. A
+/// request that binding names no target source for names no worker,
+/// whatever another binding of its model names.
+///
+/// # Errors
+///
+/// A fault of the lookup by the request ([`taken`]), counted as a
+/// decision's is.
+pub(super) fn number(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+) -> Result<Option<Named>, DecisionRefused> {
+    let spec = &engine.document.spec;
+    let bindings = spec.engine();
+    let (sources, taken) = match bindings.binding_position(request.model, request.phase()) {
+        Some(at) => (spec.key_sources_at(at), None),
+        None if bindings.matches_requests() => {
+            let at = taken(engine, request)?;
+            (at.and_then(|at| spec.key_sources_at(at)), at)
+        }
+        None => (None, None),
+    };
+    let named = sources.and_then(|sources| sources.target_by(&super::ByKeptName::of(request)));
+    Ok(named.map(|number| (number, taken)))
+}
+
+/// The place of the binding that takes `request` under the engine's
+/// document, by what a binding's match reads of the request
+/// (`InProcess::taker_by`): the lookup of a request whose model's first
+/// binding asks a fact of it. The facts are stated as the request's making
+/// states them, under the engine's catch, and no request is made: the
+/// binding found is the one the request's decision finds behind this
+/// lookup, and the one its key is read off.
+///
+/// No estimate is taken here. The validator refuses a target source in a
+/// document a binding of which matches by a request's estimated uncached
+/// tokens, so no document that comes here asks one.
+///
+/// Cold and out of line: a request whose model one binding takes whole
+/// never comes here.
+#[cold]
+#[inline(never)]
+fn taken(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+) -> Result<Option<u32>, DecisionRefused> {
+    let maker = Made::new(engine.object, request, &[]);
+    engine.object.taker_by(engine.document, &maker)
 }
 
 /// What holds a pair to the workers its request names: the number
-/// ([`number`]), and which sides of the pair read it, the prefill's and
-/// then the decode's
-/// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
-/// A request that names no worker has none ([`held_sides`]): its binding
-/// has no target source, it carries no text under the header, or neither
-/// side of its pair is a plain hash ring's. The sides are looked up for a
-/// request that carries the header alone.
-type Held = (Option<u32>, [bool; 2]);
+/// ([`number`]), which sides of the pair read it, the prefill's and then
+/// the decode's
+/// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)),
+/// and the place of the request's binding where the request found it
+/// ([`Named`]). A request that names no worker has none ([`held_sides`]):
+/// its binding has no target source, it carries no text under the header,
+/// or neither side of its pair is a plain hash ring's. The sides are
+/// looked up for a request that carries the header alone.
+type Held = (Option<u32>, [bool; 2], Option<u32>);
 
 /// What holds the pair of `request` to the workers it names ([`Held`]):
-/// one read of the header, and one lookup of the sides that read it.
+/// one read of the header, and one lookup of the sides that read it, off
+/// the binding the number was read under.
+///
+/// # Errors
+///
+/// Those of [`number`].
 #[inline]
-fn held_sides(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Held> {
-    let named = number(spec, request)?;
-    let sides = spec.engine().names_worker_on(request.model);
-    (sides != [false; 2]).then_some((named, sides))
+fn held_sides(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+) -> Result<Option<Held>, DecisionRefused> {
+    let Some((named, taken)) = number(engine, request)? else {
+        return Ok(None);
+    };
+    let bindings = engine.document.spec.engine();
+    let sides = match taken {
+        None => bindings.names_worker_on(request.model),
+        Some(at) => bindings.names_worker_at(at),
+    };
+    Ok((sides != [false; 2]).then_some((named, sides, taken)))
 }
 
 /// What a pair's count reads of one side beside its list: the places it
@@ -551,7 +631,7 @@ fn taking(
 ///
 /// # Errors
 ///
-/// A fault ([`DecisionRefused::Faulted`](crate::engine::decision_engine::DecisionRefused::Faulted)),
+/// A fault ([`DecisionRefused::Faulted`]),
 /// counted as a decision's is, where the count's read of a list's records
 /// panicked: a list lent with facts of another count than its workers is
 /// refused where its value is made.
@@ -577,7 +657,11 @@ pub(super) fn pair<'a>(
     lists: &PairLists<'_>,
     read: Option<Held>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let Some(held) = read.or_else(|| held_sides(&engine.document.spec, request)) else {
+    let held = match read {
+        Some(held) => Some(held),
+        None => held_sides(engine, request).map_err(Unplaced::Refused)?,
+    };
+    let Some(held) = held else {
         return super::pair::place(engine, request, lists, &mut Call::default());
     };
     named(engine, request, lists, held, Alone)
@@ -669,8 +753,7 @@ pub(super) fn encode<'a>(
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let spec = &engine.document.spec;
-    let read = || Ok(held_sides(spec, request));
+    let read = || held_sides(engine, request);
     let Some(held) = engine.caught(read).map_err(Unplaced::Refused)? else {
         return super::encode::three(engine, request, lists);
     };
@@ -710,14 +793,15 @@ trait Beside<'a>: Copy {
     ) -> Result<Placement<'a>, Unplaced>;
 
     /// The call where the decode's side alone reads the number, behind
-    /// what the count reads of each side (`counted`).
+    /// what the count reads of each side (`counted`). `named` is the
+    /// number, with the binding it was read under ([`Named`]).
     fn decode_alone(
         self,
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         counted: [SidePlaces<'_>; 2],
-        named: Option<u32>,
+        named: Named,
         call: Call,
     ) -> Result<Placement<'a>, Unplaced>;
 
@@ -767,7 +851,7 @@ impl<'a> Beside<'a> for Alone {
         request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         counted: [SidePlaces<'_>; 2],
-        named: Option<u32>,
+        named: Named,
         call: Call,
     ) -> Result<Placement<'a>, Unplaced> {
         decode_alone(engine, request, lists, counted, named, call)
@@ -830,7 +914,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         _: &PlaceRequest<'a>,
         _: &PairLists<'_>,
         _: [SidePlaces<'_>; 2],
-        _: Option<u32>,
+        _: Named,
         _: Call,
     ) -> Result<Placement<'a>, Unplaced> {
         Err(missed(Some(PairSide::Decode)))
@@ -870,15 +954,16 @@ impl<'a> Beside<'a> for Three<'_, '_> {
 }
 
 /// The lines of [`pair`] and of [`encode`] for a request that names its
-/// worker (`held`: its number, and the sides that read it), over the
-/// pair's two `lists`: the demands, the masks and one count. `beside`
-/// says whose call it is ([`Beside`]): a pair's own ([`Alone`]), or an
-/// encode request's with its three lists and its items ([`Three`]).
+/// worker (`held`: its number, the sides that read it, and the binding it
+/// was read under), over the pair's two `lists`: the demands, the masks
+/// and one count. `beside` says whose call it is ([`Beside`]): a pair's
+/// own ([`Alone`]), or an encode request's with its three lists and its
+/// items ([`Three`]).
 fn named<'a, B: Beside<'a>>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
-    (named, [prefill_named, decode_named]): Held,
+    (named, [prefill_named, decode_named], taken): Held,
     beside: B,
 ) -> Result<Placement<'a>, Unplaced> {
     let call = Call::default();
@@ -930,9 +1015,14 @@ fn named<'a, B: Beside<'a>>(
     let decode_places = (stated[1], lists.decode_stalled);
     let counted = [prefill_places, decode_places];
     if !prefill_named {
-        return beside.decode_alone(engine, request, lists, counted, named, call);
+        return beside.decode_alone(engine, request, lists, counted, (named, taken), call);
     }
-    let steers = || spec.engine().steers_all_vetoed(request.model);
+    // Asked of the binding the number was read under: the model's one,
+    // or the one the request found.
+    let steers = || match taken {
+        None => spec.engine().steers_all_vetoed(request.model),
+        Some(at) => spec.engine().steers_all_vetoed_at(at),
+    };
     let named = (named, decode_named);
     let reached = reached_pair(lists, counted, named, request.admits, steers);
     // Whether the rule alone left that count nobody: a count that asks no
@@ -1176,10 +1266,16 @@ fn decode_alone<'a>(
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     counted: [SidePlaces<'_>; 2],
-    named: Option<u32>,
+    (named, taken): Named,
     mut call: Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let lifts = || engine.document.spec.engine().lifts_prefills(request.model);
+    // Asked of the binding the number was read under: the model's one,
+    // or the one the request found.
+    let bindings = engine.document.spec.engine();
+    let lifts = || match taken {
+        None => bindings.lifts_prefills(request.model),
+        Some(at) => bindings.lifts_prefills_at(at),
+    };
     let Some(decodes) = opened(lists, counted, request.admits, lifts) else {
         // A request that names its worker is not held ahead of its first
         // ask (`pair::Ahead`): its count asked the rule. Whether the rule

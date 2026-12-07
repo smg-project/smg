@@ -95,14 +95,13 @@ use smg_worker::{
 
 use super::{admitted, picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
-    document::spec::AppliedSpec,
     engine::{
         decision::{Decision, Pick, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
             document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
-            pair::PairLists, tickets, InProcess, WorkerLists,
+            pair::PairLists, tickets, InProcess, Loaded, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -859,9 +858,16 @@ fn frame<G: Generation>(
     };
     // Whether a binding names a target source was decided when the
     // document was applied: under one that names none, no header is read.
-    let names = |spec: &AppliedSpec| {
-        let named = spec.names_target().then(|| target::number(spec, request));
-        named.flatten()
+    // The number is read off the binding that takes the request, as the
+    // host's own call reads it, and that binding's place is answered
+    // beside it where the request found it. A fault of that lookup states
+    // no cause: the call asks nobody, and the host's own engine answers the
+    // request.
+    let names = |own: Loaded<'static, '_>| {
+        if !own.document.spec.names_target() {
+            return Ok(None);
+        }
+        target::number(own, request).map_err(|_| None::<DecisionUnavailable>)
     };
     // No frame of an encode request states the number: the host's engine
     // holds the pair of one that names its worker to that worker.
@@ -872,7 +878,7 @@ fn frame<G: Generation>(
         // the number it names its worker by, and no other for anything.
         let by_rule = items.is_some() && {
             let document = engine.in_force();
-            names(&engine.under(&document).document.spec).is_some()
+            names(engine.under(&document))?.is_some()
         };
         return Err((!by_rule).then_some(cause));
     }
@@ -901,8 +907,9 @@ fn frame<G: Generation>(
     }
     let digest: [u8; 8];
     let document = engine.in_force();
-    let spec = &engine.under(&document).document.spec;
-    let named = names(spec);
+    let own = engine.under(&document);
+    let spec = &own.document.spec;
+    let named = names(own)?;
     if named.is_some() && items.is_some() {
         return Err(None);
     }
@@ -980,7 +987,7 @@ fn frame<G: Generation>(
     let (mut asked, left_out) = match items {
         // Left above where the request names its worker: no number is stated.
         Some(items) => wire::encode_request(&stated, items, None),
-        None => wire::request(&stated, named),
+        None => wire::request(&stated, named.map(|(number, _)| number)),
     };
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
@@ -990,8 +997,21 @@ fn frame<G: Generation>(
         Some(lease) => asked.decode_of = Some(lease.0),
         // A pair asks its decode later where the link's frames state the
         // word: the rule is the link's, and a handle's own ask goes by it.
+        // A pair whose number the request's own binding answered, under a
+        // document that matches by a fact of the request, states no later
+        // decode where that binding's decode side reads the number: its
+        // controller issues the pair whole, as the host's own call books a
+        // decode its request names with its prefill. No decode call leaves
+        // for it, so the worker it names stands whatever binding a later
+        // request of the pair finds. The side is asked of the document
+        // that decides the frame: the one held for the name it states
+        // ([`decode_named`]).
         None => {
-            asked.decode_later = link.states_later(stated.constraints.decode_later);
+            let found = named.and_then(|(_, found)| found);
+            let crossing = names_profile.then_some(name);
+            let whole = found.is_some_and(|at| decode_named(&document, at, crossing));
+            let later = !whole && stated.constraints.decode_later;
+            asked.decode_later = link.states_later(later);
             asked.ticket = request
                 .ticket
                 .and_then(|ticket| stated_ticket(link, ticket));
@@ -1006,6 +1026,34 @@ fn frame<G: Generation>(
     // Zero states none, and writes no byte.
     asked.body_tokens = request.body_tokens;
     Ok((asked, left_out))
+}
+
+/// Whether the decode side of the binding at `at` reads the number its
+/// request names, under the document that decides the request at its
+/// controller: what says that a pair names its decode. `document` is the
+/// one in force, and `name` the profile the frame states, where it states
+/// one.
+///
+/// A controller decides a frame that states a name under the document it
+/// holds for that name. So the side is asked of the one `document` holds
+/// for the name ([`InForce::named`]), by the lookup the host's own call
+/// finds its deciding document by. `document` itself answers for a frame
+/// that states no name, for the name of the binding's own profile and
+/// under a locked binding. A name the binding cannot take names no decode
+/// here: its controller declines that frame, and the frame keeps what its
+/// caller says of a later decode.
+///
+/// Out of line and cold: only a pair whose number its own binding answered
+/// comes here, under a document that matches by a fact of the request.
+#[cold]
+#[inline(never)]
+fn decode_named(document: &InForce, at: u32, name: Option<&[u8]>) -> bool {
+    let deciding = match name.map(|name| document.named(at, name)) {
+        None | Some(Ok(None | Some((None, _)))) => document,
+        Some(Ok(Some((Some(held), _)))) => held,
+        Some(Err(_)) => return false,
+    };
+    deciding.spec.engine().names_worker_at(at)[1]
 }
 
 /// The places that the frame of a request naming the profile `name`

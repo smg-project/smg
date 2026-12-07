@@ -293,7 +293,10 @@ impl InProcess {
     /// [`Self::taker_of`] for a call that holds its request's maker: the
     /// facts are stated off `maker`, under the engine's catch. A pair's
     /// decode decided again finds its request's binding so
-    /// (`Self::decode_named`), as the pair's first call found it.
+    /// (`Self::decode_named`), as the pair's first call found it. A request
+    /// that names its worker finds the binding whose key answers its
+    /// number so, where no one binding answers for its model
+    /// ([`target::number`](super::target::number)).
     pub(super) fn taker_by(
         &self,
         document: &InForce,
@@ -331,8 +334,9 @@ impl InProcess {
 /// place, and each of those asks hands such a request on to its decision.
 ///
 /// A document that names a target source reads a named worker first:
-/// [`placed_under`] answers under it, and the validator takes no such
-/// source beside a match by a fact. A request over no list is
+/// [`placed_under`] answers under it. The validator takes no such source
+/// beside a match by the estimate, where this road runs: the number is
+/// read ahead of the call's one estimate. A request over no list is
 /// [`placed_under`]'s too: no estimate is taken of it.
 ///
 /// Under a document that states a tenant's highest band the call goes on

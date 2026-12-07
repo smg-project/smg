@@ -256,8 +256,10 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
 /// beside a match on the request, over the stock table and over a host's
 /// own. A request is placed by the binding its prompt's size names: the
 /// first binding's shadow is counted once for each long prompt, and never
-/// for a short one. A target source beside such a match ends the start by
-/// the source's path, in the validator's words.
+/// for a short one. The start takes a target source beside such a match
+/// too. A long prompt goes to the worker its number counts, each time, and
+/// a number past the workers places it nowhere. A short prompt's binding
+/// names no target source: its number is not read.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
@@ -330,12 +332,45 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         { "header": "x-smg-target-worker", "target": true },
     ]);
     for host in tables() {
-        let ended = refusal(keyed(named.clone()), host).await;
-        assert_eq!(
-            ended,
-            "Grand Central: bindings[0].routing_key.sources[1].target: a target source in a \
-             document that matches by a fact of the request is not in this build"
-        );
+        let config = keyed(named.clone());
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway reads a number off the request's binding");
+        register_workers(&app);
+        let tokens = [7_u32; 8];
+        // The worker a prompt that names `number` goes to, by its address.
+        let placed = |prompt: &[u32], number: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-target-worker", HeaderValue::from_static(number));
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                headers: Some(&headers),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.ok().map(|placed| placed.worker().url().to_owned())
+        };
+        let mut reached = std::collections::BTreeSet::new();
+        for number in ["0", "1", "2"] {
+            let first = placed(&tokens, number).expect("a worker at the number");
+            for _ in 0..8 {
+                assert_eq!(placed(&tokens, number).as_ref(), Some(&first), "{number}");
+            }
+            reached.insert(first);
+        }
+        assert_eq!(reached.len(), WORKERS.len(), "each number its own worker");
+        assert_eq!(placed(&tokens, "3"), None, "a number past the workers");
+        let short = (0..32).map(|_| placed(&tokens[..7], "0"));
+        let short: std::collections::BTreeSet<_> = short.collect();
+        assert!(short.len() > 1, "a short prompt names no worker");
     }
 }
 

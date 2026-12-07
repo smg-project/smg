@@ -1615,9 +1615,10 @@ fn decode_alone(
 /// the decode side of `lease` (`DecideRequest.decode_of`). The store's own
 /// test of the lease comes first ([`MemoryStore::held_pair`]), so a call it
 /// refuses runs no stage. A call whose frame names its worker where the
-/// decode's side reads the number is refused next, as one whose decode
-/// never stood chosen ([`frame_decision::names_decode`]): the decode its
-/// request named stands, and no stage runs. Then the decode is decided
+/// decode's side reads the number, under the spec that decides the call, is
+/// refused next, as one whose decode never stood chosen
+/// ([`frame_decision::names_decode`]): the decode its request named
+/// stands, and no stage runs. Then the decode is decided
 /// again behind the held prefill ([`frame_decision::decide_decode`]) and,
 /// for a pick, issued under the lease's id
 /// ([`frame_decision::issue_decode`]). The lease filed is the decode
@@ -1648,7 +1649,7 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world.spec(), taken.request) {
+    if frame_decision::names_decode(world, objects, taken, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =

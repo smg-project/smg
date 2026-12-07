@@ -735,10 +735,12 @@ impl AppliedSpec {
     /// reads by this call under such a document states each request's key.
     ///
     /// The number a request names its worker by ([`KeySources::target`])
-    /// is read by the model's own lookup alone, this call's first step,
-    /// which answers none for such a model. So the validator refuses a
-    /// target source in such a document: under that model the number would
-    /// not be read.
+    /// is read off the key of the binding that takes the request: by the
+    /// model's own lookup, this call's first step, and behind its miss
+    /// for such a model by the request's own binding, at the place the
+    /// request finds. It is never read off the sources a model's bindings
+    /// name alike. So the validator takes a target source in such a
+    /// document where it takes the key.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         match self.engine.binding_position(model, phase) {
@@ -776,9 +778,10 @@ impl AppliedSpec {
     /// The engine's own calls ask this one. A placing call reads a
     /// request's sources by the model at a place that lookup found
     /// (`Engine::alone_for`). A worker named by a number is read by a
-    /// target source, which no binding beside a request match names. So
-    /// the second step could answer none of them, and it stays out of
-    /// their code.
+    /// target source: behind this lookup's miss, under a document that
+    /// matches by a fact of the request, off the binding the request
+    /// itself finds. So the second step could answer none of them, and it
+    /// stays out of their code.
     #[cfg(feature = "in-process")]
     pub(crate) fn key_sources_by_lookup(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
