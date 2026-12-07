@@ -1832,6 +1832,17 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                    "$defs": {"Link": link}}),
         ),
         (
+            "a cycle split over allOf branches none of which names the object type",
+            json!({"type": "object", "properties": {
+                       "maybe": {"allOf": [
+                           {"type": ["object", "null"],
+                            "properties": {"next": {"$ref": "#/properties/maybe"}}},
+                           {"required": ["next"]}]},
+                       "loose": {"allOf": [
+                           {"properties": {"next": {"$ref": "#/properties/loose"}}},
+                           {"required": ["next"]}]}}}),
+        ),
+        (
             "a required type list of object and array whose array may be empty",
             json!({"type": "object", "properties": {"node": {
                        "type": ["object", "array"], "required": ["link"],

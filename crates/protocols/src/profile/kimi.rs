@@ -375,9 +375,10 @@ impl<'a> SchemaGraph<'a> {
     /// names a kind other than object and array needs nothing, and its
     /// properties and items are judged only through the kind that holds them.
     /// The required names and the properties of an object, or of a schema
-    /// that names no kind beside its `allOf`, and of its `allOf` branches are
-    /// read together; a name required or a property given deeper (an `allOf`
-    /// inside a branch, a branch behind a `$ref`) is not read with them.
+    /// that names no kind but has an `allOf` branch of type object, and of its
+    /// `allOf` branches are read together; a name required or a property given
+    /// deeper (an `allOf` inside a branch, a branch behind a `$ref`) is not
+    /// read with them.
     fn node(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> SchemaNode {
         let mut node = SchemaNode::default();
         let Some(object) = schema.as_object() else {
@@ -398,7 +399,11 @@ impl<'a> SchemaGraph<'a> {
         let items = object.get("items").filter(|items| !items.is_array());
         let min_items = object.get("minItems").and_then(Value::as_u64);
         let items_needed = min_items.is_some_and(|min| min > 0);
-        if kinds == ["object"] || (kinds.is_empty() && all_of.is_some()) {
+        let object_branch = || {
+            let mut branches = all_of.into_iter().flatten();
+            branches.any(|branch| branch.get("type").and_then(Value::as_str) == Some("object"))
+        };
+        if kinds == ["object"] || (kinds.is_empty() && object_branch()) {
             let properties = object.get("properties").and_then(Value::as_object);
             for property in properties.into_iter().flat_map(Map::values) {
                 let id = self.id(property, pending);
