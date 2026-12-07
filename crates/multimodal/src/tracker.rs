@@ -24,7 +24,16 @@ use crate::{
     types::TransparencyPolicy,
 };
 
-type PendingTask = JoinHandle<MultiModalResult<TrackedMedia>>;
+/// One slot's own fetch. Dropped before it ends (its request left, or
+/// `finalize` answered early), it stops the fetch; a decode a blocking
+/// thread already took still runs to its end.
+struct PendingTask(JoinHandle<MultiModalResult<TrackedMedia>>);
+
+impl Drop for PendingTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// One media slot of a request: either its own fetch, or the same media a
 /// slot before it already fetches.
@@ -473,7 +482,7 @@ impl AsyncMultiModalTracker {
             let mut items: Vec<TrackedMedia> = Vec::with_capacity(slots.len());
             for slot in slots {
                 let media = match slot {
-                    Slot::Fetch(task) => task
+                    Slot::Fetch(mut task) => (&mut task.0)
                         .await
                         .map_err(MultiModalError::from)
                         .and_then(|media| media),
@@ -723,7 +732,7 @@ impl AsyncMultiModalTracker {
                         })
                     }
                 };
-                Slot::Fetch(handle)
+                Slot::Fetch(PendingTask(handle))
             }
         };
         self.pending.entry(modality).or_default().push(slot);
@@ -1051,15 +1060,15 @@ mod repeat_tests {
                 tracker.pending.insert(
                     Modality::Video,
                     vec![
-                        Slot::Fetch(tokio::spawn(async move {
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             assert!(!panic, "fetch panic");
                             Err(MultiModalError::Validation("first fetch failed".into()))
-                        })),
-                        Slot::Fetch(tokio::spawn(async move {
+                        }))),
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             wait.await.unwrap();
                             finished.send(()).unwrap();
                             Err(MultiModalError::Validation("sibling finished".into()))
-                        })),
+                        }))),
                     ],
                 );
                 let finalize = tracker.finalize();
@@ -1072,17 +1081,20 @@ mod repeat_tests {
                     .await
                     .is_err());
                     release.send(()).unwrap();
-                    finalize.await.unwrap_err()
+                    let error = finalize.await.unwrap_err();
+                    done.await.unwrap();
+                    error
                 } else {
                     let error =
                         tokio::time::timeout(std::time::Duration::from_secs(1), &mut finalize)
                             .await
                             .unwrap()
                             .unwrap_err();
-                    release.send(()).unwrap();
+                    // The early answer stops the sibling: it never finishes.
+                    assert!(done.await.is_err(), "the sibling ran on after the answer");
+                    drop(release);
                     error
                 };
-                done.await.unwrap();
                 let error = error.to_string();
                 assert!(
                     error.contains(if panic {
@@ -1094,6 +1106,43 @@ mod repeat_tests {
                 );
             }
         }
+    }
+
+    /// A tracker dropped before its fetches end (its request left) stops
+    /// them: the pending fetch's future is dropped, not left to run.
+    #[tokio::test]
+    async fn a_dropped_tracker_stops_its_pending_fetches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let mut tracker = tracker();
+        tracker.enqueue(
+            Modality::Image,
+            None,
+            image_settings(),
+            MediaSource::Url(Arc::new("https://example.test/a.png".to_string())),
+            move |_, _| async move {
+                let _guard = guard;
+                std::future::pending::<MultiModalResult<TrackedMedia>>().await
+            },
+        );
+        drop(tracker);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the pending fetch ran on after its tracker was dropped"
+        );
     }
 
     /// The plan side classifies a URL part as the fetch will: the scheme as
