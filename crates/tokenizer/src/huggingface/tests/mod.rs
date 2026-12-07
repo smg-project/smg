@@ -1435,7 +1435,10 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
 /// every byte: the direct path asks no model); the same file without the key
 /// loads with it. Both loads answer alike: the encode ids (those of the crate
 /// too), the decode, the stream and its end, the ids and texts of the
-/// vocabulary, its sizes, and the pipeline built at the first ask.
+/// vocabulary, its sizes, and the pipeline built at the first ask. Under the
+/// opt-in v1 pipeline every file builds its model, so the test runs without
+/// it.
+#[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_byte_level_file_answers_alike_with_its_model_built_or_not() {
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
@@ -1550,4 +1553,65 @@ fn a_byte_level_file_answers_alike_with_its_model_built_or_not() {
         listed_pipeline.to_string(false).unwrap(),
         built_pipeline.to_string(false).unwrap()
     );
+}
+
+/// The end of a stream on a byte-level file loaded without its model decodes
+/// its window as `decode` spells each token: a normalized added token in the
+/// normalizer's spelling, not as the file writes it, so the end's decode
+/// starts with the text already sent. The token is written decomposed and
+/// spelled composed by the file's NFC normalizer; a lone lead byte behind it
+/// holds the window open to the end.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_byte_level_stream_ends_a_normalized_added_token_as_the_decode_spells_it() {
+    use tokenizers::{
+        normalizers::unicode::NFC, pre_tokenizers::byte_level::ByteLevel, AddedToken,
+    };
+
+    use crate::byte_level::tests::{byte_level_tokenizer, byte_token};
+    // Two conjoining letters, one syllable under NFC: neither spelling is
+    // of the byte alphabet, so the decode writes each as it stands.
+    const WRITTEN: &str = "<\u{1100}\u{1161}>";
+    let mut hf = byte_level_tokenizer();
+    hf.with_pre_tokenizer(Some(ByteLevel::default().add_prefix_space(false)));
+    hf.with_normalizer(Some(NFC)).expect("the normalizer");
+    hf.add_tokens([AddedToken::from(WRITTEN, false)])
+        .expect("add token");
+    let said = hf.to_string(false).expect("the tokenizer serializes");
+    let unsaid = said.replace(r#""byte_fallback":false,"#, "");
+    assert_ne!(unsaid, said, "the model section says byte_fallback");
+    let load = |json: &str| {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("tokenizer.json");
+        fs::write(&path, json).unwrap();
+        HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    };
+    let (listed, built) = (load(&said), load(&unsaid));
+    assert!(
+        listed.core.vocabulary.is_some(),
+        "the load with the key builds no model"
+    );
+    let added = listed.token_to_id(WRITTEN).expect("the added token");
+    let lead = listed
+        .token_to_id(&byte_token(0xE2))
+        .expect("the byte token");
+    for skip in [false, true] {
+        let decoded = built.decode(&[added], skip).unwrap();
+        for (name, tokenizer) in [("listed", &listed), ("built", &built)] {
+            assert_eq!(
+                tokenizer
+                    .finish_window_decode(&[added, lead], skip)
+                    .unwrap(),
+                decoded,
+                "{name} skip={skip}: the end's decode"
+            );
+            let mut decoder = tokenizer.incremental_decoder(skip).expect("a stream");
+            let mut text: String = [added, lead]
+                .iter()
+                .map(|&id| decoder.step(id).unwrap())
+                .collect();
+            decoder.finish_into(&mut text).unwrap();
+            assert_eq!(text, decoded, "{name} skip={skip}: the stream");
+        }
+    }
 }

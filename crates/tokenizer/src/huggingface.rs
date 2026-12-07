@@ -63,7 +63,7 @@ use crate::{
         SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
     },
     unigram::UnigramEncoder,
-    word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, TokenizerOf},
+    word_cache::{token_of, LateBoundModel, Listing, LoadingTokenizer, ModelView, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
 
@@ -1782,12 +1782,17 @@ impl HuggingFaceTokenizer {
             return self.window_decode(ids, skip_special_tokens);
         };
         let added = self.core.tokenizer.get_added_vocabulary();
+        // Each token as `decode` spells it (`token_of`: a normalized added
+        // token in the normalizer's spelling), from the kept listing when
+        // the load built no model.
+        let listing = self
+            .core
+            .vocabulary
+            .as_ref()
+            .map(|vocabulary| &*vocabulary.listing);
         let tokens: Vec<String> = ids
             .iter()
-            .filter_map(|&id| match self.core.vocabulary {
-                None => self.core.tokenizer.id_to_token(id),
-                Some(_) => self.token_text(id),
-            })
+            .filter_map(|&id| token_of(&self.core.tokenizer, listing, id).map(Cow::into_owned))
             .filter(|token| !skip_special_tokens || !added.is_special_token(token))
             .collect();
         finish_byte_level_chain(decoder, tokens)
