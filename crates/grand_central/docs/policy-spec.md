@@ -2016,6 +2016,8 @@ bindings:
 - Without it, the rule's own headers are the sources.
 
 - A binding with neither gives its requests no key.
+  A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
+  A spec whose binding with neither names a profile of such a scorer gets one warning at its start, in a host's own process.
 
 **Beside a match on the request.**
 A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a `routing_key` in a host whose catalog says `StageRegistry::keying_by_binding`:

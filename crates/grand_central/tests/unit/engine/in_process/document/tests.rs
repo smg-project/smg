@@ -756,6 +756,77 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!made.needs_ring(&pair), "another phase's ring");
 }
 
+/// A document is warned of once at its start where a binding names no
+/// source of a routing key and a profile it names scores by a
+/// `consistent-hash` stage with no `prefix_tokens`: no request of that
+/// binding carries a key, and the stage scores every worker 0 for a request
+/// with none. The warning names each such binding by its place, a pair's
+/// binding among them, and a document put in force is warned of as the
+/// first is. Other documents get none. The two ring presets and a pair of
+/// presets name their sources as they stand. A ring with `prefix_tokens`
+/// keys a request with no key by its prefix. A profile may read no ring.
+/// And the ring of a binding of the encode phase alone places an item by
+/// its content.
+#[test]
+fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
+    use crate::{
+        document::spec::{ConsistentHashParams, ScoreStage},
+        engine::{framework::admission::edges::tests::logged, view::Phase},
+    };
+
+    let warned = |said: &str| {
+        let of_ring = |line: &&str| line.contains("names no source of a routing key");
+        said.lines().filter(of_ring).count()
+    };
+    let ringed = || PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    let checked = |mut document: PolicySpec, number: u64| {
+        document.generation = number;
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let keyless = || {
+        let mut document = ringed();
+        document.bindings[0].routing_key = None;
+        document
+    };
+    let started = |document: PolicySpec| logged(|| _ = InProcess::new(checked(document, 1)));
+
+    let mut engine = None;
+    let said = logged(|| engine = Some(InProcess::new(checked(keyless(), 1))));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    for stated in ["WARN", "generation=1", "bindings=0"] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let engine = engine.expect("the engine started");
+    let said = logged(|| {
+        let applied = engine.apply(checked(keyless(), 2));
+        applied.expect("a number above the standing one");
+    });
+    assert_eq!(warned(&said), 1, "a document put in force: {said}");
+    let mut pair = PolicySpec::pair_presets("consistent_hashing", "round_robin");
+    let pair = pair.as_mut().expect("two built-in presets");
+    assert_eq!(warned(&started(pair.clone())), 0, "a pair's own sources");
+    pair.bindings[0].routing_key = None;
+    assert_eq!(warned(&started(pair.clone())), 1, "a pair's prefill side");
+
+    for stock in ["consistent_hashing", "prefix_hash"] {
+        let stock = PolicySpec::preset(stock).expect("a built-in preset");
+        assert_eq!(warned(&started(stock)), 0, "a ring preset's own sources");
+    }
+    let mut by_prefix = keyless();
+    let ring = ConsistentHashParams {
+        prefix_tokens: Some(128),
+        ..ConsistentHashParams::default()
+    };
+    let profile = by_prefix.profiles.get_mut("consistent_hashing");
+    profile.expect("the preset's profile").score = vec![ScoreStage::ConsistentHash(ring).into()];
+    assert_eq!(warned(&started(by_prefix)), 0, "a ring keyed by a prefix");
+    let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
+    assert_eq!(warned(&started(plain)), 0, "no ring");
+    let mut encodes = keyless();
+    encodes.bindings[0].matcher.phase = vec![Phase::Encode];
+    assert_eq!(warned(&started(encodes)), 0, "the encode phase alone");
+}
+
 /// A word of a lease issued under a document that was replaced since is
 /// told to nobody: the stages that issued it decide no more, and the
 /// stages in force never heard of the lease.

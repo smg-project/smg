@@ -652,6 +652,30 @@ impl InForce {
         }
     }
 
+    /// One warning at the document's start, where a binding names no
+    /// source of a routing key and a profile it names scores by a
+    /// `consistent-hash` stage with no `prefix_tokens`
+    /// ([`AppliedSpec::keyless_rings`]). No request of such a binding
+    /// carries a key, and that stage scores every worker 0 for a request
+    /// with none: the ring places nothing for the binding, and nothing
+    /// else says so. The warning names each such binding by its place in
+    /// the document, counted from zero.
+    ///
+    /// The engine calls it beside [`Self::warn_of_estimate_depth`], once
+    /// for a document it takes.
+    pub(super) fn warn_of_keyless_rings(&self) {
+        let places = self.spec.keyless_rings();
+        if places.is_empty() {
+            return;
+        }
+        let places: Vec<String> = places.iter().map(u32::to_string).collect();
+        warn!(
+            generation = self.spec.generation(),
+            bindings = %places.join(", "),
+            "a binding names no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
+        );
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -1447,6 +1471,7 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         next.warn_of_estimate_depth();
+        next.warn_of_keyless_rings();
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept
