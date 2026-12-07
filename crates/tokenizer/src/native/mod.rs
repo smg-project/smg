@@ -106,6 +106,7 @@ use merge::{ByteTokens, MergeTable};
 use nfc::NfcQuick;
 use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
+pub(crate) use short_pieces::ShortVocab;
 use short_pieces::{
     Entry, ShortPieceKey, ShortPieceTable, Vacancy, INLINE_IDS, MIN_SLOTS, SHORT_PIECE_MAX_BYTES,
     THREAD_BACKING_SLOTS,
