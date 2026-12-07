@@ -3359,6 +3359,21 @@ async fn a_removal_job_holds_its_url_through_a_long_drain_window() {
     );
 
     tokio::time::sleep(Duration::from_secs(300)).await;
+    // The job's cache purge takes one of the permits every case of this
+    // process shares. While it waits for one another case holds, this
+    // runtime has nothing to run and the paused clock leaps to the end of
+    // the sleep above. Wait on real time from here: the job reads the end
+    // of its run by sleeps of this clock, and the bounds of the run lie
+    // further off than the deadline.
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while queue
+        .get_status(url)
+        .is_some_and(|status| matches!(status.status.as_str(), "pending" | "processing"))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         queue.get_status(url).is_none(),
         "the job ended without a failure"
