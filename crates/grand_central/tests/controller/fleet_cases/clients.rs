@@ -4,8 +4,9 @@
 use std::{
     collections::HashMap,
     fs::OpenOptions,
+    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use smg_grand_central::service::{
@@ -25,7 +26,7 @@ use tonic::{transport::Endpoint, Code};
 use crate::{
     ask,
     fleet::{within, Harness, Replica, ROOM},
-    keyed, linked, linked_fleet, linked_pick, nth, session_of, ASKS, CASE, MODEL,
+    keyed, linked, linked_fleet, linked_pick, nth, replicas, session_of, ASKS, CASE, MODEL,
 };
 
 /// The blocking form of the reference client asks the same started
@@ -790,7 +791,7 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let lease = dir.path().join("lease");
         let mut leader = Replica::start("replica-a", Some(&lease))
             .await
@@ -823,7 +824,7 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
             "the address is the leader's gateway listener"
         );
 
-        let welcomed = welcomed_at(&mut leader, &address)
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
             .await
             .expect("the leader welcomes the gateway its follower sent on");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");
@@ -841,23 +842,36 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
 /// gateway, inside one room. A leader whose renewal has not landed inside
 /// its deadline leads no more until one lands, and names nobody meanwhile:
 /// the dial is taken again once `leader` reads as the leader. Any other
-/// answer is the wait's error at once, and so is a room that ends.
-async fn welcomed_at(leader: &mut Replica, address: &str) -> Result<Client, String> {
+/// answer is the wait's error at once, and so is a room that ends. That
+/// error says how many dials named nobody and what the file at `lease`
+/// held at the room's end beside the wall clock: a renewal that landed
+/// in the room moved the record's stamp, and a take moved its holder.
+async fn welcomed_at(leader: &mut Replica, address: &str, lease: &Path) -> Result<Client, String> {
     let at = format!("http://{address}");
+    let mut named_nobody = 0_u32;
     let asked = async {
         loop {
             match Client::connect(&at, "pair-gateway").await {
                 Ok(welcomed) => break Ok(welcomed),
                 Err(client::Error::NotLeader(named)) if named.is_empty() => {
+                    named_nobody += 1;
                     leader.reaches(State::Leader).await?;
                 }
                 Err(other) => break Err(format!("{other:?}")),
             }
         }
     };
-    tokio::time::timeout(ROOM, asked)
-        .await
-        .map_err(|_| format!("the named leader's welcome: not within {ROOM:?}"))?
+    let ended = tokio::time::timeout(ROOM, asked).await;
+    ended.unwrap_or_else(|_| {
+        let record = std::fs::read_to_string(lease).unwrap_or_else(|error| error.to_string());
+        let record = record.trim_end();
+        let clock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_micros());
+        Err(format!(
+            "the named leader's welcome: not within {ROOM:?}; dials that named nobody: {named_nobody}; at {clock} microseconds of the wall clock the lease reads {record}"
+        ))
+    })
 }
 
 /// A leader whose renewal waits on its lease's store past the renew
@@ -868,7 +882,7 @@ async fn welcomed_at(leader: &mut Replica, address: &str) -> Result<Client, Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let lease = dir.path().join("lease");
         let mut leader = Replica::start("replica-a", Some(&lease))
             .await
@@ -902,7 +916,7 @@ async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
         }
 
         drop(held);
-        let welcomed = welcomed_at(&mut leader, &address)
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
             .await
             .expect("the leader welcomes the gateway once a renewal has landed");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");
