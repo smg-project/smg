@@ -510,11 +510,18 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `count-only` counts `would-refuse`.
   An end that trues a request up counts no answer.
 
+- A limit with room counts no result for a request that another limit refuses.
+  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
 
 - Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
   Any other result's row bears no label.
+  A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
+
+- Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
+  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
 
 - `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
   A limit by admission holds one.

@@ -230,6 +230,7 @@ Its answers may hold 400,000 tokens.
 
 - **One minute can take twice the amount.**
   A full counter holds the amount, and that minute's refill brings as much again.
+  An end can add to it: [the true-up](#the-true-up-at-a-requests-end) can leave a debt, which the refill pays.
 
 ### The charge at the decision
 

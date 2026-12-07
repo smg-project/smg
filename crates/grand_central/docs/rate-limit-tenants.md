@@ -141,6 +141,7 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 
 - Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
+- An `x-smg-routing-tokens` header sets no charge: a limit of tokens reads the body's own size, never that header's ids.
 - A request with no token count is charged one request, and no token the first time a worker is sought for it.
 - These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
@@ -228,6 +229,11 @@ A controller built before its answer could carry the amount sends none, and the 
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
 The gateway does not retry this 429.
 
+Under a limit that counts tokens, the gateway asks the worker of every HTTP chat or completions stream for the usage frame at its end.
+A client that did not ask for usage reads every event of its stream but that frame.
+Behind a worker that then writes a `null` `usage` member on each chunk, that client reads the member.
+Where that client states `continuous_usage_stats`, the option stops at the gateway.
+
 ## With the gateway's own limiter
 
 The gateway's tenant rate limiter, `--tenant-rate-limit-enabled`, stays as it is, with Grand Central on or off.
@@ -239,10 +245,13 @@ A request meets the two in this order:
 
 | | The gateway's limiter | A limit in a spec |
 |---|---|---|
-| Where it counts | In each gateway's memory. | In Grand Central: in each gateway, or once in the service that several gateways ask. |
+| Where it counts | In each gateway's memory, so N gateways give a tenant about N times its limit. | In Grand Central: in each gateway, or once in the service that several gateways ask, for each request that it is asked. |
+| A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Corrected to input and output at the end, never for a streamed HTTP answer. | The body's own size, by the same estimate where a gateway states it. The answer's tokens are added when the request ends. |
 | Its keys | A tenant, and at most one rule for the request's model in that tenant's policy. | A tenant, or an admission. |
 | Its numbers | A file of its own, `--tenant-rate-limit-config`. | The policy spec. |
 | Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
+
+The gateway's limiter keeps no budget for one kind of token: [that budget](#a-budget-for-one-kind-of-token) is the spec's alone.
 
 A request that passes both is charged in both, against two budgets.
 A request that the spec refuses keeps its charge in the gateway's limiter.
@@ -308,5 +317,6 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 | A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; `Retry-After` rounds that wait up to a whole second. |
 | A tenant spends a minute's budget in one burst. | That is allowed; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
+| A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
 | The controller changes leader. | A tenant can spend five budgets in that minute: a full bucket and its refill at the controller and at the gateways by `share`, and the new leader's full one. |

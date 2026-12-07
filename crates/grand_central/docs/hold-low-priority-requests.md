@@ -151,6 +151,7 @@ Under `enforce` it holds.
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
 | SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
+| A program that links the library | Yes, where it states its requests' bands (`stating_priorities`). | Yes, where it also keeps a held request until its turn (`holding_requests`). |
 
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one `queue_size` for all its gateways.
