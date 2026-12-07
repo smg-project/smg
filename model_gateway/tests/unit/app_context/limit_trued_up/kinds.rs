@@ -609,6 +609,10 @@ async fn a_grpc_generation_behind_a_cached_prompt_is_counted_inside_its_tenants_
 /// one the limit would refuse for want of uncached tokens, and counts no
 /// refusal. Under a limit by tenant that tenant's own budget would be
 /// whole, and the page would count nothing.
+///
+/// The count is exact. The case reads the page of the one controller whose
+/// round it keeps, and that controller decided the round's two requests
+/// alone: the first had room, and the second is the one counted.
 #[tokio::test]
 async fn a_grpc_generation_over_an_admissions_uncached_budget_is_counted_under_count_only() {
     const IDS: u32 = 45;
@@ -620,10 +624,7 @@ async fn a_grpc_generation_over_an_admissions_uncached_budget_is_counted_under_c
     let (second, [would, refused]) = Box::pin(read).await;
 
     is_answered(second);
-    assert!(
-        would >= 1,
-        "the second tenant's request is counted: {would}"
-    );
+    assert_eq!(would, 1, "the second tenant's request alone is counted");
     assert_eq!(refused, 0, "none is refused");
 }
 
