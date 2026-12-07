@@ -39,7 +39,7 @@ use crate::{
     admin_ops::{AdminOps, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{Config, Role, SchedulerWire},
-    drain::{InFlight, WorkerInFlight},
+    drain::{Counted, InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
     kv_zmq,
     overrides::{self, for_port, WorkerOverrides},
@@ -1058,7 +1058,7 @@ impl MockScheduler {
         &self,
         mut input: GenerateInput,
         in_flight: InFlight,
-    ) -> Result<FrameStream, Status> {
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
         let (rank, placed) = self.place_logged(&input.request_id, input.pin)?;
         let rank = &self.ranks[rank];
         let finish_error = rank
@@ -1096,7 +1096,7 @@ impl MockScheduler {
                 chunk @ Frame::Chunk(_) => chunk,
             })
         });
-        Ok(Box::pin(in_flight.until_done(stream)))
+        Ok(in_flight.until_done(stream))
     }
 
     /// A prefill or decode worker refuses a request without its KV rendezvous,
@@ -1162,7 +1162,7 @@ impl MockScheduler {
     pub(crate) async fn generate_frames(
         &self,
         mut input: GenerateInput,
-    ) -> Result<FrameStream, Status> {
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
         self.ops.record_request();
         self.check_rendezvous(&input.rendezvous)?;
         let in_flight = InFlight::enter_on(&self.in_flight);
@@ -1200,7 +1200,7 @@ impl MockScheduler {
                 matched_stop: None,
                 index: 0,
             });
-            return Ok(Box::pin(in_flight.until_done(stream::iter([Ok(complete)]))));
+            return Ok(in_flight.until_done(stream::iter([Ok(complete)])));
         }
 
         // A scripted answer, ahead of either engine mode: the worker's queue
@@ -1269,7 +1269,7 @@ impl MockScheduler {
                 input.logprobs,
                 input.score_ids,
             );
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
         // A recording is replayed whole: a request none of its lines answers
         // fails as a request an engine took and failed on, with the key it
@@ -1430,7 +1430,7 @@ impl MockScheduler {
                 let _placed = &placed;
                 item
             });
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
 
         // Canned mode: a single up-front delay, then synthetic token ids.
@@ -1473,7 +1473,7 @@ impl MockScheduler {
             })
             .chain(std::iter::once(complete))
             .map(Ok);
-        Ok(Box::pin(in_flight.until_done(stream::iter(frames))))
+        Ok(in_flight.until_done(stream::iter(frames)))
     }
 
     /// The admin fan-out's flush: every rank's cache cleared at once, whatever
