@@ -721,16 +721,17 @@ pub(crate) fn render_messages(
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
     // The carrier keeps its rank among the system turns: no step below drops
-    // or moves a system turn while tools are defined, and a role that reads
-    // `system` only once its marks are stripped stands ahead of it.
+    // or moves a system turn while tools are defined, and a turn that reads
+    // as a system turn only once its marks (in a key or a value) are stripped
+    // stands ahead of it.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let mut carrier_rank = 0;
     if request_tools.is_some() {
         match messages.iter().position(|m| text(m, "role") == "system") {
             Some(index) => {
-                carrier_rank = messages[..index]
+                carrier_rank = marks::without_marks(&messages[..index])
                     .iter()
-                    .filter(|m| marks::strip(text(m, "role")) == "system")
+                    .filter(|m| text(m, "role") == "system")
                     .count();
             }
             None => messages.insert(0, json!({ "role": "system", "content": "" })),
@@ -1523,6 +1524,15 @@ mod tests {
             ("first", vec![system.clone(), user("q")]),
             ("middle", vec![user("q"), system.clone(), user("r")]),
             ("absent", vec![user("q")]),
+            (
+                "behind turns that read system once their marks go",
+                vec![
+                    json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
+                    json!({ "ro\u{FDD0}le": "system", "content": "B" }),
+                    system.clone(),
+                    user("q"),
+                ],
+            ),
         ] {
             let mut laid = messages.clone();
             let index = laid
