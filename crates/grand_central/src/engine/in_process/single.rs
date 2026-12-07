@@ -1411,22 +1411,26 @@ fn looked_up(
         || maker.text_key(),
         |target| maker.sends_to(target),
         || late?.hashed_whole(spec),
-        // The test the whole pass asks of a row, for the holders a lent
-        // placement map names: asked of a holder's record as a read of one
-        // worker writes it. A head stands by a holder every filter keeps.
-        // Where none of its named holders is one, the head's word is said
-        // out of line (`refused`). The test is made anew for each head
-        // asked: one more lookup of the request's binding. The form says,
-        // as a constant, whether the request's own profile is asked where
-        // profiles read rows of their own.
-        &|facts, holders| {
+        // The test the whole pass asks of a row, for the holders a naming
+        // names: asked of each holder's record as a read of one worker
+        // writes it, up to the first that every filter keeps. A lent
+        // placement map asks it of each head (`head`), and a naming that
+        // fills its cap asks it of the holders named. A head stands by a
+        // holder every filter keeps. Where none of its named holders is
+        // one, the head's word is said out of line (`refused`). The test
+        // is made anew for each ask: one more lookup of the request's
+        // binding. The form says, as a constant, whether the request's own
+        // profile is asked where profiles read rows of their own.
+        &|facts, holders, head| {
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
             let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
-            if holders.iter().any(|holder| keeps(holder.row)) {
-                return Some(true);
+            let first = holders.iter().position(|holder| keeps(holder.row));
+            if first.is_some() || !head {
+                return Some(first);
             }
-            refused(&test, holders, cx.places, records, workers, live)
+            let stands = refused(&test, holders, cx.places, records, workers, live);
+            stands.map(|kept| kept.then_some(0))
         },
         || now,
         decide,

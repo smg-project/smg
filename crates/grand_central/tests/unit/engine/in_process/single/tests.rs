@@ -52,6 +52,7 @@ mod lifecycle;
 mod no_key;
 mod no_key_ruled;
 mod no_ring_key;
+mod refused_holders;
 mod retry;
 mod selection;
 

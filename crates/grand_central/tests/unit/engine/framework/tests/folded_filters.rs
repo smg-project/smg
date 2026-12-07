@@ -169,8 +169,9 @@ fn the_namings_test_is_the_draws_own() {
 
 /// The function answers none where the pass alone can say which rows
 /// stay: under a filter that does not answer row by row, under one
-/// that holds a decision's scope, and for a profile under the key's
-/// mark, whatever the request carries.
+/// that holds a decision's scope, under one that declares what is
+/// written behind the test, and for a profile under the key's mark,
+/// whatever the request carries.
 #[test]
 fn the_namings_test_is_none_where_the_pass_alone_can_say() {
     use crate::stages::filters::tests::filters_of;
@@ -213,6 +214,26 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
             self.0.then_some(self as &dyn DecisionScope)
         }
     }
+    /// A filter that answers row by row and declares what it reads.
+    #[derive(Debug)]
+    struct Reads(Needs);
+    impl Filter for Reads {
+        fn name(&self) -> &'static str {
+            "reads"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn needs(&self) -> Needs {
+            self.0
+        }
+    }
     let cx = Constraints::default();
     let plain = request(7);
     let keyed = RequestFacts {
@@ -234,6 +255,23 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
     );
     let unscoped = engine_of(vec![Box::new(Scoped(false))], Box::new(Random));
     assert!(tests(&unscoped, &plain), "the same filter with no scope");
+    // The naming's column and the key's counts are written behind the
+    // test: ahead of them no row holds either, so a filter that declares
+    // one is asked by its pass alone.
+    let naming = Needs {
+        affinity: true,
+        ..Needs::default()
+    };
+    let reads = engine_of(vec![Box::new(Reads(naming))], Box::new(Random));
+    assert!(!tests(&reads, &plain), "a filter that reads the naming");
+    let counts = Needs {
+        session_in_flight: true,
+        ..Needs::default()
+    };
+    let reads = engine_of(vec![Box::new(Reads(counts))], Box::new(Random));
+    assert!(!tests(&reads, &plain), "one that reads the key's counts");
+    let reads = engine_of(vec![Box::new(Reads(Needs::default()))], Box::new(Random));
+    assert!(tests(&reads, &plain), "the same filter with no such need");
     // The key's mark, set by hand: the validator sets it for the plain
     // ring's shape alone, which is named no row. A keyed request is
     // tested without the mark, and none is under it.

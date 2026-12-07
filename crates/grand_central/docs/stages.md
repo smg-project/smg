@@ -617,6 +617,10 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
 
+- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+  A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
+  Those that pass are named, a sample at most.
+
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 
 - It runs at 16 or more rows and more than twice the sample size.

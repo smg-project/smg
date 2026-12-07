@@ -155,6 +155,8 @@ A supplied spec's record carries none.
 - Any other worker is a miss of the request's blocks.
 
 - Past the profile's sample the holders named are a draw.
+  A draw full of holders that the decision's own pass refuses is read past once.
+  Four samples more of the other holders are asked, and those that pass stand, a sample of them at most.
 
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
