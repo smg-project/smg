@@ -1239,7 +1239,7 @@ impl ZmqEngineClient {
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
         let mut streams = Vec::new();
-        for (index, sub) in subs.into_iter().enumerate() {
+        for (index, sub) in subs.enumerate() {
             // The last choice takes the translated media; the others share it.
             let sub_media = if index == last {
                 media.take()
@@ -1449,7 +1449,7 @@ impl ZmqEngineClient {
         // Sub-streams submitted before a mid-loop failure are dropped with the
         // error, which auto-aborts their engine-side requests.
         let mut streams = Vec::new();
-        for (index, sub) in fan_out_tokenspeed_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_tokenspeed_requests(req).enumerate() {
             let request = translate_request_tokenspeed_for(sub, &connection)
                 .map_err(tonic::Status::invalid_argument)?;
             let usage = match session {
@@ -1634,7 +1634,7 @@ impl ZmqEngineClient {
         let mut streams = Vec::new();
         // Fan-out clones share identical media; cache only within this request.
         let mut shared_hashes = None;
-        for (index, sub) in fan_out_sglang_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_sglang_requests(req).enumerate() {
             let media_refs = sub.mm_inputs.as_deref().and_then(encode_media_refs);
             let mut request = translate_request_sglang(sub, &connection)
                 .map_err(tonic::Status::invalid_argument)?;
@@ -1790,7 +1790,7 @@ impl ZmqEngineClient {
             .map_err(constraint_refused_status)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
-        for (index, sub) in fan_out_trtllm_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_trtllm_requests(req).enumerate() {
             let mut request = translate_request_trtllm(sub, max_model_len)
                 .map_err(tonic::Status::invalid_argument)?;
             request.trace_headers.clone_from(&trace_headers);
