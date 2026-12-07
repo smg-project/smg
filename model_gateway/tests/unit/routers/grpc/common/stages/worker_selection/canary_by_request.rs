@@ -5,6 +5,10 @@
 //! value of its own. An encode request is asked the canary of the binding it
 //! takes: that canary's profiles place its decode and its item's encoder,
 //! and the other binding's canary takes nothing of it.
+//!
+//! Both cases stand beside the stage's cases under a controller, so that one
+//! spec and one body serve both. So the case at a gateway alone is built on
+//! the targets that build a controller, as its sibling is.
 
 use super::*;
 use crate::{
@@ -27,8 +31,21 @@ const ROLES: [WorkerType; 6] = [
     WorkerType::Decode,
 ];
 
-/// How many of a case's workers decode, and how many encode.
-const TAKING_TURNS: (usize, usize) = (3, 2);
+/// How many decodes and how many encoders the requests of one kind take
+/// where the first binding's own profiles place them: both keep the first.
+const LONG_OWN: (usize, usize) = (1, 1);
+
+/// The same count under the first binding's canary: both sides in turn, so
+/// each of a case's three decodes and each of its two encoders.
+const LONG_CANARY: (usize, usize) = (3, 2);
+
+/// The same count under the second binding's own profiles: the decodes in
+/// turn, and the first encoder.
+const REST_OWN: (usize, usize) = (3, 1);
+
+/// The same count under the second binding's canary: the first decode, and
+/// the encoders in turn.
+const REST_CANARY: (usize, usize) = (1, 2);
 
 /// A spec whose two `epd` bindings are told apart by the prompt's size, and
 /// each names a canary by the header [`CANARY_HEADER`]. `first` keeps the
@@ -38,10 +55,12 @@ const TAKING_TURNS: (usize, usize) = (3, 2);
 /// A prompt of [`LONG`] token ids or more takes the first binding. Its own
 /// profiles keep the first decode and the first encoder, and its canary,
 /// which takes the requests that carry the header under `long`, takes both
-/// in turn. Every other request takes the second binding, which is laid out
-/// the other way round: its own profiles take turns, and its canary, which
-/// takes the requests that carry the header under `rest`, keeps the first.
-/// So what a few requests of one kind take says which profile placed them.
+/// in turn. Every other request takes the second binding. Its own profiles
+/// take the decodes in turn and keep the first encoder, and its canary,
+/// which takes the requests that carry the header under `rest`, does the
+/// reverse. So each of the four leaves a count of its own
+/// ([`LONG_OWN`], [`LONG_CANARY`], [`REST_OWN`], [`REST_CANARY`]), and what
+/// a few requests of one kind take says which of them placed the requests.
 fn canaried_by_size() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-canary"]},
@@ -55,47 +74,48 @@ fn canaried_by_size() -> PolicySpec {
              "canary":{"header":{"name":"x-canary","values":["long"]},
                        "profiles":{"encode":"items-in-turn","decode":"decodes-in-turn"}}},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"items-in-turn","prefill":"first",
-                         "decode":"decodes-in-turn"},
+             "profiles":{"encode":"first","prefill":"first","decode":"decodes-in-turn"},
              "canary":{"header":{"name":"x-canary","values":["rest"]},
-                       "profiles":{"encode":"first","decode":"first"}}}]}"#;
+                       "profiles":{"encode":"items-in-turn","decode":"first"}}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
 /// The requests a case asks, each by its prompt's size and the value it
-/// carries under [`CANARY_HEADER`], with whether its decodes and its
-/// encoders come in turn under [`canaried_by_size`].
+/// carries under [`CANARY_HEADER`], with how many decodes and how many
+/// encoders its kind takes under [`canaried_by_size`].
 ///
-/// A long prompt keeps one of each, as its binding's own profiles do, also
-/// where it carries the other binding's value: that canary is not asked of
-/// it. Under its own binding's value the canary takes it, and both come in
-/// turn. A shorter prompt is the other way round on each of the three rows.
-const ROWS: [(usize, Option<&str>, bool); 6] = [
-    (LONG, None, false),
-    (LONG, Some("long"), true),
-    (LONG, Some("rest"), false),
-    (LONG - 1, None, true),
-    (LONG - 1, Some("rest"), false),
-    (LONG - 1, Some("long"), true),
+/// A long prompt is placed by its binding's own profiles, also where it
+/// carries the other binding's value: that canary is not asked of it, and
+/// its count would be another. Under its own binding's value the canary
+/// places it. A shorter prompt stands likewise under the second binding.
+const ROWS: [(usize, Option<&str>, (usize, usize)); 6] = [
+    (LONG, None, LONG_OWN),
+    (LONG, Some("long"), LONG_CANARY),
+    (LONG, Some("rest"), LONG_OWN),
+    (LONG - 1, None, REST_OWN),
+    (LONG - 1, Some("rest"), REST_CANARY),
+    (LONG - 1, Some("long"), REST_OWN),
 ];
 
 /// Holds each row of [`ROWS`] at `stage`, a stage of the encode mode under
 /// [`canaried_by_size`]. Each request carries one image, and the stage's ask
 /// states its prompt's size and its headers.
 ///
-/// A row is asked six times at the least, and a row whose workers come in
-/// turn until each decode and each encoder has taken one. The decodes and
-/// the encoders those selections took are then counted: one of each where
-/// the deciding profiles keep the first, and all of them where they take
-/// turns. A wait that runs out says the row and what it took.
+/// A row is asked six times at the least: a side that comes in turn has
+/// then shown every worker of its role. It is asked on while the decodes
+/// and the encoders its selections took are not the row's own count, 24
+/// times at the most, so a row that another profile places ends in a
+/// failure that names it and not in a wait: at a gateway alone no ask
+/// yields. Under a controller a wait that runs out says the row and what it
+/// took.
 ///
 /// `by_controller` says who decides. Under a controller every counted
 /// request is one its controller's own answer placed
 /// ([`the_controller_places_by`]). At a gateway alone the gateway's own
 /// engine places each.
 async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by_controller: bool) {
-    const ASKS: usize = 6;
-    for (tokens, carried, in_turn) in ROWS {
+    const ASKS: (usize, usize) = (6, 24);
+    for (tokens, carried, stands) in ROWS {
         let prompt = vec![7_u32; tokens];
         let headers = carried.map(|value| carrying(CANARY_HEADER, value));
         let inputs = PlacementInputs {
@@ -107,7 +127,7 @@ async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by
         let (mut decodes, mut encoders) = (BTreeSet::new(), BTreeSet::new());
         let asked = async {
             let mut asks = 0;
-            while asks < ASKS || (in_turn && (decodes.len(), encoders.len()) != TAKING_TURNS) {
+            while asks < ASKS.0 || (asks < ASKS.1 && (decodes.len(), encoders.len()) != stands) {
                 let (selected, placed) = if by_controller {
                     let theirs = the_controller_places_by(stage, inputs, &items, demand);
                     (theirs.await.0, (1, 0))
@@ -126,7 +146,6 @@ async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by
         let row = format!("{tokens} token ids, {carried:?}");
         let took = (decodes.len(), encoders.len());
         assert!(asked.is_ok(), "{row}: timed out behind {took:?}");
-        let stands = if in_turn { TAKING_TURNS } else { (1, 1) };
         assert_eq!(took, stands, "{row}: its decodes and its encoders");
     }
 }
