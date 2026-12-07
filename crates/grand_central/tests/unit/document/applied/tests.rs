@@ -523,6 +523,29 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     assert_eq!(keeps(&hosted, &table), none);
 }
 
+/// A decision that an in-process front makes stamps the age of a row's
+/// report where a stage of its document may read it
+/// ([`Engine::reads_report_age`]). Nothing reads one over the stock table,
+/// with a host's judge or with none: the stock stages read the sample's
+/// instant. A table that holds a stage of a host's own may show it a row
+/// whole, so every engine validated over it stamps the age, whether or
+/// not its document names that stage.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_reports_age_is_stamped_under_a_table_that_holds_a_hosts_stage() {
+    let over = |stages: &StageRegistry| {
+        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
+        spec.expect("a valid document")
+    };
+    assert!(!over(&StageRegistry::builtin()).engine().reads_report_age());
+    let judged = StageRegistry::builtin().judged_by(|_| Ok(()));
+    assert!(!over(&judged).engine().reads_report_age());
+    let mut own = StageRegistry::builtin();
+    let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
+    added.expect("a free name");
+    assert!(over(&own).engine().reads_report_age());
+}
+
 /// A host's judge takes no number ([`StageRegistry::judged_by`]): it
 /// builds no stage. A table of the stock stages that holds a judge keeps
 /// as the stock table does, behind itself and behind the stock table.

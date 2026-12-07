@@ -38,6 +38,7 @@
 
 use std::{
     cell::{OnceCell, RefCell},
+    ptr,
     sync::Arc,
     time::Instant,
 };
@@ -569,7 +570,7 @@ impl EncodeLists<'_> {
         };
         // One value for the three lists' records, as a pair's decision
         // takes one for its two.
-        let live = Live::at(spec.engine(), clock, now, loads, prefill_key);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         // Each side reads the places and the mask its host states beside
@@ -1194,7 +1195,9 @@ impl Loaded<'_, '_> {
     /// `late` is the request as the engine's own call made it, which names
     /// its call: the request is asked of its admission at that call's
     /// first ask alone ([`asked_of_its_admission`]). A host's own maker
-    /// hands none, and its decision is asked.
+    /// hands none, and its decision is asked. Where one is handed it is
+    /// `maker` itself, and the three lists are read from it where they
+    /// stand ([`Self::over_three`]): `maker` is not asked for them.
     pub(super) fn decide_encode_into(
         self,
         maker: &impl LendsLists,
@@ -1249,7 +1252,9 @@ impl Loaded<'_, '_> {
     /// ([`super::made::Made::lists`]), as it lends a pair's. A maker
     /// asked for them hands them by value, and the three are read where
     /// that answer stands. Bound by value, the lists' whole record was
-    /// copied into the pass once more.
+    /// copied into the pass once more. A debug build checks that a `late`
+    /// handed is `maker` itself: another's lists would be decided over
+    /// with no word.
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
@@ -1268,7 +1273,10 @@ impl Loaded<'_, '_> {
             let mut request = self.made(maker, true, false);
             let own;
             let lent = match late {
-                Some(made) => made.lists(),
+                Some(made) => {
+                    debug_assert!(ptr::addr_eq(made, maker), "`late` is the maker itself");
+                    made.lists()
+                }
                 None => {
                     own = maker.workers();
                     &own

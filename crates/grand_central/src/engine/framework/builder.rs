@@ -123,7 +123,11 @@ impl Engine {
     /// ([`Engine::made_by_a_catalog`]): one made in code is not. Its
     /// scorers are that table's too: the profiles whose scorers a single
     /// request's place leaves unasked are said here
-    /// ([`Engine::leave_unasked`]).
+    /// ([`Engine::leave_unasked`]). Whether a decision stamps the age of
+    /// each row's report is said here as well
+    /// ([`Engine::reads_report_age`]): nothing reads one over the stock
+    /// stage table, whose number is zero. A stage of a host's own and a
+    /// plugin each give their table another number.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
@@ -140,6 +144,7 @@ impl Engine {
         {
             engine.sent_of = build.sent_of;
             engine.stage_table = Some(build.stage_table);
+            engine.rows_said(build.stage_table != 0);
         }
         engine
     }

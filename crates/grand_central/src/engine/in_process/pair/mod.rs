@@ -1023,7 +1023,7 @@ impl<'a> PairLists<'a> {
         };
         // One value for both lists' records: this call's instant on the
         // clock and the host's snapshot, as the host holds it.
-        let live = Live::at(spec.engine(), clock, now, loads, prefill_key).unread(unread);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key).unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);

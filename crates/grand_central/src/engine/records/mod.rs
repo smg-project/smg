@@ -228,9 +228,12 @@ pub struct Live<'a> {
     /// object, where a stage of the document reads a worker's count of the
     /// key's requests in flight.
     counted_key: Option<&'a str>,
-    /// Whether a stage of the document reads a worker's count of session
-    /// keys with a request in flight.
-    sessions: bool,
+    /// The engine's two words on a row ([`RowWords`]): whether a stage of
+    /// the document reads a worker's count of session keys with a request
+    /// in flight, and whether a row is stamped the age of its report
+    /// ([`Self::age`]). One is, but for a front's own decision under a
+    /// document nothing of which can read that age ([`Self::of_front`]).
+    row: RowWords,
     /// Whether nobody reads the best rows of the decision's trace
     /// ([`Self::unread`]).
     unread: bool,
@@ -243,6 +246,48 @@ pub struct Live<'a> {
     /// Whether the decision's records are written at rest
     /// ([`Self::rested_where`]): no worker object is read to fill one.
     rest: bool,
+}
+
+/// Two words of a decision's engine on a row, in one byte of the decision's
+/// reads ([`Live`]): whether a stage of the document reads a worker's count
+/// of session keys with a request in flight, and whether a row is left
+/// without the age of its report.
+///
+/// One byte for the two, so the reads are no wider for the second word: a
+/// front copies them where it names its decision's own
+/// ([`Live::counted_under`], [`Live::rested_where`]). By count, a flag of
+/// its own read two instructions more at each copy. The first word alone
+/// is the byte a decision of [`Live::at`] always held.
+///
+/// The engine keeps a front's byte ready (`Engine::front_rows`), so a
+/// front's reads take the two words by the one load that took the first.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowWords(u8);
+
+impl RowWords {
+    /// A stage reads the count of session keys.
+    const SESSIONS: u8 = 1;
+    /// No row is stamped the age of its report.
+    const UNAGED: u8 = 1 << 1;
+
+    /// The two words: a count of session keys read where `sessions`, and
+    /// a row stamped the age of its report where `aged`.
+    #[inline(always)]
+    pub(crate) const fn said(sessions: bool, aged: bool) -> Self {
+        Self((sessions as u8) | ((!aged as u8) << 1))
+    }
+
+    /// Whether a stage reads the count of session keys.
+    #[inline(always)]
+    pub(crate) const fn sessions(self) -> bool {
+        self.0 & Self::SESSIONS != 0
+    }
+
+    /// Whether a row is stamped the age of its report.
+    #[inline(always)]
+    pub(crate) const fn aged(self) -> bool {
+        self.0 & Self::UNAGED == 0
+    }
 }
 
 #[cfg(test)]
@@ -275,18 +320,64 @@ impl<'a> Live<'a> {
         loads: Option<&'a Arc<LoadSnapshot>>,
         session_key: Option<&'a str>,
     ) -> Self {
+        let row = RowWords::said(engine.needs().active_sessions, true);
+        Self::made(engine, clock, now, loads, session_key, row)
+    }
+
+    /// The reads [`Self::at`] says, with `row`, the engine's two words on
+    /// a row: one body for a caller's own decision, whose rows are stamped
+    /// the age of their reports, and for a front's ([`Self::of_front`]).
+    #[inline(always)]
+    fn made(
+        engine: &Engine,
+        clock: &'a DecisionClock,
+        now: Instant,
+        loads: Option<&'a Arc<LoadSnapshot>>,
+        session_key: Option<&'a str>,
+        row: RowWords,
+    ) -> Self {
         let needs = engine.needs();
+        debug_assert_eq!(
+            row.sessions(),
+            needs.active_sessions,
+            "the words on a row follow the engine's needs"
+        );
         Self {
             clock,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
-            sessions: needs.active_sessions,
+            row,
             unread: false,
             first_alone: false,
             word: None,
             rest: false,
         }
+    }
+
+    /// [`Self::at`] for a decision that an in-process front makes itself,
+    /// over rows nothing but the document's stages is shown. The age of a
+    /// row's report is stamped only where one of them may read it
+    /// ([`Engine::reads_report_age`]): a plugin's view shows the age, and a
+    /// stage of a host's own reads its row whole. Under the stock stages
+    /// alone no row taken from a list's reported rows is stamped: they
+    /// read the sample's instant ([`Candidate::load_sampled_at_micros`])
+    /// beside the decision's ([`Self::now_micros`]). A record looked up
+    /// alone is stamped under every decision ([`Self::report_and_age`]),
+    /// and a row its caller writes by [`Self::at`] carries its age as
+    /// ever.
+    ///
+    /// By count, the stamp read 16 instructions a row of every list that a
+    /// decision wrote under a snapshot of reports.
+    #[must_use]
+    pub(crate) fn of_front(
+        engine: &Engine,
+        clock: &'a DecisionClock,
+        now: Instant,
+        loads: Option<&'a Arc<LoadSnapshot>>,
+        session_key: Option<&'a str>,
+    ) -> Self {
+        Self::made(engine, clock, now, loads, session_key, engine.front_rows())
     }
 
     /// These reads with every record of the decision written at rest: the
@@ -452,13 +543,19 @@ impl<'a> Live<'a> {
 
     /// The report's half of a record written alone, and whether the worker
     /// carries one: the worker's report by one look-up of its address
-    /// ([`report_into`]), and the report's age ([`Self::age`]).
+    /// ([`report_into`]), and the report's age ([`Self::stamp`]).
+    ///
+    /// Stamped under every decision, as it always was: whether a decision
+    /// stamps one is not asked here ([`Self::stamps`]). A record is looked
+    /// up alone under a snapshot only until one decision converts its
+    /// list's reports. By count, the question read two or three
+    /// instructions a record here, with a snapshot or with none.
     #[inline(always)]
     fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
-        self.age(row);
+        self.stamp(row);
         reported
     }
 
@@ -517,7 +614,7 @@ impl<'a> Live<'a> {
             row.session_in_flight =
                 u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
         }
-        if self.sessions {
+        if self.row.sessions() {
             row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
         }
     }
@@ -529,7 +626,7 @@ impl<'a> Live<'a> {
     /// list ([`Self::states_over`]).
     #[inline(always)]
     const fn counts_sessions(&self) -> bool {
-        self.counted_key.is_some() || self.sessions
+        self.counted_key.is_some() || self.row.sessions()
     }
 
     /// [`Self::object_as`] with `state`, the worker's own, for a decision
@@ -546,8 +643,10 @@ impl<'a> Live<'a> {
 
     /// What every worker's own state says, written over the rows of a list
     /// that stand ([`PoolRecords::write_over`]), and each report's age
-    /// where `AGED`. `states` are the list's, a state a worker
-    /// ([`PoolRecords::counted`]).
+    /// where `AGED`: the rows carry reports and the decision stamps their
+    /// age, which its caller has asked once a list
+    /// ([`PoolRecords::reported_over`]). `states` are the list's, a state
+    /// a worker ([`PoolRecords::counted`]).
     ///
     /// Whether a stage reads a count of sessions is asked once, ahead of
     /// the rows ([`Self::counts_sessions`]). Where one does, each row is
@@ -569,16 +668,39 @@ impl<'a> Live<'a> {
             for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
                 self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 if AGED {
-                    self.age(row);
+                    self.stamp(row);
                 }
             }
         } else {
             for (row, state) in rows.iter_mut().zip(states) {
                 Self::state_as(state.as_ref(), row);
                 if AGED {
-                    self.age(row);
+                    self.stamp(row);
                 }
             }
+        }
+    }
+
+    /// Whether the decision stamps a row the age of its report: every
+    /// decision but a front's own under a document nothing of which can
+    /// read that age ([`Self::of_front`]).
+    #[inline(always)]
+    const fn stamps(&self) -> bool {
+        self.row.aged()
+    }
+
+    /// Writes the age of `row`'s report at the decision ([`Self::stamp`]),
+    /// where the decision stamps one ([`Self::stamps`]).
+    ///
+    /// For a record a draw copies from the list's rows of its snapshot,
+    /// which asks once a record ([`Singly::write_as`]). A record looked up
+    /// alone is stamped under every decision ([`Self::report_and_age`]),
+    /// and a write of a whole list asks once a list
+    /// ([`PoolRecords::reported_over`]).
+    #[inline]
+    fn age(&self, row: &mut Candidate) {
+        if self.stamps() {
+            self.stamp(row);
         }
     }
 
@@ -590,7 +712,7 @@ impl<'a> Live<'a> {
     ///
     /// [`RequestFacts::now_micros`]: crate::engine::view::RequestFacts::now_micros
     #[inline]
-    fn age(&self, row: &mut Candidate) {
+    fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
             let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
             load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
@@ -1624,8 +1746,11 @@ impl PoolRecords {
     ///
     /// Where they are this decision's own, copied from the rows it would
     /// copy now and carrying the counts it reads, the copied half stands:
-    /// what the worker object says and the report's age are written over
-    /// it in place, and no row is copied. Every other write is the whole
+    /// what each worker's own state says, or its object where the list
+    /// hands no states ([`Self::counted`]), is written over it in place,
+    /// and no row is copied. So is the report's age, where the decision
+    /// stamps one ([`Live::of_front`]), which is asked once a list
+    /// ([`Self::reported_over`]). Every other write is the whole
     /// one, and names its rows in `stands` before it writes them: rows cut
     /// short by an unwinding read are too few for their list, and are
     /// written whole again.
@@ -1640,7 +1765,8 @@ impl PoolRecords {
     /// counts from the copy and reads ready, so rows stand at rest only
     /// behind a write at rest, which the buffer's one writer sees to
     /// ([`Self::write_kept`]): they hold what this write would put there,
-    /// and the report's age alone is written over them.
+    /// and the report's age alone is written over them. Where the decision
+    /// stamps none, nothing is: the rows are left as they stand.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
         &'f self,
         workers: &[Arc<dyn Worker>],
@@ -1661,7 +1787,7 @@ impl PoolRecords {
         let of = |source| Standing {
             source: Some(source),
             keyed: !REST && live.counted_key.is_some(),
-            sessions: !REST && live.sessions,
+            sessions: !REST && live.row.sessions(),
         };
         let reported = match live.loads {
             Some(loads) => {
@@ -1679,43 +1805,15 @@ impl PoolRecords {
                 match reported {
                     Some(reported) => {
                         let of = of(reported.serial);
-                        if KEEPS && *stands == of && rows.len() == workers.len() {
-                            if REST {
-                                rows.iter_mut().for_each(|row| live.age(row));
-                            } else if let Some(states) = counted {
-                                live.states_over::<true>(rows, workers, states);
-                            } else {
-                                for (row, worker) in rows.iter_mut().zip(workers) {
-                                    live.object_as::<REST>(None, worker.as_ref(), row);
-                                    live.age(row);
-                                }
-                            }
+                        // Asked once a list: neither form asks it of a row.
+                        if live.stamps() {
+                            Self::reported_over::<KEEPS, REST, true>(
+                                workers, live, rows, stands, counted, reported, of,
+                            );
                         } else {
-                            *stands = of;
-                            rows.clear();
-                            if let Some(states) = counted {
-                                rows.extend(reported.rows.iter().zip(workers).zip(states).map(
-                                    |((reported, worker), state)| {
-                                        let mut row = *reported;
-                                        live.object_as::<REST>(
-                                            Some(state.as_ref()),
-                                            worker.as_ref(),
-                                            &mut row,
-                                        );
-                                        live.age(&mut row);
-                                        row
-                                    },
-                                ));
-                            } else {
-                                rows.extend(reported.rows.iter().zip(workers).map(
-                                    |(reported, worker)| {
-                                        let mut row = *reported;
-                                        live.object_as::<REST>(None, worker.as_ref(), &mut row);
-                                        live.age(&mut row);
-                                        row
-                                    },
-                                ));
-                            }
+                            Self::reported_over::<KEEPS, REST, false>(
+                                workers, live, rows, stands, counted, reported, of,
+                            );
                         }
                         reported.all
                     }
@@ -1781,6 +1879,68 @@ impl PoolRecords {
             }
         };
         (rows.as_mut_slice(), self.facts(live, reported))
+    }
+
+    /// [`Self::write_over`]'s write from `reported`, the list's rows of
+    /// the decision's snapshot: the part of it that stamps a report's age,
+    /// compiled with the stamp where `AGED` and with none where not.
+    ///
+    /// Its caller asks once a list whether the decision stamps one
+    /// ([`Live::stamps`]). A decision that does runs the rows' loops as
+    /// they always stood, and one that does not asks no row. `of` is the
+    /// word of the rows this write leaves standing, and `counted` are the
+    /// list's states where it hands them ([`Self::counted`]). Rows at rest
+    /// that stand are left as they are where no age is stamped.
+    #[inline(always)]
+    fn reported_over<const KEEPS: bool, const REST: bool, const AGED: bool>(
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        rows: &mut Vec<Candidate>,
+        stands: &mut Standing,
+        counted: Option<&[Arc<WorkerRuntime>]>,
+        reported: &Reported,
+        of: Standing,
+    ) {
+        if KEEPS && *stands == of && rows.len() == workers.len() {
+            if REST {
+                if AGED {
+                    rows.iter_mut().for_each(|row| live.stamp(row));
+                }
+            } else if let Some(states) = counted {
+                live.states_over::<AGED>(rows, workers, states);
+            } else {
+                for (row, worker) in rows.iter_mut().zip(workers) {
+                    live.object_as::<REST>(None, worker.as_ref(), row);
+                    if AGED {
+                        live.stamp(row);
+                    }
+                }
+            }
+        } else {
+            *stands = of;
+            rows.clear();
+            if let Some(states) = counted {
+                rows.extend(reported.rows.iter().zip(workers).zip(states).map(
+                    |((reported, worker), state)| {
+                        let mut row = *reported;
+                        live.object_as::<REST>(Some(state.as_ref()), worker.as_ref(), &mut row);
+                        if AGED {
+                            live.stamp(&mut row);
+                        }
+                        row
+                    },
+                ));
+            } else {
+                rows.extend(reported.rows.iter().zip(workers).map(|(reported, worker)| {
+                    let mut row = *reported;
+                    live.object_as::<REST>(None, worker.as_ref(), &mut row);
+                    if AGED {
+                        live.stamp(&mut row);
+                    }
+                    row
+                }));
+            }
+        }
     }
 
     /// The part of its list a decision held to places may name and have
@@ -1857,7 +2017,7 @@ impl PoolRecords {
         let standing = |source| Standing {
             source: Some(source),
             keyed: live.counted_key.is_some(),
-            sessions: live.sessions,
+            sessions: live.row.sessions(),
         };
         let reported = match source {
             Some((source, reported))
@@ -1867,6 +2027,10 @@ impl PoolRecords {
             }
             _ => return self.write_over::<true, false>(workers, live, rows, stands),
         };
+        // Whether a place's report is stamped its age: asked once, ahead of
+        // the places, and under a snapshot alone. Rows that stand under
+        // none were copied from the list's fixed rows and carry no report.
+        let stamps = live.loads.is_some() && live.stamps();
         // Asked once a list, ahead of every row, as the whole write asks:
         // neither loop asks it of a row.
         match self.counted(workers) {
@@ -1879,7 +2043,9 @@ impl PoolRecords {
                         continue;
                     };
                     live.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
-                    live.age(row);
+                    if stamps {
+                        live.stamp(row);
+                    }
                 }
             }
             None => {
@@ -1889,7 +2055,9 @@ impl PoolRecords {
                         continue;
                     };
                     live.object_as::<false>(None, worker.as_ref(), row);
-                    live.age(row);
+                    if stamps {
+                        live.stamp(row);
+                    }
                 }
             }
         }

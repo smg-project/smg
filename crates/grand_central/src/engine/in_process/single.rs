@@ -1118,7 +1118,7 @@ pub(super) fn decide(
     // other document the word costs this one test.
     let first_alone =
         document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
-    let live = records::Live::at(spec.engine(), &own.clock, now, loads, key)
+    let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);

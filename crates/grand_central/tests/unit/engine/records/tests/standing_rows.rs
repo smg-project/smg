@@ -112,6 +112,87 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     }
 }
 
+/// A front's own decision under a document of the stock stages alone
+/// stamps no row of its list's reported rows the age of its report
+/// ([`Live::of_front`]): nothing it runs reads one. Every other field is
+/// written what a write that stamps gives: by the whole write, over the
+/// rows that stand, at rest, at a held place and in a record read from
+/// those rows. A write that stamps finds what such a decision left
+/// standing, and stamps every row. A record looked up alone, ahead of its
+/// list's conversion, is stamped under every decision.
+#[test]
+fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
+    let clock = DecisionClock::new();
+    let workers = fleet(4);
+    let spec = applied("least_load");
+    assert!(!spec.engine().reads_report_age(), "the stock stage table");
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[10, 20, 30, 40], Duration::from_millis(40));
+    let at = Instant::now();
+    let stamped = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+    let front = Live::of_front(spec.engine(), &clock, at, Some(&loads), None);
+    assert!(stamped.stamps() && !front.stamps());
+    // A record's text with the age of its report put back at rest.
+    let unaged = |row: &Candidate| {
+        let mut row = *row;
+        let load = row.load.as_mut().expect("a report");
+        assert!(load.report_age_ms >= 40, "the write stamped an age");
+        load.report_age_ms = 0;
+        text(&row)
+    };
+    let write = |live: &Live<'_>, rows: &mut Vec<Candidate>, stands: &mut Standing| {
+        if live.rest {
+            let _ = pool.write_over::<true, true>(&workers, live, rows, stands);
+        } else {
+            let _ = pool.write_over::<true, false>(&workers, live, rows, stands);
+        }
+    };
+    let texts = |rows: &[Candidate]| rows.iter().map(text).collect::<Vec<_>>();
+    for rest in [false, true] {
+        let (stamped, front) = (Live { rest, ..stamped }, Live { rest, ..front });
+        let (mut rows, mut stands) = (Vec::new(), Standing::default());
+        let (mut aged, mut marks) = (Vec::new(), Standing::default());
+        // The whole write, then the write over the rows that stand, each
+        // beside a write that stamps into a buffer of its own. A count
+        // moves between the two, and a mark in a field no write changes
+        // tells that the rows stood.
+        for stood in [false, true] {
+            write(&front, &mut rows, &mut stands);
+            assert_eq!(mem::replace(&mut rows[0].zone, 0) == 9, stood);
+            write(&stamped, &mut aged, &mut marks);
+            assert_eq!(texts(&rows), aged.iter().map(unaged).collect::<Vec<_>>());
+            rows[0].zone = 9;
+            workers[0].increment_load();
+        }
+        // A write that stamps finds those rows standing, and stamps each.
+        write(&stamped, &mut rows, &mut stands);
+        assert_eq!(mem::replace(&mut rows[0].zone, 0), 9, "the rows stood");
+        write(&stamped, &mut aged, &mut marks);
+        assert_eq!(texts(&rows), texts(&aged));
+    }
+    // A held place and a record read alone carry no age either.
+    let (mut rows, mut stands) = (Vec::new(), Standing::default());
+    let (mut aged, mut marks) = (Vec::new(), Standing::default());
+    write(&front, &mut rows, &mut stands);
+    write(&stamped, &mut aged, &mut marks);
+    workers[1].increment_load();
+    let _ = pool.write_held(&workers, &front, &mut rows, &mut stands, &[1]);
+    let _ = pool.write_held(&workers, &stamped, &mut aged, &mut marks, &[1]);
+    assert_eq!(rows[1].in_flight, 1, "the held place was written");
+    assert_eq!(texts(&rows), aged.iter().map(unaged).collect::<Vec<_>>());
+    let alone = pool.read(&workers, &front, 2).expect("a worker");
+    let dated = pool.read(&workers, &stamped, 2).expect("a worker");
+    assert_eq!(text(&alone), unaged(&dated));
+    // A record looked up alone, ahead of its list's conversion, is stamped
+    // under every decision: the question is not asked there.
+    let unconverted = PoolRecords::new(&workers, &spec, &clock);
+    let alone = unconverted.read(&workers, &front, 2).expect("a worker");
+    let dated = unconverted.read(&workers, &stamped, 2).expect("a worker");
+    assert_eq!(text(&alone), text(&dated));
+    let age = alone.load.map(|load| load.report_age_ms);
+    assert!(age.is_some_and(|age| age >= 40), "stamped: {age:?}");
+}
+
 #[test]
 fn a_callers_own_write_leaves_no_rows_standing() {
     let clock = DecisionClock::new();

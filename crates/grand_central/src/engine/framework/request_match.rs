@@ -1150,6 +1150,9 @@ impl Engine {
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
         });
+        // The needs moved: a front's ready words on a row follow them.
+        #[cfg(feature = "in-process")]
+        self.rows_said(self.reads_report_age());
         // The list stays empty where no pair's decode profile reads a
         // ring: one test of its length then stands ahead of the walk.
         let decode_rings = if reads_one {
