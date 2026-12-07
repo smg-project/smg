@@ -85,10 +85,11 @@ impl PoolRecords {
     /// request states nothing beside its lists. A pair whose draws are
     /// their passes' is asked where the decision's records rest, by the
     /// engine's question: such a draw's rows are written at rest, with no
-    /// veto a test could refuse one by. Each is written with its host's
-    /// answer of its place, which takes its own time, so both lists are
-    /// asked again behind the draws ([`Self::stands`]): where a worker of
-    /// either published a veto meanwhile, the answer is `false`. A side's
+    /// veto a test could refuse one by. A row of either kind is written
+    /// with its host's answer of its place, which takes its own time, so
+    /// both lists are asked again behind the draws ([`Self::stands`]):
+    /// where a worker of either published a veto meanwhile, the answer is
+    /// `false`. A side's
     /// stamp asks the pair's host of the one record's place and says
     /// whether the host admits it. The host is asked of the places the
     /// draws name and of no other: a place it would refuse elsewhere in a
@@ -127,9 +128,9 @@ impl PoolRecords {
 
     /// [`Self::decide_pair_drawn`] in one kind of decision. `RESTS` is one
     /// whose records rest: the engine's question is asked for the pair
-    /// whose draws are their passes' ([`Engine::pair_drawn_for`]), and the
-    /// lists are asked behind the host's answers. The other kind reads
-    /// its records whole, and asks its lists ahead of the host.
+    /// whose draws are their passes' ([`Engine::pair_drawn_for`]). The
+    /// other kind reads its records whole, and asks its lists ahead of the
+    /// host. Both kinds ask their lists behind the host's answers.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn pair_drawn_in<const RESTS: bool>(
@@ -237,13 +238,14 @@ impl PoolRecords {
             prefills.no_draw_before.store(until, Ordering::Relaxed);
             return false;
         }
-        // A pair at rest wrote the rows its draws name ready, and its
-        // host's answers of them took their own time. Its lists are asked
-        // again behind them: where a worker of either published a veto
+        // Each row the draws wrote stands on what its list said ahead of
+        // the host's answers: a pair at rest wrote its rows ready, and a
+        // pair read whole wrote each from the state its list keeps of the
+        // worker, where the list stood then. The host's answers of the
+        // rows took their own time. So both lists are asked again behind
+        // them, in either kind: where a worker of either published a veto
         // meanwhile the draws' answer is dropped, and the whole pass
-        // behind it reads its workers. A pair read whole read each row it
-        // wrote from its worker object, or from the state its list keeps
-        // of the worker where the list stood then.
-        decided && (!RESTS || stand())
+        // behind it reads its workers.
+        decided && stand()
     }
 }

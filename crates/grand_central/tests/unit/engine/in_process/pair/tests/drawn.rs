@@ -148,6 +148,24 @@ impl PairAdmission for Counted {
     }
 }
 
+/// An admission that refuses the prefills and the decodes at the places
+/// it names, and counts nothing.
+#[derive(Debug)]
+struct Refusing {
+    prefills: &'static [usize],
+    decodes: &'static [usize],
+}
+
+impl PairAdmission for Refusing {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        !self.prefills.contains(&prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        !self.decodes.contains(&decode)
+    }
+}
+
 /// The window a refused draw opens on its prefill list, as a case states
 /// it: a tenth of a second of the decision clock, in microseconds.
 const WINDOW_MICROS: u64 = 100_000;
@@ -212,15 +230,17 @@ fn a_place_is_asked_once_a_decision_and_its_answer_is_kept() {
     };
     let mut read = GatesRead::default();
     assert!(!read.asked());
-    let mut capacity = |at: u32| {
+    let capacity = |read: &mut GatesRead, at: u32| {
         let asks = || counted.has_capacity(at as usize);
         GatesRead::once(&mut read.prefills, at, asks)
     };
-    assert!(capacity(0));
-    assert!(!capacity(2), "the prefill at place 2 refuses");
-    assert!(capacity(0) && !capacity(2), "each from the answer kept");
+    assert!(capacity(&mut read, 0));
+    assert!(!read.refused(), "no place asked was refused yet");
+    assert!(!capacity(&mut read, 2), "the prefill at place 2 refuses");
+    let again = capacity(&mut read, 0) && !capacity(&mut read, 2);
+    assert!(again, "each from the answer kept");
     assert_eq!(counted.asked(), (2, 0));
-    assert!(read.asked());
+    assert!(read.asked() && read.refused());
     let row = |at: u32| Candidate {
         position: at,
         ..Candidate::default()
@@ -739,17 +759,20 @@ fn a_pair_whose_draw_is_its_pass_is_decided_whole_where_its_records_do_not_rest(
 }
 
 /// A pair asked by its draws asks its host's admission of each row its
-/// draws name, and a pair at rest writes those rows ready. A worker that
-/// turns not ready while the admission answers takes no part of the pair:
-/// both lists are asked again behind the draws, the draws' answer is
-/// dropped, and the whole pass behind it reads every worker's object, as
-/// a decision that is not at rest does. Every worker published available
-/// where the decision began.
+/// draws name. A pair at rest writes those rows ready, and a pair read
+/// whole writes each from the state its list keeps while the list stands.
+/// A worker that turns not ready while the admission answers takes no
+/// part of the pair, in either kind: both lists are asked again behind the
+/// draws, the draws' answer is dropped, and the whole pass behind it
+/// reads every worker's object, as a decision that is not at rest does.
+/// Every worker published available where the decision began.
 #[test]
 fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_pair() {
     use crate::engine::records::RECORDS_WRITTEN;
 
-    for preset in ["random", "passthrough"] {
+    // The records a pair's draws write: five at rest, four of a pick of
+    // two.
+    for (preset, drawn) in [("random", 5), ("passthrough", 5), ("power_of_two", 4)] {
         let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
         // Every worker of both lists but the last of each.
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
@@ -759,12 +782,12 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_p
                 worker.set_status(WorkerStatus::Ready);
             }
             // A first decision leaves each list's answer: the two stand.
-            // The next one is the pair's draws', five records at rest.
+            // The next one is the pair's draws'.
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
             RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
             let written = RECORDS_WRITTEN.with(Cell::get);
-            assert_eq!(written, 5, "{preset}: decided by its draws");
+            assert_eq!(written, drawn, "{preset}: decided by its draws");
             let decision = host.decide(&turning, seed, None);
             assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
         }
@@ -779,7 +802,9 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_p
 /// refused place, the whole pass behind it writes every row of both lists
 /// once and asks its host of every other place: no place is asked twice,
 /// and the decision is the one a request decided whole from its start
-/// names. The refused place is part of no pair. Under `passthrough` the
+/// names under the seed masked, the stream of that road
+/// ([`REFUSED_DRAW_STREAM`]). The refused place is part of no pair. Under
+/// `passthrough` the
 /// draws name the lists' first rows, so a place refused past them is
 /// never asked.
 #[test]
@@ -840,7 +865,10 @@ fn a_pair_at_rest_with_a_refused_place_is_its_draws_where_they_name_no_record_of
                     assert_eq!(asked.asked(), (8, 8), "{case}: a place is asked once");
                     assert!(behind_a_refused_draw(written), "{case}: {written}");
                     let again = gates();
-                    let from_its_start = decided(&again, seed, Some(&every_prefill[..]));
+                    // The whole pass behind a refused draw decides under
+                    // the seed masked: a stream of its own.
+                    let apart = seed ^ REFUSED_DRAW_STREAM;
+                    let from_its_start = decided(&again, apart, Some(&every_prefill[..]));
                     assert_eq!(again.asked(), (8, 8), "{case}: each place");
                     let decided_whole = format!("{from_its_start:?}");
                     assert_eq!(format!("{decision:?}"), decided_whole, "{case}");
@@ -909,6 +937,58 @@ fn a_pair_with_a_refused_place_spreads_its_picks_level_over_the_places_admitted(
                 } else {
                     assert!((850..=1150).contains(&picked), "{case}");
                 }
+            }
+        }
+    }
+}
+
+/// The picks of a pair spread level over the places its host admits where
+/// the host refuses four places of eight on one side. A draw that names a
+/// refused place leaves the pair to the whole pass, which draws by a
+/// stream of its own ([`REFUSED_DRAW_STREAM`]). By the seed as it came it
+/// would read the values the refused draw read: under `random` two of the
+/// four prefills admitted would take three picks of four. Each seed is
+/// stamped a window on, so that each is asked by its draws. Under `random`
+/// and under a pick of two, with the odd prefills refused and then the
+/// odd decodes.
+#[test]
+fn a_pair_with_four_places_of_eight_refused_spreads_its_picks_level_over_the_other_four() {
+    const SEEDS: u64 = 8_000;
+    const ODD: &[usize] = &[1, 3, 5, 7];
+    for preset in ["random", "power_of_two"] {
+        for side in 0..2 {
+            let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+            let start = Instant::now();
+            stamped_at(&host, start, 0);
+            // A first decision leaves each list's answer: the two stand.
+            assert!(host.decide(&OPEN, 0, None).pick().is_some());
+            let refusing = Refusing {
+                prefills: if side == 0 { ODD } else { &[] },
+                decodes: if side == 0 { &[] } else { ODD },
+            };
+            let mut picks = [[0_u32; 8]; 2];
+            for seed in 0..SEEDS {
+                stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+                let decision = host.decide(&refusing, seed, None);
+                assert!(decision.pick().is_some(), "{preset}, seed {seed}");
+                let (prefill, decode) = host.picked(&decision);
+                picks[0][prefill] += 1;
+                picks[1][decode] += 1;
+            }
+            // The side with four places refused: two thousand picks a
+            // place admitted where the spread is level.
+            for (place, &picked) in picks[side].iter().enumerate() {
+                let case = format!("{preset}, side {side}: place {place} picked {picked}");
+                if place % 2 == 1 {
+                    assert_eq!(picked, 0, "{case}");
+                } else {
+                    assert!((1_800..=2_200).contains(&picked), "{case}");
+                }
+            }
+            // The side its host refuses no place of: a thousand a place.
+            for (place, &picked) in picks[1 - side].iter().enumerate() {
+                let case = format!("{preset}, side {side}: open place {place} picked {picked}");
+                assert!((850..=1_150).contains(&picked), "{case}");
             }
         }
     }
@@ -1137,8 +1217,9 @@ fn a_retry_that_names_a_tried_worker_is_decided_whole() {
 /// refused place the pair is theirs: the pair the same draws name under a
 /// host that refuses nothing. Where a draw names the refused place the
 /// whole pass decides and asks every place once, the draws' among them:
-/// its pair is the one a request decided whole from its start names. The
-/// refused place is part of no pair.
+/// its pair is the one a request decided whole from its start names under
+/// the seed masked, the stream of that road ([`REFUSED_DRAW_STREAM`]).
+/// The refused place is part of no pair.
 #[test]
 fn a_pair_with_a_refused_place_is_its_draws_where_they_name_no_record_of_it() {
     let host = drawing(8, 8);
@@ -1178,7 +1259,10 @@ fn a_pair_with_a_refused_place_is_its_draws_where_they_name_no_record_of_it() {
                 whole += 1;
                 assert_eq!(asked.asked(), (8, 8), "seed {seed}: a place is asked once");
                 let again = gates();
-                let from_its_start = decided(&again, seed, Some(&every_prefill[..]));
+                // The whole pass behind a refused draw decides under the
+                // seed masked: a stream of its own.
+                let apart = seed ^ REFUSED_DRAW_STREAM;
+                let from_its_start = decided(&again, apart, Some(&every_prefill[..]));
                 assert_eq!(again.asked(), (8, 8), "the whole pass asks each place");
                 let decided_whole = format!("{from_its_start:?}");
                 assert_eq!(format!("{decision:?}"), decided_whole, "seed {seed}");

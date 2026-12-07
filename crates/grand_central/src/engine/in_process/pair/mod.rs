@@ -239,10 +239,25 @@ pub(super) struct GatesRead {
     decodes: Vec<(u32, bool)>,
 }
 
+/// The mask of the stream a pair's whole pass draws from behind a draw of
+/// the pair that its host's admission refused: the request's seed under
+/// it. The refused draw read the seed's own stream, and a whole pass that
+/// read the same values again would pick by the place that draw named:
+/// with several places refused, the places the host admits would not be
+/// picked alike. No other site derives that stream.
+/// [`Draw`](crate::Draw) lists every stream a decision opens.
+const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
+
 impl GatesRead {
     /// Whether the decision asked its host of a place.
     fn asked(&self) -> bool {
         !(self.prefills.is_empty() && self.decodes.is_empty())
+    }
+
+    /// Whether the host refused a place the decision asked it of.
+    fn refused(&self) -> bool {
+        let refused = |asked: &[(u32, bool)]| asked.iter().any(|&(_, has)| !has);
+        refused(&self.prefills) || refused(&self.decodes)
     }
 
     /// What the host answered of the place `at`, where the decision asked
@@ -1129,7 +1144,14 @@ impl<'a> PairLists<'a> {
             // list's records, and the list's pairs behind it are told no at
             // the word. A place no draw names is not asked: where the host
             // would refuse it, the pair is the draws' all the same.
+            //
+            // The whole pass behind a refused draw reads the request's
+            // facts with a seed of its own (`apart`): by the seed as it
+            // came, its picker would read the values the refused draw
+            // read, and pick by the place that draw named.
             let mut read = None;
+            let apart;
+            let mut facts = facts;
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && PoolRecords::pair_drawn_now(
@@ -1224,6 +1246,16 @@ impl<'a> PairLists<'a> {
                             && decode_records.stands(decode_workers, word)
                     });
                     decode_live = live.counted_under(decode_key);
+                    if buffers.gates.refused() {
+                        // The copy of the facts is this road's alone: a
+                        // pair no drawn place of which is refused runs
+                        // none of it.
+                        apart = RequestFacts {
+                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
+                            ..*facts
+                        };
+                        facts = &apart;
+                    }
                 }
             }
             // No call of the host stands between the word's read
