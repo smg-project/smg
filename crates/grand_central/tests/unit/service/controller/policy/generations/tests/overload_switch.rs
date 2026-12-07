@@ -133,7 +133,7 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 /// answers what the apply would and applies nothing, and the apply then
 /// runs as a later generation.
 #[test]
-fn a_controllers_door_takes_an_admission_under_log_only_and_under_enforce() {
+fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     let admitting = |mode: &str| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
         let on = format!("    enabled: true\n    mode: {mode}\n");

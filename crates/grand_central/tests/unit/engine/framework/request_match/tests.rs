@@ -400,7 +400,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         lacks_in(&document, &catalog)
     };
-    let (enforce, log_only) = (r#""mode":"enforce","#, "");
+    let (enforce, count_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
 
     // An admission with a load limit, which holds requests under `enforce` and
@@ -411,7 +411,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     );
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
-    for mode in [enforce, log_only] {
+    for mode in [enforce, count_only] {
         assert_eq!(lacks(mode, &held), None, "{mode}");
         assert_eq!(lacks(mode, own), None, "{mode}");
     }
@@ -421,15 +421,15 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(log_only, &naming), None);
+    assert_eq!(lacks(count_only, &naming), None);
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(log_only, own), None);
+    assert_eq!(lacks(count_only, own), None);
     let apart = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(log_only, &apart), None);
+    assert_eq!(lacks(count_only, &apart), None);
     // The word stands beside an admission that holds requests too.
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",

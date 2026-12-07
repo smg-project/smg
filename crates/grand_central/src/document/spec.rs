@@ -1602,8 +1602,7 @@ pub enum AdmissionMode {
     /// The admission judges each request and counts what it would hold. A
     /// limit judges each request and counts what it would refuse.
     #[default]
-    #[serde(rename = "count-only")]
-    LogOnly,
+    CountOnly,
     /// The admission also holds. A limit also refuses.
     Enforce,
 }

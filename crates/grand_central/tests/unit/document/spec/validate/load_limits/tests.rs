@@ -63,7 +63,7 @@ fn lacks(document: &PolicySpec) -> (String, &'static str) {
 /// since a report ends the sends a load limit counts, and each request's size
 /// where a load limit prices the sends by their tokens.
 #[test]
-fn a_log_only_admission_validates_and_asks_its_host_what_its_load_limits_read() {
+fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read() {
     let mut plain = single();
     plain.generation = 1;
     let plain = validated(&plain).expect("the preset validates");

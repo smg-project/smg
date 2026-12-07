@@ -1303,7 +1303,7 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
 /// hold: behind a waiting ticket `enforce` keeps the order, which
 /// `count-only` does not count.
 #[test]
-fn log_only_counts_by_the_part_that_enforce_books() {
+fn count_only_counts_by_the_part_that_enforce_books() {
     // What an engine answers the trace: its passes, the requests it held
     // or would hold, and its load limit's use at the end.
     let traced = |engine: &'static InProcess| {
@@ -1495,7 +1495,7 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
 /// estimate with nothing booked, and its word is kept alone behind its
 /// pick: its end takes it.
 #[test]
-fn a_charged_request_under_log_only_is_judged_by_its_estimate() {
+fn a_charged_request_under_count_only_is_judged_by_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
     let logged = charging(logging(stock("cache_aware"), 1, load_limits(), 1.0));
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);

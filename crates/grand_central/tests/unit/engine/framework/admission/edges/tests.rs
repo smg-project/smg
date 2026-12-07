@@ -25,7 +25,7 @@ use crate::{
 const MODEL: &str = "model-a";
 /// The words of an admission under `count-only`: it issues no ticket, so it
 /// states no ticket's terms.
-const LOG_ONLY: Hold = Hold {
+const COUNT_ONLY: Hold = Hold {
     enforce: false,
     share: 1.0,
     queue_timeout_ms: 0,
@@ -43,7 +43,7 @@ fn admitted() -> (Admitted, Arc<LoadLimits>) {
 
 /// [`admitted`], with its one load limit on the pool `pool`.
 fn admitted_over(pool: usize) -> (Admitted, Arc<LoadLimits>) {
-    admitted_holding(pool, LOG_ONLY)
+    admitted_holding(pool, COUNT_ONLY)
 }
 
 /// [`admitted`], whose admission lists one entry of `bands` that reserves
@@ -57,7 +57,7 @@ fn admitted_reserving() -> (Admitted, Arc<LoadLimits>) {
     };
     let hold = Hold {
         entries: BandEntries::of([entry]),
-        ..LOG_ONLY
+        ..COUNT_ONLY
     };
     admitted_holding(0, hold)
 }

@@ -299,7 +299,7 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
 /// counts, so the page of the later spec shows that ticket as a `turn`
 /// with its wait, and none held. The requests' rows are the later mode's.
 #[test]
-fn a_push_to_log_only_shows_the_ticket_it_frees_as_a_turn() {
+fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
     let engine = holding();
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
     let members = PublishedList::new(list);

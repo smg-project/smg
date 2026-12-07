@@ -372,7 +372,7 @@ fn a_limit_with_no_input_kind_is_charged_as_it_was() {
 /// body: it counts the request as one it would refuse under the uncached
 /// budget, where the estimate's part would have fitted.
 #[test]
-fn a_log_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
+fn a_count_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
     // One request a minute in `enforce`, and beside it a count-only limit of
     // fifty uncached tokens.
     let enforced = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0).enforcing(true);

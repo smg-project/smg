@@ -44,7 +44,7 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 /// The words of an admission that counts and holds nothing (`mode:
 /// count-only`): it issues no ticket, so it states no ticket's terms.
-const LOG_ONLY: Hold = Hold {
+const COUNT_ONLY: Hold = Hold {
     enforce: false,
     share: 1.0,
     queue_timeout_ms: 0,
@@ -97,7 +97,7 @@ fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
 /// [`room`] whose rules are made over the admissions as they stand: a rule
 /// that reads the admissions' own count of sends asks them for it.
 fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>, workers: usize) -> Room {
-    room_holding(LOG_ONLY, rules, workers)
+    room_holding(COUNT_ONLY, rules, workers)
 }
 
 /// [`room_of`], under the words `hold` of its admission.
@@ -650,10 +650,10 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
     // A name that left starts at zero where it comes back.
     let mut other = Admitted::new(1, 0);
-    other.admit("other", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
+    other.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     other.succeed(&later.admitted);
     let mut back = Admitted::new(1, 0);
-    back.admit("batch", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
+    back.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     back.succeed(&other);
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
 }

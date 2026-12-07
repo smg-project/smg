@@ -98,7 +98,7 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     assert!(unnamed.validate().is_ok());
     let held = &named.admissions["held"];
     assert!(!held.enabled && !held.holds());
-    assert_eq!(held.mode, AdmissionMode::LogOnly);
+    assert_eq!(held.mode, AdmissionMode::CountOnly);
     assert_eq!((held.priority.min, held.priority.max), (None, Some(-1)));
     assert_eq!(held.load_limits[0].pool, None);
     assert_eq!(serde_json::to_value(held).expect("JSON"), least());
@@ -453,7 +453,7 @@ fn a_limit_states_four_words_and_is_written_back_as_written() {
     assert_eq!(by_tenant.mode, AdmissionMode::Enforce);
     assert_eq!(by_admission.by, RateLimitBy::Admission);
     assert_eq!(by_admission.requests_per_minute, None);
-    assert_eq!(by_admission.mode, AdmissionMode::LogOnly);
+    assert_eq!(by_admission.mode, AdmissionMode::CountOnly);
     let back = serde_json::to_value(held).expect("JSON");
     assert_eq!(back, json!({ "rate_limits": limits }));
     // Each default, written out, reads as the same limit.
@@ -870,15 +870,15 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let told = lacks("admissions.held.rate_limits[1].mode", ENFORCED_UNDER_ONE);
     assert_eq!(refused(&enforced(0.1), &stock), told);
     assert_eq!(refused(&enforced(0.1), &served), told);
-    let in_log_only = holding(json!({
+    let in_count_only = holding(json!({
         "enabled": true,
         "share": 0.1,
         "rate_limits": [{ "by": "admission", "requests_per_minute": 2 }],
     }));
     #[cfg(feature = "in-process")]
-    assert!(in_log_only.validate_in(&stock, &[]).is_ok());
+    assert!(in_count_only.validate_in(&stock, &[]).is_ok());
     #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&in_log_only, &stock), uncounted());
+    assert_eq!(refused(&in_count_only, &stock), uncounted());
     // An admission that is off states a limit by tenant under either host.
     let off = holding(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());

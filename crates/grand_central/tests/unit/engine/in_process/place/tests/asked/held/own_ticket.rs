@@ -143,7 +143,7 @@ async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
 /// An admission under `count-only` holds no request. The host decides by
 /// itself a first ask of its band that got no answer.
 #[tokio::test(start_paused = true)]
-async fn a_first_ask_under_a_log_only_admission_is_decided_by_the_host() {
+async fn a_first_ask_under_a_count_only_admission_is_decided_by_the_host() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(admitting("count-only")), 2, &peer);

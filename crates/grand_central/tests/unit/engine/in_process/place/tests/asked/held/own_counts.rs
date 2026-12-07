@@ -556,7 +556,7 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
 /// are for a request on a ticket of the engine's own file. The ticket
 /// ends as a `turn` under the admission's name.
 #[tokio::test(start_paused = true)]
-async fn a_push_to_log_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
+async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holding(true), 2, &peer);
