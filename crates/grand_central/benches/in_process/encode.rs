@@ -45,10 +45,8 @@
 //! A cell named `encode_vision_...` states a hard demand for vision
 //! ([`seeing`]). With items that demand is the encoders' to meet, and no
 //! part of it is either side's of the pair: the cell counts an encode
-//! request's decision under a demand that judges neither side. It is
-//! asked through the engine's entry: the one call's request here states no
-//! demand, and a run of such a cell stops under `--entry place`,
-//! `place_ruled` and `place_held`.
+//! request's decision under a demand that judges neither side. A request
+//! by the one call states the cell's hard demands too, as its host does.
 //!
 //! Every worker of the three lists has a load report, and a prefill states
 //! its rate as its measured input rate too, as in a pair's cell. Under a
@@ -70,9 +68,9 @@ use std::{
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, FixedFacts, Identity, InProcess,
-        LendsLists, MediaCounts, PairLists, PartnerClasses, PlaceRequest, Plain, PublishedList,
-        Request, RequestMaker, WorkerId, WorkerLists,
+        Demands, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, FixedFacts, Identity,
+        InProcess, LendsLists, MediaCounts, PairLists, PartnerClasses, PlaceRequest, Plain,
+        PublishedList, Request, RequestMaker, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::{EncodeHandoff, GatewayId},
@@ -181,6 +179,9 @@ struct Sides {
     /// The cell a request by the one call lends beside its rule, where
     /// the run's entry lends one ([`ruled::kept`]).
     kept: ruled::Kept,
+    /// The hard demands the cell's request states: a request by the one
+    /// call states them too.
+    demands: Demands,
 }
 
 /// One turn's encode request as its host states it: the request of
@@ -333,9 +334,9 @@ impl Sides {
     }
 
     /// One encode request of `host` by the one call: the model, the three
-    /// lists, the items and a prompt of the plain request's size, with no
-    /// entry in a token tree, and both sides' dispatch and end said of the
-    /// placement. With `rule` the request states the run's rule of its
+    /// lists, the items, the cell's hard demands and a prompt of the plain
+    /// request's size, with no entry in a token tree, and both sides'
+    /// dispatch and end said of the placement. With `rule` the request states the run's rule of its
     /// route ([`ruled::admits`]). The call answers workers and no place of
     /// a list, so the place this says is the first. A turn that leaves an
     /// item with no encoder places nothing.
@@ -364,6 +365,7 @@ impl Sides {
             let mut request = PlaceRequest::of(MODEL, WorkerLists::Encode(self.lists(host)));
             request.prompt.tokens = Some(&place::PROMPT);
             request.media = media;
+            request.demands = self.demands;
             request.encode = Some(items);
             request.ring = ring;
             request.admits = admits;
@@ -436,12 +438,6 @@ pub(super) fn runs(run: &Run) -> bool {
     assert!(
         run.entry != ruled::ALONE,
         "a pair's cell alone takes place_alone"
-    );
-    // The one call's request states no hard demand here: a cell whose
-    // request demands one is asked through the engine's entry alone.
-    assert!(
-        !one_call || request(0).constraints.demands.is_none(),
-        "the place entries take an encode cell whose request states no demand"
     );
     // A cell named for a demand sends it: its first request is read here.
     assert!(
@@ -517,6 +513,7 @@ pub(super) fn runs(run: &Run) -> bool {
         ring: matches!(name, "encode_ring" | "encode_ring_prepared")
             .then(|| ListOrder::of(&encoders)),
         kept: ruled::kept(run),
+        demands: request(0).constraints.demands,
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
