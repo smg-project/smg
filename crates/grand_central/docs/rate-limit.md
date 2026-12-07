@@ -3,7 +3,7 @@
 **Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
-Proposed and not built: a controller's three budgets for an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
+Proposed and not built: a pair's, an encode request's or a controller's estimate.**
 
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
@@ -89,9 +89,8 @@ Both are counted where the engine decides, so one `share` gives each host its pa
 The three cost a fleet differently, so one number for all of them fits none.
 
 Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
-A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for single requests and pairs with no estimate.
-The gateway's cases run each kind's budget under a controller, by tenant in `enforce`: a gRPC generation and an HTTP chat.
-Under a controller an admission that an `epd` binding names takes no kind's budget yet: [The spec](#the-spec) has the refusal.
+A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for each plan's requests with no estimate.
+The gateway's cases run each kind's budget under a controller on a `single` binding, by tenant in `enforce`: a gRPC generation and an HTTP chat.
 
 | Kind | What it is |
 |---|---|
@@ -170,7 +169,6 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names, under a controller: such a budget is not built there yet. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
 
@@ -197,7 +195,7 @@ bindings:
 Here each tenant may send 600 requests and two million tokens a minute.
 All tenants together may send thirty million tokens a minute: that limit is only counted, since `count-only` is its default.
 
-A host's own process runs the limit below, and so does a controller for the single requests and the pairs that it decides.
+A host's own process runs the limit below, and so does a controller for each request that it decides.
 It gives each tenant three budgets of tokens in place of one:
 
 ```yaml
@@ -1029,15 +1027,15 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     Built: the three words, the counter's slot, the charge and its correction, the answer's amount, the label `amount` and the series of tokens.
 
     Piece 14 gives a single request's decision its estimate: any other charges the whole body as uncached.
-    A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names: piece 12 has not built those budgets there.
 
 12. **Three budgets under a controller**, on piece 8.
     Built: the wire's field of the amount that a shed names, which a gateway under a controller writes in its 429.
 
-    Built too: the three budgets at a controller, for single requests and pairs.
-    An ask charges the body whole as uncached, and a single request's good end or a pair's decode's corrects the three by its frame's counts.
-    The controller's own cases hold it, and the gateway's cases run each kind's budget under a served controller, by tenant in `enforce`.
-    Not built: the three budgets under an `epd` binding there, and a controller's estimate of an ask.
+    Built too: the three budgets at a controller, for single requests, pairs and encode requests.
+    An ask charges the body whole as uncached, and a good end corrects the three by its frame's counts.
+    That end is a single request's, or the decode's of a pair or of an encode request.
+    The controller's own cases hold it, and the gateway's cases run each kind's budget under a served controller on a `single` binding, by tenant in `enforce`.
+    Not built: a controller's estimate of an ask.
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.
     Built: the ask in the body of a chat or completions stream over HTTP, and the frame kept from a client that did not ask.

@@ -1767,14 +1767,6 @@ impl AdmissionRateLimit {
         let mut of_tokens = self.amounts().into_iter().skip(1);
         of_tokens.any(|(_, amount)| amount.is_some())
     }
-
-    /// The first budget the limit states for a kind of token, by its
-    /// name: the output's, the uncached input's or the cached input's.
-    /// `None` for a limit that states no kind.
-    pub(crate) fn first_kind(&self) -> Option<&'static str> {
-        let mut of_kinds = self.amounts().into_iter().skip(2);
-        of_kinds.find_map(|(name, amount)| amount.map(|_| name))
-    }
 }
 
 /// The order in which the waiting tickets of one band take their turns

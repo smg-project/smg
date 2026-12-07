@@ -406,7 +406,7 @@ fn a_held_pairs_turn_keeps_the_word_made_again_under_its_lease() {
 
 /// What the admission of the spec in force at `store` counted of band 0:
 /// the requests that passed, then those it would hold.
-fn band_counts(store: &MemoryStore) -> [u64; 2] {
+pub(super) fn band_counts(store: &MemoryStore) -> [u64; 2] {
     let mut counts = [0; 2];
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();

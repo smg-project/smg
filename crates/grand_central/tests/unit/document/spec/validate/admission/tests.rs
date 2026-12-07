@@ -534,10 +534,9 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
     assert_eq!(by_tenant.tokens_per_minute, None);
     assert_eq!(by_admission.output_tokens_per_minute, Some(9));
     assert!(by_tenant.counts_tokens() && by_admission.counts_tokens());
-    assert_eq!(by_tenant.first_kind(), Some("output_tokens_per_minute"));
     let of_requests: AdmissionRateLimit =
         serde_json::from_value(json!({ "requests_per_minute": 1 })).expect("a limit");
-    assert!(!of_requests.counts_tokens() && of_requests.first_kind().is_none());
+    assert!(!of_requests.counts_tokens());
     let back = serde_json::to_value(held).expect("JSON");
     assert_eq!(back, json!({ "rate_limits": limits }));
 
@@ -607,23 +606,18 @@ fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert!(holding(json!({ "rate_limits": limits })).validate().is_ok());
 }
 
-/// A host's own process trues up a request with an item to encode at its
-/// decode's end, so it takes a kind's budget in an admission that is on
-/// and that a binding of the plan `epd` names. A host whose requests are
-/// made of frames charges such a request and does not true it up: a kind's
-/// budget would take its body whole and nothing of what its end tells.
-/// There the admission is told of the first kind's word of its first limit
-/// that states one, by its path, as not in this build: beside a binding of
-/// another plan too. A limit with no kind is counted under such a binding
-/// as it was.
+/// Each host trues up a request with an item to encode at the end of its
+/// pair's decode, so each takes a kind's budget in an admission that is on
+/// and that a binding of the plan `epd` names, beside a binding of another
+/// plan too: a host's own process, and a host whose requests are made of
+/// frames. A limit with no kind is counted under such a binding as it was.
 ///
 /// An admission that bindings of other plans alone name states a kind
-/// under each host. A host whose requests are made of frames counts one
-/// under a pair's binding too: the good end of a pair's decode corrects
-/// each kind there.
+/// under each host too: the good end of a pair's decode corrects each
+/// kind.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_kinds_budget_under_an_epd_binding_is_told_where_requests_are_made_of_frames() {
+fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
     let stock = StageRegistry::builtin();
     #[cfg(feature = "controller")]
     let frames = StageRegistry::builtin().stating_places_by_frames();
@@ -646,36 +640,30 @@ fn a_kinds_budget_under_an_epd_binding_is_told_where_requests_are_made_of_frames
     });
     let single = json!({ "profile": "p", "admission": "held" });
     let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+    // Under an `epd` binding, then under bindings of other plans alone.
     for bindings in [
         json!([epd]),
         json!([epd, single]),
         json!([pair, epd]),
         json!([pair, epd, single]),
+        json!([pair]),
+        json!([pair, single]),
     ] {
-        let written = document(held(&by_kind), bindings.clone());
-        assert!(written.validate_in(&stock, &[]).is_ok(), "{bindings}");
-        #[cfg(feature = "controller")]
-        {
-            let told = SpecError::NotInBuild {
-                path: "admissions.held.rate_limits[1].output_tokens_per_minute".to_owned(),
-                what: KIND_ON_EPD_BY_FRAMES,
-            };
-            let checked = written.validate_in(&frames, &[]);
-            assert_eq!(checked.err(), Some(told), "{bindings}");
-            let counted = document(held(&plain), bindings.clone());
-            assert!(counted.validate_in(&frames, &[]).is_ok(), "{bindings}");
+        for limits in [&by_kind, &plain] {
+            let written = document(held(limits), bindings.clone());
+            let own = written.validate_in(&stock, &[]);
+            assert!(own.is_ok(), "{bindings} under {limits}: {:?}", own.err());
+            #[cfg(feature = "controller")]
+            {
+                let served = written.validate_in(&frames, &[]);
+                assert!(
+                    served.is_ok(),
+                    "{bindings} under {limits}: {:?}",
+                    served.err()
+                );
+            }
         }
     }
-    // Bindings of other plans alone: each host counts a kind's budget, a
-    // pair's under a host of frames too.
-    for bindings in [json!([pair]), json!([pair, single])] {
-        let others = document(held(&by_kind), bindings.clone());
-        assert!(others.validate_in(&stock, &[]).is_ok(), "{bindings}");
-        #[cfg(feature = "controller")]
-        assert!(others.validate_in(&frames, &[]).is_ok(), "{bindings}");
-    }
-    let counted = document(held(&plain), json!([epd, single]));
-    assert!(counted.validate_in(&stock, &[]).is_ok());
     // An admission that is off states a kind under such a binding too.
     let off = json!({ "held": { "rate_limits": by_kind } });
     assert!(document(off, json!([epd, single])).validate().is_ok());

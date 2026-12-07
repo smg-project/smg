@@ -76,14 +76,6 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 /// limit by tenant would count nobody there.
 const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
 
-/// What this build lacks under a host whose requests are made of frames,
-/// for an admission that a binding of the plan `epd` names. Such a host
-/// trues a request with an item to encode up at the end of its pair's
-/// decode, as a pair, and its budgets by kind are not built there yet: no
-/// case holds one for such a request.
-const KIND_ON_EPD_BY_FRAMES: &str =
-    "a rate limit's budget of one kind of token, in an admission that a binding of the plan `epd` names, under a host whose requests are made of frames";
-
 /// What a word of the hold that has no default is held to in an admission
 /// with no load limit: such an admission holds no request.
 const HOLD_WORD_WITH_NO_LOAD_LIMIT: &str =
@@ -162,20 +154,21 @@ pub(super) struct Host {
     /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), on the sides that
     /// the host sizes ([`Sizing`]).
     pub(super) sizes_by_estimate: bool,
-    /// Whether the host's requests are made of frames: such a host trues
-    /// up a single request and a pair, and no request with an item to
-    /// encode.
-    /// Its engine sizes no pair by an estimate either ([`Sizing`]).
+    /// Whether the host's requests are made of frames. Such a host trues
+    /// up each request at its end, as a host's own process does: a single
+    /// request, a pair and a request with an item to encode.
+    /// Its engine sizes no pair by an estimate ([`Sizing`]).
     pub(super) asks_by_frames: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, by a kind's budget that no end corrects, then by a
-/// limit in `enforce` whose budget is under one request or one token,
-/// then by a limit where the build counts none, and last by the lack of a
-/// build without the engine over worker lists.
+/// by what `host` says, then by a limit in `enforce` whose budget is under
+/// one request or one token, then by a limit where the build counts none,
+/// and last by the lack of a build without the engine over worker lists.
+/// No host is refused a kind's budget: one that counts a limit trues up
+/// each request at its end, which corrects each kind.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -224,23 +217,6 @@ pub(super) fn check_admissions(
             let path = format!("{}.rate_limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        // A kind's budget is corrected at each request's end. A host's own
-        // process trues up each request. A host of frames trues up a
-        // request with an item to encode too, which a binding of the plan
-        // `epd` takes, and its budgets by kind are not built there yet: the
-        // refusal stands, and the first such word is named.
-        let kinds = admission
-            .rate_limits
-            .iter()
-            .map(AdmissionRateLimit::first_kind);
-        let unheard = kinds
-            .enumerate()
-            .find_map(|(index, kind)| Some((index, kind?)));
-        let unbuilt = || host.asks_by_frames && named_by(spec, name, PlanName::Epd);
-        if let Some((index, kind)) = unheard.filter(|_| unbuilt()) {
-            let path = format!("{}.rate_limits[{index}].{kind}", at.0);
-            deferred.note(path, KIND_ON_EPD_BY_FRAMES);
-        }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
         // token, would refuse them all: an outage written in a spec.
@@ -264,19 +240,6 @@ pub(super) fn check_admissions(
         }
     }
     Ok(())
-}
-
-/// Whether a binding of the plan `plan` names the admission `name`. A
-/// binding of the plan `epd` takes the requests with an item to encode,
-/// and one of the plan `pd-pair` takes pairs.
-fn named_by(spec: &PolicySpec, name: &str, plan: PlanName) -> bool {
-    spec.bindings.iter().any(|binding| {
-        let names = matches!(
-            &binding.admission,
-            Some(BindingAdmission::Named(named)) if named == name
-        );
-        names && binding.plan == Some(plan)
-    })
 }
 
 /// Whether bindings of the plan `pd-pair` alone name the admission `name`,
