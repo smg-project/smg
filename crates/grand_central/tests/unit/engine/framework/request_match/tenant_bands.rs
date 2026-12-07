@@ -1,7 +1,7 @@
 //! The cases of the table of a document's `tenants`: whose band a request
 //! reads by its tenant, and what the band it states is cut to.
 
-use super::*;
+use super::super::*;
 use crate::{
     document::spec::PolicySpec, engine::view::fingerprint, stages::registry::StageRegistry,
 };
