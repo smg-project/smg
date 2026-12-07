@@ -965,3 +965,74 @@ fn the_turns_grammar_refuses_only_what_it_would_hold() {
     // A strict tool the calls would hold loosely, over the parameter limit: no grammar is built.
     assert_eq!(at(&crowded, None, &start), Ok(None));
 }
+
+/// A tool of `parameters` required parameters, each an object whose member refers to the first of
+/// `entries` definitions, each referring to the next.
+fn chained(parameters: usize, entries: usize) -> Tool {
+    let defs: Map<String, Value> = (0..entries)
+        .map(|k| {
+            let entry = if k + 1 < entries {
+                json!({"$ref": format!("#/$defs/d{}", k + 1)})
+            } else {
+                json!({"type": "integer"})
+            };
+            (format!("d{k}"), entry)
+        })
+        .collect();
+    let properties: Map<String, Value> = (0..parameters)
+        .map(|p| {
+            let member = json!({"$ref": "#/$defs/d0"});
+            (
+                format!("p{p}"),
+                json!({"type": "object", "properties": {"x": member}}),
+            )
+        })
+        .collect();
+    let required: Vec<&String> = properties.keys().collect();
+    tool(
+        "chained",
+        json!({"type": "object", "properties": properties, "required": required, "$defs": defs}),
+    )
+}
+
+#[test]
+fn a_long_chain_of_definitions_is_measured_and_built_in_one_walk() {
+    // Each definition is found by its name, so the chain costs its length, not its square: the
+    // grammar carries every definition, its length is still the written tag's, and twice the
+    // chain reads about twice the names, not four times as many.
+    let names_read = |entries: usize| {
+        let tools = [chained(1, entries)];
+        let asked = output(OutputPosition::Start, &tools, OutputChoice::Required, None);
+        let before = build::names_read();
+        for next_key_closes in [true, false] {
+            let spelling = table(next_key_closes).output_spelling().unwrap();
+            let text = spelling.grammar(&asked).unwrap().payload_text();
+            assert_eq!(spelling.payload_len(&asked), Some(text.len()));
+            assert!(text.contains(&format!("d{}", entries - 1)));
+        }
+        build::names_read() - before
+    };
+    let (half, whole) = (names_read(15_000), names_read(30_000));
+    assert!(
+        whole < 3 * half,
+        "names read: {half} for 15,000 definitions, {whole} for 30,000"
+    );
+}
+
+#[test]
+fn values_past_the_size_bound_are_not_measured() {
+    // A thousand values each carry the same long chain: the turn's measure stops reading values
+    // once those it read pass the bound, so it reads no whole length, and the turn is refused as
+    // before. Each value is past a tenth of the bound, so ten at most are measured.
+    let format = table(true);
+    let tools = [chained(1000, 20_000)];
+    let start = format!("user{OPENER}");
+    let forced = turn(&tools, OutputChoice::Required, None, &start);
+    let before = build::values_measured();
+    assert_eq!(format.turn_grammar(&forced), Ok(None));
+    let measured = build::values_measured() - before;
+    assert!(
+        measured <= 10,
+        "values measured: {measured}, of 1,000 values"
+    );
+}
