@@ -83,7 +83,7 @@ use tokio::{
 use super::overlap::{CacheIndex, CacheIndexes};
 use crate::{
     document::spec::{IndexKind, IndexSpec, PolicySpec},
-    engine::view::Phase,
+    engine::{external_prefix::ExternalPrefixCache, view::Phase},
     policies::cache_aware::Gates,
 };
 
@@ -1215,6 +1215,10 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
 
     fn block_size(&self, model: &str) -> Option<u32> {
         CacheIndexes::block_size(self.events.as_deref()?, model)
+    }
+
+    fn external_cache(&self, model: &str) -> Option<Arc<dyn ExternalPrefixCache>> {
+        CacheIndexes::external_cache(self.events.as_deref()?, model)
     }
 
     /// The tree of the prompts sent to the workers that serve the model at

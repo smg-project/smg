@@ -25,6 +25,7 @@ use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
+    external_prefix::ExternalPrefixCaches,
     sticky_sessions::SessionVerdict,
     CacheIndexes,
 };
@@ -1108,6 +1109,18 @@ impl MemoryStore {
     #[cfg(feature = "controller")]
     pub(crate) fn lend_cache_indexes(&self, indexes: Arc<dyn CacheIndexes>) {
         self.world.load().front().affinity().set_indexes(indexes);
+    }
+
+    /// Lend this store's engine its host's shared external KV prefix caches,
+    /// once: a later call is ignored, by the engine's own rule
+    /// ([`Affinity::set_external_caches`](crate::engine::Affinity::set_external_caches)).
+    #[cfg(feature = "controller")]
+    pub fn lend_external_caches(&self, caches: Arc<dyn ExternalPrefixCaches>) {
+        self.world
+            .load()
+            .front()
+            .affinity()
+            .set_external_caches(caches);
     }
 
     /// [`MemoryStore::apply`], its telling at `at` where a standby's

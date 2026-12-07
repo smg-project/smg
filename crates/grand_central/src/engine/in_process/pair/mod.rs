@@ -888,6 +888,7 @@ impl<'a> PairLists<'a> {
         request: &mut Request<'_>,
         held: Option<&Target>,
     ) -> Decision {
+        let _isolate = overlap::SuspendExternalHitScope::enter();
         let document = engine.in_force();
         let engine = engine.under(&document);
         if engine.cuts_bands() {

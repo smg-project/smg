@@ -218,6 +218,20 @@ impl Targets {
     /// leases states it too, on the pick it lends with a dispatch whose
     /// record kept the statement (`Sides::with_held_single`).
     pub(crate) fn state(&mut self, overlap: Overlap) {
+        #[cfg(feature = "in-process")]
+        {
+            self.placing = self.placing.without_taken();
+        }
+        self.overlap = overlap;
+    }
+
+    /// States what the target actually taken by a placement holds of the
+    /// request when `admits` bypassed the first target and took an alternate,
+    /// marking the placing byte so [`Pick::share_at`] reports this shared
+    /// overlap for that alternate index as well.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn state_taken(&mut self, overlap: Overlap) {
+        self.placing = self.placing.with_taken();
         self.overlap = overlap;
     }
 
@@ -254,9 +268,15 @@ impl Targets {
             Placing::Stages => Placing::StagesBooked,
             Placing::Rule => Placing::RuleBooked,
             Placing::RuleUntold => Placing::RuleUntoldBooked,
-            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
-                return false
-            }
+            Placing::StagesTaken => Placing::StagesBookedTaken,
+            Placing::RuleTaken => Placing::RuleBookedTaken,
+            Placing::RuleUntoldTaken => Placing::RuleUntoldBookedTaken,
+            Placing::StagesBooked
+            | Placing::RuleBooked
+            | Placing::RuleUntoldBooked
+            | Placing::StagesBookedTaken
+            | Placing::RuleBookedTaken
+            | Placing::RuleUntoldBookedTaken => return false,
         };
         self.placing = booked;
         true
@@ -274,7 +294,14 @@ impl Targets {
     /// lease, so the pick alone carries it to the side's later words.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn placed_as(&mut self, held: &Self) {
-        self.placing = held.placing;
+        #[cfg(feature = "in-process")]
+        {
+            self.placing = held.placing.without_taken();
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            self.placing = held.placing;
+        }
     }
 
     /// Takes the decode side's word of `held`, the pair a decode asked
@@ -340,6 +367,12 @@ impl Targets {
         // reaches a pair's byte.
         #[cfg(feature = "in-process")]
         debug_assert!(!self.booked(), "a booked list is paired");
+        #[cfg(feature = "in-process")]
+        debug_assert_eq!(
+            self.placing as u8 & Placing::TAKEN_OVERLAP,
+            0,
+            "a taken list is paired"
+        );
         // Taken by the first pair: the pairs behind it read none.
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
@@ -366,6 +399,10 @@ impl Targets {
     /// ([`Pick::overlap`]).
     pub fn clear(&mut self) {
         self.len = 0;
+        #[cfg(feature = "in-process")]
+        {
+            self.placing = self.placing.without_taken();
+        }
         self.overlap = Overlap::NONE;
     }
 
@@ -374,7 +411,14 @@ impl Targets {
     /// list is full.
     pub fn lead(&mut self, target: Target) {
         let mut led = Self::new();
-        led.placing = self.placing;
+        #[cfg(feature = "in-process")]
+        {
+            led.placing = self.placing.without_taken();
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            led.placing = self.placing;
+        }
         led.push(target);
         for t in self.as_slice() {
             if *t != target {
@@ -953,16 +997,65 @@ pub(crate) enum Placing {
     /// the profile to every reader but the load limits.
     #[cfg(feature = "in-process")]
     RuleUntoldBooked = 2 | Self::BOOKED,
+    /// [`Self::Stages`] whose `overlap` was rewritten to the shared overlap of
+    /// an admitted alternate target ([`Targets::state_taken`]).
+    #[cfg(feature = "in-process")]
+    StagesTaken = Self::TAKEN_OVERLAP,
+    /// [`Self::Rule`] with [`Self::TAKEN_OVERLAP`].
+    #[cfg(feature = "in-process")]
+    RuleTaken = 1 | Self::TAKEN_OVERLAP,
+    /// [`Self::RuleUntold`] with [`Self::TAKEN_OVERLAP`].
+    #[cfg(feature = "in-process")]
+    RuleUntoldTaken = 2 | Self::TAKEN_OVERLAP,
+    /// [`Self::StagesBooked`] with [`Self::TAKEN_OVERLAP`].
+    #[cfg(feature = "in-process")]
+    StagesBookedTaken = Self::BOOKED | Self::TAKEN_OVERLAP,
+    /// [`Self::RuleBooked`] with [`Self::TAKEN_OVERLAP`].
+    #[cfg(feature = "in-process")]
+    RuleBookedTaken = 1 | Self::BOOKED | Self::TAKEN_OVERLAP,
+    /// [`Self::RuleUntoldBooked`] with [`Self::TAKEN_OVERLAP`].
+    #[cfg(feature = "in-process")]
+    RuleUntoldBookedTaken = 2 | Self::BOOKED | Self::TAKEN_OVERLAP,
 }
 
 impl Placing {
     /// The bit a booked word holds beside its plain word.
     #[cfg(feature = "in-process")]
     const BOOKED: u8 = 4;
+    /// The bit marking that `Targets::overlap` holds the overlap of the
+    /// admitted alternate target taken by a placement ([`Targets::state_taken`]).
+    #[cfg(feature = "in-process")]
+    const TAKEN_OVERLAP: u8 = 8;
     /// The bit the word of a pick kept from the profile holds, booked or
     /// not: the number of [`Self::RuleUntold`].
     #[cfg(any(test, feature = "in-process"))]
     const UNTOLD: u8 = Self::RuleUntold as u8;
+
+    /// Returns this placing with [`Self::TAKEN_OVERLAP`] set.
+    #[cfg(feature = "in-process")]
+    const fn with_taken(self) -> Self {
+        match self {
+            Self::Stages | Self::StagesTaken => Self::StagesTaken,
+            Self::Rule | Self::RuleTaken => Self::RuleTaken,
+            Self::RuleUntold | Self::RuleUntoldTaken => Self::RuleUntoldTaken,
+            Self::StagesBooked | Self::StagesBookedTaken => Self::StagesBookedTaken,
+            Self::RuleBooked | Self::RuleBookedTaken => Self::RuleBookedTaken,
+            Self::RuleUntoldBooked | Self::RuleUntoldBookedTaken => Self::RuleUntoldBookedTaken,
+        }
+    }
+
+    /// Returns this placing with [`Self::TAKEN_OVERLAP`] cleared.
+    #[cfg(feature = "in-process")]
+    const fn without_taken(self) -> Self {
+        match self {
+            Self::Stages | Self::StagesTaken => Self::Stages,
+            Self::Rule | Self::RuleTaken => Self::Rule,
+            Self::RuleUntold | Self::RuleUntoldTaken => Self::RuleUntold,
+            Self::StagesBooked | Self::StagesBookedTaken => Self::StagesBooked,
+            Self::RuleBooked | Self::RuleBookedTaken => Self::RuleBooked,
+            Self::RuleUntoldBooked | Self::RuleUntoldBookedTaken => Self::RuleUntoldBooked,
+        }
+    }
 }
 
 /// What a pair keeps of its decode side's placing, in the last byte the
@@ -1069,12 +1162,14 @@ impl Pick {
 
     /// The share the pick states of its target at `index` ([`Share`]): the
     /// statement is of the first target ([`Self::overlap`]), and a later
-    /// one is stated nothing. A lease's dispatch and the send a placement
-    /// owes under no lease both read the pick by this one test.
+    /// one is stated nothing unless the placement recorded the taken alternate
+    /// target's shared overlap via [`Targets::state_taken`]. A lease's
+    /// dispatch and the send a placement owes under no lease both read the
+    /// pick by this one test.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) const fn share_at(&self, index: usize) -> Share {
-        if index != 0 {
+        if index != 0 && self.targets.placing as u8 & Placing::TAKEN_OVERLAP == 0 {
             return Share { blocks: 0, of: 0 };
         }
         self.targets.overlap.share()
@@ -1093,9 +1188,16 @@ impl Pick {
             Placing::Stages => PlacedBy::Stages,
             Placing::Rule | Placing::RuleUntold => PlacedBy::Rule,
             #[cfg(feature = "in-process")]
-            Placing::StagesBooked => PlacedBy::Stages,
+            Placing::StagesBooked | Placing::StagesTaken | Placing::StagesBookedTaken => {
+                PlacedBy::Stages
+            }
             #[cfg(feature = "in-process")]
-            Placing::RuleBooked | Placing::RuleUntoldBooked => PlacedBy::Rule,
+            Placing::RuleBooked
+            | Placing::RuleUntoldBooked
+            | Placing::RuleTaken
+            | Placing::RuleUntoldTaken
+            | Placing::RuleBookedTaken
+            | Placing::RuleUntoldBookedTaken => PlacedBy::Rule,
         }
     }
 

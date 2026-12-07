@@ -21,7 +21,10 @@ use std::{future::Future, sync::Arc};
 use smg_worker::load::state::LoadReceiver;
 
 use super::{membership::Members, overlap::CacheIndexes, InProcess};
-use crate::document::spec::AppliedSpec;
+use crate::{
+    document::spec::AppliedSpec,
+    engine::external_prefix::{ExternalPrefixCache, ExternalPrefixCaches, SharedExternalCache},
+};
 
 /// Where a program keeps its workers' data: what it hands the engine once,
 /// at the engine's start ([`InProcess::start`]).
@@ -51,6 +54,10 @@ pub struct WorkerData {
     /// none of them: every worker reads as publishing no cache events, and
     /// no request is decided inside a tree or a map of the program's.
     pub cache_indexes: Option<Arc<dyn CacheIndexes>>,
+    /// The program's shared external KV prefix caches, by model (for example,
+    /// a background-synced view of Mooncake Store, LMCache, or a peer-to-peer
+    /// KV store). `None` when no shared external prefix cache is attached.
+    pub external_caches: Option<Arc<dyn ExternalPrefixCaches>>,
 }
 
 impl WorkerData {
@@ -69,7 +76,27 @@ impl WorkerData {
             registry,
             loads,
             cache_indexes,
+            external_caches: None,
         }
+    }
+
+    /// Attaches a per-model [`ExternalPrefixCaches`] provider to this
+    /// startup configuration.
+    #[must_use]
+    pub fn with_external_caches(mut self, caches: Arc<dyn ExternalPrefixCaches>) -> Self {
+        self.external_caches = Some(caches);
+        self
+    }
+
+    /// Attaches a single [`ExternalPrefixCache`] to this startup configuration.
+    ///
+    /// Intended for single-model hosts or deployments whose models share an
+    /// interchangeable KV namespace (or distinct cache seeds). Multi-model
+    /// hosts with separate KV namespaces must use [`Self::with_external_caches`].
+    #[must_use]
+    pub fn with_external_cache(mut self, cache: Arc<dyn ExternalPrefixCache>) -> Self {
+        self.external_caches = Some(Arc::new(SharedExternalCache(cache)));
+        self
     }
 }
 
@@ -125,6 +152,7 @@ impl InProcess {
             registry,
             loads,
             cache_indexes,
+            external_caches,
         } = data;
         let engine = Self::new(spec);
         engine.set_registry(registry);
@@ -133,6 +161,9 @@ impl InProcess {
         }
         if let Some(indexes) = cache_indexes {
             engine.affinity.set_indexes(indexes);
+        }
+        if let Some(external) = external_caches {
+            engine.affinity.set_external_caches(external);
         }
         let engine: &'static Self = Box::leak(Box::new(engine));
         (engine, engine.run())

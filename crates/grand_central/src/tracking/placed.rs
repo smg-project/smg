@@ -313,6 +313,37 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
+    /// Records an explicit backend `cached_tokens` observation (including `0`)
+    /// for passive external-tier invalidation without altering
+    /// [`Outcome::tokens_cached`].
+    #[inline]
+    pub fn note_cached_tokens(&self, tokens_cached: u32) {
+        self.0.note_cached_tokens(tokens_cached);
+    }
+
+    /// Whether this handle's placement tracks a shared external-tier prefix
+    /// prediction awaiting a backend `cached_tokens` observation.
+    #[inline]
+    #[must_use]
+    pub fn reads_cached_tokens(&self) -> bool {
+        self.0.reads_cached_tokens()
+    }
+
+    /// Whether the request behind `guard` tracks a shared external-tier prefix
+    /// prediction awaiting a backend `cached_tokens` observation.
+    ///
+    /// Pays a single empty-slot check (`guard.kept().is_none()`) on guards
+    /// without a kept engine side, avoiding any `Arc` clone on classic or
+    /// unpredicted requests.
+    #[inline]
+    #[must_use]
+    pub fn reads_cached_of(guard: &WorkerLoadGuard) -> bool {
+        if guard.kept().is_none() {
+            return false;
+        }
+        kept_reads_cached(guard)
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -377,6 +408,12 @@ impl SharedEnd {
         self.0.lock().0.add_cached_tokens(tokens_cached);
     }
 
+    /// Records one reader's explicit backend `cached_tokens` observation
+    /// (including `0`) for passive external-tier invalidation.
+    pub fn note_cached_tokens(&self, tokens_cached: u32) {
+        self.0.lock().0.note_cached_tokens(tokens_cached);
+    }
+
     /// The handle for a reader that met its end, `failed` or good: the
     /// request's own for the first failure, told or not, and for the last
     /// good end, the empty one for any other. A first failure the host
@@ -409,6 +446,20 @@ fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
     // ([`RequestEnd::kept_by_replica_of`]): the same side.
     kept.downcast_ref::<RequestEnd>()
         .map_or_else(SideEnd::default, |end| end.0.clone())
+}
+
+/// [`RequestEnd::reads_cached_of`] for a guard that keeps something, out of
+/// line: a classic guard never comes here.
+#[inline(never)]
+fn kept_reads_cached(guard: &WorkerLoadGuard) -> bool {
+    let Some(kept) = guard.kept() else {
+        return false;
+    };
+    if let Some(side) = kept.downcast_ref::<PlacementSide>() {
+        return side.reads_cached_tokens();
+    }
+    kept.downcast_ref::<RequestEnd>()
+        .is_some_and(RequestEnd::reads_cached_tokens)
 }
 
 /// [`RequestEnd::report`] through a handle a stage hears, out of line. No

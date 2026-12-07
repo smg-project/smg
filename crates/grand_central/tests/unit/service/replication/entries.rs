@@ -53,6 +53,11 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("apply", Journaled),
     ("follow_generation", Journaled),
     ("follow_generation_place", Journaled),
+    // Each replica's host lends its own in-process external prefix caches.
+    (
+        "lend_external_caches",
+        Rebuilt("each replica's host lends its own external prefix cache handle at startup"),
+    ),
     ("snapshot", Read),
     ("with_snapshot", Read),
     ("deciding", Read),
