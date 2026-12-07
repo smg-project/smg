@@ -26,7 +26,7 @@ use engine_zmq_client::{
     },
 };
 use futures::Stream;
-use smg_grpc_client::{constraint_failed_status, vllm_proto as vllm};
+use smg_grpc_client::vllm_proto as vllm;
 
 use crate::{
     context_window::admit_prompt,
@@ -39,8 +39,9 @@ use crate::{
 };
 
 /// The cause code a vLLM engine (0.33 on) names on the `Error` finish of a
-/// request it refused in validation: a constraint whose grammar did not
-/// compile, or whose backend is not the one the engine runs.
+/// request its own validation refused: a constraint whose grammar did not
+/// compile, a constraint whose backend is not the one the engine runs, or any
+/// other refusal of that validation.
 const VALIDATION_ERROR_CODE: &str = "validation_error";
 
 /// Ranked candidates to emit per position for a requested logprob count:
@@ -100,8 +101,6 @@ pub struct VllmGenerateStream {
     /// First prompt token id; reported with a `null` logprob per the API
     /// contract (nothing precedes it to condition on).
     first_prompt_token: Option<u32>,
-    /// Whether the request carries a constraint (structured outputs).
-    constrained: bool,
     /// Prompt logprobs are attached to the first emitted chunk exactly once.
     input_logprobs_emitted: bool,
     /// Terminal `Complete` held back when the finish tick also carried new
@@ -127,7 +126,6 @@ impl VllmGenerateStream {
         prompt_top_logprobs: usize,
         first_prompt_token: Option<u32>,
         prompt_tokens: u32,
-        constrained: bool,
     ) -> Self {
         Self {
             inner,
@@ -139,7 +137,6 @@ impl VllmGenerateStream {
             top_logprobs,
             prompt_top_logprobs,
             first_prompt_token,
-            constrained,
             input_logprobs_emitted: false,
             pending: None,
             scheduled_at: None,
@@ -323,18 +320,19 @@ impl MappedGenerateStream for VllmGenerateStream {
         // `Error` stays the engine's own report (the router retries, charges
         // and probes it as such, and tells it by the words of this status, so
         // they stay) and an `Abort` keeps its shape. A vLLM release from 0.33
-        // on names the cause: `validation_error` on a constrained request is
-        // the engine refusing the request's constraint, which ends it with
-        // the constraint-failure status, as the SGLang stream ends the abort
-        // its scheduler attributes to the grammar. Any other cause keeps the
-        // engine's own report.
+        // on names the cause: `validation_error` is the engine's own
+        // validation refusing the request (a grammar that does not compile, a
+        // backend that is not the one it runs, or another check of that
+        // validation), which every worker would refuse alike, so it ends as
+        // the caller's error with the engine's words. Any other cause keeps
+        // the engine's own report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
             if let Some(cause) = output
                 .error
                 .as_deref()
-                .filter(|cause| self.constrained && cause.code() == VALIDATION_ERROR_CODE)
+                .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
             {
-                return Err(constraint_failed_status(cause.message()));
+                return Err(tonic::Status::invalid_argument(cause.message()));
             }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",

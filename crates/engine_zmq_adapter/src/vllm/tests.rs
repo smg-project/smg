@@ -2156,20 +2156,20 @@ async fn an_error_or_abort_finish_of_a_constrained_request_keeps_the_engines_own
 }
 
 /// A vLLM release from 0.33 on names the cause of an `Error` finish: its
-/// `validation_error` on a constrained request is the engine refusing the
-/// constraint, which ends the request with the constraint-failure status and
-/// the engine's own words. Another cause, or the same cause on an
-/// unconstrained request, keeps the engine's own report.
+/// `validation_error` is the engine's own validation refusing the request,
+/// which ends it as the caller's error with the engine's own words, on a
+/// constrained request and an unconstrained one alike, and never as a
+/// constraint failure. Another cause keeps the engine's own report.
 #[tokio::test]
-async fn the_engines_validation_error_fails_a_constrained_request_for_its_constraint() {
+async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
     use smg_grpc_client::is_constraint_failure;
 
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
-    // (rid, the cause's code, constrained, failed for the constraint)
+    // (rid, the cause's code, constrained, the caller's error)
     let cases = [
         ("r1", "validation_error", true, true),
         ("r2", "engine_paused", true, false),
-        ("r3", "validation_error", false, false),
+        ("r3", "validation_error", false, true),
     ];
 
     #[expect(
@@ -2206,7 +2206,7 @@ async fn the_engines_validation_error_fails_a_constrained_request_for_its_constr
         (input, output)
     });
 
-    for (rid, _, constrained, for_the_constraint) in cases {
+    for (rid, _, constrained, the_callers_error) in cases {
         let req = vllm::GenerateRequest {
             request_id: rid.to_string(),
             input: Some(vllm::generate_request::Input::Tokenized(
@@ -2229,15 +2229,15 @@ async fn the_engines_validation_error_fails_a_constrained_request_for_its_constr
         };
         let mut stream = client.generate_vllm(req).await.expect("generate");
         let error = stream.next().await.expect("an item").expect_err("an error");
-        if for_the_constraint {
-            assert!(is_constraint_failure(&error), "{rid}: {error}");
-            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{rid}");
-            assert!(
-                error.message().ends_with(": the schema does not compile"),
-                "{rid}: the engine's own words: {error}"
+        assert!(!is_constraint_failure(&error), "{rid}: {error}");
+        if the_callers_error {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{rid}");
+            assert_eq!(
+                error.message(),
+                "the schema does not compile",
+                "{rid}: the engine's own words"
             );
         } else {
-            assert!(!is_constraint_failure(&error), "{rid}: {error}");
             assert_eq!(error.code(), tonic::Code::Internal, "{rid}");
             assert_eq!(
                 error.message(),
