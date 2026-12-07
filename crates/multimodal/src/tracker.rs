@@ -696,7 +696,7 @@ impl AsyncMultiModalTracker {
                 let connector = Arc::clone(&self.media_connector);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "spawn handle is stored in self.pending and awaited in finalize(); fire-and-forget is intentional for concurrent media fetching"
+                    reason = "the handle is kept in self.pending as a PendingTask, awaited in finalize() and aborted on drop: no fetch outlives its tracker"
                 )]
                 let handle = match &self.fetch_observer {
                     None => tokio::spawn(fetch(connector, source)),
@@ -1091,7 +1091,13 @@ mod repeat_tests {
                             .unwrap()
                             .unwrap_err();
                     // The early answer stops the sibling: it never finishes.
-                    assert!(done.await.is_err(), "the sibling ran on after the answer");
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_secs(1), done)
+                            .await
+                            .expect("the sibling ran on after the answer")
+                            .is_err(),
+                        "the sibling finished after the answer"
+                    );
                     drop(release);
                     error
                 };
