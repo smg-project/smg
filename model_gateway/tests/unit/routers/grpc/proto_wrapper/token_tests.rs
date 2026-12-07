@@ -41,6 +41,8 @@ use crate::{
     },
 };
 
+mod kind_budgets;
+
 /// The terminal frame of the choice at `index`, with its two counts.
 fn completed(index: u32, prompt_tokens: u32, completion_tokens: u32) -> vllm::GenerateComplete {
     vllm::GenerateComplete {

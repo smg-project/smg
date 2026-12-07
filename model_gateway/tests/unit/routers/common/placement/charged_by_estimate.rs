@@ -42,23 +42,39 @@ async fn asked(
     }
 }
 
+/// The tokens of the prompt that each case asks again.
+const PROMPT: u32 = 300;
+
+/// The part of that prompt that a limit charges as cached once a worker
+/// holds it. The engine counts a prompt in blocks of sixteen tokens:
+/// eighteen of this one. Its record of the prompts it sent keeps a prompt
+/// at the bounds of [`supplied`]'s view, and names the worker as the holder
+/// of the sixteen blocks up to the bound of 256 tokens. The limit charges
+/// that share of the prompt's stated size: sixteen eighteenths of 300,
+/// which is 266. The two cases hold the number from both sides.
+const HELD_PART: u32 = 266;
+
 /// A gateway alone charges a budget of uncached input the part of a prompt
-/// that no worker holds. The limit takes 400 uncached tokens a minute. A
-/// prompt of 300 tokens that nobody holds is charged whole, and stays in
-/// flight on its worker. The same prompt is asked again: its profile names
-/// that worker as its holder, the engine estimates the part it holds, and
-/// the limit charges the rest alone. The 100 tokens left have room for
-/// that. A prompt of the same size that nobody holds is charged whole: it
-/// is answered the limit's 429, which names the uncached tokens. Under a
-/// limit that charged every prompt whole, the second request would be
-/// answered so.
+/// that no worker holds. The limit takes 534 uncached tokens a minute. A
+/// prompt of [`PROMPT`] tokens that nobody holds is charged whole, and
+/// stays in flight on its worker. The same prompt is asked again: its
+/// profile names that worker as its holder, the engine estimates the part
+/// it holds ([`HELD_PART`]), and the limit charges the rest alone, 34
+/// tokens. So 200 tokens are left, and a prompt of 200 tokens that nobody
+/// holds takes them whole: had the limit charged the held prompt one token
+/// more, that prompt would have no room. A prompt of the first one's size
+/// that nobody holds is then answered the limit's 429, which names the
+/// uncached tokens. Under a limit that charged every prompt whole, the
+/// second request would be answered so.
 #[tokio::test]
 async fn a_held_prompt_takes_an_uncached_budget_by_the_part_nobody_holds() {
-    let config = limited_beside_holders("uncached_tokens_per_minute", 400);
+    let rest = PROMPT - HELD_PART;
+    let config = limited_beside_holders("uncached_tokens_per_minute", PROMPT + rest + 200);
     let taken = "the gateway's check takes a kind's budget beside a reader";
     let gateway = gateway_of(&config, taken);
-    let held: Vec<u32> = (0..300).collect();
-    let other: Vec<u32> = (1000..1300).collect();
+    let held: Vec<u32> = (0..PROMPT).collect();
+    let fits: Vec<u32> = (2000..2200).collect();
+    let other: Vec<u32> = (1000..1000 + PROMPT).collect();
 
     let first = asked(&gateway, &held).await;
     let first = first.expect("a whole budget has room for the prompt");
@@ -68,35 +84,42 @@ async fn a_held_prompt_takes_an_uncached_budget_by_the_part_nobody_holds() {
     let again = again.expect("the part its worker holds is charged as cached");
     assert_eq!(again.worker().url(), home, "its holder takes it");
     let _again = again.into_guard(None);
+    let exact = asked(&gateway, &fits).await;
+    let exact = exact.expect("the held prompt was charged its 34 tokens alone");
+    let _exact = exact.into_guard(None);
     let whole = asked(&gateway, &other).await;
     assert_eq!(whole.err().as_deref(), Some("uncached_tokens"));
 }
 
 /// A gateway alone charges a budget of cached input the part of a prompt
-/// that a worker holds. The limit takes 400 cached tokens a minute. A
-/// prompt of 300 tokens that nobody holds charges it nothing, and stays in
-/// flight on its worker. Asked again, the prompt is held by that worker
-/// for the most part, and the limit charges that part: the budget has room
-/// for it once. A third request of the prompt is answered the limit's 429,
-/// which names the cached tokens. A prompt that nobody holds still passes,
-/// and charges the budget nothing. Under a limit that charged no ask to
-/// its cached budget, the third request would pass.
+/// that a worker holds. The limit takes twice [`HELD_PART`] cached tokens a
+/// minute. A prompt of [`PROMPT`] tokens that nobody holds charges it
+/// nothing, and stays in flight on its worker. Asked again, the prompt is
+/// held by that worker, and the limit charges the held part. The budget
+/// has room for that part twice and no token more: the third request of
+/// the prompt passes, and the fourth is answered the limit's 429, which
+/// names the cached tokens. A prompt that nobody holds still passes, and
+/// charges the budget nothing. Under a limit that charged no ask to its
+/// cached budget, the fourth request would pass.
 #[tokio::test]
 async fn a_held_prompt_takes_a_cached_budget_by_the_part_its_worker_holds() {
-    let config = limited_beside_holders("cached_tokens_per_minute", 400);
+    let config = limited_beside_holders("cached_tokens_per_minute", 2 * HELD_PART);
     let taken = "the gateway's check takes a kind's budget beside a reader";
     let gateway = gateway_of(&config, taken);
-    let held: Vec<u32> = (0..300).collect();
-    let other: Vec<u32> = (1000..1300).collect();
+    let held: Vec<u32> = (0..PROMPT).collect();
+    let other: Vec<u32> = (1000..1000 + PROMPT).collect();
 
     let first = asked(&gateway, &held).await;
     let first = first.expect("a prompt nobody holds charges nothing");
     let _first = first.into_guard(None);
     let again = asked(&gateway, &held).await;
-    let again = again.expect("the budget has room for the held part once");
+    let again = again.expect("the budget has room for the held part");
     let _again = again.into_guard(None);
     let third = asked(&gateway, &held).await;
-    assert_eq!(third.err().as_deref(), Some("cached_tokens"));
+    let third = third.expect("the budget has room for the held part twice");
+    let _third = third.into_guard(None);
+    let fourth = asked(&gateway, &held).await;
+    assert_eq!(fourth.err().as_deref(), Some("cached_tokens"));
     let whole = asked(&gateway, &other).await;
     assert!(whole.is_ok(), "a prompt nobody holds charges nothing");
 }
