@@ -202,7 +202,7 @@ jobs:
               "test_dirs": "e2e_test/router", "test_filter": "", "min_selected": 15,
               "timeout": 50, "test_timeout": 34, "vllm_kv_backend": "mooncake",
               "kv_backend": "", "vllm_extra_kv_backends": "", "mm_processing": "",
-              "servicer_impl": "", "parser": "", "connection_mode": "", "zmq_engine_count": "",
+              "servicer_impl": "", "connection_mode": "", "zmq_engine_count": "",
           }
           mismatched = [key for key, value in expected.items() if actual.get(key) != value]
           if mismatched:
