@@ -1,15 +1,18 @@
 //! Kimi/Moonshot contract rules (Kimi-Vendor-Verifier).
 //!
-//! The sampling and thinking rules are K3's alone; other Kimi and Moonshot
-//! models keep OpenAI's ranges. The stream usage default is Kimi-wide, as the
-//! verifier expects. Only requests entering through `ValidatedJson` reach
-//! these rules; the Responses conversion builds its chat request without them.
+//! The sampling, thinking and strict tool schema rules are K3's alone; other
+//! Kimi and Moonshot models keep OpenAI's ranges. The stream usage default is
+//! Kimi-wide, as the verifier expects. Only requests entering through
+//! `ValidatedJson` reach these rules; the Responses conversion builds its chat
+//! request without them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Map, Value};
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
-    common::{invalid, Tool},
+    common::{invalid, invalid_at, Tool},
     ext::kimi::DeclaredTools,
 };
 
@@ -55,6 +58,7 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     if is_k3(&req.model) {
         validate_sampling(req)?;
         validate_thinking(req)?;
+        validate_strict_tool_schemas(req)?;
     }
     validate_message_tools(req)
 }
@@ -257,6 +261,218 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
         ));
     }
     Ok(())
+}
+
+/// A strict tool whose parameters declare a schema no finite value satisfies
+/// is refused: a value of such a schema would nest without end, as its
+/// required properties or the items of an array of `minItems` 1 or more lead
+/// back into the recursion. Only that recursion is judged; keywords that
+/// conflict otherwise are left to the engine.
+fn validate_strict_tool_schemas(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
+    for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
+        if tool.function.strict != Some(true) {
+            continue;
+        }
+        let Some(parameters) = &tool.function.parameters else {
+            continue;
+        };
+        if !SchemaGraph::read(parameters).every_declared_schema_is_finite() {
+            let field = format!("tools[{index}].function.parameters");
+            let message = format!(
+                "Invalid schema for function '{}' ({field}): a schema it declares recurses \
+                 without end, so no finite value satisfies it",
+                tool.function.name
+            );
+            return Err(invalid_at(field, "invalid_function_parameters", message));
+        }
+    }
+    Ok(())
+}
+
+/// The schemas a tool's parameters declare, each read once: a schema is known
+/// by its place in the parameters, and a `$ref` to `#` or to a pointer into
+/// them (`#/$defs/...`, `#/definitions/...`) stands for the schema it points
+/// at. The parameters are schema 0.
+struct SchemaGraph<'a> {
+    root: &'a Value,
+    ids: HashMap<*const Value, usize>,
+    nodes: Vec<SchemaNode>,
+}
+
+/// One schema of a [`SchemaGraph`], by the ids of the schemas it names.
+#[derive(Default)]
+struct SchemaNode {
+    /// Schemas every value of this one holds a value of: the required
+    /// properties of an object, the items of an array of `minItems` 1 or more,
+    /// each `allOf` branch and the `$ref` target.
+    needs: Vec<usize>,
+    /// The branches of each `anyOf` and `oneOf`: a value holds one of them.
+    alternatives: Vec<Vec<usize>>,
+    /// Schemas judged in their own right wherever this one is: every property,
+    /// required or not, the items, each `allOf` branch and the `$ref` target.
+    /// A branch of an alternative is judged only through the schema that holds
+    /// it, which needs one finite branch.
+    declares: Vec<usize>,
+}
+
+impl<'a> SchemaGraph<'a> {
+    fn read(root: &'a Value) -> Self {
+        let mut graph = Self {
+            root,
+            ids: HashMap::new(),
+            nodes: Vec::new(),
+        };
+        let mut pending = Vec::new();
+        graph.id(root, &mut pending);
+        while let Some((index, schema)) = pending.pop() {
+            graph.nodes[index] = graph.node(schema, &mut pending);
+        }
+        graph
+    }
+
+    /// The id of `schema`, queued in `pending` to be read when it is new.
+    fn id(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> usize {
+        let key = std::ptr::from_ref(schema);
+        if let Some(&index) = self.ids.get(&key) {
+            return index;
+        }
+        let index = self.nodes.len();
+        self.nodes.push(SchemaNode::default());
+        self.ids.insert(key, index);
+        pending.push((index, schema));
+        index
+    }
+
+    /// What `schema` names. A schema without a `type` takes the one its
+    /// keywords name: `properties` or `required` an object, else `items` or
+    /// `minItems` an array. A `type` list leaves a value more than one kind,
+    /// so it needs nothing of its properties or items.
+    fn node(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> SchemaNode {
+        let mut node = SchemaNode::default();
+        let Some(object) = schema.as_object() else {
+            return node;
+        };
+        let kinds: Vec<&str> = match object.get("type") {
+            Some(Value::String(kind)) => vec![kind.as_str()],
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
+            _ if object.contains_key("properties") || object.contains_key("required") => {
+                vec!["object"]
+            }
+            _ if object.contains_key("items") || object.contains_key("minItems") => vec!["array"],
+            _ => Vec::new(),
+        };
+        let properties = object.get("properties").and_then(Value::as_object);
+        if kinds.contains(&"object") {
+            for property in properties.into_iter().flat_map(Map::values) {
+                let id = self.id(property, pending);
+                node.declares.push(id);
+            }
+            if kinds == ["object"] {
+                let required = object.get("required").and_then(Value::as_array);
+                for name in required.into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(property) = properties.and_then(|properties| properties.get(name)) {
+                        let id = self.id(property, pending);
+                        node.needs.push(id);
+                    }
+                }
+            }
+        }
+        if kinds.contains(&"array") {
+            if let Some(items) = object.get("items").filter(|items| !items.is_array()) {
+                let id = self.id(items, pending);
+                node.declares.push(id);
+                let min_items = object.get("minItems").and_then(Value::as_u64);
+                if kinds == ["array"] && min_items.is_some_and(|min| min > 0) {
+                    node.needs.push(id);
+                }
+            }
+        }
+        let all_of = object.get("allOf").and_then(Value::as_array);
+        for branch in all_of.into_iter().flatten() {
+            let id = self.id(branch, pending);
+            node.needs.push(id);
+            node.declares.push(id);
+        }
+        let target = object
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| self.root.pointer(pointer));
+        if let Some(target) = target {
+            let id = self.id(target, pending);
+            node.needs.push(id);
+            node.declares.push(id);
+        }
+        for key in ["anyOf", "oneOf"] {
+            let branches = object.get(key).and_then(Value::as_array);
+            if let Some(branches) = branches.filter(|branches| !branches.is_empty()) {
+                let ids = branches
+                    .iter()
+                    .map(|branch| self.id(branch, pending))
+                    .collect();
+                node.alternatives.push(ids);
+            }
+        }
+        node
+    }
+
+    /// Whether every schema the parameters declare has a finite value. The
+    /// schemas with one grow from those that need nothing: a schema joins once
+    /// each of its needs and one branch of each of its alternatives has
+    /// joined, so each reference between schemas is visited once.
+    fn every_declared_schema_is_finite(&self) -> bool {
+        let count = self.nodes.len();
+        let mut waiting: Vec<usize> = Vec::with_capacity(count);
+        let mut needed_by: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut alternatives: Vec<(usize, bool)> = Vec::new();
+        let mut branch_of: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (index, node) in self.nodes.iter().enumerate() {
+            waiting.push(node.needs.len() + node.alternatives.len());
+            for &need in &node.needs {
+                needed_by[need].push(index);
+            }
+            for branches in &node.alternatives {
+                for &branch in branches {
+                    branch_of[branch].push(alternatives.len());
+                }
+                alternatives.push((index, false));
+            }
+        }
+        let mut finite = vec![false; count];
+        let mut joined: Vec<usize> = (0..count).filter(|&index| waiting[index] == 0).collect();
+        for &index in &joined {
+            finite[index] = true;
+        }
+        while let Some(index) = joined.pop() {
+            let met = branch_of[index].iter().filter_map(|&alternative| {
+                let (holder, met) = &mut alternatives[alternative];
+                (!std::mem::replace(met, true)).then_some(*holder)
+            });
+            for holder in needed_by[index].iter().copied().chain(met) {
+                waiting[holder] -= 1;
+                if waiting[holder] == 0 {
+                    finite[holder] = true;
+                    joined.push(holder);
+                }
+            }
+        }
+        let mut seen = vec![false; count];
+        seen[0] = true;
+        let mut declared = vec![0];
+        while let Some(index) = declared.pop() {
+            if !finite[index] {
+                return false;
+            }
+            for &next in &self.nodes[index].declares {
+                if !std::mem::replace(&mut seen[next], true) {
+                    declared.push(next);
+                }
+            }
+        }
+        true
+    }
 }
 
 fn approx_eq(a: f32, b: f32) -> bool {
