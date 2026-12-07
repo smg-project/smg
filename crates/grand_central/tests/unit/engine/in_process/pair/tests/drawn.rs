@@ -215,6 +215,19 @@ fn behind_a_refused_draw(written: u32) -> bool {
     written > 16
 }
 
+/// `decision` with `seed` in its trace. The whole pass behind a refused
+/// draw decides under the request's seed masked, and its trace keeps the
+/// request's seed: a request decided whole from its start under the masked
+/// seed says the same in every other word.
+fn traced_by(mut decision: Decision, seed: u64) -> Decision {
+    match &mut decision {
+        Decision::Pick(pick) => pick.trace.seed = seed,
+        Decision::Shed(shed) => shed.trace.seed = seed,
+        Decision::Queue(queue) => queue.trace.seed = seed,
+    }
+    decision
+}
+
 /// A decision asks its host of a place once: the answer is kept, and a
 /// place asked again is answered from it. The whole pass behind a draw
 /// that gave up stamps the places asked from the answers kept and asks the
@@ -803,10 +816,9 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_p
 /// once and asks its host of every other place: no place is asked twice,
 /// and the decision is the one a request decided whole from its start
 /// names under the seed masked, the stream of that road
-/// ([`REFUSED_DRAW_STREAM`]). The refused place is part of no pair. Under
-/// `passthrough` the
-/// draws name the lists' first rows, so a place refused past them is
-/// never asked.
+/// ([`REFUSED_DRAW_STREAM`]), with the request's seed in its trace. The
+/// refused place is part of no pair. Under `passthrough` the draws name
+/// the lists' first rows, so a place refused past them is never asked.
 #[test]
 fn a_pair_at_rest_with_a_refused_place_is_its_draws_where_they_name_no_record_of_it() {
     use crate::engine::records::RECORDS_WRITTEN;
@@ -866,11 +878,13 @@ fn a_pair_at_rest_with_a_refused_place_is_its_draws_where_they_name_no_record_of
                     assert!(behind_a_refused_draw(written), "{case}: {written}");
                     let again = gates();
                     // The whole pass behind a refused draw decides under
-                    // the seed masked: a stream of its own.
+                    // the seed masked, a stream of its own, and its trace
+                    // keeps the request's seed.
                     let apart = seed ^ REFUSED_DRAW_STREAM;
                     let from_its_start = decided(&again, apart, Some(&every_prefill[..]));
                     assert_eq!(again.asked(), (8, 8), "{case}: each place");
-                    let decided_whole = format!("{from_its_start:?}");
+                    assert_eq!(decision.trace().seed, seed, "{case}: {decision:?}");
+                    let decided_whole = format!("{:?}", traced_by(from_its_start, seed));
                     assert_eq!(format!("{decision:?}"), decided_whole, "{case}");
                 }
             }
@@ -966,15 +980,20 @@ fn a_pair_with_four_places_of_eight_refused_spreads_its_picks_level_over_the_oth
                 prefills: if side == 0 { ODD } else { &[] },
                 decodes: if side == 0 { &[] } else { ODD },
             };
-            let mut picks = [[0_u32; 8]; 2];
+            let (mut picks, mut whole) = ([[0_u32; 8]; 2], 0_u64);
             for seed in 0..SEEDS {
                 stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
-                let decision = host.decide(&refusing, seed, None);
+                let (written, decision) = written_by(&host, &refusing, seed);
                 assert!(decision.pick().is_some(), "{preset}, seed {seed}");
+                whole += u64::from(behind_a_refused_draw(written));
                 let (prefill, decode) = host.picked(&decision);
                 picks[0][prefill] += 1;
                 picks[1][decode] += 1;
             }
+            // Both roads are taken, the whole pass behind a refused draw
+            // by a seed in four at the least: the spread is of the two.
+            let roads = format!("{preset}, side {side}: {whole} of {SEEDS} whole");
+            assert!((SEEDS / 4..SEEDS).contains(&whole), "{roads}");
             // The side with four places refused: two thousand picks a
             // place admitted where the spread is level.
             for (place, &picked) in picks[side].iter().enumerate() {
@@ -991,6 +1010,68 @@ fn a_pair_with_four_places_of_eight_refused_spreads_its_picks_level_over_the_oth
                 assert!((850..=1_150).contains(&picked), "{case}");
             }
         }
+    }
+}
+
+/// A pair decided whole behind a draw its host refused keeps the request's
+/// seed in its trace: that pass decided under the seed masked
+/// ([`REFUSED_DRAW_STREAM`]), and the mask is no word of the decision. So
+/// the decision replays from its trace: the request decided again by its
+/// trace's seed, a window on and under a host that answers alike, is
+/// decided alike. A pair that pass sheds, whose host leaves no prefill
+/// capacity, keeps the request's seed too. Under each kind of drawn pair,
+/// with the even places of each side refused: the lists' first rows among
+/// them, which the draws of `passthrough` name.
+#[test]
+fn a_pair_decided_whole_behind_a_refused_draw_keeps_the_request_s_seed_in_its_trace() {
+    const EVEN: &[usize] = &[0, 2, 4, 6];
+    const EVERY: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let (start, mut windows) = (Instant::now(), 1..);
+        stamped_at(&host, start, 0);
+        // A first decision leaves each list's answer: the two stand.
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        // Each decision is stamped a window on: its draws are asked.
+        let mut a_window_on = || {
+            let window: u64 = windows.next().expect("a window");
+            stamped_at(&host, start, window * WINDOW_MICROS);
+        };
+        let refusing = Refusing {
+            prefills: EVEN,
+            decodes: EVEN,
+        };
+        let mut whole = 0;
+        for seed in 0..64 {
+            let case = format!("{preset}, seed {seed}");
+            a_window_on();
+            let (written, decision) = written_by(&host, &refusing, seed);
+            assert!(decision.pick().is_some(), "{case}: {decision:?}");
+            assert_eq!(decision.trace().seed, seed, "{case}: {decision:?}");
+            if !behind_a_refused_draw(written) {
+                continue;
+            }
+            whole += 1;
+            a_window_on();
+            let (again, replayed) = written_by(&host, &refusing, decision.trace().seed);
+            assert!(behind_a_refused_draw(again), "{case}: {again} records");
+            assert_eq!(format!("{decision:?}"), format!("{replayed:?}"), "{case}");
+        }
+        assert!(whole > 0, "{preset}: no draw named a refused place");
+        // No prefill has capacity: the whole pass behind the refused draw
+        // sheds. A decode's room is a soft bit, under which a pair lands.
+        let full = Refusing {
+            prefills: EVERY,
+            decodes: &[],
+        };
+        a_window_on();
+        let (written, shed) = written_by(&host, &full, 5);
+        assert!(shed.pick().is_none(), "{preset}: {shed:?}");
+        assert!(
+            behind_a_refused_draw(written),
+            "{preset}: {written} records"
+        );
+        assert_eq!(shed.trace().seed, 5, "{preset}: {shed:?}");
     }
 }
 
@@ -1218,8 +1299,9 @@ fn a_retry_that_names_a_tried_worker_is_decided_whole() {
 /// host that refuses nothing. Where a draw names the refused place the
 /// whole pass decides and asks every place once, the draws' among them:
 /// its pair is the one a request decided whole from its start names under
-/// the seed masked, the stream of that road ([`REFUSED_DRAW_STREAM`]).
-/// The refused place is part of no pair.
+/// the seed masked, the stream of that road ([`REFUSED_DRAW_STREAM`]),
+/// with the request's seed in its trace. The refused place is part of no
+/// pair.
 #[test]
 fn a_pair_with_a_refused_place_is_its_draws_where_they_name_no_record_of_it() {
     let host = drawing(8, 8);
@@ -1260,11 +1342,13 @@ fn a_pair_with_a_refused_place_is_its_draws_where_they_name_no_record_of_it() {
                 assert_eq!(asked.asked(), (8, 8), "seed {seed}: a place is asked once");
                 let again = gates();
                 // The whole pass behind a refused draw decides under the
-                // seed masked: a stream of its own.
+                // seed masked, a stream of its own, and its trace keeps
+                // the request's seed.
                 let apart = seed ^ REFUSED_DRAW_STREAM;
                 let from_its_start = decided(&again, apart, Some(&every_prefill[..]));
                 assert_eq!(again.asked(), (8, 8), "the whole pass asks each place");
-                let decided_whole = format!("{from_its_start:?}");
+                assert_eq!(decision.trace().seed, seed, "seed {seed}: {decision:?}");
+                let decided_whole = format!("{:?}", traced_by(from_its_start, seed));
                 assert_eq!(format!("{decision:?}"), decided_whole, "seed {seed}");
             }
         }

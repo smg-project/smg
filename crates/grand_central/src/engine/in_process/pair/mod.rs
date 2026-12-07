@@ -244,7 +244,8 @@ pub(super) struct GatesRead {
 /// it. The refused draw read the seed's own stream, and a whole pass that
 /// read the same values again would pick by the place that draw named:
 /// with several places refused, the places the host admits would not be
-/// picked alike. No other site derives that stream.
+/// picked alike. The mask is that pass's alone: the decision's trace keeps
+/// the request's seed. No other site derives that stream.
 /// [`Draw`](crate::Draw) lists every stream a decision opens.
 const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
 
@@ -1148,9 +1149,12 @@ impl<'a> PairLists<'a> {
             // The whole pass behind a refused draw reads the request's
             // facts with a seed of its own (`apart`): by the seed as it
             // came, its picker would read the values the refused draw
-            // read, and pick by the place that draw named.
+            // read, and pick by the place that draw named. The trace
+            // keeps the seed as it came (`came`), which is written back
+            // behind that pass.
             let mut read = None;
             let apart;
+            let came = facts.seed;
             let mut facts = facts;
             if spec.engine().pairs_drawn()
                 && held.is_none()
@@ -1521,6 +1525,16 @@ impl<'a> PairLists<'a> {
                     None => {
                         let (sides, pool) = ((cx, stated.unwrap_or([cx, cx])), &prefill_facts);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
+                        // The trace keeps the request's seed, from which
+                        // the whole decision replays: the pass behind a
+                        // refused draw decided under that seed masked.
+                        if facts.seed != came {
+                            match room {
+                                Decision::Pick(pick) => pick.trace.seed = came,
+                                Decision::Shed(shed) => shed.trace.seed = came,
+                                Decision::Queue(queue) => queue.trace.seed = came,
+                            }
+                        }
                     }
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
