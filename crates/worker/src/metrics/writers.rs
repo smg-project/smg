@@ -176,6 +176,8 @@ mod handles {
         pub(super) batches: FxHashMap<&'static str, Counter>,
         /// `smg_kv_event_blocks_total` by op.
         pub(super) blocks: FxHashMap<&'static str, Counter>,
+        /// `smg_kv_event_external_blocks_total` by op.
+        pub(super) external_blocks: FxHashMap<&'static str, Counter>,
         /// `smg_kv_index_blocks`.
         pub(super) index_blocks: Option<Gauge>,
         /// `smg_kv_event_apply_seconds`.
@@ -654,8 +656,31 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_blocks_total",
-        "Blocks named by applied KV events, by worker and op (stored, removed; snapshot: \
+        "Blocks named by applied local KV events, by worker and op (stored, removed; snapshot: \
          the live set a relay state snapshot listed)"
+    );
+    describe_counter!(
+        "smg_kv_event_external_blocks_total",
+        "Shared external-tier blocks processed by applied KV events, by worker and op \
+         (stored: placed blocks; removed: named block hashes)"
+    );
+    describe_counter!(
+        "smg_kv_event_external_parentless_stores_total",
+        "External-tier stores whose parent block the index did not hold for the worker, placed as \
+         a new chain from the root instead, by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_external_parentless_blocks_total",
+        "Blocks of external-tier parentless stores retried from root, by worker"
+    );
+    describe_counter!(
+        "smg_kv_event_external_not_indexed_total",
+        "External-tier KV events or stores dropped from indexing, by worker and reason \
+         (non_main, sub_block, tokenless, cap_refused)"
+    );
+    describe_counter!(
+        "smg_kv_event_external_not_indexed_blocks_total",
+        "Blocks of external-tier stores skipped or retried from root, by worker and reason"
     );
     describe_histogram!(
         KV_EVENT_APPLY_SECONDS,
@@ -716,6 +741,18 @@ pub fn describe_series() {
         "Stores the chain index declined because a run's child table or hash array would \
          outgrow an arena chunk (the fan-out and run-length caps) or the arena or the run slab \
          is at its end (cumulative), by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_external_blocks",
+        "Distinct content blocks held in the shared external-tier lane of the chain index, by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_external_evictions",
+        "Blocks deterministically evicted from the shared external-tier lane at its capacity bound (cumulative), by model"
+    );
+    describe_gauge!(
+        "smg_kv_index_external_invalidations",
+        "Blocks lazily invalidated from the shared external-tier lane after backend cached-token feedback (cumulative), by model"
     );
     describe_gauge!(
         "smg_kv_index_blocks",
@@ -838,6 +875,12 @@ pub struct KvIndexChainStats {
     pub engine_conflicts: usize,
     /// Stores declined at the arena's caps.
     pub cap_refusals: usize,
+    /// Distinct blocks currently held in the shared external-tier lane.
+    pub external_blocks_live: usize,
+    /// Cumulative deterministic LRU evictions from the shared external-tier lane.
+    pub external_evictions: usize,
+    /// Cumulative passive lazy invalidations from the shared external-tier lane.
+    pub external_invalidations: usize,
 }
 
 /// The worker's metric writers. A dynamic label is interned once per value,
@@ -1206,11 +1249,41 @@ impl Metrics {
     /// handles: the blocks its stores named under `stored_op` and the blocks
     /// its removals named (each when there were any), its lag when known,
     /// and the batch by `disposition`.
+    #[cfg(test)]
     pub(crate) fn record_kv_event_applied(
         worker_url: &str,
         stored_op: &'static str,
         stored_blocks: usize,
         removed_blocks: usize,
+        lag: Option<f64>,
+        disposition: &'static str,
+    ) {
+        Self::record_kv_event_applied_with_external(
+            worker_url,
+            stored_op,
+            stored_blocks,
+            removed_blocks,
+            0,
+            0,
+            lag,
+            disposition,
+        );
+    }
+
+    /// Variant of [`Self::record_kv_event_applied`] that also counts
+    /// shared external-tier blocks (`external_stored`, `external_removed`) on
+    /// `smg_kv_event_external_blocks_total` in the same per-batch handle lookup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors record_kv_event_applied plus external stored/removed block deltas in one handle lookup"
+    )]
+    pub(crate) fn record_kv_event_applied_with_external(
+        worker_url: &str,
+        stored_op: &'static str,
+        stored_blocks: usize,
+        removed_blocks: usize,
+        external_stored: usize,
+        external_removed: usize,
         lag: Option<f64>,
         disposition: &'static str,
     ) {
@@ -1220,6 +1293,12 @@ impl Metrics {
             }
             if removed_blocks > 0 {
                 Self::count_kv_event_blocks(kept, worker_url, "removed", removed_blocks);
+            }
+            if external_stored > 0 {
+                Self::count_kv_event_external_blocks(kept, worker_url, "stored", external_stored);
+            }
+            if external_removed > 0 {
+                Self::count_kv_event_external_blocks(kept, worker_url, "removed", external_removed);
             }
             if let Some(seconds) = lag {
                 Self::observe_kv_event_lag(kept, worker_url, seconds);
@@ -1297,9 +1376,9 @@ impl Metrics {
             .record(seconds);
     }
 
-    /// Count the blocks an applied batch's events named (`stored` or
-    /// `removed`), before the monitor's tier and group filters: the rate the
-    /// index is offered.
+    /// Count the blocks an applied batch's events named (`stored`, `removed`,
+    /// `external_stored`, `external_removed`, or `snapshot`): the rate the
+    /// index is offered or admits on the shared external lane.
     pub fn record_kv_event_blocks(worker_url: &str, op: &'static str, blocks: usize) {
         Self::with_kv_event_handles(worker_url, |kept| {
             Self::count_kv_event_blocks(kept, worker_url, op, blocks);
@@ -1322,6 +1401,65 @@ impl Metrics {
                 )
             })
             .increment(blocks as u64);
+    }
+
+    fn count_kv_event_external_blocks(
+        kept: &mut handles::KvEventHandles,
+        worker_url: &str,
+        op: &'static str,
+        blocks: usize,
+    ) {
+        kept.external_blocks
+            .entry(op)
+            .or_insert_with(|| {
+                counter!(
+                    "smg_kv_event_external_blocks_total",
+                    "worker" => intern_string(worker_url),
+                    "op" => op
+                )
+            })
+            .increment(blocks as u64);
+    }
+
+    /// Count external-tier stores placed from root after missing their parent and their blocks.
+    pub fn record_kv_event_external_parentless(worker_url: &str, stores: u64, blocks: u64) {
+        let worker = intern_string(worker_url);
+        counter!(
+            "smg_kv_event_external_parentless_stores_total",
+            "worker" => worker.clone()
+        )
+        .increment(stores);
+        if blocks > 0 {
+            counter!(
+                "smg_kv_event_external_parentless_blocks_total",
+                "worker" => worker
+            )
+            .increment(blocks);
+        }
+    }
+
+    /// Count external-tier stores/events dropped from indexing under `reason`.
+    pub fn record_kv_event_external_not_indexed(
+        worker_url: &str,
+        reason: &'static str,
+        events: u64,
+        blocks: u64,
+    ) {
+        let worker = intern_string(worker_url);
+        counter!(
+            "smg_kv_event_external_not_indexed_total",
+            "worker" => worker.clone(),
+            "reason" => reason
+        )
+        .increment(events);
+        if blocks > 0 {
+            counter!(
+                "smg_kv_event_external_not_indexed_blocks_total",
+                "worker" => worker,
+                "reason" => reason
+            )
+            .increment(blocks);
+        }
     }
 
     /// Count the stores a batch placed without their parent (as new chains
@@ -1407,7 +1545,14 @@ impl Metrics {
             .set(stats.moved_hashes as f64);
         gauge!("smg_kv_index_engine_conflicts", "model" => model.clone())
             .set(stats.engine_conflicts as f64);
-        gauge!("smg_kv_index_cap_refusals", "model" => model).set(stats.cap_refusals as f64);
+        gauge!("smg_kv_index_cap_refusals", "model" => model.clone())
+            .set(stats.cap_refusals as f64);
+        gauge!("smg_kv_index_external_blocks", "model" => model.clone())
+            .set(stats.external_blocks_live as f64);
+        gauge!("smg_kv_index_external_evictions", "model" => model.clone())
+            .set(stats.external_evictions as f64);
+        gauge!("smg_kv_index_external_invalidations", "model" => model)
+            .set(stats.external_invalidations as f64);
     }
 
     // ========================================================================

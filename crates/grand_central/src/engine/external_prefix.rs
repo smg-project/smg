@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kv_index::{chain_prefix_hash, ContentHash, SequenceHash};
+use kv_index::{chain_prefix_hash, ChainIndex, ContentHash, SequenceHash, ShardedChainIndex};
 
 /// One model's shared external KV prefix cache as its host keeps it in memory
 /// (for example, a background-synced view of Mooncake Store, LMCache, or a
@@ -118,6 +118,34 @@ pub fn chain_block_hash(parent: Option<u64>, block_hash: u64) -> u64 {
     match parent {
         None => block_hash,
         Some(prev) => chain_prefix_hash(SequenceHash(prev), ContentHash(block_hash)).0,
+    }
+}
+
+impl ExternalPrefixCache for ChainIndex {
+    fn holds_a_block(&self) -> bool {
+        self.has_external_blocks()
+    }
+
+    fn prefix_blocks(&self, block_hashes: &[u64], _block_size: u32) -> u32 {
+        self.external_depth(block_hashes, |&hash| hash)
+    }
+
+    fn invalidate_from(&self, block_hashes: &[u64], from_block: usize) {
+        self.invalidate_external_from(block_hashes, |&hash| hash, from_block);
+    }
+}
+
+impl ExternalPrefixCache for ShardedChainIndex {
+    fn holds_a_block(&self) -> bool {
+        self.has_external_blocks()
+    }
+
+    fn prefix_blocks(&self, block_hashes: &[u64], _block_size: u32) -> u32 {
+        self.external_depth(block_hashes, |&hash| hash)
+    }
+
+    fn invalidate_from(&self, block_hashes: &[u64], from_block: usize) {
+        self.invalidate_external_from(block_hashes, |&hash| hash, from_block);
     }
 }
 

@@ -75,6 +75,7 @@ pub use random::RandomPolicy;
 pub(crate) use registry::UnderController;
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
+pub use smg_grand_central::engine::{chain_block_hash, ExternalPrefixCache, ExternalPrefixCaches};
 // The periodic task lives beside the worker runtime. The path it had here is
 // kept: the policies name it.
 pub(crate) use smg_worker::periodic_task as utils;

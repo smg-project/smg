@@ -986,3 +986,104 @@ fn a_worker_reported_gone_loses_its_blocks_and_cursor() {
     assert_eq!(f.blocks(), 0);
     assert_eq!(f.tables.cursor(f.row, RANK), None);
 }
+
+#[test]
+fn an_external_and_remote_store_is_indexed_and_isolated_on_opt_in() {
+    let b0 = block(10, &[1, 2]);
+    let b1 = block(11, &[3, 4]);
+    let b2 = block(12, &[5, 6]);
+    let h0 = kv_index::compute_content_hash(b0.token_ids.as_slice()).0;
+    let h1 = kv_index::compute_content_hash(b1.token_ids.as_slice()).0;
+    let h2 = kv_index::compute_content_hash(b2.token_ids.as_slice()).0;
+
+    // Default `KvTables` keeps external and remote events off.
+    let off = Fixture::new();
+    assert_eq!(off.tables.external_capacity(), 0);
+    off.applied(
+        1,
+        &batch([
+            Data::Stored(KvBlocksStored {
+                blocks: vec![b0.clone()],
+                tier: Some(KvCacheTier::External as i32),
+                ..KvBlocksStored::default()
+            }),
+            Data::Stored(KvBlocksStored {
+                blocks: vec![b1.clone()],
+                locality: Some(KvCacheLocality::Remote as i32),
+                ..KvBlocksStored::default()
+            }),
+        ]),
+    );
+    assert_eq!(off.blocks(), 0);
+
+    // Opt-in `KvTables::with_external_capacity` resolves parent hashes against the lane's
+    // local `ChainBlockMap`, admits External + Remote stores, ignores local `Cleared`,
+    // and removes only named external hashes on `Removed`.
+    let on = Fixture::with_external_capacity(1024);
+    assert_eq!(on.tables.external_capacity(), 1024);
+    on.applied(
+        1,
+        &batch([
+            Data::Stored(KvBlocksStored {
+                blocks: vec![b0.clone()],
+                tier: Some(KvCacheTier::Device as i32),
+                ..KvBlocksStored::default()
+            }),
+            // Parent `b0` resides only in local `held` (`ChainBlockMap`) at first, then `b0`
+            // is written to `External` so the root chain `[h0, h1, h2]` is complete.
+            Data::Stored(KvBlocksStored {
+                parent_block_hash: Some(b0.block_hash),
+                blocks: vec![b1.clone()],
+                tier: Some(KvCacheTier::External as i32),
+                ..KvBlocksStored::default()
+            }),
+            Data::Stored(KvBlocksStored {
+                blocks: vec![b0.clone()],
+                tier: Some(KvCacheTier::External as i32),
+                ..KvBlocksStored::default()
+            }),
+            Data::Stored(KvBlocksStored {
+                parent_block_hash: Some(b1.block_hash),
+                blocks: vec![b2.clone()],
+                locality: Some(KvCacheLocality::Remote as i32),
+                ..KvBlocksStored::default()
+            }),
+        ]),
+    );
+    assert_eq!(on.blocks(), 1);
+    #[cfg(feature = "controller")]
+    let ext = on
+        .tables
+        .lend(MODEL)
+        .and_then(|lent| lent.external_cache())
+        .expect("opt-in LentIndex external cache");
+    #[cfg(feature = "controller")]
+    assert_eq!(ext.prefix_blocks(&[h0, h1, h2], 2), 3);
+    // Local `Removed` (without External/Remote markers) leaves the external tier intact.
+    on.applied(
+        2,
+        &batch([Data::Removed(KvBlocksRemoved {
+            block_hashes: vec![b2.block_hash],
+            ..KvBlocksRemoved::default()
+        })]),
+    );
+    #[cfg(feature = "controller")]
+    assert_eq!(ext.prefix_blocks(&[h0, h1, h2], 2), 3);
+    // `Remote` `Removed` evicts `b2` from the shared external tier while keeping Device `b0`.
+    on.applied(
+        3,
+        &batch([Data::Removed(KvBlocksRemoved {
+            block_hashes: vec![b2.block_hash],
+            locality: Some(KvCacheLocality::Remote as i32),
+            ..KvBlocksRemoved::default()
+        })]),
+    );
+    assert_eq!(on.blocks(), 1);
+    #[cfg(feature = "controller")]
+    assert_eq!(ext.prefix_blocks(&[h0, h1, h2], 2), 2);
+    // Local `Cleared` resets Device blocks (`0`) and leaves remaining shared external `[h0, h1]`.
+    on.applied(4, &batch([Data::Cleared(KvCacheCleared::default())]));
+    assert_eq!(on.blocks(), 0);
+    #[cfg(feature = "controller")]
+    assert_eq!(ext.prefix_blocks(&[h0, h1, h2], 2), 2);
+}

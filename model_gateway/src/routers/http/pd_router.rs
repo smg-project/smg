@@ -2013,6 +2013,7 @@ impl PDRouter {
         // The prefill goes out with the join below, in a future that owns
         // its load: the prefill's send is said here.
         let prefill_guard = prefill_ahead.sent();
+        let reads_cached = prefill_guard.reads_cached();
         let prefill_fut = async {
             let resp = send_with_stale_conn_retry(prefill_request)
                 .await
@@ -2029,6 +2030,8 @@ impl PDRouter {
                 let prefill = Arc::clone(&prefill);
                 let charges = ledger.charges().clone();
                 let model_id = context.model_id.to_string();
+                let route = context.route;
+                let max_payload_size = self.max_payload_size;
                 // The drain owns both the permit and the outcome. It may finish
                 // before Decode sends headers; neither waits for the other.
                 *prefill_outcome = PrefillOutcome::Drained;
@@ -2039,19 +2042,13 @@ impl PDRouter {
                 let drain = tokio::spawn(async move {
                     // The worker's own success status, as the read whole
                     // keeps it, or the 502 of a body cut before its end.
-                    let mut drained = resp.status();
-                    let mut chunks = resp.bytes_stream();
-                    while let Some(chunk) = chunks.next().await {
-                        if let Err(e) = chunk {
-                            warn!(
-                                worker = Endpoint::redacted_str(prefill.url()),
-                                "Error consuming prefill response: {}",
-                                cause(&e)
-                            );
-                            drained = StatusCode::BAD_GATEWAY;
-                            break;
-                        }
-                    }
+                    let (drained, prefill_bytes) = Self::drain_prefill_body(
+                        resp,
+                        prefill.url(),
+                        max_payload_size,
+                        reads_cached,
+                    )
+                    .await;
                     // Through the request's charges: retried attempts whose
                     // drains all fail charge the worker once.
                     charges.record_outcome(prefill.as_ref(), drained.as_u16());
@@ -2059,9 +2056,13 @@ impl PDRouter {
                     // tells the prefill's end through it. It tells the
                     // status it charges: the worker's own where the body
                     // was read to its end.
-                    prefill_guard
-                        .end()
-                        .report(drained.as_u16(), || drained.is_success());
+                    let prefill_end = prefill_guard.end();
+                    if drained.is_success() && prefill_end.reads_cached_tokens() {
+                        if let Some(bytes) = prefill_bytes.as_deref() {
+                            usage::note_prefill_cached(route, bytes, &prefill_end);
+                        }
+                    }
+                    prefill_end.report(drained.as_u16(), || drained.is_success());
                     if drained.is_server_error() {
                         Metrics::record_worker_error(
                             metrics_labels::WORKER_PREFILL,
@@ -2083,7 +2084,7 @@ impl PDRouter {
                 ));
             }
             let result = self
-                .process_prefill_response(resp, prefill.url(), context.return_logprob)
+                .process_prefill_response(resp, prefill.url(), context.return_logprob, reads_cached)
                 .await;
             if let Ok((consumed, _)) = &result {
                 if consumed.is_server_error() {
@@ -2104,9 +2105,15 @@ impl PDRouter {
             // refusal's. No handle goes on to the attempt's account, which
             // would hold this side's end for the decode's whole answer.
             match &result {
-                Ok((consumed, _)) => prefill_guard
-                    .end()
-                    .report(consumed.as_u16(), || consumed.is_success()),
+                Ok((consumed, body)) => {
+                    let prefill_end = prefill_guard.end();
+                    if consumed.is_success() && prefill_end.reads_cached_tokens() {
+                        if let Some(prefill_bytes) = body.as_deref() {
+                            usage::note_prefill_cached(context.route, prefill_bytes, &prefill_end);
+                        }
+                    }
+                    prefill_end.report(consumed.as_u16(), || consumed.is_success());
+                }
                 Err(refusal) => prefill_guard
                     .end()
                     .report(refusal.status().as_u16(), || worker_answered(refusal)),
@@ -2500,7 +2507,13 @@ impl PDRouter {
             // The Prefill phase is over: the prefill is told its good answer
             // through its load, and the load is released. The read keeps the
             // body and no status, so the answer is told as the worker's 200.
-            prefill_guard.end().report(StatusCode::OK.as_u16(), || true);
+            {
+                let prefill_end = prefill_guard.end();
+                if prefill_end.reads_cached_tokens() {
+                    usage::note_prefill_cached(context.route, &prefill_bytes, &prefill_end);
+                }
+                prefill_end.report(StatusCode::OK.as_u16(), || true);
+            }
             drop(prefill_guard);
             harvested
         } else {
@@ -2743,7 +2756,13 @@ impl PDRouter {
                         return response;
                     }
                 };
-                prefill_guard.end().report(StatusCode::OK.as_u16(), || true);
+                {
+                    let prefill_end = prefill_guard.end();
+                    if prefill_end.reads_cached_tokens() {
+                        usage::note_prefill_cached(context.route, &prefill_bytes, &prefill_end);
+                    }
+                    prefill_end.report(StatusCode::OK.as_u16(), || true);
+                }
                 drop(prefill_guard);
                 Metrics::record_pd_prefill_duration(
                     metrics_labels::BACKEND_PD,
@@ -3517,12 +3536,57 @@ impl PDRouter {
         }
     }
 
+    /// Consumes a prefill HTTP response body and captures up to `max_payload_size`
+    /// bytes when `capture_usage` is enabled.
+    async fn drain_prefill_body(
+        prefill_response: reqwest::Response,
+        prefill_url: &str,
+        max_payload_size: usize,
+        capture_usage: bool,
+    ) -> (StatusCode, Option<Bytes>) {
+        let mut consumed = prefill_response.status();
+        let mut captured = capture_usage.then(Vec::new);
+        let mut chunks = prefill_response.bytes_stream();
+        loop {
+            match chunks.next().await {
+                Some(Ok(chunk)) => {
+                    if let Some(buf) = &mut captured {
+                        if buf.len().saturating_add(chunk.len()) <= max_payload_size {
+                            buf.extend_from_slice(&chunk);
+                        } else {
+                            captured = None;
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    warn!(
+                        worker = Endpoint::redacted_str(prefill_url),
+                        "Error consuming prefill response: {}",
+                        cause(&e)
+                    );
+                    consumed = StatusCode::BAD_GATEWAY;
+                    captured = None;
+                    break;
+                }
+                None => {
+                    debug!("Prefill response consumed successfully");
+                    break;
+                }
+            }
+        }
+        if !consumed.is_success() {
+            captured = None;
+        }
+        (consumed, captured.map(Bytes::from))
+    }
+
     // Helper to process prefill response and extract body if needed for logprobs
     async fn process_prefill_response(
         &self,
         prefill_response: reqwest::Response,
         prefill_url: &str,
         return_logprob: bool,
+        capture_cached: bool,
     ) -> Result<(StatusCode, Option<Bytes>), Response> {
         let prefill_status = prefill_response.status();
 
@@ -3582,29 +3646,18 @@ impl PDRouter {
                 }
             }
         } else {
-            // For non-logprob requests, consume the response chunk by chunk
-            // without storing it.
+            // For non-logprob requests, drain chunk by chunk, optionally capturing
+            // usage up to max_payload_size when passive external invalidation reads it.
             debug!("Consuming prefill response body (non-logprob request)");
-            let mut chunks = prefill_response.bytes_stream();
-            loop {
-                match chunks.next().await {
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => {
-                        warn!(
-                            worker = Endpoint::redacted_str(prefill_url),
-                            "Error consuming prefill response: {}",
-                            cause(&e)
-                        );
-                        consumed = StatusCode::BAD_GATEWAY;
-                        break;
-                    }
-                    None => {
-                        debug!("Prefill response consumed successfully");
-                        break;
-                    }
-                }
-            }
-            None
+            let (status, body) = Self::drain_prefill_body(
+                prefill_response,
+                prefill_url,
+                self.max_payload_size,
+                capture_cached,
+            )
+            .await;
+            consumed = status;
+            body
         };
 
         Ok((consumed, prefill_body))

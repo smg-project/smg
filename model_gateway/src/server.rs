@@ -83,7 +83,9 @@ use crate::{
         json::AdminJson,
         params::{AdminPath, AdminQuery},
     },
-    app_context::{effective_max_concurrent_requests, AppContext, AppContextBuilder},
+    app_context::{
+        effective_max_concurrent_requests, AppContext, AppContextBuilder, AttachedExternalCaches,
+    },
     config::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
@@ -108,6 +110,7 @@ use crate::{
         logging::LoggingConfig, metrics, metrics::PrometheusConfig, metrics_server, otel_trace,
         runtime_metrics,
     },
+    policies::{ExternalPrefixCache, ExternalPrefixCaches},
     routers::{
         common::realtime::ws::RealtimeQueryParams,
         error as route_error,
@@ -1229,6 +1232,7 @@ impl ServerConfig {
 pub struct Extensions {
     connector: Option<Arc<dyn EngineConnector>>,
     policy_stages: Option<StageRegistry>,
+    external_prefix_caches: Option<AttachedExternalCaches>,
 }
 
 impl Extensions {
@@ -1237,6 +1241,7 @@ impl Extensions {
         Self {
             connector: None,
             policy_stages: None,
+            external_prefix_caches: None,
         }
     }
 
@@ -1294,6 +1299,22 @@ impl Extensions {
     #[must_use]
     pub fn policy_stages(mut self, stages: StageRegistry) -> Self {
         self.policy_stages = Some(stages);
+        self
+    }
+
+    /// Attach per-model shared external prefix caches (such as a custom
+    /// distributed storage client) to the Grand Central policy engine.
+    #[must_use]
+    pub fn external_prefix_caches(mut self, caches: Arc<dyn ExternalPrefixCaches>) -> Self {
+        self.external_prefix_caches = Some(AttachedExternalCaches::PerModel(caches));
+        self
+    }
+
+    /// Attach a single shared [`ExternalPrefixCache`] serving every model on
+    /// the Grand Central policy engine.
+    #[must_use]
+    pub fn external_prefix_cache(mut self, cache: Arc<dyn ExternalPrefixCache>) -> Self {
+        self.external_prefix_caches = Some(AttachedExternalCaches::Shared(cache));
         self
     }
 }
@@ -2555,21 +2576,35 @@ fn serve_listeners(
 
 /// The context of this process, built over what the host added: its
 /// worker connector and its table of policy stages.
-async fn build_app_context(
+pub(crate) fn build_app_context(
     config: &ServerConfig,
     extensions: Extensions,
-) -> Result<Arc<AppContext>, String> {
-    Ok(Arc::new(
-        AppContext::from_config_with_extensions(
-            config.router_config.clone(),
-            config.router_config.request_timeout_secs,
-            config.webrtc_bind_addr,
-            config.webrtc_stun_server.clone(),
+) -> Pin<Box<dyn Future<Output = Result<Arc<AppContext>, String>> + Send>> {
+    let router_config = config.router_config.clone();
+    let request_timeout_secs = router_config.request_timeout_secs;
+    let webrtc_bind_addr = config.webrtc_bind_addr;
+    let webrtc_stun_server = config.webrtc_stun_server.clone();
+    Box::pin(async move {
+        let mut builder = Box::pin(AppContextBuilder::from_config_with_extensions(
+            router_config,
+            request_timeout_secs,
+            webrtc_bind_addr,
+            webrtc_stun_server,
             extensions.connector,
             extensions.policy_stages,
-        )
-        .await?,
-    ))
+        ))
+        .await?;
+        match extensions.external_prefix_caches {
+            Some(AttachedExternalCaches::PerModel(caches)) => {
+                builder = builder.with_external_prefix_caches(caches);
+            }
+            Some(AttachedExternalCaches::Shared(cache)) => {
+                builder = builder.with_external_prefix_cache(cache);
+            }
+            None => {}
+        }
+        Ok(Arc::new(builder.build().map_err(|e| e.to_string())?))
+    })
 }
 
 /// What `--check-policy-spec` asks: the policy spec of `config` checked as

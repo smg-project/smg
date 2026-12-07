@@ -122,3 +122,66 @@ fn hash_token_blocks_matches_prompt_hashes_contract() {
     assert_eq!(seeded.len(), 3);
     assert_ne!(seeded, hashes);
 }
+
+#[test]
+fn chain_index_and_sharded_chain_index_implement_external_prefix_cache() {
+    use kv_index::StoredBlock;
+
+    let hashes = PromptHashes::hash_token_blocks(&(0..64).collect::<Vec<_>>(), 16, 0);
+    let b0 = SequenceHash(hashes[0]);
+    let b1 = SequenceHash(chain_block_hash(Some(b0.0), hashes[1]));
+    let b2 = SequenceHash(chain_block_hash(Some(b1.0), hashes[2]));
+    let stored = vec![
+        StoredBlock {
+            seq_hash: b0,
+            content_hash: ContentHash(hashes[0]),
+        },
+        StoredBlock {
+            seq_hash: b1,
+            content_hash: ContentHash(hashes[1]),
+        },
+        StoredBlock {
+            seq_hash: b2,
+            content_hash: ContentHash(hashes[2]),
+        },
+    ];
+
+    let chain = ChainIndex::with_external_capacity(8, 64);
+    let sharded = ShardedChainIndex::with_external_capacity(2, 8, 64);
+    for cache in [&chain as &dyn ExternalPrefixCache, &sharded] {
+        assert!(!cache.holds_a_block());
+        assert_eq!(cache.prefix_blocks(&hashes, 16), 0);
+    }
+
+    chain
+        .apply_external_stored(0, &stored, None, None)
+        .expect("store chain external blocks");
+    sharded
+        .apply_external_stored(0, &stored, None, None)
+        .expect("store sharded external blocks");
+
+    for cache in [&chain as &dyn ExternalPrefixCache, &sharded] {
+        assert!(cache.holds_a_block());
+        assert_eq!(cache.prefix_blocks(&hashes, 16), 3);
+        cache.invalidate_from(&hashes, 1);
+        assert_eq!(cache.prefix_blocks(&hashes, 16), 1);
+        assert!(cache.holds_a_block());
+        cache.invalidate_from(&hashes, 0);
+        assert_eq!(cache.prefix_blocks(&hashes, 16), 0);
+        assert!(!cache.holds_a_block());
+    }
+
+    // Disabled (`external_capacity == 0`) stays inert and ignores stores.
+    let disabled = ChainIndex::with_max_workers(8);
+    let disabled_sharded = ShardedChainIndex::new(2, 8);
+    assert!(!ExternalPrefixCache::holds_a_block(&disabled));
+    assert!(!ExternalPrefixCache::holds_a_block(&disabled_sharded));
+    assert_eq!(
+        ExternalPrefixCache::prefix_blocks(&disabled, &hashes, 16),
+        0
+    );
+    assert_eq!(
+        ExternalPrefixCache::prefix_blocks(&disabled_sharded, &hashes, 16),
+        0
+    );
+}

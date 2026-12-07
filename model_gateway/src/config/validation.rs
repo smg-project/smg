@@ -460,6 +460,13 @@ impl ConfigValidator {
             });
         }
         bounds::validate(config)?;
+        if config.kv_index_external_max_blocks == 0 {
+            return Err(ConfigError::invalid_value(
+                "kv_index_external_max_blocks",
+                0,
+                "Must be >= 1",
+            ));
+        }
         Self::validate_policy(&config.policy)?;
         Self::validate_routing_key_headers(config)?;
         Self::validate_cache_boundaries(&config.cache_boundaries)
@@ -2134,7 +2141,8 @@ impl ConfigValidator {
             health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
             health_check.remove_unhealthy_workers health_check.drain_settle_secs
             load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
-            engine_metrics worker_stall_secs worker_stale_secs
+            engine_metrics kv_events_external_tier kv_index_external_max_blocks
+            worker_stall_secs worker_stale_secs
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
             worker_overload_shed client_identity
         );

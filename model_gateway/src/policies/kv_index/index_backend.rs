@@ -20,7 +20,7 @@ use kv_index::{
     GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
     WorkerIdExhausted,
 };
-use smg_grand_central::engine::{overlap, CacheIndex};
+use smg_grand_central::engine::{overlap, CacheIndex, ExternalPrefixCache};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
 
 /// Workers one chain index interns at once: the index's own ceiling per shard.
@@ -66,8 +66,16 @@ pub struct ChainBackend {
 
 impl ChainBackend {
     fn new() -> Self {
+        Self::with_external_capacity(0)
+    }
+
+    fn with_external_capacity(external_capacity: usize) -> Self {
         Self {
-            index: ShardedChainIndex::new(CHAIN_INDEX_SHARDS, CHAIN_INDEX_MAX_WORKERS),
+            index: ShardedChainIndex::with_external_capacity(
+                CHAIN_INDEX_SHARDS,
+                CHAIN_INDEX_MAX_WORKERS,
+                external_capacity,
+            ),
             groups: GroupViews::new(),
         }
     }
@@ -97,6 +105,21 @@ impl ChainBackend {
 
     fn apply_cleared(&self, worker: u32, held: &mut WorkerBlocks) {
         self.index.apply_cleared(worker, held.chain());
+    }
+
+    fn apply_external_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &WorkerBlocks,
+    ) -> Result<usize, ApplyError> {
+        self.index
+            .apply_external_stored(worker, blocks, parent, held.chain_ref())
+    }
+
+    fn apply_external_removed(&self, worker: u32, hashes: &[SequenceHash]) {
+        self.index.apply_external_removed(worker, hashes);
     }
 
     fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
@@ -132,6 +155,11 @@ impl ChainBackend {
 
     fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         self.index.debug_blocks()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_shard_for_test(&self) -> &kv_index::ChainIndex {
+        self.index.shard(0)
     }
 }
 
@@ -190,12 +218,65 @@ impl WorkerBlocks {
     fn chain(&mut self) -> &mut ChainBlockMap {
         self.chain.get_or_insert_with(ChainBlockMap::default)
     }
+
+    pub(crate) fn chain_ref(&self) -> Option<&ChainBlockMap> {
+        self.chain.as_ref()
+    }
 }
 
 impl KvIndex {
     /// A chain index: what every model gets.
     pub fn chain() -> Self {
         Self::Chain(ChainBackend::new())
+    }
+
+    /// A chain index with a bounded shared external-tier lane (`0` = disabled).
+    pub fn chain_with_external(external_capacity: usize) -> Self {
+        Self::Chain(ChainBackend::with_external_capacity(external_capacity))
+    }
+
+    /// Whether this index admits shared external-tier events.
+    pub fn indexes_external(&self) -> bool {
+        match self {
+            Self::Chain(chain) => chain.index.external_capacity() > 0,
+            #[cfg(test)]
+            Self::Reference(_) => false,
+        }
+    }
+
+    /// Distinct blocks currently held in the shared external-tier lane.
+    pub fn external_block_count(&self) -> usize {
+        match self {
+            Self::Chain(chain) => chain.index.shard(0).external_block_count(),
+            #[cfg(test)]
+            Self::Reference(_) => 0,
+        }
+    }
+
+    /// Store `blocks` in the shared external-tier lane after `parent`,
+    /// falling back to `held.chain_ref()` when `parent` is on the worker's
+    /// local lane.
+    pub fn apply_external_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &WorkerBlocks,
+    ) -> Result<usize, ApplyError> {
+        match self {
+            Self::Chain(chain) => chain.apply_external_stored(worker, blocks, parent, held),
+            #[cfg(test)]
+            Self::Reference(_) => Ok(0),
+        }
+    }
+
+    /// Forget the named blocks from the shared external-tier lane for `worker`.
+    pub fn apply_external_removed(&self, worker: u32, hashes: &[SequenceHash]) {
+        match self {
+            Self::Chain(chain) => chain.apply_external_removed(worker, hashes),
+            #[cfg(test)]
+            Self::Reference(_) => {}
+        }
     }
 
     #[cfg(test)]
@@ -437,6 +518,27 @@ impl BlockIndex for KvIndex {
     fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
         KvIndex::groups(self).get_or_create(worker)
     }
+
+    #[inline]
+    fn indexes_external(&self) -> bool {
+        KvIndex::indexes_external(self)
+    }
+
+    #[inline]
+    fn apply_external_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &WorkerBlocks,
+    ) -> Result<usize, ApplyError> {
+        KvIndex::apply_external_stored(self, worker, blocks, parent, held)
+    }
+
+    #[inline]
+    fn apply_external_removed(&self, worker: u32, hashes: &[SequenceHash]) {
+        KvIndex::apply_external_removed(self, worker, hashes);
+    }
 }
 
 impl HeldBlocks for WorkerBlocks {
@@ -549,6 +651,32 @@ impl CacheIndex for KvIndex {
     }
 }
 
+impl ExternalPrefixCache for KvIndex {
+    fn holds_a_block(&self) -> bool {
+        match self {
+            Self::Chain(chain) => chain.index.holds_a_block(),
+            #[cfg(test)]
+            Self::Reference(_) => false,
+        }
+    }
+
+    fn prefix_blocks(&self, block_hashes: &[u64], block_size: u32) -> u32 {
+        match self {
+            Self::Chain(chain) => chain.index.prefix_blocks(block_hashes, block_size),
+            #[cfg(test)]
+            Self::Reference(_) => 0,
+        }
+    }
+
+    fn invalidate_from(&self, block_hashes: &[u64], from_block: usize) {
+        match self {
+            Self::Chain(chain) => chain.index.invalidate_from(block_hashes, from_block),
+            #[cfg(test)]
+            Self::Reference(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/policies/kv_index/index_backend/apply_tests.rs"]
 mod apply_tests;
@@ -556,6 +684,10 @@ mod apply_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/policies/kv_index/index_backend/exactness.rs"]
 mod exactness;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/policies/kv_index/index_backend/external_tier_tests.rs"]
+mod external_tier_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]

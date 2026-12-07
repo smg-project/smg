@@ -565,6 +565,24 @@ impl BlockIndex for Lane<'_, '_> {
     fn groups(&self, _: u32) -> Arc<WorkerGroups> {
         self.0.groups()
     }
+
+    fn indexes_external(&self) -> bool {
+        self.0.indexes_external()
+    }
+
+    fn apply_external_stored(
+        &self,
+        _: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &Lent,
+    ) -> Result<usize, ApplyError> {
+        self.0.external_stored(blocks, parent, held.0.as_ref())
+    }
+
+    fn apply_external_removed(&self, _: u32, hashes: &[SequenceHash]) {
+        self.0.external_removed(hashes);
+    }
 }
 
 /// The lane's side of a batch's loan: the lane's map, out of the lane for

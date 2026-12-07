@@ -2135,8 +2135,18 @@ impl ExecutionResult {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
             Self::PrefillDecode {
-                prefill, decode, ..
-            } => ProtoStream::report_pair_through(prefill, decode, end),
+                prefill,
+                decode,
+                prefill_guards,
+                ..
+            } => {
+                let prefill_end = prefill_guards
+                    .first()
+                    .and_then(|guard| guard.as_ref())
+                    .map(PrefillLoadGuard::end)
+                    .unwrap_or_default();
+                ProtoStream::report_pair_through_with_prefill(prefill, decode, end, prefill_end);
+            }
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
                     let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
@@ -2159,10 +2169,24 @@ impl ExecutionResult {
                             stream.put_report_layer(RequestEnd::default(), shares.pop());
                         }
                         Self::PrefillDecode {
-                            prefill, decode, ..
+                            prefill,
+                            decode,
+                            prefill_guards,
+                            ..
                         } => {
                             let (end, share) = (RequestEnd::default(), shares.pop());
-                            ProtoStream::put_pair_layers(prefill, decode, end, share);
+                            let prefill_end = prefill_guards
+                                .first()
+                                .and_then(|guard| guard.as_ref())
+                                .map(PrefillLoadGuard::end)
+                                .unwrap_or_default();
+                            ProtoStream::put_pair_layers_with_prefill(
+                                prefill,
+                                decode,
+                                end,
+                                prefill_end,
+                                share,
+                            );
                         }
                         // A batch holds the streams of its sub-requests
                         // alone. A result of another kind takes no share

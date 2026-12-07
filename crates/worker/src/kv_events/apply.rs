@@ -46,6 +46,27 @@ pub trait BlockIndex {
 
     /// The worker's cache group view, created on the first call.
     fn groups(&self, worker: u32) -> Arc<WorkerGroups>;
+
+    /// Whether this index admits shared external-tier / remote KV events.
+    fn indexes_external(&self) -> bool {
+        false
+    }
+
+    /// Store blocks on the shared external tier after `parent`, resolving
+    /// `parent` across the shared external lane and the worker's local
+    /// `held` map. Returns the number of blocks placed.
+    fn apply_external_stored(
+        &self,
+        _worker: u32,
+        _blocks: &[StoredBlock],
+        _parent: Option<SequenceHash>,
+        _held: &Self::Held,
+    ) -> Result<usize, ApplyError> {
+        Ok(0)
+    }
+
+    /// Forget the named blocks from the shared external tier for `worker`.
+    fn apply_external_removed(&self, _worker: u32, _hashes: &[SequenceHash]) {}
 }
 
 /// The blocks the index holds for one worker, by sequence hash.
@@ -77,6 +98,22 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
+            if indexer.indexes_external() && is_external_stored(stored) {
+                if foreign_owner(stored.ownership.as_deref()) {
+                    worker_blocks.counters.foreign_owner += 1;
+                    return;
+                }
+                if !is_external_main_event(
+                    &worker_blocks.shown,
+                    stored.kv_cache_spec_kind.as_deref(),
+                    stored.group_idx,
+                ) {
+                    worker_blocks.counters.external_non_main_skipped += 1;
+                    return;
+                }
+                apply_external_stored_event(stored, worker_id, indexer, worker_blocks);
+                return;
+            }
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
@@ -96,6 +133,20 @@ pub fn apply_event<I: BlockIndex>(
             }
         }
         kv_cache_event::Data::Removed(removed) => {
+            if indexer.indexes_external()
+                && is_external_event(removed.tier, removed.cache_level, removed.locality)
+            {
+                if foreign_owner(removed.ownership.as_deref()) {
+                    worker_blocks.counters.foreign_owner += 1;
+                    return;
+                }
+                if !is_external_main_event(&worker_blocks.shown, None, removed.group_idx) {
+                    worker_blocks.counters.external_non_main_skipped += 1;
+                    return;
+                }
+                apply_external_removed_event(removed, worker_id, indexer, worker_blocks);
+                return;
+            }
             match worker_blocks.admit(
                 None,
                 removed.group_idx,
@@ -148,7 +199,9 @@ pub fn apply_events<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    let (restarted, hybrid) = worker_blocks
+        .shown
+        .show_batch_inner(events, indexer.indexes_external());
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
@@ -196,11 +249,19 @@ pub fn apply_counted<I: BlockIndex>(
 ) -> Duration {
     let started = Instant::now();
     let counters_before = worker_blocks.counters;
+    let external_enabled = indexer.indexes_external();
     let (mut stored_blocks, mut removed_blocks) = (0usize, 0usize);
     for event in &batch.events {
         match &event.data {
-            Some(kv_cache_event::Data::Stored(stored)) => stored_blocks += stored.blocks.len(),
-            Some(kv_cache_event::Data::Removed(removed)) => {
+            Some(kv_cache_event::Data::Stored(stored))
+                if !(external_enabled && is_external_stored(stored)) =>
+            {
+                stored_blocks += stored.blocks.len();
+            }
+            Some(kv_cache_event::Data::Removed(removed))
+                if !(external_enabled
+                    && is_external_event(removed.tier, removed.cache_level, removed.locality)) =>
+            {
                 removed_blocks += removed.block_hashes.len();
             }
             _ => {}
@@ -209,11 +270,17 @@ pub fn apply_counted<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
-    Metrics::record_kv_event_applied(
+    let external_stored = (worker_blocks.counters.external_stored_blocks
+        - counters_before.external_stored_blocks) as usize;
+    let external_removed = (worker_blocks.counters.external_removed_blocks
+        - counters_before.external_removed_blocks) as usize;
+    Metrics::record_kv_event_applied_with_external(
         worker_url,
         stored_op,
         stored_blocks,
         removed_blocks,
+        external_stored,
+        external_removed,
         batch_lag(batch.timestamp),
         disposition,
     );
@@ -235,6 +302,20 @@ fn record_not_indexed(worker_url: &str, after: &WorkerIndexCounters, before: &Wo
     let (stores, blocks) = after.cap_refused_since(before);
     if stores > 0 {
         Metrics::record_kv_event_cap_refused(worker_url, stores, blocks);
+    }
+    let (stores, blocks) = after.external_parentless_since(before);
+    if stores > 0 {
+        Metrics::record_kv_event_external_parentless(worker_url, stores, blocks);
+    }
+    for (reason, (events, ext_blocks)) in [
+        ("non_main", after.external_non_main_since(before)),
+        ("sub_block", after.external_sub_block_since(before)),
+        ("tokenless", after.external_tokenless_since(before)),
+        ("cap_refused", after.external_cap_refused_since(before)),
+    ] {
+        if events > 0 {
+            Metrics::record_kv_event_external_not_indexed(worker_url, reason, events, ext_blocks);
+        }
     }
 }
 
@@ -335,6 +416,108 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.group_blocks += view.main_stored(parent, &named) as u64;
         worker_blocks.counters.group_unnamed = view.unnamed_blocks();
     }
+}
+
+/// Apply a store targeting the shared external tier without mutating local
+/// `Device`/`Host` copy accounting (`worker_blocks.copies` / `worker_blocks.blocks`)
+/// or local `block_of_record` / worker-local diagnostic counters.
+fn apply_external_stored_event<I: BlockIndex>(
+    stored: &KvBlocksStored,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    if stored.blocks.is_empty() {
+        return;
+    }
+    if worker_blocks.external_sub_block(&stored.blocks) {
+        return;
+    }
+    if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
+        worker_blocks.counters.external_tokenless_stores += 1;
+        worker_blocks.counters.external_tokenless_blocks += stored.blocks.len() as u64;
+        return;
+    }
+
+    let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+    let blocks: Vec<StoredBlock> = stored
+        .blocks
+        .iter()
+        .map(|block| convert_kv_block(block, seed))
+        .collect();
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+
+    let placed = match indexer.apply_external_stored(
+        worker_id,
+        &blocks,
+        parent_seq_hash,
+        &worker_blocks.blocks,
+    ) {
+        Ok(placed) => placed,
+        Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
+            worker_blocks.counters.external_parentless_stores += 1;
+            worker_blocks.counters.external_parentless_blocks += blocks.len() as u64;
+            match indexer.apply_external_stored(worker_id, &blocks, None, &worker_blocks.blocks) {
+                Ok(placed) => placed,
+                Err(ApplyError::ArenaCapReached { placed }) => {
+                    note_external_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
+                    placed
+                }
+                Err(e) => {
+                    warn!(
+                        worker_id = worker_id,
+                        error = %e,
+                        "Failed to apply external stored event after fallback"
+                    );
+                    0
+                }
+            }
+        }
+        Err(ApplyError::ArenaCapReached { placed }) => {
+            note_external_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
+            placed
+        }
+    };
+
+    worker_blocks.counters.external_stored_blocks += placed as u64;
+}
+
+/// Count an external store declined at an arena cap without perturbing
+/// worker-local `cap_refused_*` counters.
+fn note_external_cap_refusal<H: HeldBlocks>(
+    worker_blocks: &mut WorkerIndexState<H>,
+    worker_id: u32,
+    refused: usize,
+) {
+    worker_blocks.counters.external_cap_refused_stores += 1;
+    worker_blocks.counters.external_cap_refused_blocks += refused as u64;
+    if worker_blocks.counters.external_cap_refused_stores == 1 {
+        warn!(
+            worker_id = worker_id,
+            blocks = refused,
+            "KV index declined an external store at an arena cap; \
+             further external refusals for this worker are counted, not logged"
+        );
+    }
+}
+
+/// Apply a removal targeting the shared external tier.
+fn apply_external_removed_event<I: BlockIndex>(
+    removed: &KvBlocksRemoved,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    if removed.block_hashes.is_empty() {
+        return;
+    }
+    let seq_hashes: Vec<SequenceHash> = removed
+        .block_hashes
+        .iter()
+        .map(|&h| SequenceHash::from(h))
+        .collect();
+    indexer.apply_external_removed(worker_id, &seq_hashes);
+    worker_blocks.counters.external_removed_blocks += seq_hashes.len() as u64;
 }
 
 /// A store the index declined at an arena cap (a run's fan-out or length) from its
@@ -553,24 +736,67 @@ pub enum IndexedTier {
     Host,
 }
 
+/// Resolve the tier an event names: its `tier` when set, non-unspecified,
+/// and known, else a block's `cache_level` (absent means the device). Returns
+/// `None` only for negative `cache_level` sentinels.
+#[inline]
+fn resolve_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<KvCacheTier> {
+    if let Some(raw) = tier.filter(|&raw| raw != 0) {
+        if let Ok(named) = KvCacheTier::try_from(raw) {
+            return Some(named);
+        }
+    }
+    match cache_level.unwrap_or(0) {
+        0 => Some(KvCacheTier::Device),
+        1 => Some(KvCacheTier::Host),
+        2 => Some(KvCacheTier::Disk),
+        level if level >= 3 => Some(KvCacheTier::External),
+        _ => None,
+    }
+}
+
 /// The tier an event names: its `tier` when set, else a block's
 /// `cache_level` (absent means the device). `None` when the index does not
 /// track that tier.
 #[inline]
 pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<IndexedTier> {
-    let tier = match tier.and_then(|tier| KvCacheTier::try_from(tier).ok()) {
-        Some(KvCacheTier::Unspecified) | None => match cache_level.unwrap_or(0) {
-            0 => KvCacheTier::Device,
-            1 => KvCacheTier::Host,
-            2 => KvCacheTier::Disk,
-            _ => KvCacheTier::External,
-        },
-        Some(tier) => tier,
-    };
-    match tier {
+    match resolve_tier(tier, cache_level)? {
         KvCacheTier::Unspecified | KvCacheTier::Device => Some(IndexedTier::Device),
         KvCacheTier::Host => Some(IndexedTier::Host),
         KvCacheTier::Disk | KvCacheTier::External => None,
+    }
+}
+
+/// Whether an event targets the shared external tier when opt-in external
+/// indexing is active: `KvCacheTier::External` (`cache_level >= 3`), or
+/// `KvCacheLocality::Remote` on any resolved tier other than `KvCacheTier::Disk`.
+#[inline]
+pub fn is_external_event(
+    tier: Option<i32>,
+    cache_level: Option<i32>,
+    locality: Option<i32>,
+) -> bool {
+    match resolve_tier(tier, cache_level) {
+        Some(KvCacheTier::External) => true,
+        Some(KvCacheTier::Disk) | None => false,
+        Some(_) => remote(locality),
+    }
+}
+
+#[inline]
+fn is_external_stored(stored: &KvBlocksStored) -> bool {
+    let first_level = stored.blocks.first().and_then(|block| block.cache_level);
+    is_external_event(stored.tier, first_level, stored.locality)
+}
+
+/// Whether an external/remote event belongs to the main-attention cache rather
+/// than a non-main hybrid cache group (`sliding_window`, `mamba`).
+#[inline]
+fn is_external_main_event(shown: &GroupsShown, kind: Option<&str>, group_idx: Option<u32>) -> bool {
+    match (kind, group_idx) {
+        (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
+        (None, Some(group)) => !shown.knows_group(group) || shown.is_main_signal(group),
+        (None, None) => true,
     }
 }
 
@@ -779,6 +1005,28 @@ pub struct WorkerIndexCounters {
     pub sub_block_stores: u64,
     /// Blocks left out because the store was narrower than the block of record.
     pub sub_block_blocks: u64,
+    /// Blocks placed in the shared external-tier lane.
+    pub external_stored_blocks: u64,
+    /// Blocks removed from the shared external-tier lane.
+    pub external_removed_blocks: u64,
+    /// External stores whose parent was missing, retried from the root.
+    pub external_parentless_stores: u64,
+    /// Blocks of external stores retried from the root after a missing parent.
+    pub external_parentless_blocks: u64,
+    /// External/remote events skipped because they targeted a non-main cache group.
+    pub external_non_main_skipped: u64,
+    /// External stores narrower than the external block of record, left out.
+    pub external_sub_block_stores: u64,
+    /// Blocks left out because the external store was narrower than the external block of record.
+    pub external_sub_block_blocks: u64,
+    /// External stores with a block that carried no tokens.
+    pub external_tokenless_stores: u64,
+    /// Blocks in external stores rejected for missing tokens.
+    pub external_tokenless_blocks: u64,
+    /// External stores declined at an arena cap.
+    pub external_cap_refused_stores: u64,
+    /// Blocks left out of an external store that reached an arena cap.
+    pub external_cap_refused_blocks: u64,
 }
 
 impl WorkerIndexCounters {
@@ -803,6 +1051,46 @@ impl WorkerIndexCounters {
         (
             self.sub_block_stores - before.sub_block_stores,
             self.sub_block_blocks - before.sub_block_blocks,
+        )
+    }
+
+    /// External parentless stores and blocks this state saw since `before`.
+    pub fn external_parentless_since(&self, before: &Self) -> (u64, u64) {
+        (
+            self.external_parentless_stores - before.external_parentless_stores,
+            self.external_parentless_blocks - before.external_parentless_blocks,
+        )
+    }
+
+    /// External non-main events skipped since `before` (`blocks` is 0).
+    pub fn external_non_main_since(&self, before: &Self) -> (u64, u64) {
+        (
+            self.external_non_main_skipped - before.external_non_main_skipped,
+            0,
+        )
+    }
+
+    /// External sub-block stores and blocks this state saw since `before`.
+    pub fn external_sub_block_since(&self, before: &Self) -> (u64, u64) {
+        (
+            self.external_sub_block_stores - before.external_sub_block_stores,
+            self.external_sub_block_blocks - before.external_sub_block_blocks,
+        )
+    }
+
+    /// External tokenless stores and blocks this state saw since `before`.
+    pub fn external_tokenless_since(&self, before: &Self) -> (u64, u64) {
+        (
+            self.external_tokenless_stores - before.external_tokenless_stores,
+            self.external_tokenless_blocks - before.external_tokenless_blocks,
+        )
+    }
+
+    /// External stores declined at an arena cap and their blocks since `before`.
+    pub fn external_cap_refused_since(&self, before: &Self) -> (u64, u64) {
+        (
+            self.external_cap_refused_stores - before.external_cap_refused_stores,
+            self.external_cap_refused_blocks - before.external_cap_refused_blocks,
         )
     }
 }
@@ -963,15 +1251,27 @@ impl GroupsShown {
     /// flag says whether the worker needs a group view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
+        self.show_batch_inner(events, false)
+    }
+
+    fn show_batch_inner(
+        &mut self,
+        events: &[KvCacheEvent],
+        ignore_external: bool,
+    ) -> (Option<(u32, usize)>, bool) {
         // The main group first, so a window group's store ahead of it in
         // the batch reads as a group's, not as the worker's main signal. A
-        // store the index skips (a residency agent's, a remote tier's) shows
+        // store the index skips (a residency agent's, a remote tier's, or
+        // an external-tier store when external indexing is enabled) shows
         // no group here either.
+        let skip = |stored: &KvBlocksStored| {
+            foreign(stored) || (ignore_external && is_external_stored(stored))
+        };
         let mut restarted = None;
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) {
+                if skip(stored) {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
@@ -993,7 +1293,7 @@ impl GroupsShown {
         }
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) {
+                if skip(stored) {
                     continue;
                 }
                 if let (Some(kind), Some(group)) =
@@ -1055,6 +1355,9 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     /// after it names a width: a narrower one is logged, since the model-level
     /// size that chunks requests keeps the old width.
     record_before_clear: i32,
+    /// Widest block carried by external/remote stores for this worker, kept
+    /// separate from `block_of_record` and `index_emptied`.
+    external_block_of_record: i32,
     /// What happened to the worker's events as the index applied them.
     pub counters: WorkerIndexCounters,
 }
@@ -1207,6 +1510,26 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         } else if width < self.block_of_record {
             self.counters.sub_block_stores += 1;
             self.counters.sub_block_blocks += blocks.len() as u64;
+            return true;
+        }
+        false
+    }
+
+    /// Enforce the block-of-record width invariant for external/remote stores
+    /// independently of local `Device`/`Host` blocks.
+    fn external_sub_block(&mut self, blocks: &[KvBlock]) -> bool {
+        let Some(width) = blocks
+            .first()
+            .map(|block| block.block_size)
+            .filter(|&width| width > 0)
+        else {
+            return false;
+        };
+        if width > self.external_block_of_record {
+            self.external_block_of_record = width;
+        } else if width < self.external_block_of_record {
+            self.counters.external_sub_block_stores += 1;
+            self.counters.external_sub_block_blocks += blocks.len() as u64;
             return true;
         }
         false

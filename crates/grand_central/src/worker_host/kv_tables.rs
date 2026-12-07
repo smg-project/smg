@@ -60,6 +60,8 @@ use rustc_hash::FxHashMap;
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
+#[cfg(feature = "controller")]
+use crate::engine::ExternalPrefixCache;
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 
 #[cfg(test)]
@@ -185,6 +187,33 @@ impl LaneWriter<'_> {
         self.held.index.chain.apply_cleared(self.held.worker, map);
     }
 
+    /// Whether the model's index admits shared external-tier KV events.
+    pub(crate) fn indexes_external(&self) -> bool {
+        self.held.index.chain.external_capacity() > 0
+    }
+
+    /// Store `blocks` on the model's shared external tier after `parent`,
+    /// falling back to `map` for Device/Host parent lookup.
+    pub(crate) fn external_stored(
+        &self,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        map: Option<&ChainBlockMap>,
+    ) -> Result<usize, ApplyError> {
+        self.held
+            .index
+            .chain
+            .apply_external_stored(self.held.worker, blocks, parent, map)
+    }
+
+    /// Forget the named shared external blocks for this worker.
+    pub(crate) fn external_removed(&self, hashes: &[SequenceHash]) {
+        self.held
+            .index
+            .chain
+            .apply_external_removed(self.held.worker, hashes);
+    }
+
     /// The row's view of its cache groups other than main attention, in
     /// the model's group views, created at the first call.
     pub fn groups(&self) -> Arc<WorkerGroups> {
@@ -304,10 +333,25 @@ struct Index {
     groups: GroupViews,
 }
 
+#[cfg(feature = "controller")]
+impl ExternalPrefixCache for Index {
+    fn holds_a_block(&self) -> bool {
+        self.chain.holds_a_block()
+    }
+
+    fn prefix_blocks(&self, block_hashes: &[u64], block_size: u32) -> u32 {
+        self.chain.prefix_blocks(block_hashes, block_size)
+    }
+
+    fn invalidate_from(&self, block_hashes: &[u64], from_block: usize) {
+        self.chain.invalidate_from(block_hashes, from_block);
+    }
+}
+
 impl Index {
-    fn new() -> Self {
+    fn new(external_capacity: usize) -> Self {
         Self {
-            chain: ChainIndex::with_max_workers(INDEX_WORKERS),
+            chain: ChainIndex::with_external_capacity(INDEX_WORKERS, external_capacity),
             groups: GroupViews::new(),
         }
     }
@@ -375,6 +419,13 @@ impl LentIndex {
     pub(super) fn chain(&self) -> (&ChainIndex, &GroupViews) {
         (&self.index.chain, &self.index.groups)
     }
+
+    /// The index's shared external-tier lane as an [`ExternalPrefixCache`],
+    /// or `None` while the lane is disabled (`external_capacity == 0`).
+    pub(super) fn external_cache(&self) -> Option<Arc<dyn ExternalPrefixCache>> {
+        (self.index.chain.external_capacity() > 0)
+            .then(|| Arc::clone(&self.index) as Arc<dyn ExternalPrefixCache>)
+    }
 }
 
 /// One model's index, and how many lanes write it.
@@ -441,9 +492,24 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
+    external_capacity: usize,
 }
 
 impl KvTables {
+    /// Builds worker KV tables with an optional shared external-tier lane
+    /// capacity (`0` disables external-tier indexing, matching [`Self::default`]).
+    pub fn with_external_capacity(external_capacity: usize) -> Self {
+        Self {
+            external_capacity,
+            ..Self::default()
+        }
+    }
+
+    /// Configured shared external-tier capacity (`0` when disabled).
+    pub fn external_capacity(&self) -> usize {
+        self.external_capacity
+    }
+
     /// Make, keep or retire `row`'s lane as its facts ask: a row is indexed
     /// under its first model name when its signals ask for events. Called
     /// by the holder of the worker objects, under its lock, wherever it
@@ -469,7 +535,7 @@ impl KvTables {
             .indexes
             .entry(model.as_str().into())
             .or_insert_with(|| ModelIndex {
-                index: Arc::new(Index::new()),
+                index: Arc::new(Index::new(self.external_capacity)),
                 lanes: 0,
             });
         // An index at its ceiling: the row holds no lane until one of its

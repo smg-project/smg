@@ -3608,6 +3608,16 @@ fn test_reject_degenerate_worker_overload_thresholds() {
     }
     config.worker_overload_token_usage = Some(1.0);
     assert!(ConfigValidator::validate(&config).is_ok());
+
+    config.kv_events_external_tier = true;
+    config.kv_index_external_max_blocks = 0;
+    assert!(matches!(
+        ConfigValidator::validate(&config),
+        Err(ConfigError::InvalidValue { ref field, .. })
+            if field == "kv_index_external_max_blocks"
+    ));
+    config.kv_index_external_max_blocks = 1;
+    assert!(ConfigValidator::validate(&config).is_ok());
 }
 
 #[test]
