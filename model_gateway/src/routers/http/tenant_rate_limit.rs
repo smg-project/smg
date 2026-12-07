@@ -344,7 +344,10 @@ fn json_words(value: &Value) -> usize {
 /// and as an object-form `arguments` is kept) is one word of text. Arguments
 /// that do not parse, as a call cut off mid-way leaves them, count the runs
 /// between spaces and JSON punctuation, so a cut-off compact object still
-/// counts its keys and values.
+/// counts its keys and values. Arguments that nest [`DEPTH_LIMIT`] arrays and
+/// objects counted across the texts of raw value tokens count their runs as
+/// well, although a `Value` takes them: there the count reads stricter than
+/// the parse, on purpose.
 fn argument_words(arguments: &str) -> usize {
     json_text_words(arguments, 0).unwrap_or_else(|_| {
         arguments
@@ -375,7 +378,10 @@ const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
 /// The nesting the parser refuses in one text: its 128th array or object
 /// one inside another. The parser starts that count again in the text of a
-/// [`RAW_VALUE_TOKEN`], so [`JsonWords`] holds it across such texts.
+/// [`RAW_VALUE_TOKEN`]; [`JsonWords`] keeps ONE limit across such texts, so
+/// there it reads stricter than the parse, on purpose: arguments a `Value`
+/// takes count their runs once the arrays and objects around a token and
+/// those inside its text reach the limit together.
 const DEPTH_LIMIT: usize = 128;
 
 /// The words of the value the parser reads next. `keys` holds the keys of

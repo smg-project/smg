@@ -1043,10 +1043,11 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
     }
 }
 
-/// The parser's depth limit holds across the text of a raw value token: the
+/// The count keeps ONE depth limit across the text of a raw value token: the
 /// arrays and objects around the token count with those inside its text, so
-/// arguments that reach the limit that way count their runs, as arguments
-/// the parser refuses do.
+/// arguments that reach the limit that way count their runs, although the
+/// parse, which starts its own count again in that text, takes them: there
+/// the count reads stricter than the parse, on purpose.
 #[test]
 fn a_raw_value_token_s_text_counts_toward_the_depth_limit() {
     // `outer` arrays around the token's object, whose text is `inner` arrays
@@ -1060,12 +1061,18 @@ fn a_raw_value_token_s_text_counts_toward_the_depth_limit() {
             "]".repeat(outer),
         )
     };
-    // 100 arrays, the object and 26 arrays: 127 deep, the most the parser
-    // reads in one text. The word counts.
-    assert_eq!(argument_words(&nested(100, 26)), 1);
-    // One array more is the parser's limit: the runs count (`$serde_json`,
-    // `private`, `RawValue`, `\` and `word\`).
-    assert_eq!(argument_words(&nested(100, 27)), 5);
+    // 100 arrays, the object and 26 arrays: 127 deep, the most the count
+    // reads across the token's text. It counts the words of the parsed value.
+    let under = nested(100, 26);
+    let value: Value = serde_json::from_str(&under).unwrap();
+    assert_eq!(argument_words(&under), json_words(&value));
+    assert_eq!(argument_words(&under), 1);
+    // One array more reaches the count's one limit: the runs count
+    // (`$serde_json`, `private`, `RawValue`, `\` and `word\`). The parse still
+    // takes these arguments, so here the count is stricter than the parse.
+    let at_limit = nested(100, 27);
+    assert!(serde_json::from_str::<Value>(&at_limit).is_ok());
+    assert_eq!(argument_words(&at_limit), 5);
 }
 
 /// The words of a call's arguments are counted as the parser reads them,
