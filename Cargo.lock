@@ -2145,6 +2145,7 @@ dependencies = [
  "openai-protocol",
  "prost",
  "prost-types",
+ "regex",
  "rustix",
  "serde_json",
  "sha2 0.11.3",
