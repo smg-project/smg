@@ -23,6 +23,11 @@ const NOT_THIS_HOSTS: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  elsewhere:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: { model: \"*\" }\n    profile: elsewhere\n";
 /// The words the case's host refuses that document in.
 const REFUSAL: &str = "this host runs no profile named elsewhere";
+/// `RANDOM` under a profile's name the case's host faults on.
+const FAULTS_THIS_HOST: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  faulty:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: { model: \"*\" }\n    profile: faulty\n";
+/// The words of that fault.
+const FAULT: &str = "a fault of the host's check";
 
 /// `document` as the stock stages validate it, under the line it writes.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, String> {
@@ -94,7 +99,7 @@ fn host(started: &str) -> Host {
 
 impl Host {
     /// The host's own check: the stock stages' word, behind its refusal
-    /// of a profile's name.
+    /// of a profile's name and its fault on another.
     fn check(&self) -> impl FnMut(PolicySpec) -> Result<Checked, String> + Send + 'static {
         let checks = Arc::clone(&self.checks);
         move |document| {
@@ -102,6 +107,7 @@ impl Host {
             if document.profiles.contains_key("elsewhere") {
                 return Err(REFUSAL.to_owned());
             }
+            assert!(!document.profiles.contains_key("faulty"), "{FAULT}");
             let spec = validated(&document)?;
             Ok(Some((document, spec)))
         }
@@ -235,6 +241,30 @@ fn a_bad_edit_is_refused_once_and_the_document_in_force_stays() {
     host.replace(RANDOM.as_bytes());
     assert_eq!(settled(&mut file), Ok(ApplyOutcome::Generation(1)));
     assert_eq!(counted(host.engine), (1, 2, 3));
+}
+
+/// A fault inside the host's check is a refused state like another, as it
+/// is at a controller's door: one count while the state stands, the
+/// document in force stays, and the watch looks on. The edit that mends the
+/// file is put in force.
+#[test]
+fn a_fault_inside_the_hosts_check_is_a_refused_state_and_the_watch_looks_on() {
+    let host = host(LEAST_LOAD);
+    let mut file = host.watching();
+    assert_eq!(settled(&mut file), Ok(ApplyOutcome::Unchanged(0)));
+    let standing = runs(host.engine);
+
+    host.replace(FAULTS_THIS_HOST.as_bytes());
+    let refused = settled(&mut file).expect_err("the check faults");
+    assert_eq!(refused, SpecRejected::Faulted(FAULT.to_owned()));
+    assert_eq!((host.checks(), counted(host.engine)), (1, (0, 1, 1)));
+    assert_eq!(file.poll_looking(look), Look::Same, "read once");
+    assert_eq!(counted(host.engine), (0, 1, 1), "counted once");
+    assert_eq!(runs(host.engine), standing, "the document in force stays");
+
+    host.replace(RANDOM.as_bytes());
+    assert_eq!(settled(&mut file), Ok(ApplyOutcome::Generation(1)));
+    assert_eq!((host.checks(), counted(host.engine)), (2, (1, 2, 1)));
 }
 
 /// A file that cannot be read is a refused state too, told once, and the
