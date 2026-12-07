@@ -100,7 +100,7 @@ A supplied spec's record carries none.
 
 - A decode or an encode request is refused as `DecisionRefused::PairSide` where it is a side of its plan's pair, or hands more than one list.
 
-- A rate limit's refusal names the amount that had no room, where the host lends the call a cell for it (`PlaceRequest::refusal_amount_kept`).
+- A rate limit's refusal names the amount that had no room ([the answer](rate-limit.md#the-answer)), where the host lends the call a cell for it (`PlaceRequest::refusal_amount_kept`).
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 

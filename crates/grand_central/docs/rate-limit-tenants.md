@@ -285,8 +285,9 @@ It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
-Under a controller the spec is the controller's: its `--spec-file`, or an `ApplyPolicySpec` call, and each gateway runs what the controller sends.
-Give every gateway the same tenant keys and the same trust of the tenant header: the controller counts a caller by the tenant id that its gateway states.
+Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
+Each gateway runs what the controller sends, and its own spec until the first one arrives.
+Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
 A request can be charged twice there: by the controller, and by its gateway where the controller's answer comes behind the gateway's 5 ms wait.
 A controller's validator refuses `enforce` where an amount times `share` is under 1 too, though it counts the whole amount.
 

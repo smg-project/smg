@@ -552,7 +552,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - On a controller the counts are a replica's own.
   A standby judges no request, so the fleet's count is the sum over the replicas' pages.
-  A gateway's page adds what that gateway decided by itself, and a request that both charged shows on both.
+  A gateway's page adds what that gateway decided alone or held on a ticket of its own, so one request can show on both pages.
 
 The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model and the load limit.
 It warns where a load limit counts no worker, and says where it counts one again.
