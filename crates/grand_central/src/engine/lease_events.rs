@@ -21,10 +21,10 @@
 //! or the stages a later engine kept that stood by the lease's generation.
 //! A host that holds its decisions names the first as the engine itself,
 //! and a controller names either as a `Stood`, the first under no bound
-//! (`Engine::stands`). An engine whole whose requests book their parts on
-//! an admission's load limits is named apart (`Holding`): the rule tells that
-//! hearer where a booking ends, and tells no other hearer anything of one
-//! ([`Issuing::BOOKS`]).
+//! (`Engine::stands`). The rule tells the engine itself where a booking
+//! that a request keeps on an admission's load limits ends, and tells a
+//! `Stood` nothing of one ([`Issuing::BOOKS`]). A road out of line names
+//! the engine itself by a type of its own (`Apart`).
 //!
 //! A request its binding's sessions rule keeps from the profile is told to
 //! the session table at its dispatch, and to no stage ahead of its end
@@ -666,28 +666,31 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // are told first. An engine that states no load limit pays this
             // test of its byte and nothing else, and no dispatch pays it.
             // A side that no count took ends none (`ends_a_send`).
-            if hearers.sends.ends_sends()
-                && ends_a_send(&hearers.dispatched, held.decision, outcome.side)
-            {
-                pair_send_ended(hearers.sends, held, said, decode_lent(held));
-            }
-            match (hearers.issuing, outcome.side) {
-                (Some(engine), Side::Prefill) => {
-                    // A decode that never went leaves with its prefill: its
-                    // part leaves the decodes' load limits. That is one
-                    // that still stands chosen, and one its host gave up by
-                    // name, of which no word was said. A decode that went
-                    // ended its part at its send or its issue: nothing of
-                    // it is booked here. A decode that was issued, with its
-                    // prefill or by a call, and that its sessions rule
-                    // keeps from the profile is still to go: its part stays
-                    // until its send. The booking ends ahead of the stages'
-                    // word, as at a release.
-                    if I::BOOKS {
+            if hearers.sends.ends_sends() {
+                if ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
+                    pair_send_ended(hearers.sends, held, said, decode_lent(held));
+                }
+                // A decode that never went leaves with its prefill: its
+                // part leaves the decodes' load limits. That is one that
+                // still stands chosen, and one its host gave up by name,
+                // of which no word was said. A decode that went ended its
+                // part at its send or its issue: nothing of it is booked
+                // here. A decode that was issued, with its prefill or by
+                // a call, and that its sessions rule keeps from the
+                // profile is still to go: its part stays until its send.
+                // The booking ends ahead of the stages' word, as at a
+                // release. It ends behind the test of a load limit: a
+                // part is booked on one, and the hearer that books is the
+                // engine in force itself. So a pair's end under a
+                // document that states none pays nothing for a booking.
+                if I::BOOKS && outcome.side == Side::Prefill {
+                    if let Some(engine) = hearers.issuing {
                         engine.left(held);
                     }
-                    engine.completed(prefill, &outcome);
                 }
+            }
+            match (hearers.issuing, outcome.side) {
+                (Some(engine), Side::Prefill) => engine.completed(prefill, &outcome),
                 (Some(engine), Side::Decode) => {
                     let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) else {
                         return;

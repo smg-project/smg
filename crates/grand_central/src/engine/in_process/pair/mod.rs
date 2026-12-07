@@ -173,8 +173,8 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Engine,
-            FollowsBy, Holding, Issuing, PairPools, Scratch, ShedOver, UNWRITTEN_ROOM,
+            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
+            Engine, FollowsBy, Issuing, PairPools, Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -2532,8 +2532,9 @@ fn issue_decode_caught(
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 
-/// [`issue_decode_caught`] behind a held lease that the document does not
-/// tell in line ([`InForce::tells_in_line`](super::document::InForce)).
+/// [`issue_decode_caught`] behind a held lease whose side the document
+/// does not issue in line
+/// ([`InForce::tells_in_line`](super::document::InForce)).
 /// Behind a lease of an earlier document the side's issue is told as its
 /// later words are: to the stages that stood under that document. Under a
 /// document one of whose admissions keeps a booking every lease comes
@@ -2552,8 +2553,8 @@ fn issue_decode_caught(
 ///
 /// Out of line and cold: a decode call under a document that keeps no
 /// booking, behind that document's lease, runs none of it. The issue is
-/// told here to a hearer of this road's own ([`Holding`]), so the issue
-/// in line keeps its one caller.
+/// told here to the engine itself by this road's own type ([`Apart`]), so
+/// the issue in line keeps its one caller.
 ///
 /// `first` and `lease` are the decision the pair holds and the lease it
 /// was issued, each handed by itself. Handed the held decision whole, by
@@ -2573,7 +2574,7 @@ fn issue_decode_apart(
         let stood = document.stood_at(lease.generation);
         return issue_decode_caught(own, stood, facts, decision, lease);
     }
-    let engine = Holding(document.spec.engine());
+    let engine = Apart(document.spec.engine());
     let issued = issue_decode_caught(own, engine, facts, decision, lease);
     if issued.is_some() {
         // A count of sends took the decode at this issue where its stages
@@ -3555,9 +3556,9 @@ pub(super) fn issued(
             issue_caught(own, facts, decision, id, later)
         }),
         Some(held) => {
-            // The side's issue is told here behind a lease the document
-            // tells in line: its own, unless an admission of it holds
-            // requests. Every other lease's is told out of line.
+            // The side's issue is told here behind a lease whose side the
+            // document issues in line: its own, unless an admission of it
+            // holds requests. Every other lease's is told out of line.
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
                 issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)

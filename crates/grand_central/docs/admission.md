@@ -1452,17 +1452,17 @@ Log lines come at an edge, and none at a request:
 
 - **A request outside the held bands** then pays one compare of its band.
   Its send adds its part to each pool its worker stands in: four adds a pool, behind one lookup of the worker.
-  Under a spec that keeps a booking it pays the next point too.
+  Where the spec keeps a booking, its send reads one word more of its pick.
 
-- **Under a spec that keeps a booking**, each word that a host tells of a lease takes a slower road, since a booking may end there.
+- **Under a spec that keeps a booking**, a word that a host tells of a lease takes the road of every other spec, and a booking ends on it.
   Such a spec turns on an admission under `enforce`, or one under `count-only` at a `share` under 1.
 
-- **That road's price.**
-  Under `count-only` at a `share` under 1, a single request outside the held bands pays 110.8 to 112.0 instructions more than at the whole `share`.
-  A pair pays 194.2 to 209.1.
+- **What that word costs a request that booked nothing**, counted.
+  The word says whether its request booked a part.
+  Under `count-only` at a `share` under 1, a single request outside the held bands pays 7.7 to 8.1 instructions more than at the whole `share`.
+  A pair pays 30.6 to 31.1.
 
-- **A model with no admission** in such a spec pays that too where its request holds a lease: the test is the spec's.
-  A later change takes it back for a lease whose request booked nothing.
+- **A model with no admission** in such a spec pays the same where its request holds a lease: the word is its pick's.
 
 - **Beside a load limit that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
   Its placement states its send and its end, and each count of sends and the load limits take both.
@@ -1491,7 +1491,7 @@ Log lines come at an edge, and none at a request:
 
 - **What a held band's request pays**, counted.
   Under `count-only` at the whole `share`: 110.7 to 111.8 instructions more than a request outside the held bands, and a pair 158.1 to 173.0.
-  With its booking kept under `enforce`: 630.8 to 632.0 more than that, and a pair 1010.6 to 1013.5.
+  With its booking kept under `enforce`: 528.9 to 529.2 more than that, and a pair 842.5 to 845.9.
 
 - **At a `share` under 1 a booking reads the host's own sends in what the workers hold**: about seven instructions a booking.
   Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
@@ -1731,6 +1731,11 @@ The piece that has a placement with no lease tell its end moved two cells with n
 `least_load` and `power_of_two` read 7.0 more, 0.25 percent at most.
 A placement that owes a send there pays 4 at its release, 2 at its end's word and 1 at its send.
 `round_robin`, `random`, `passthrough` and `bucket` read level.
+
+The piece that tells a lease's words in line beside a kept booking moved four pair cells with no admission on, by `decide_at`.
+`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 8.6 to 9.1 more, 0.13 percent at most.
+A pair pays two instructions a told word there: the compiler lays two words of the word's value on the stack ahead of the split by kind.
+The six single cells read level, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
 
 The cells to count, head against parent:
 

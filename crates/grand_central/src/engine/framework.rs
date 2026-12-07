@@ -103,7 +103,7 @@ pub use encode::{EncodeItems, EncodePlaced, EncodePool};
 pub use encode_classes::EncoderFacts;
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
-pub(crate) use issuing::{Holding, Issuing, Stated, Stood};
+pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;

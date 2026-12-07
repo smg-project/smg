@@ -374,9 +374,10 @@ impl Hold {
     /// Whether a part that passes stays booked until its send: under
     /// `enforce`, and under `count-only` at a `share` under 1. Such an
     /// admission's document hears the words of its leases that end a
-    /// booking, which every request of the document pays for. Under
-    /// `count-only` at the whole share a part is judged with nothing
-    /// booked ([`LoadLimits::fits`]), and the document pays none of it.
+    /// booking, and a send of the document reads its pick's word of one.
+    /// Under `count-only` at the whole share a part is judged with
+    /// nothing booked ([`LoadLimits::fits`]), and the document pays none
+    /// of it.
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }
@@ -1048,7 +1049,8 @@ impl Standing {
     /// ends nothing from that allocation. Under a map that keeps
     /// bookings such an entry may grow the map as the next booking would
     /// have: a word that finds no record there is a release behind its
-    /// dispatch, or a second end of one pool.
+    /// dispatch, a second end of one pool, or a word of a lease that
+    /// keeps none ([`Admitted::unbook`]).
     #[inline(always)]
     fn record_of(&mut self, key: Key) -> Option<OccupiedEntry<'_, Key, Booking>> {
         if self.booked.is_empty() {
@@ -1078,9 +1080,11 @@ impl Bookings {
 impl Admitted {
     /// Whether an admission of the document keeps a booking
     /// ([`Hold::keeps`]): such a document takes the release of a lease,
-    /// which ends a booking.
-    pub(crate) fn holds(&self) -> bool {
-        self.held_bands().is_some()
+    /// which ends a booking. One word, said where an admission is turned
+    /// on: a lease's word reads it ahead of each end of a booking.
+    #[inline(always)]
+    pub(crate) const fn holds(&self) -> bool {
+        self.keeps
     }
 
     /// Whether an admission of the document holds requests
