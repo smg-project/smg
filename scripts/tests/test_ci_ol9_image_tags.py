@@ -78,6 +78,65 @@ def test_product_images_build_on_github_hosted_runners(name):
         assert runner == "ubuntu-latest"
 
 
+@pytest.mark.parametrize(
+    "name,skip_mode",
+    [("release-docker.yml", "inputs.mirror_existing"), ("nightly-docker.yml", "inputs.express")],
+)
+def test_full_gateway_build_imports_the_native_arm64_result(name, skip_mode):
+    jobs = workflow(name)["jobs"]
+    native = jobs["gateway-arm64"]
+    publish = jobs["build-and-push"]
+    assert native["uses"] == "./.github/workflows/_build-gateway-arm64.yml"
+    assert native["if"] == f"github.repository == 'smg-project/smg' && !{skip_mode}"
+    ref = next(s for s in publish["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert native["with"]["source-ref"] == ref.get("with", {}).get("ref", "${{ github.sha }}")
+    assert publish["needs"] == "gateway-arm64"
+    assert "needs.gateway-arm64.result == 'success'" in publish["if"] and skip_mode in publish["if"]
+    prepare = workflow("_build-gateway-arm64.yml")["jobs"]["build"]
+    assert prepare["runs-on"] == "ubuntu-26.04-arm"
+    assert prepare["permissions"] == {"contents": "read"}
+    export = next(s for s in prepare["steps"] if s.get("uses", "").startswith("docker/build-push"))
+    assert export["with"]["platforms"] == "linux/arm64"
+    assert export["with"]["target"] == "router-image" and export["with"]["push"] is False
+    assert (
+        export["with"]["cache-to"]
+        == "type=local,dest=${{ runner.temp }}/gateway-arm64-cache,mode=min"
+    )
+    upload = next(
+        s for s in prepare["steps"] if s.get("uses", "").startswith("actions/upload-artifact")
+    )
+    download = next(
+        s for s in publish["steps"] if s.get("uses", "").startswith("actions/download-artifact")
+    )
+    assert upload["with"]["name"] == download["with"]["name"] == "gateway-arm64-cache"
+    assert (
+        upload["with"]["path"]
+        == download["with"]["path"]
+        == "${{ runner.temp }}/gateway-arm64-cache"
+    )
+    assert download["if"] == "needs.gateway-arm64.result == 'success'"
+    for target in ("router-image", "router-slurm-image"):
+        build = next(s for s in publish["steps"] if s.get("with", {}).get("target") == target)
+        assert "type=local,src=" in build["with"]["cache-from"]
+        assert "/gateway-arm64-cache" in build["with"]["cache-from"]
+        if name == "nightly-docker.yml":
+            assert "env.EXPRESS != 'true'" in build["with"]["cache-from"]
+
+
+def test_native_gateway_checks_the_release_version_before_building(tmp_path):
+    native = workflow("_build-gateway-arm64.yml")["jobs"]["build"]["steps"]
+    checkout, version = native[:2]
+    assert checkout["with"]["ref"] == "${{ inputs.source-ref }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert version["if"] == "inputs.release-tag"
+    source = tmp_path / "bindings/python/pyproject.toml"
+    source.parent.mkdir(parents=True)
+    source.write_text('[project]\nversion = "1.15.0"\n')
+    assert run_step(version, tmp_path, GATEWAY_RELEASE_TAG="v1.15.0").returncode == 0
+    for requested in ["v1.15.1", "main", "v1.15.0-rc.1"]:
+        assert run_step(version, tmp_path, GATEWAY_RELEASE_TAG=requested).returncode != 0
+
+
 def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_version(tmp_path):
     release = steps("release-docker.yml")
     checkout = next(s for s in release if s.get("uses", "").startswith("actions/checkout@"))
@@ -355,7 +414,7 @@ def test_only_a_manual_release_dispatch_can_push(tmp_path, event, dry_run, expec
 )
 def test_ol9_build_uses_its_dockerfile_platform_tags_and_separate_cache(name, tag_output):
     job = workflow(name)["jobs"]["build-and-push"]
-    assert job["if"] == "github.repository == 'smg-project/smg'"
+    assert "github.repository == 'smg-project/smg'" in job["if"]
     ol9 = next(s for s in job["steps"] if s.get("with", {}).get("file") == "docker/ol9.Dockerfile")
     backfill = " && !inputs.gateway_release_tag" if name == "release-docker.yml" else ""
     assert ol9["if"] == "${{ !cancelled() && steps.build.outcome == 'success'" + backfill + " }}"
