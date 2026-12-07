@@ -23,7 +23,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
-    pd::prepared_input,
+    pd::{encode, prepared_input},
 };
 use tracing::{debug, error, warn};
 
@@ -4537,16 +4537,10 @@ struct EpdDemands {
     partition: CachePartitionDemand,
 }
 
-/// A configured connector must explicitly support the selected E/P role.
+/// A configured connector must explicitly support the selected E/P role:
+/// the worker crate's rule over the worker's labels.
 fn ec_role(worker: &dyn Worker, role: &str) -> bool {
-    let labels = &worker.metadata().spec.labels;
-    multimodal::worker_supports_ec_transfer(worker)
-        && labels
-            .get("ec_role")
-            .is_some_and(|value| value == role || value == "ec_both")
-        && labels
-            .get("ec_connector")
-            .is_some_and(|value| !value.is_empty())
+    encode::ec_role(&worker.metadata().spec.labels, role)
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
@@ -4840,51 +4834,19 @@ fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) 
 
 /// The contract a worker states to Grand Central under a prepared input:
 /// the four words the classic rule holds equal between an encoder and a
-/// prefill, as one text ([`contract_text`]). An encoder or a prefill whose
-/// capability that rule takes on no side states none, and so does a worker
-/// that holds no capability: it hands to nobody, or takes from nobody.
+/// prefill, as one text. An encoder or a prefill whose capability that rule
+/// takes on no side states none, and so does a worker that holds no
+/// capability: it hands to nobody, or takes from nobody.
 ///
-/// Which capability the rule takes is the rule's own answer
+/// The rule is the worker crate's, over the worker's capability and role:
+/// which capability it takes is the pair rule's own answer
 /// ([`prepared_input::PreparedInputCapability::serves`]), asked of the
 /// worker against the other side stating the worker's own words. So an
 /// encoder and a prefill of one runtime state one contract exactly where
 /// the classic lines find the encoder to serve the prefill.
 fn prepared_contract(worker: &dyn Worker) -> Option<String> {
     let stated = worker.prepared_input()?;
-    let mut other = stated.clone();
-    let taken = match worker.worker_type() {
-        WorkerType::Encode => {
-            "prefill".clone_into(&mut other.role);
-            stated.serves(&other, "prefill")
-        }
-        WorkerType::Prefill => {
-            "encoder".clone_into(&mut other.role);
-            other.serves(stated, "prefill")
-        }
-        _ => false,
-    };
-    taken.then(|| {
-        contract_text([
-            &stated.model_revision,
-            &stated.processor_contract,
-            &stated.embedding_dtype,
-            &stated.embedding_backend,
-        ])
-    })
-}
-
-/// The words of a contract as one text: each word behind its length, so no
-/// word runs into the next and two lists of words are one text only where
-/// they are word for word the same.
-fn contract_text(words: [&str; 4]) -> String {
-    use std::fmt::Write as _;
-
-    let mut text = String::new();
-    for word in words {
-        // Writing to a `String` cannot fail.
-        let _ = write!(text, "{}:{word};", word.len());
-    }
-    text
+    encode::prepared_contract(stated, *worker.worker_type())
 }
 
 /// A worker's end of the encode handoff as Grand Central's class rule
@@ -12066,10 +12028,30 @@ mod tests {
 
     /// Two contracts that differ in one word differ in their text, and so
     /// do two whose words run into each other differently. The same words
-    /// are the same text.
+    /// are the same text. Each text is the contract of an encoder that
+    /// states the four words ([`prepared_contract`]).
     #[test]
     fn two_contracts_that_differ_in_one_word_differ_in_their_text() {
-        let text = contract_text;
+        let text = |words: [&str; 4]| {
+            let names = [
+                "model_revision",
+                "processor_contract",
+                "embedding_dtype",
+                "embedding_backend",
+            ];
+            let mut capability = sample_capability(WorkerType::Encode);
+            for (name, word) in names.into_iter().zip(words) {
+                capability[name] = word.into();
+            }
+            let encoder = prepared_worker(
+                "epd-contract-text",
+                9480,
+                WorkerType::Encode,
+                Some(&capability),
+                None,
+            );
+            prepared_contract(encoder.as_ref()).expect("an encoder's contract")
+        };
         let sample = ["weights", "processor", "bfloat16", "backend"];
         assert_eq!(text(sample), text(sample));
         for at in 0..4 {
