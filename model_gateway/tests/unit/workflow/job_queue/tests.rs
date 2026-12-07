@@ -3382,6 +3382,14 @@ fn a_removal_job_waits_for_the_bound_of_every_step() {
     );
 }
 
+/// A worker update and a label refresh wait for every step of the update
+/// workflow: the selection, the label read and its second attempt, the
+/// property update and the policy update, 10 seconds each.
+#[test]
+fn an_update_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(update_wait(), Duration::from_secs(50));
+}
+
 /// A step that may run twice counts twice, so the wait holds through a
 /// retry of the policy cleanup.
 #[test]
