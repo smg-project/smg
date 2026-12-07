@@ -924,14 +924,14 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The spec writes | A request pays |
 |---|---|
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
-| Neither, under a profile that credits | 10.1 instructions more a decision at 8 workers and 5.4 at 64, on top of the row above: each send tests for a request of text. |
+| Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
-| The load limit's new term, at each send | On top of the row above: 15.2 to 16.6 instructions a decision, and 372.9 to 383.2 under a profile that credits, where a send is written to two counts. |
+| The load limit's new term, at each send | On top of the row above: 18.0 instructions a decision, and 372.9 to 389.5 under a profile that credits, where a send is written to two counts. |
 | The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
@@ -1533,13 +1533,13 @@ Log lines come at an edge, and none at a request:
   [One fact, three readers](#one-fact-three-readers) counts that cost.
 
 - **A send counted at the prompt left to prefill tests for a request of text.**
-  Under a load limit of the term, the `cache_aware` preset over an index that names holders pays 16.6 instructions more a decision at 8 workers and 15.2 at 64.
+  Under a load limit of the term, the `cache_aware` preset over an index that names holders pays 18.0 instructions more a decision, at 8 workers and at 64.
 
 - **A spec with no such load limit pays nothing for the term by count, except under a profile that credits.**
-  There that preset pays 10.1 instructions more at 8 workers and 5.4 at 64, by the same test.
+  There that preset pays 10.0 instructions more, at 8 workers and at 64, by the same test.
   With neither it reads level, and so do main's six cells.
 
-- **The term's count stands apart from a profile's credit**, so under both a send is written to two counts: 372.9 instructions more at 8 workers and 383.2 at 64.
+- **The term's count stands apart from a profile's credit**, so under both a send is written to two counts: 372.9 instructions more at 8 workers and 389.5 at 64.
   `spill.uncached_credit` is off by default.
   No cell sends a text to a holder.
 

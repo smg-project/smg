@@ -135,7 +135,7 @@ The controller probes its workers while it leads.
 - Its binary is built with the `controller` feature, which holds the prober.
   A build without that feature holds no prober.
 
-- A row's health policy sets the check interval, the timeout and the two thresholds.
+- A row's health policy sets the probe interval, timeout and two thresholds; a zero means the default: every 60 s, 5 s timeout, 3 failures, 2 passes.
 
 - The controller counts the interval and the timeout in whole seconds, one at least.
   It counts each threshold as one at least too.
