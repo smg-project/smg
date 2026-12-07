@@ -186,18 +186,31 @@ pub(crate) fn convert_generate_output_logprobs(
 /// Generate format: [[logprob, token_id, ...], [logprob, token_id, ...], ...]
 /// First token has null logprob: [[null, token_id], [logprob, token_id], ...]
 pub(crate) fn convert_generate_input_logprobs(
-    proto_logprobs: &ProtoInputLogProbs,
+    proto_logprobs: &ProtoInputLogProbs<'_>,
 ) -> Vec<Vec<Option<f64>>> {
-    proto_logprobs
-        .token_logprobs
-        .iter()
-        .zip(proto_logprobs.token_ids.iter())
-        .map(|(&token_logprob, &token_id)| {
-            // token_logprob is Option<f32> in unified type
-            let logprob_value = token_logprob.map(|v| v as f64);
-            vec![logprob_value, Some(token_id as f64)]
-        })
-        .collect()
+    let entry = |token_logprob: Option<f32>, token_id: u32| {
+        vec![token_logprob.map(|v| v as f64), Some(token_id as f64)]
+    };
+    match proto_logprobs {
+        ProtoInputLogProbs::Sglang(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        ProtoInputLogProbs::Vllm(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        // First token has None logprob (no prior context)
+        ProtoInputLogProbs::Trtllm(records) => records
+            .iter()
+            .enumerate()
+            .map(|(i, lp)| entry(if i == 0 { None } else { Some(lp.logprob) }, lp.token_id))
+            .collect(),
+    }
 }
 
 /// Convert an output's logprobs, read in place on the engine message, to the

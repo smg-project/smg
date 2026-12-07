@@ -803,7 +803,7 @@ pub(crate) struct PrefillHarvest {
     stream: ProtoStream,
     kv_params: Option<String>,
     media_identity: Option<vllm::MediaIdentity>,
-    input_logprobs: Option<ProtoInputLogProbs>,
+    input_logprobs: Option<ProtoInputLogProbs<'static>>,
     cached_tokens: PrefillCachedTokens,
     started: Instant,
     done: Instant,
@@ -1187,7 +1187,7 @@ pub(crate) async fn sequential_prefill_side(
                     if let Some(identity) = complete.take_media_identity() {
                         media_identity = Some(identity);
                     }
-                    if let Some(logprobs) = complete.input_logprobs() {
+                    if let Some(logprobs) = complete.take_input_logprobs() {
                         input_logprobs = Some(logprobs);
                     }
                 }
