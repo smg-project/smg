@@ -21,6 +21,11 @@
 //!   process ([`InProcess::decode_placed`]) and at a controller: a call
 //!   that takes no decode leaves the pair as it stood, and its host keeps
 //!   the decode first decided. No request is refused by it.
+//! - **A host that asks a request once more** inside its own call, behind
+//!   a shed a placing call answered it, takes that shed's count back
+//!   ([`InProcess::take_back`]). Its call then counts its answer once, as
+//!   a placing call does. A scrape that read the count meanwhile is told
+//!   no lower number behind it ([`Sheds::told`]).
 //!
 //! The engine that decides a shed counts it. A host that places by its
 //! controller's answer counts nothing for a shed that answer states: the
@@ -33,8 +38,10 @@
 //! names its own stages and a host its plugins', so a name behind those
 //! counts under [`OTHER`] and the page stays bounded.
 //!
-//! No request that is placed runs any of this module. A request that is
-//! shed pays the lookup of its name among the names kept, and one addition.
+//! No request that its first ask places runs any of this module. A request
+//! that is shed pays the lookup of its name among the names kept, and one
+//! addition. A shed that its host takes back pays one lookup and one
+//! subtraction more, whatever the host's next ask answers.
 
 use std::{
     array,
@@ -89,6 +96,10 @@ pub(super) struct Sheds {
     /// A name's counts by reason, at the name's place. The last row is
     /// [`OTHER`]'s.
     counts: [[AtomicU64; REASONS.len()]; NAMES + 1],
+    /// The highest number a scrape was told of each count, at the count's
+    /// place ([`Self::told`]): a count taken back behind a scrape
+    /// ([`Self::take_back`]) is told no lower at the next.
+    read: [[AtomicU64; REASONS.len()]; NAMES + 1],
 }
 
 impl Sheds {
@@ -98,6 +109,7 @@ impl Sheds {
         Box::new(Self {
             names: array::from_fn(|_| OnceLock::new()),
             counts: array::from_fn(|_| array::from_fn(|_| AtomicU64::new(0))),
+            read: array::from_fn(|_| array::from_fn(|_| AtomicU64::new(0))),
         })
     }
 
@@ -105,6 +117,20 @@ impl Sheds {
     /// and one addition.
     fn count(&self, reason: ShedReason, name: &'static str) {
         self.counts[self.row(name)][place(reason)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Takes one shed back from `reason` under `name`, where the table
+    /// counted one: a count at zero stays at zero. The name is read among
+    /// the names kept and takes no place of its own: one the table keeps no
+    /// row for counted under [`OTHER`], and is taken back there.
+    fn take_back(&self, reason: ShedReason, name: &'static str) {
+        let mut names = self.names.iter().map_while(OnceLock::get);
+        let row = names.position(|kept| *kept == name).unwrap_or(NAMES);
+        let less = |count: u64| count.checked_sub(1);
+        let count = &self.counts[row][place(reason)];
+        // A count at zero is left as it stands: the update's refusal says
+        // so, and nothing reads it.
+        let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, less);
     }
 
     /// The row `name` counts in: its own, which a new name takes as the
@@ -122,12 +148,19 @@ impl Sheds {
     /// Tells each count that stands above zero, with its reason and its
     /// name: the names in the order their first shed came, [`OTHER`] last,
     /// and a name's counts in the reasons' order.
+    ///
+    /// A count is told no lower than a scrape was told it before: the page
+    /// is a counter's, and every rate takes a counter that reads lower for
+    /// a restart. Sheds that a scrape read ahead of their take-back
+    /// ([`Self::take_back`]) so stand on the page until the sheds that
+    /// follow under their reason and name reach that number.
     fn told(&self, mut tell: impl FnMut(ShedReason, &'static str, u64)) {
         let names = self.names.iter().map_while(OnceLock::get).copied();
-        let other = (OTHER, &self.counts[NAMES]);
-        for (name, counts) in names.zip(&self.counts).chain([other]) {
-            for (reason, count) in REASONS.into_iter().zip(counts) {
+        for (name, row) in names.zip(0..).chain([(OTHER, NAMES)]) {
+            let counts = self.counts[row].iter().zip(&self.read[row]);
+            for (reason, (count, read)) in REASONS.into_iter().zip(counts) {
                 let count = count.load(Ordering::Relaxed);
+                let count = read.fetch_max(count, Ordering::Relaxed).max(count);
                 if count > 0 {
                     tell(reason, name, count);
                 }
@@ -156,6 +189,25 @@ impl InProcess {
         } = *unplaced
         {
             self.sheds.count(reason, emptied_by);
+        }
+    }
+
+    /// A host's word that `shed`, which a placing call of this engine
+    /// answered it, is not its request's answer: the shed's count is taken
+    /// back, and any other miss does nothing.
+    ///
+    /// The host asks the request once more inside its own call, and that
+    /// ask's answer counts as any placing call's does ([`Self::place`]): the
+    /// host's call counts its answer once. A scrape that read the count
+    /// meanwhile is told no lower number behind it.
+    #[cold]
+    #[inline(never)]
+    pub fn take_back(&self, shed: &Unplaced) {
+        if let Unplaced::Shed {
+            reason, emptied_by, ..
+        } = *shed
+        {
+            self.sheds.take_back(reason, emptied_by);
         }
     }
 

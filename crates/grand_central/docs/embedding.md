@@ -104,6 +104,10 @@ A supplied spec's record carries none.
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 
+- A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
+  The shed's count is taken back, so the host's call counts its answer once.
+  Any other miss takes nothing back.
+
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
   A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
 

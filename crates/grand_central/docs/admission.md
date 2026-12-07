@@ -1163,6 +1163,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 - A run of the prefill admission behind its first asks the engine again and says so.
   The request is judged and charged once, and books no part of a load limit at the later run.
+  The gateway's one ask more for a pair whose side came free is such an ask too.
 
 - The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
 

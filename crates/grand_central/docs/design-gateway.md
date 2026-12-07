@@ -120,6 +120,15 @@ request ──> route (HTTP or gRPC, any family)
   A side with nobody open is the fleet's own state, and it is the role, the prefills first, whatever side the engine's refusal names.
   Where both sides stand open, the role is the side the engine's refusal names, and the decode's where it names none.
 
+  One refusal is asked of the engine once more ahead of that verdict: a pair's own request that the engine shed for want of a worker.
+  It is asked where each side holds a worker that the request may use and that is available now: ready, with its circuit not open, under its thresholds and under no liveness doubt.
+  A veto can lift between the engine's read of a worker and the gateway's, and classic makes one pass more there.
+  The second answer is the request's, and no pair is asked a third time.
+  The first refusal's count is taken back ahead of the second ask (`InProcess::take_back`), so the engine counts the answer of the call, once.
+  An encode request and a pair under a controller's answer are asked once.
+  A refusal that no veto caused is asked twice in that state too: a stage, a binding's labels or a hard demand that keeps nobody of a side.
+  A pair that the second ask places books no part of its admission's load limits ahead of its send, as a pair asked again behind a prefill's wait books none.
+
   The role's pool gives the verdict.
   A pool that the gateway sheds for overload keeps its overload answer, and the refusal's line names no stage of the engine.
   Any other pool reads as unavailable, whatever stage emptied a side.
