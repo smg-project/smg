@@ -5,14 +5,26 @@
 //! Each case of a keeper runs on a paused clock against a replica played by
 //! hand. The clock moves by the keeper's own waits alone, so the time
 //! between two dials is the wait the keeper took between them.
+//!
+//! The replica listens on a real socket, and a paused clock runs on to the
+//! next timer wherever its runtime finds no task to run. A dial is in the
+//! kernel's hands for a moment. Where the kernel hands a connection over
+//! late, the runtime finds nothing to run, and the clock would run on to
+//! the dial's own bound: the dial would fail with no replica reached. So a
+//! keeper of these cases holds the clock wherever it waits for its replica
+//! ([`ClockHeld`]), and the clock runs through the waits it says alone.
 
 use std::{
     collections::VecDeque,
+    fmt,
+    future::Future,
     net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        mpsc as blocking, Arc,
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -20,23 +32,27 @@ use axum::{extract::Request as HttpRequest, Router};
 use parking_lot::Mutex;
 use tokio::{
     net::TcpListener,
-    sync::mpsc,
+    sync::{
+        mpsc::{self, error::TrySendError},
+        watch,
+    },
     time::{self, Instant},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{service::Routes, transport::Server};
 
 use super::{
-    ending, framed, grpc, held, keeping, leads, not_leader, quiet, settings, snapshot, welcome,
+    ending, framed, grpc, held, leads, not_leader, owner, quiet, settings, snapshot, welcome,
     Frames, Served,
 };
 use crate::{
     service::{
+        client::Link,
         proto,
         protocol::PRINCIPAL_ENTRY,
         worker_follower::{
-            part_of, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY, MAX_RETRY, QUICK_FOR,
-            QUICK_RETRY,
+            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY,
+            MAX_RETRY, QUICK_FOR, QUICK_RETRY,
         },
     },
     store::MemoryStore,
@@ -46,6 +62,185 @@ use crate::{
 /// every wait of a keeper, so a dial that never comes fails its case with
 /// a sentence.
 const LONG: Duration = Duration::from_secs(600);
+
+/// The longest one hold of the clock stands, by the process's own clock:
+/// far past the moment a dial is in its replica's hands. A keeper that
+/// waits for ever lets the clock go behind it, so its case still fails by
+/// its own wait ([`LONG`]), with its sentence.
+const LET_GO: Duration = Duration::from_secs(60);
+
+/// The wait a keeper said that it takes. Each line a keeper says ahead of
+/// a wait states that wait as its `delay`, in the turn of its task that
+/// begins the wait.
+#[derive(Clone, Default)]
+struct Said(Arc<AtomicU64>);
+
+impl Said {
+    /// The wait said since the last call, where one was.
+    fn take(&self) -> Option<Duration> {
+        let nanos = self.0.swap(0, Relaxed).checked_sub(1)?;
+        Some(Duration::from_nanos(nanos))
+    }
+}
+
+impl tracing::Subscriber for Said {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN && metadata.target().ends_with("worker_follower")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        /// The line's `delay`, kept as a count of nanoseconds and one.
+        struct Delay<'a>(&'a AtomicU64);
+
+        impl tracing::field::Visit for Delay<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                if field.name() == "delay" {
+                    self.0.store(spoken(&format!("{value:?}")) + 1, Relaxed);
+                }
+            }
+        }
+
+        event.record(&mut Delay(&self.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The nanoseconds of a wait as a line prints it: a whole number or one
+/// with a fraction, in seconds or in a smaller unit, as `250ms` and
+/// `1.398s` are.
+fn spoken(wait: &str) -> u64 {
+    let unit = wait.trim_start_matches(|digit: char| digit.is_ascii_digit() || digit == '.');
+    let nanos: u64 = match unit {
+        "s" => 1_000_000_000,
+        "ms" => 1_000_000,
+        "µs" => 1_000,
+        "ns" => 1,
+        _ => panic!("a wait in a unit the cases do not read: {wait}"),
+    };
+    let number = &wait[..wait.len() - unit.len()];
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    let whole: u64 = whole.parse().expect("a whole number of the unit");
+    let (mut read, mut place) = (whole * nanos, nanos);
+    for digit in part.bytes() {
+        place /= 10;
+        read += u64::from(digit - b'0') * place;
+    }
+    read
+}
+
+/// A hold on the paused clock: while one stands, the clock runs on to no
+/// timer. A blocking task that runs does that to its runtime's clock. This
+/// one runs until its hold is dropped, and lets go by itself behind
+/// [`LET_GO`].
+struct Hold {
+    _held: blocking::Sender<()>,
+}
+
+impl Hold {
+    fn start() -> Self {
+        let (held, let_go) = blocking::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || {
+            let_go.recv_timeout(LET_GO)
+        }));
+        Self { _held: held }
+    }
+}
+
+/// A keeper's loop that holds the paused clock wherever it waits for its
+/// replica: through a dial, and while a session stands. A turn of the loop
+/// that ends in a wait says that wait ([`Said`]). The clock runs through
+/// it, and is held again at the first turn behind its end. A turn inside a
+/// said wait leaves the clock to run.
+struct ClockHeld<F> {
+    run: Pin<Box<F>>,
+    said: Said,
+    /// The end of the wait the loop said last.
+    waits_until: Option<Instant>,
+    hold: Option<Hold>,
+}
+
+impl<F: Future<Output = ()>> Future for ClockHeld<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let held = &mut *self;
+        held.said.take();
+        let turn = held.run.as_mut().poll(context);
+        let now = Instant::now();
+        if let Some(wait) = held.said.take() {
+            held.waits_until = Some(now + wait);
+        }
+        let waits = held.waits_until.is_some_and(|until| now < until);
+        if turn.is_ready() || waits {
+            held.hold = None;
+        } else if held.hold.is_none() {
+            held.hold = Some(Hold::start());
+        }
+        turn
+    }
+}
+
+/// A case's ear on its keepers. Each keeper of the case starts through it,
+/// and it hears the waits they say on the case's thread.
+struct Hearing {
+    said: Said,
+    /// A second subscriber stays registered beside the case's: with one
+    /// alone a line is on or off by the thread that reaches it first.
+    _beside: tracing::Dispatch,
+    _heard: tracing::subscriber::DefaultGuard,
+}
+
+impl Hearing {
+    fn start() -> Self {
+        let said = Said::default();
+        let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let heard = tracing::subscriber::set_default(said.clone());
+        Self {
+            said,
+            _beside: beside,
+            _heard: heard,
+        }
+    }
+
+    /// A keeper of `settings` as [`LinkKeeper::start`] makes it, over a
+    /// store and a holder of its own, whose loop holds the clock
+    /// ([`ClockHeld`]).
+    fn keeping(&self, settings: WorkerFollowerSettings) -> LinkKeeper {
+        let store = Arc::new(MemoryStore::new());
+        let (objects, call, _) = owner(&store);
+        let link = Link::idle();
+        let (progress, first_snapshot) = watch::channel(false);
+        let run = run(settings, link.clone(), store, objects, call, progress);
+        let (task, stop) = spawned(ClockHeld {
+            run: Box::pin(run),
+            said: self.said.clone(),
+            waits_until: None,
+            hold: None,
+        });
+        LinkKeeper {
+            link,
+            task,
+            stop,
+            first_snapshot,
+            reader: None,
+            cells: Cells::default(),
+        }
+    }
+}
+
+/// Waits until `keeper` holds its first snapshot: its session stands, its
+/// watch holds a place, and no call of the keeper is on its way.
+async fn settled(keeper: &LinkKeeper) {
+    let mut taken = keeper.first_snapshot.clone();
+    let stands = time::timeout(LONG, taken.wait_for(|taken| *taken)).await;
+    let stands = stands.expect("a first snapshot comes in time");
+    assert!(stands.is_ok(), "the keeper's task lives");
+}
 
 /// What a replica played by hand does with one dial of a keeper.
 #[derive(Clone, Copy)]
@@ -94,6 +289,28 @@ impl Replica {
     /// Serves until it is dropped. `dial` says what each dial meets, by
     /// its turn.
     async fn start(dial: fn(usize) -> Dial) -> Self {
+        Self::taking(dial, None).await
+    }
+
+    /// As [`Self::start`], but handed its connections late: it takes one
+    /// connection at a thread's word, once in a millisecond of the
+    /// process's clock. A connection waits for that word as one waits for
+    /// a kernel under load, and the case's runtime finds nothing to run
+    /// meanwhile.
+    async fn late(dial: fn(usize) -> Dial) -> Self {
+        let (say, word) = mpsc::channel(1);
+        std::thread::spawn(move || {
+            // The thread ends where the replica that hears it is dropped.
+            while !matches!(say.try_send(()), Err(TrySendError::Closed(()))) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self::taking(dial, Some(word)).await
+    }
+
+    /// A replica that takes each connection as it comes, or one at each
+    /// `word` where it has one.
+    async fn taking(dial: fn(usize) -> Dial, mut word: Option<mpsc::Receiver<()>>) -> Self {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let (stamped, dials) = mpsc::unbounded_channel();
@@ -108,7 +325,25 @@ impl Replica {
         served.spawn(async move {
             // The dials so far, and the instant of the last one.
             let (mut turns, mut last) = (0, None);
-            while let Ok((stream, _)) = socket.accept().await {
+            loop {
+                let taken = match &mut word {
+                    None => socket.accept().await,
+                    // The connection that stands at the word, with no
+                    // wait for one.
+                    Some(word) => {
+                        if word.recv().await.is_none() {
+                            break;
+                        }
+                        let step = socket.poll_accept(&mut Context::from_waker(Waker::noop()));
+                        let Poll::Ready(taken) = step else {
+                            continue;
+                        };
+                        taken
+                    }
+                };
+                let Ok((stream, _)) = taken else {
+                    break;
+                };
                 let now = Instant::now();
                 if last != Some(now) {
                     turns += 1;
@@ -210,11 +445,15 @@ const DOUBLED_FOURTH: Duration = Duration::from_millis(3_750);
 /// minute when its replica said that it does not lead, naming nobody: the
 /// keeper, and the instant of that word. The minute is far past the quick
 /// time that the keeper's own start began.
-async fn told_after_a_minute(replica: &mut Replica) -> (LinkKeeper, Instant) {
-    let (keeper, _) = keeping(settings(replica.address), &Arc::new(MemoryStore::new()));
+///
+/// The keeper holds the clock while its session stands, so the minute
+/// passes by the case's hand, once the session's calls have landed.
+async fn told_after_a_minute(hearing: &Hearing, replica: &mut Replica) -> (LinkKeeper, Instant) {
+    let keeper = hearing.keeping(settings(replica.address));
     replica.dial().await;
     let session = replica.session().await;
-    time::sleep(Duration::from_secs(60)).await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
     let word = Instant::now();
     let frame = http_body::Frame::data(framed([names_nobody()]));
     session.send(Ok(frame)).unwrap();
@@ -232,13 +471,14 @@ async fn told_after_a_minute(replica: &mut Replica) -> (LinkKeeper, Instant) {
 /// seconds and the part behind the word.
 #[tokio::test(start_paused = true)]
 async fn a_controller_that_starts_again_in_place_is_dialed_a_second_apart() {
+    let hearing = Hearing::start();
     let mut replica = Replica::start(|turn| match turn {
         0 | 6 => Dial::Welcomes,
         5 => Dial::Dead,
         _ => Dial::Refuses,
     })
     .await;
-    let (keeper, word) = told_after_a_minute(&mut replica).await;
+    let (keeper, word) = told_after_a_minute(&hearing, &mut replica).await;
     let mut behind = Vec::new();
     for _ in 0..6 {
         behind.push(replica.dial().await.duration_since(word));
@@ -264,12 +504,13 @@ async fn a_controller_that_starts_again_in_place_is_dialed_a_second_apart() {
 /// the one welcomed, the part behind those 3.75 seconds.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
+    let hearing = Hearing::start();
     let mut replica = Replica::start(|turn| match turn {
         0 | 5 => Dial::Welcomes,
         _ => Dial::Dead,
     })
     .await;
-    let (keeper, word) = told_after_a_minute(&mut replica).await;
+    let (keeper, word) = told_after_a_minute(&hearing, &mut replica).await;
     let mut behind = Vec::new();
     for _ in 0..5 {
         behind.push(replica.dial().await.duration_since(word));
@@ -291,8 +532,9 @@ async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
 /// five and five.
 #[tokio::test(start_paused = true)]
 async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds() {
+    let hearing = Hearing::start();
     let mut replica = Replica::start(|_| Dial::Dead).await;
-    let (keeper, _) = keeping(settings(replica.address), &Arc::new(MemoryStore::new()));
+    let keeper = hearing.keeping(settings(replica.address));
     let started = replica.dial().await;
     let mut dials = vec![Duration::ZERO];
     // Every dial inside the 30 seconds, the first one behind them, and
@@ -319,6 +561,31 @@ async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds
     keeper.stop().await;
 }
 
+/// A dial that its replica is handed late is stamped at its own instant.
+/// The replica takes its connections at a thread's word, once in a
+/// millisecond of the process's clock, as a kernel under load hands them
+/// over, and no dial reaches a replica. The keeper holds the clock through
+/// each dial, so its first five waits read as they do against a replica
+/// that takes each connection at once. With no hold the runtime finds
+/// nothing to run while a connection waits, and the clock runs on to the
+/// dial's bound.
+#[tokio::test(start_paused = true)]
+async fn a_dial_handed_over_late_is_stamped_at_its_own_instant() {
+    let hearing = Hearing::start();
+    let mut replica = Replica::late(|_| Dial::Dead).await;
+    let keeper = hearing.keeping(settings(replica.address));
+    let mut dials = vec![replica.dial().await];
+    for _ in 0..5 {
+        dials.push(replica.dial().await);
+    }
+    let waits: Vec<_> = dials.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let doubled = [250, 500, 1_000].map(Duration::from_millis);
+    assert_eq!(waits[..3], doubled, "as the doubling alone waits");
+    let part = part_of("test-gateway");
+    assert_eq!(waits[3..], [QUICK_RETRY + part, QUICK_RETRY], "{waits:?}");
+    keeper.stop().await;
+}
+
 /// Two gateways of two names that lose their controller at one instant
 /// dial it at one instant three times more, as the doubling alone has
 /// them, and at two instants from their fourth dial on: each waits its own
@@ -326,6 +593,7 @@ async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds
 /// keepers start at one instant against a replica that does not lead.
 #[tokio::test(start_paused = true)]
 async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial() {
+    let hearing = Hearing::start();
     let mut replica = Replica::start(|_| Dial::Refuses).await;
     let names = ["gateway-a", "gateway-b"];
     let parts = names.map(part_of);
@@ -338,7 +606,7 @@ async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial()
             gateway_id: name.to_owned(),
             ..settings(replica.address)
         };
-        keeping(named, &Arc::new(MemoryStore::new())).0
+        hearing.keeping(named)
     });
     // Six dials of each gateway, as they come.
     let mut dials: [Vec<Duration>; 2] = Default::default();
@@ -365,12 +633,16 @@ async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial()
 /// settings name.
 #[tokio::test(start_paused = true)]
 async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
+    let hearing = Hearing::start();
     let mut seed = Replica::start(|_| Dial::Welcomes).await;
     let mut leader = Replica::start(|_| Dial::Welcomes).await;
-    let (keeper, _) = keeping(settings(seed.address), &Arc::new(MemoryStore::new()));
+    let keeper = hearing.keeping(settings(seed.address));
     seed.dial().await;
     let session = seed.session().await;
-    time::sleep(Duration::from_secs(60)).await;
+    // The keeper holds the clock while its session stands: the minute
+    // passes by the case's hand, once the session's calls have landed.
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
     let word = Instant::now();
     let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
     session.send(Ok(frame)).unwrap();
