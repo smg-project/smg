@@ -5164,6 +5164,10 @@ mod callers;
 mod holds;
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds_by_tokens.rs"]
+mod holds_by_tokens;
+
+#[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
 
