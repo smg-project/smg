@@ -321,3 +321,77 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
         );
     }
 }
+
+/// A failed probe writes its verdict only over the entry it read: a leave
+/// the table took while the probe ran stands, and an entry that did not
+/// move turns `Suspected` one version past the one read.
+#[tokio::test]
+async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
+    use crate::gossip_service::GossipService;
+
+    // This node's own server takes the verdict the probe broadcasts to
+    // every member it holds `Alive`, this node among them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind this node");
+    let addr = listener.local_addr().expect("the address of this node");
+    let own = NodeState {
+        address: addr.to_string(),
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([("self".to_string(), own)])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, "self")
+        .prepare(Some(listener))
+        .await
+        .expect("this node's server");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this node's server answers for the duration of the case"
+    )]
+    let served = tokio::spawn(server.serve(std::future::pending::<()>()));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        addr,
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+    );
+    let probe = |read: NodeState| {
+        let probed = controller.connect_to_peer(read);
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), probed)
+                .await
+                .expect("the probe ends")
+        }
+    };
+
+    // The round read the member `Alive` at version 1 and its leave came in
+    // while the probe ran; nothing answers at the member's address.
+    let read = node("member");
+    let left = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..read.clone()
+    };
+    state.write().insert("member".to_string(), left.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&left),
+        "a leave taken while the probe ran stands"
+    );
+
+    // The entry the probe read still stands: the verdict lands on it.
+    state.write().insert("member".to_string(), read.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&NodeState {
+            status: NodeStatus::Suspected as i32,
+            version: 2,
+            ..read
+        }),
+        "the entry the probe read turns Suspected one version on"
+    );
+    served.abort();
+}
