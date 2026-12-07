@@ -2609,6 +2609,27 @@ async fn a_tool_listing_past_the_bytes_of_one_message_fails() {
     assert_eq!(pages, 4);
 }
 
+/// A listing whose items pass the byte bound by a single byte fails.
+#[tokio::test]
+async fn a_listing_one_byte_past_the_byte_bound_fails() {
+    // A text serializes to its letters and two quotes.
+    let first = "x".repeat(MAX_LISTING_BYTES / 2 - 2);
+    let second = "x".repeat(MAX_LISTING_BYTES - MAX_LISTING_BYTES / 2 - 1);
+    let listed = walk_pages(|cursor| {
+        let (item, next) = match cursor {
+            None => (first.clone(), Some("page-2".to_string())),
+            Some(_) => (second.clone(), None),
+        };
+        async move { Ok::<_, ServiceError>((vec![item], next)) }
+    })
+    .await;
+
+    let error = listed
+        .map(|items| items.len())
+        .expect_err("one byte past the byte bound");
+    assert!(error.contains("bytes"), "{error}");
+}
+
 /// A listing of one page is taken as the server sent it, whatever its bytes;
 /// once a listing names a second page its bytes count from its first page.
 #[tokio::test]
