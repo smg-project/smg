@@ -363,8 +363,9 @@ enum Places {
     /// check recurses.
     Every,
     /// A schema object: only the values the converter compiles as schemas
-    /// ([`SCHEMA_KEYWORDS`]), so the literal values of `const`, `enum`,
-    /// `default` and `examples` are never read as schemas.
+    /// under the type the object names ([`SCHEMA_KEYWORDS`]), so the literal
+    /// values of `const`, `enum`, `default` and `examples` are never read as
+    /// schemas.
     Schemas,
     /// An object that maps names to schemas (`properties` and its kin): a
     /// name here is no keyword, and every value is a schema.
@@ -372,35 +373,45 @@ enum Places {
 }
 
 /// The keywords whose value xgrammar's converter compiles as a schema or an
-/// array of schemas (`items` in its object form alone). It never reads `not`,
-/// `if`, `then`, `else` or `contains`, refuses `additionalItems` and
-/// `propertyNames` with another error, and reads a definition only through a
-/// reference: a pair there is left to the engine.
-const SCHEMA_KEYWORDS: [&str; 8] = [
-    "additionalProperties",
-    "allOf",
-    "anyOf",
-    "items",
-    "oneOf",
-    "prefixItems",
-    "unevaluatedItems",
-    "unevaluatedProperties",
+/// array of schemas (`items` in its object form alone), each with the type
+/// its parent must name for the converter to read it, `None` for any parent.
+/// It never reads `not`, `if`, `then`, `else`, `contains` or
+/// `additionalItems`, refuses `propertyNames` with another error, and reads
+/// a definition only through a reference: a pair there is left to the engine.
+const SCHEMA_KEYWORDS: [(&str, Option<&str>); 8] = [
+    ("additionalProperties", Some("object")),
+    ("allOf", None),
+    ("anyOf", None),
+    ("items", Some("array")),
+    ("oneOf", None),
+    ("prefixItems", Some("array")),
+    ("unevaluatedItems", Some("array")),
+    ("unevaluatedProperties", Some("object")),
 ];
 
 /// The keywords whose value maps names to schemas the converter compiles
-/// (`dependencies` and `dependentSchemas` it never reads).
+/// under a parent that names `object` (`dependencies` and
+/// `dependentSchemas` it never reads).
 const NAMED_SCHEMA_KEYWORDS: [&str; 2] = ["patternProperties", "properties"];
 
 impl Places {
-    /// Where the value under `key` of an object read at `self` stands, or
-    /// `None` where the walk does not go.
-    fn below(self, key: &str) -> Option<Self> {
+    /// Where the value under `key` of the object `parent` read at `self`
+    /// stands, or `None` where the walk does not go. A keyword of one type is
+    /// followed under a parent whose `type` names that type, as the converter
+    /// reads it; under any other parent, one with no `type` among them, a
+    /// pair is left to the engine.
+    fn below(self, key: &str, parent: &serde_json::Map<String, Value>) -> Option<Self> {
         match self {
             Self::Every => Some(Self::Every),
             Self::Names => Some(Self::Schemas),
-            Self::Schemas if NAMED_SCHEMA_KEYWORDS.contains(&key) => Some(Self::Names),
-            Self::Schemas if SCHEMA_KEYWORDS.contains(&key) => Some(Self::Schemas),
-            Self::Schemas => None,
+            Self::Schemas if NAMED_SCHEMA_KEYWORDS.contains(&key) => {
+                names_type(parent, "object").then_some(Self::Names)
+            }
+            Self::Schemas => match SCHEMA_KEYWORDS.iter().find(|(keyword, _)| *keyword == key) {
+                Some((_, None)) => Some(Self::Schemas),
+                Some((_, Some(wanted))) => names_type(parent, wanted).then_some(Self::Schemas),
+                None => None,
+            },
         }
     }
 }
@@ -424,7 +435,7 @@ fn unsupported_in(
         }
     }
     for (key, nested) in obj {
-        let Some(below) = places.below(key) else {
+        let Some(below) = places.below(key, obj) else {
             continue;
         };
         match nested {
@@ -1056,9 +1067,11 @@ mod tests {
     /// The bounds rule reads the places the converter compiles alone: a pair
     /// in a literal under `const`, `enum`, `default` or `examples` (or under a
     /// key no schema reads), in a place the converter never reads or refuses
-    /// with another error, or in a definition is served; a schema under a name
-    /// that spells one of those keywords is still read, and the keyword rule
-    /// keeps the walk of vLLM's check through every value.
+    /// with another error, or in a definition is served, and so is a pair
+    /// under a keyword of one type where the parent names another type or
+    /// none; a schema under a name that spells one of those keywords is still
+    /// read, and the keyword rule keeps the walk of vLLM's check through every
+    /// value.
     #[test]
     fn the_bounds_rule_reads_the_places_that_hold_schemas_alone() {
         let pair = r#"{"type":"integer","minimum":10,"maximum":2}"#;
@@ -1076,6 +1089,11 @@ mod tests {
             format!(r#"{{"type":"object","propertyNames":{pair}}}"#),
             format!(r#"{{"type":"array","items":[{{"type":"string"}}],"additionalItems":{pair}}}"#),
             format!(r#"{{"type":"array","items":[{{"type":"string"}},{pair}]}}"#),
+            format!(r#"{{"type":"string","properties":{{"a":{pair}}},"items":{pair}}}"#),
+            format!(r#"{{"type":"integer","additionalProperties":{pair},"prefixItems":[{pair}]}}"#),
+            format!(r#"{{"type":"object","items":{pair},"unevaluatedItems":{pair}}}"#),
+            format!(r#"{{"type":"array","patternProperties":{{"a":{pair}}}}}"#),
+            format!(r#"{{"properties":{{"a":{pair}}},"items":{pair}}}"#),
         ] {
             assert_eq!(xgrammar_refusal_in_text(&schema, false), None, "{schema}");
         }
@@ -1085,6 +1103,10 @@ mod tests {
                 "/properties/const",
             ),
             (format!(r#"{{"type":"array","items":{pair}}}"#), "/items"),
+            (
+                format!(r#"{{"type":["object","null"],"properties":{{"a":{pair}}}}}"#),
+                "/properties/a",
+            ),
             (
                 format!(r#"{{"anyOf":[{{"type":"string"}},{pair}]}}"#),
                 "/anyOf/1",
