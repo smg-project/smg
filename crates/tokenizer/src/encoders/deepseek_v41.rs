@@ -32,7 +32,8 @@ use super::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
         merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
-        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
+        IncomingBlocks, Turn, KEPT_ROLES,
     },
     truthy, RendererProfile,
 };
@@ -421,15 +422,19 @@ fn find_last_turn_index(messages: &[Value]) -> Option<usize> {
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn.
-fn render_message(
+fn render_message<'m>(
     index: usize,
-    messages: &[Value],
+    messages: &'m [Value],
+    carried_tools: Option<&Option<Vec<&'m Value>>>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
 ) -> Result<String, DsEncodingError> {
-    let turn = Turn::read(index, messages)?;
+    let mut turn = Turn::read(index, messages)?;
+    if let Some(tools) = carried_tools {
+        turn.tools.clone_from(tools);
+    }
     let last_user_idx = find_last_turn_index(messages);
     let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
@@ -694,7 +699,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), thinking_mode, params)
+    render_messages(messages.to_vec(), None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -707,10 +712,32 @@ pub fn encode_messages(
     reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: Vec<Value>,
+    mut messages: Vec<Value>,
+    request_tools: Option<&[Value]>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
+    // The request's tools ride on the first system message, or on an empty
+    // system message put ahead of the conversation when none stands (the
+    // engine's rule); they are read where they lie, never copied into it.
+    // The carrier keeps its rank among the system turns: no step below drops
+    // or moves a system turn while tools are defined, and a turn that reads
+    // as a system turn only once its marks (in a key or a value) are stripped
+    // stands ahead of it.
+    let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let mut carrier_rank = 0;
+    if request_tools.is_some() {
+        match messages.iter().position(|m| text(m, "role") == "system") {
+            Some(index) => {
+                carrier_rank = marks::without_marks(&messages[..index])
+                    .iter()
+                    .filter(|m| text(m, "role") == "system")
+                    .count();
+            }
+            None => messages.insert(0, json!({ "role": "system", "content": "" })),
+        }
+    }
+    let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -727,17 +754,30 @@ pub(crate) fn render_messages(
     };
     // Thinking is never dropped from a conversation that defines tools.
     let mut effective_drop_thinking = params.drop_thinking;
-    if full_messages.iter().any(has_tools) {
+    if request_tools.is_some() || full_messages.iter().any(has_tools) {
         effective_drop_thinking = false;
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
         full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
+    let carrier = request_tools.as_ref().and_then(|_| {
+        full_messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| text(m, "role") == "system")
+            .nth(carrier_rank)
+            .map(|(index, _)| index)
+    });
+    let carried_tools: Option<Vec<&Value>> = request_tools
+        .as_deref()
+        .map(tools_from_openai_format)
+        .filter(|tools| !tools.is_empty());
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(
             idx,
             &full_messages,
+            (carrier == Some(idx)).then_some(&carried_tools),
             thinking_mode,
             effective_drop_thinking,
             params.reasoning_effort,
@@ -1172,6 +1212,7 @@ mod tests {
         let err = render_message(
             0,
             &msgs,
+            None,
             ThinkingMode::Chat,
             true,
             None,
@@ -1234,11 +1275,10 @@ mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator and the shim's
-            // `inject_tools_into_first_system_message` apply it: the request's
-            // tools land on the first system message wherever it sits; without
-            // one, an empty system message is inserted up front and carries
-            // them.
+            // Rule D4, as the generator and `render_messages` apply it: the
+            // request's tools land on the first system message wherever it
+            // sits; without one, an empty system message is inserted up front
+            // and carries them.
             if let Some(tools) = case.get("tools").filter(|t| !t.is_null()) {
                 let system_index = messages.iter().position(|m| m["role"] == json!("system"));
                 let index = system_index.unwrap_or_else(|| {
@@ -1462,5 +1502,52 @@ mod tests {
         let text = conversation[0]["content"].as_str().map(str::as_ptr);
         let processed = process_image_messages(conversation).expect("no image token in the text");
         assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
+    }
+
+    fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
+        render_messages(messages, tools, ThinkingMode::Chat, &params(None)).unwrap()
+    }
+
+    fn weather_tools() -> Vec<Value> {
+        vec![json!({ "type": "function", "function": {
+            "name": "lookup_weather",
+            "description": "The weather of a city.",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+        } })]
+    }
+
+    #[test]
+    fn request_tools_render_where_a_copy_would_lay_them() {
+        let tools = weather_tools();
+        let system = json!({ "role": "system", "content": "S" });
+        for (case, messages) in [
+            ("first", vec![system.clone(), user("q")]),
+            ("middle", vec![user("q"), system.clone(), user("r")]),
+            ("absent", vec![user("q")]),
+            (
+                "behind turns that read system once their marks go",
+                vec![
+                    json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
+                    json!({ "ro\u{FDD0}le": "system", "content": "B" }),
+                    system.clone(),
+                    user("q"),
+                ],
+            ),
+        ] {
+            let mut laid = messages.clone();
+            let index = laid
+                .iter()
+                .position(|m| m["role"] == "system")
+                .unwrap_or_else(|| {
+                    laid.insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                });
+            laid[index]["tools"] = Value::Array(tools.clone());
+            assert_eq!(
+                render(messages, Some(&tools)),
+                render(laid, None),
+                "case {case}"
+            );
+        }
     }
 }
