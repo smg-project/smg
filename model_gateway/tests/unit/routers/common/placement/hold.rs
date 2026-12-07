@@ -18,10 +18,12 @@
 //! kept. In the second that send leaves the load limit at its request's end,
 //! with no report of a worker.
 //!
-//! Two cases are of a band's own words, an entry of the admission's
+//! Three cases are of a band's own words, an entry of the admission's
 //! `bands`. The band's longest wait refuses its ticket while another
 //! band's ticket waits on. The band's cap refuses its next request while
-//! another band still takes a ticket.
+//! another band still takes a ticket. The entry's reserve holds the bands
+//! under it at their part of the load limit, while its own band is placed
+//! into the reserve.
 //!
 //! Three more are of a tenant's highest band, the spec's `tenants`. The
 //! engine cuts a request's band to it ahead of the admission, so a request
@@ -491,6 +493,67 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_is_held() {
     let other = RequestHold::default();
     assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
     assert!(other.waits(), "a band that no entry names takes a ticket");
+}
+
+/// A gateway's two regular workers, and its policies under [`banded_spec`]
+/// whose entry reserves half of every load limit. The spec's one load
+/// limit takes one send a worker, so its ceiling is two sends. The bands
+/// under the entry's band -100 read one of them, and that band reads both.
+fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    let workers = [
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ];
+    let registry = Arc::new(pd_registry(&workers));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let words = serde_json::json!({ "reserved_share": 0.5 });
+    policies.set_engine(engine_under(&registry, &banded_spec(words)));
+    (registry, policies)
+}
+
+/// One ask of the gateway's engine for a request of the band -200, which
+/// lies under the entry's band, with `hold` lent.
+fn ask_under_the_entry(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    hold: Option<&RequestHold>,
+) -> Result<Placed, SingleMiss> {
+    let inputs = PlacementInputs {
+        hold,
+        ..PlacementInputs::default()
+    };
+    let stated = || Stated::nothing().of_caller(0, -200);
+    select_single(registry, policies, MODEL, POOL, None, inputs, stated)
+}
+
+/// An entry's reserve keeps its share of a load limit from the bands under
+/// the entry, in a gateway alone. The admission's one entry of `bands`
+/// names the band -100 and reserves half of the load limit, which takes
+/// two sends. A request of the band -200 takes one. The next of that band
+/// finds its band's part full and takes a ticket, with one send free. A
+/// request of the entry's band is placed meanwhile: it takes the reserve's
+/// send. With the first placement given up that send still fills the lower
+/// band's part, and the ticket waits on. Once it is given up too the held
+/// request's turn comes, and it is placed.
+#[tokio::test(start_paused = true)]
+async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
+    let (registry, policies) = reserving();
+    let ask_low = |hold: Option<&RequestHold>| ask_under_the_entry(&registry, &policies, hold);
+    let first = ask_low(None).expect("under its band's part");
+    let hold = RequestHold::default();
+    let held = ask_low(Some(&hold)).is_err();
+    assert!(held, "its band's part is one send");
+    assert!(hold.waits(), "the request takes a ticket");
+    let mut wait = turn(hold, &policies).expect("the request waits");
+    let own = ask(&registry, &policies, None).expect("the reserve's send");
+    drop(first);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waits = futures::poll!(&mut wait).is_pending();
+    assert!(waits, "one send in flight fills the lower band's part");
+    drop(own);
+    let hold = wait.await.expect("the turn comes");
+    let placed = ask_low(Some(&hold));
+    assert!(placed.is_ok(), "the request is placed at its turn");
 }
 
 /// The tenant that the cases' `tenants` holds to the band zero.

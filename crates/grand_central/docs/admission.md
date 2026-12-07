@@ -1488,11 +1488,11 @@ Log lines come at an edge, and none at a request:
   No cell counts that walk.
 
 - **A band's reserve, as built.**
-  Under a spec that states `reserved_share`, a held band's request pays 50.0 to 69.0 instructions more where it passes.
-  It pays 98.1 to 101.0 more at a ticket's issue, and 266.0 to 271.0 across its turn.
+  Under a spec that states `reserved_share`, a held band's request pays 52.0 to 69.6 instructions more where it passes.
+  It pays 99.9 to 104.0 more at a ticket's issue, and 271.1 to 278.5 across its turn.
 
 - **A band above every reserve pays it too**: the price is the judge out of line and the band's level.
-  The multiply reads within the takes: a band under a reserve reads 2.2 fewer to 5.0 more than one above.
+  The multiply of a band under a reserve adds 1.8 to 2.6 where it passes, 4.0 to 4.1 at a ticket's issue and 5.0 to 7.4 across its turn.
 
 - **A spec without the word**: main's six cells and a passing request under `enforce` read level.
   Under a count-only admission that holds its band a passing request reads 3.9 to 5.4 more.
@@ -1947,8 +1947,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    None reads it for a pair under a controller or for an encode request, or over gRPC under a controller.
 
    Built too: a band's reserve, `reserved_share`, in that engine.
-   Under a controller one case of the gateway holds it, under `enforce`.
-   No case of a gateway alone reads a reserve yet.
+   The gateway's cases hold it under `enforce`: one with no controller, and one under a controller.
 
    Built too: ageing, `starvation_threshold_ms`, in that engine.
    No case of the gateway reads a threshold yet.
