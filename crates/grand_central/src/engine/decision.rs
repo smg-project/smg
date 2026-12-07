@@ -1259,6 +1259,44 @@ impl Decision {
         }
     }
 
+    /// The answer of a road that makes no decision for a host that asks to
+    /// be asked again ([`AffinityRows::asks_again`]): a pick of no target,
+    /// made ahead of every profile. No filter was asked about a holder. It
+    /// never leaves the engine: the host that asked names the request's
+    /// holders again and asks once more.
+    ///
+    /// [`AffinityRows::asks_again`]: super::AffinityRows::asks_again
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again() -> Self {
+        Self::Pick(Pick::default())
+    }
+
+    /// [`Self::again`] from a draw of the profile at `profile`, whose
+    /// filters were asked about each holder named and kept none: the pick
+    /// of no target names that profile in its trace
+    /// ([`Trace::made_under`]). The host then names past those holders and
+    /// asks none of them again.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again_under(profile: u16) -> Self {
+        let mut pick = Pick::default();
+        pick.trace.profile = profile;
+        Self::Pick(pick)
+    }
+
+    /// Whether a road made no decision and asks to be asked again
+    /// ([`Self::again`]), and then whether a draw's filters refused each
+    /// holder named ([`Self::again_under`]). `None` for a decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn asks_again(&self) -> Option<bool> {
+        match self {
+            Self::Pick(pick) if pick.targets.is_empty() => Some(pick.trace.made_under().is_some()),
+            Self::Pick(_) | Self::Shed(_) | Self::Queue(_) => None,
+        }
+    }
+
     /// This decision, its refusal naming the side of a pair it is for
     /// ([`Shed::side`]). A pick and a queue ticket pass as they are.
     #[must_use]

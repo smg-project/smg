@@ -31,6 +31,7 @@ mod counted;
 mod draws;
 mod retries;
 mod standing_rows;
+mod taken_up;
 mod turns;
 
 const MODEL: &str = "model-a";

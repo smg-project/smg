@@ -1832,6 +1832,54 @@ struct Buffers {
     /// ([`Constraints::counted`]): the word a pair's door states to the
     /// scratch ([`Scratch::count_among`]). No other decision reads them.
     counted: Vec<u32>,
+    /// The draw behind which a decision made with these buffers answered a
+    /// host that it asks to be asked again ([`run_drawn_written`]): that
+    /// host's next ask takes the draw up where it stopped. `None` but
+    /// between those two asks.
+    #[cfg(feature = "in-process")]
+    left: Option<DrawLeft>,
+}
+
+/// A draw that made no decision for a host that asks to be asked again
+/// ([`run_drawn_written`]), as its buffers keep it for that host's next
+/// ask: whose draw it is, the seed's stream behind its last value, and
+/// whether it kept rows. The rows it kept stand in the buffers, and the
+/// records it wrote stand in the host's rows. Any decision made with
+/// either in between writes over them, so the draw stands only until the
+/// next borrow of the thread's buffers ([`Buffers::leave`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+struct DrawLeft {
+    of: DrawOf,
+    state: u64,
+    drew: bool,
+}
+
+/// Whose draw a [`DrawLeft`] is: the request by its seed and its decision's
+/// instant, and the profile and the list's fixed rows by their places. A
+/// host asks its two asks within one call, of one engine and over one
+/// list, so the ask behind an answer states all of it as its draw did. A
+/// draw that another request left is taken up by no ask ([`taken_up`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrawOf {
+    seed: u64,
+    instant: u64,
+    profile: usize,
+    list: (usize, usize),
+}
+
+#[cfg(feature = "in-process")]
+impl DrawOf {
+    /// The draw of `facts` under `profile` over a list's `fixed` rows.
+    fn of(profile: &Arc<Profile>, facts: &RequestFacts<'_>, fixed: &[Candidate]) -> Self {
+        Self {
+            seed: facts.seed,
+            instant: facts.now_micros,
+            profile: Arc::as_ptr(profile).addr(),
+            list: (fixed.as_ptr().addr(), fixed.len()),
+        }
+    }
 }
 
 /// What a front that wrote a list's every row says of them to the scratch
@@ -1850,6 +1898,25 @@ struct WholeRows {
 }
 
 impl WholeRows {
+    /// What a draw left with the buffers says in this word's place
+    /// ([`Buffers::leave`]): a count no slice has, so no pass reads it for
+    /// its rows ([`Self::of`]). The next borrow of the thread's buffers
+    /// takes it back as it takes any word ([`Self::take_back`]): it stands
+    /// until that borrow and no longer.
+    #[cfg(feature = "in-process")]
+    const LEFT: Self = Self {
+        at: 0,
+        len: usize::MAX,
+        key: 0,
+    };
+
+    /// Whether the word is a draw's ([`Self::LEFT`]), and no borrow of the
+    /// thread's buffers came behind it.
+    #[cfg(feature = "in-process")]
+    fn is_left(&self) -> bool {
+        self.len == usize::MAX
+    }
+
     /// The word of `rows` as their front wrote them, with the list's `key`.
     #[cfg(feature = "in-process")]
     fn said(rows: &[Candidate], key: u64) -> Self {
@@ -1928,6 +1995,22 @@ impl Buffers {
     #[inline(always)]
     fn no_whole(&mut self) {
         self.whole.take_back();
+    }
+
+    /// Keeps a draw that made no decision for the next ask of the host it
+    /// answered ([`DrawLeft`]): whose it is, the seed's stream at `state`
+    /// and whether it `drew` rows. It says so in the place of the word of
+    /// whole rows ([`WholeRows::LEFT`]), which every borrow of the thread's
+    /// buffers takes back. So the ask on the next borrow finds the word and
+    /// its draw, and an ask that another borrow came ahead of finds neither
+    /// ([`Scratch::keep_left`]). Out of line: the draw's other roads hold
+    /// none of it.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn leave(&mut self, of: DrawOf, state: u64, drew: bool) {
+        self.left = Some(DrawLeft { of, state, drew });
+        self.whole = WholeRows::LEFT;
     }
 
     /// The word a front said of the rows it wrote whole, where it was said
@@ -2262,6 +2345,19 @@ impl Buffers {
         join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
+    /// [`Self::join_named`] for a host that may ask to be asked again
+    /// ([`join_or_none`]): none where the draw makes no decision.
+    #[inline(always)]
+    fn join_or_none(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        named: &AffinityRows<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> Option<f32> {
+        join_or_none(facts, named, candidates, keep, &mut self.kept)
+    }
+
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
     #[inline(always)]
     fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
@@ -2575,6 +2671,29 @@ impl Scratch {
     #[inline(always)]
     pub(crate) fn first_alone(&mut self, first_alone: bool) {
         self.single.first_alone = first_alone;
+    }
+
+    /// Drops the draw that an answer to ask again left with this scratch
+    /// ([`DrawLeft`]), where one stands. A decision that answers so ahead
+    /// of every draw states it: the ask behind its answer then takes up no
+    /// draw of an earlier request.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn forget_draw(&mut self) {
+        self.single.left = None;
+    }
+
+    /// Drops the draw left with this scratch ([`DrawLeft`]) unless the
+    /// thread's last borrow left it: the word that a draw leaves in the
+    /// place of [`Self::whole`]'s then still stands ([`Buffers::leave`]).
+    /// Any borrow in between took that word back, and the decision made on
+    /// it wrote the rows the draw kept or the records the draw wrote. The
+    /// thread's buffers state this ahead of the borrow of an ask behind an
+    /// answer, so that ask takes up a draw only as it was left.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keep_left(&mut self) {
+        if !self.single.whole.is_left() {
+            self.single.left = None;
+        }
     }
 
     /// States what a front wrote of the rows it hands this scratch's
@@ -5147,12 +5266,143 @@ fn join_named(
     mean
 }
 
+/// [`join_named`] for a host that may ask to be asked again
+/// ([`AffinityRows::asks_again`]): the same rows join, in the same order.
+/// `None` where the host does ask and no holder it named stands among the
+/// rows kept: the draw kept none, and the filters refused each one asked
+/// here. Nothing has joined then, the rows kept are the rows drawn, and no
+/// warming row is asked.
+///
+/// The holders join first, by [`join_named`]'s own test of a row, and the
+/// host's word is read where the rows kept did not grow: a join that keeps
+/// a holder pays one compare for it.
+fn join_or_none(
+    facts: &RequestFacts<'_>,
+    named: &AffinityRows<'_>,
+    candidates: &[Candidate],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+) -> Option<f32> {
+    let mean = mean_in_flight(facts, candidates, kept);
+    let drawn = kept.len();
+    for holder in named.holders {
+        let row = holder.row;
+        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
+            kept.push(row);
+        }
+    }
+    if kept.len() == drawn && named.asks_again() && !draws_a_holder(named, kept) {
+        return None;
+    }
+    for &row in named.warming {
+        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
+            kept.push(row);
+        }
+    }
+    Some(mean)
+}
+
+/// Whether a row of `kept` is a holder `named` names: the draw itself kept
+/// one, so the join pushed none ([`join_or_none`]). Out of line: asked only
+/// where no holder joined a full naming.
+#[cold]
+#[inline(never)]
+fn draws_a_holder(named: &AffinityRows<'_>, kept: &[u32]) -> bool {
+    named
+        .holders
+        .iter()
+        .any(|holder| kept.contains(&holder.row))
+}
+
+/// What a draw of the profile at `index` that handed out no target answers
+/// a host that asks to be asked again ([`AffinityRows::asks_again`]), ahead
+/// of the whole pass: `None` for every other host, and the pass decides.
+///
+/// The pass would decide by a full naming none of whose holders is known
+/// to pass. Behind a draw that kept rows (`drew`) and a join of the rows
+/// named, a holder among `kept` passed: the pass decides. With none there
+/// the filters refused each holder, and the answer names the profile
+/// ([`Decision::again_under`]).
+///
+/// A draw that kept nobody asked about no holder. Its filters are asked
+/// here of each holder named, up to the first that passes (`passes`, which
+/// writes the holder's record first): the pass decides behind one that
+/// does, and the answer names the profile where none does. So the host
+/// asks its own test of no holder behind either draw. `passes` is `None`
+/// under a picker that the rows named do not join: no filter is asked, and
+/// the answer says so ([`Decision::again`]).
+///
+/// Cold and out of line: a draw that hands out a target never comes here.
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn again_behind_draw(
+    index: u16,
+    named: &AffinityRows<'_>,
+    drew: bool,
+    kept: &[u32],
+    passes: Option<&mut dyn FnMut(u32) -> bool>,
+) -> Option<Decision> {
+    if !named.asks_again() {
+        return None;
+    }
+    if drew {
+        return (!draws_a_holder(named, kept)).then(|| Decision::again_under(index));
+    }
+    let Some(passes) = passes else {
+        return Some(Decision::again());
+    };
+    let stands = named.holders.iter().any(|holder| passes(holder.row));
+    (!stands).then(|| Decision::again_under(index))
+}
+
+/// The draw that the last ask of a host left in `buf` ([`DrawLeft`]), for
+/// this ask to take up: `None` where none stands, which is every decision
+/// but the ask behind an answer to ask again. Whatever stands is taken out
+/// of the buffers here, so no later decision finds it. One read and one
+/// write of the buffers on that road, and the rest out of line.
+#[cfg(feature = "in-process")]
+#[inline(always)]
+fn draw_left(
+    buf: &mut Buffers,
+    profile: &Arc<Profile>,
+    facts: &RequestFacts<'_>,
+    fixed: &[Candidate],
+) -> Option<DrawLeft> {
+    let left = buf.left.take()?;
+    taken_up(left, profile, facts, fixed)
+}
+
+/// [`draw_left`] where a draw stood: it is handed on to the ask that
+/// follows its answer ([`AffinityRows::asked_again`]), where it is this
+/// request's own under `profile` over the list of `fixed` ([`DrawOf`]). Any
+/// other draw is dropped: its host never asked again.
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn taken_up(
+    left: DrawLeft,
+    profile: &Arc<Profile>,
+    facts: &RequestFacts<'_>,
+    fixed: &[Candidate],
+) -> Option<DrawLeft> {
+    let again = facts.named.is_some_and(|named| named.asked_again());
+    (again && left.of == DrawOf::of(profile, facts, fixed)).then_some(left)
+}
+
 /// The picker's order of a draw the rows a host named join
 /// ([`Picker::joined_by_named`]): the named rows join the rows drawn
 /// ([`join_named`]) and the stages are handed the drawn rows' mean in
 /// flight. Out of line: a draw nothing joins keeps the code it had.
+///
+/// `AGAIN` is the word of a draw whose host may ask to be asked again
+/// ([`AffinityRows::asks_again`]). The rows then join by
+/// [`join_or_none`], and where it answers none no stage is asked and no
+/// target handed out: the filters kept no holder of a full naming. The
+/// word is a parameter of the type, so the order of any other draw is the
+/// code it was.
 #[inline(never)]
-fn order_joined(
+fn order_joined<const AGAIN: bool>(
     profile: &Profile,
     after: &RequestFacts<'_>,
     named: AffinityRows<'_>,
@@ -5161,7 +5411,14 @@ fn order_joined(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let mean = buf.join_named(after, &named, candidates, keep);
+    let mean = if AGAIN {
+        let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
+            return;
+        };
+        mean
+    } else {
+        buf.join_named(after, &named, candidates, keep)
+    };
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
@@ -5256,6 +5513,13 @@ fn run_drawn(
         }),
         "each list of rows named stands at or under the profile's sample"
     );
+    // A host that asks to be asked again asks the draw over rows written
+    // when asked ([`run_drawn_written`]), and is answered ahead of every
+    // other road: this draw holds no test of its word.
+    debug_assert!(
+        facts.named.is_none_or(|named| !named.asks_again()),
+        "no host asks this draw to be asked again"
+    );
     // A picker that read no value of the stream left the seed as it was.
     let resumed;
     let after = if draw.state() == facts.seed {
@@ -5277,7 +5541,7 @@ fn run_drawn(
                 // The rows named are few: each is asked a call a filter,
                 // which answers as the folded test does.
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-                order_joined(
+                order_joined::<false>(
                     profile,
                     after,
                     named,
@@ -5815,6 +6079,34 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// request, and a draw that stepped aside here wrote every row one by one
 /// on its way to the pass. A debug build asserts it.
 ///
+/// `AGAIN` is the word of a host that may ask to be asked again
+/// ([`AffinityRows::asks_again`]), a parameter of the type: under `false`
+/// the draw runs the statements it ran. The compiler lays that instance's
+/// registers otherwise than it laid the one function's: the write of each
+/// row named costs 5 instructions more, counted with Callgrind. A draw
+/// that is named no row pays nothing for it. Under `true` a draw that
+/// hands out no target answers such a host ahead of the whole pass and of
+/// its writes ([`again_behind_draw`]): the join kept no holder of a full
+/// naming ([`join_or_none`]), or the draw kept nobody. The host's table
+/// says that word only for a profile whose picker the rows named join. A
+/// request of another profile that shares the table may meet a picker
+/// they do not join, with the word said: it is answered behind its draw,
+/// ahead of the stages.
+///
+/// The draw behind such an answer is kept with the buffers
+/// ([`DrawLeft`]), and the host's next ask takes it up
+/// ([`AffinityRows::asked_again`]): the rows kept, the records written and
+/// the seed's stream stand as the draw left them. So no value is drawn
+/// twice and no picker draws once more, and the decision is the one a host
+/// that asked its test first is given by one ask. Any other ask drops a
+/// draw that it finds ([`draw_left`]).
+///
+/// The draw stands only until the next borrow of the thread's buffers
+/// ([`Buffers::leave`]). A decision made on the thread between the two
+/// asks, as by a filter the host's own test asks, writes the rows kept and
+/// the records: the ask behind it then finds no draw
+/// ([`Scratch::keep_left`]) and draws for itself, by the same seed.
+///
 /// In a gateway's own process alone: no other host keeps its rows in two
 /// halves.
 #[cfg(feature = "in-process")]
@@ -5823,7 +6115,7 @@ fn unwritten(fixed: &Candidate) -> Candidate {
     reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
 )]
 #[inline(never)]
-fn run_drawn_written(
+fn run_drawn_written<const AGAIN: bool>(
     engine: &Engine,
     index: u16,
     vetoed: AllVetoed,
@@ -5838,11 +6130,27 @@ fn run_drawn_written(
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
-    #[cfg(debug_assertions)]
-    for (row, fixed) in rows.iter_mut().zip(fixed) {
-        *row = unwritten(fixed);
+    // A host that was answered to ask again asks here once more, and takes
+    // its draw up as it was left: the rows kept, the records written and
+    // the seed's stream behind it. No value is drawn a second time, and
+    // nothing the draw left is reset.
+    //
+    // Every other draw runs the statements below in the order they had
+    // before this word. The order is counted: with the seed's stream
+    // opened ahead of the reserve, a draw paid 2 instructions more for
+    // each row named, counted with Callgrind.
+    let left = if AGAIN {
+        draw_left(buf, profile, facts, fixed)
+    } else {
+        None
+    };
+    if left.is_none() {
+        #[cfg(debug_assertions)]
+        for (row, fixed) in rows.iter_mut().zip(fixed) {
+            *row = unwritten(fixed);
+        }
+        buf.reserve_empty(fixed.len());
     }
-    buf.reserve_empty(fixed.len());
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     // A request held to places is the whole pass's, which opens its set
@@ -5852,7 +6160,10 @@ fn run_drawn_written(
         !places::stated(cx),
         "a request held to places is asked no draw over rows written when asked"
     );
-    let drew = {
+    let drew = if let Some(left) = left {
+        draw = Draw::new(left.state);
+        left.drew
+    } else {
         // The row a draw lands on, written at its place: the written
         // record is the one the filters are asked about.
         let mut ask = |fixed: &Candidate| {
@@ -5905,7 +6216,15 @@ fn run_drawn_written(
                     }
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-                order_joined(profile, after, named, rows, &mut keep, buf, &mut targets);
+                order_joined::<AGAIN>(profile, after, named, rows, &mut keep, buf, &mut targets);
+            }
+            // No row named joins this picker's draw, so no filter is asked
+            // about a holder here: a host that asks to be asked again is
+            // answered ahead of the stages, and its next ask takes the
+            // draw up.
+            Some(named) if AGAIN && named.asks_again() => {
+                buf.leave(DrawOf::of(profile, facts, fixed), draw.state(), drew);
+                return Decision::again();
             }
             _ => {
                 let band = buf.combine(profile, after, rows);
@@ -5926,6 +6245,33 @@ fn run_drawn_written(
                 trace,
                 session_verdict: SessionVerdict::None,
             });
+        }
+    }
+    // The draw handed out no target. A host that asks to be asked again is
+    // answered ahead of the pass and of its writes, but where the filters
+    // keep a holder it named: the word is the form's, and no other holds
+    // this. Its next ask takes the draw up, so the pass behind it reads
+    // the stream where this draw left it.
+    if AGAIN {
+        if let Some(named) = &after.named {
+            // The filters' word on the holder at a place, its record
+            // written first: asked behind a draw that kept nobody, under a
+            // picker that the rows named join.
+            let mut passes = |place: u32| {
+                let at = place as usize;
+                let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+                    return false;
+                };
+                write(fixed, row);
+                let row = &*row;
+                profile.filters.iter().all(|f| f.keep(facts, row, cx))
+            };
+            let joined = profile.picker.joined_by_named();
+            let passes: Option<&mut dyn FnMut(u32) -> bool> = joined.then_some(&mut passes);
+            if let Some(again) = again_behind_draw(index, named, drew, &buf.kept, passes) {
+                buf.leave(DrawOf::of(profile, facts, fixed), draw.state(), drew);
+                return again;
+            }
         }
     }
     // The draw says nothing of the pool: the whole pass reads every row,
@@ -11698,6 +12044,26 @@ impl Engine {
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
     }
 
+    /// Whether the rows a host names for a decision of `phase` for `model`
+    /// join a draw of the profile whose cap [`Self::affinity_rows_cap`]
+    /// answers, over a list of `rows` rows: the picker takes them
+    /// ([`Picker::joined_by_named`]), and a list of that size is the
+    /// profile's to draw from ([`Self::drawn_for`] reads the same floor).
+    /// The join asks that profile's filters about each holder named, so a
+    /// host whose naming may hide a holder behind refused ones can leave
+    /// that question to the draw ([`AffinityRows::asks_again`]). Under any
+    /// other picker no filter is asked about a row named, and a smaller
+    /// list is written whole and asked no draw: the host asks the pass's
+    /// test itself ([`Self::keeps_for`]). `false` where no binding matches.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn affinity_rows_join(&self, model: &str, phase: Phase, rows: usize) -> bool {
+        self.holders(model, phase)
+            .is_some_and(|(_, index, profile)| {
+                let from = self.written_from.get(usize::from(index));
+                profile.picker.joined_by_named() && from.is_some_and(|&from| rows >= from)
+            })
+    }
+
     /// Whether the profile a decision of `phase` for `model` resolves to
     /// reads affinity by its own stages: the word of [`Self::needs_for`]
     /// less the binding's shadow profile, its sessions rule and, for a
@@ -12173,6 +12539,23 @@ impl Engine {
         self.drawn_as::<false>(facts, pool, rows)
     }
 
+    /// [`Self::drawn_for`] for the decision of a host that may ask to be
+    /// asked again ([`AffinityRows::asks_again`]): the same question, in
+    /// line there. It is a second entry so that [`Self::drawn_for`] keeps
+    /// the one caller it had, which runs it in line: called from both
+    /// decisions it was built once out of line, 20 to 43 instructions a
+    /// decision more on every road, counted with Callgrind.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_or_again(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<Drawn> {
+        self.drawn_as::<false>(facts, pool, rows)
+    }
+
     /// Whether [`Self::drawn_for`] is asked of a retry over a pool of
     /// `rows` rows: the two tests of the size its host and that question
     /// read ahead of the request's binding. A retry names a worker tried,
@@ -12408,12 +12791,20 @@ impl Engine {
     /// looks at the list read the rows at the places alone. So where the
     /// profile's filters fold into one test of a row ([`Self::folds`]),
     /// its host may write the records at the places alone.
+    ///
+    /// `AGAIN` is the word of a host that may ask to be asked again
+    /// ([`AffinityRows::asks_again`]). Under it a draw that keeps no
+    /// holder of a full naming makes no decision, and neither does the
+    /// pass behind a draw that kept nobody: the answer is a pick of no
+    /// target ([`Decision::again_under`], [`Decision::again`]). The word
+    /// is a parameter of the type: under `false` the decision is the code
+    /// it was, and no naming handed it asks.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
     )]
-    pub(crate) fn decide_drawn(
+    pub(crate) fn decide_drawn<const AGAIN: bool>(
         &self,
         drawn: Drawn,
         facts: &RequestFacts<'_>,
@@ -12432,7 +12823,7 @@ impl Engine {
         }
         // The draw's two words go apart, a register each: the three
         // fields of a `Drawn` are handed as one packed word.
-        run_drawn_written(
+        run_drawn_written::<AGAIN>(
             self,
             drawn.index,
             drawn.vetoed,
@@ -12558,7 +12949,7 @@ impl Engine {
             }
         };
         let mut decision =
-            self.decide_drawn(drawn, facts, pool, fixed, rows, &mut once, cx, scratch);
+            self.decide_drawn::<false>(drawn, facts, pool, fixed, rows, &mut once, cx, scratch);
         // A shed and the all-vetoed rule's pick claim nothing. A shed names
         // no worker: under a rule without a TTL the key it read gives its
         // room back. The engine hands a host that keeps [`Engine::new`]'s

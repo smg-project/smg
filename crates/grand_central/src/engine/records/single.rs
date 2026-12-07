@@ -14,7 +14,7 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
-use super::{vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
@@ -71,6 +71,10 @@ impl PoolRecords {
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
+    ///
+    /// `AGAIN` is the word of [`decide_or_again`]'s draw, handed on to the
+    /// engine's: a parameter of the type, so [`decide`]'s draw is the code
+    /// it was.
     // In line at its one caller: a plain draw's decision pays no call for
     // it.
     #[inline(always)]
@@ -78,7 +82,7 @@ impl PoolRecords {
         clippy::too_many_arguments,
         reason = "one decision's inputs and the calling thread's two buffers"
     )]
-    fn draw(
+    fn draw<const AGAIN: bool>(
         &self,
         engine: &Engine,
         drawn: Drawn,
@@ -96,7 +100,7 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let decision = engine.decide_drawn(
+        let decision = engine.decide_drawn::<AGAIN>(
             drawn,
             facts,
             unsaid,
@@ -392,7 +396,54 @@ pub fn decide(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    decide_as::<false, false>(engine, pool, workers, live, facts, cx)
+    decide_as::<false, false, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a host that may ask to be asked again
+/// ([`AffinityRows::asks_again`]): the engine's decision of a single
+/// request in a host's own process, where it names the request's holders.
+/// The decision is [`decide`]'s, target for target and in its trace.
+///
+/// What differs is the answer to a naming that fills its cap. The draw
+/// holds the holders named to its filters where they join it, and where it
+/// keeps none it makes no decision ([`Engine::decide_drawn`]). Every other
+/// road of [`decide`] would decide by that naming as it stands, so here a
+/// full naming is answered ahead of each of them, before a record is
+/// written ([`Decision::again`]). The host then asks the pass's test of
+/// its holders itself, as it does ahead of a decision that it asks by
+/// [`decide`], and asks here once more
+/// ([`AffinityRows::asked_again`]). That ask's draw is the one the answer
+/// left: no value of the seed is drawn twice. Where a decision was made
+/// on the thread's buffers between the two asks, as by a filter that the
+/// host's test asks, the draw is dropped ([`keep_left`]) and that ask
+/// draws for itself by the same seed.
+///
+/// A request that names no row, or a naming that says nothing of its cap,
+/// is [`decide`]'s own and never comes here: the host's lookup knows which
+/// naming it hands, and asks [`decide`] itself. So [`decide`] holds none of
+/// this and no test for it, and neither decision pays a test of the word.
+///
+/// [`AffinityRows::asks_again`]: crate::engine::AffinityRows::asks_again
+/// [`AffinityRows::asked_again`]: crate::engine::AffinityRows::asked_again
+pub(crate) fn decide_or_again(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    debug_assert!(
+        facts.named.is_some_and(|named| named.says_cap()),
+        "a naming that says nothing of its cap is asked the plain decision"
+    );
+    // The ask behind an answer takes the draw up only where the thread's
+    // buffers were lent to nobody since: a decision made on them between
+    // the two asks wrote the rows and the records the draw left.
+    if facts.named.is_some_and(|named| named.asked_again()) {
+        keep_left();
+    }
+    decide_as::<false, false, true>(engine, pool, workers, live, facts, cx)
 }
 
 /// [`decide`] for a retry that names a worker it tried, as the engine's
@@ -424,7 +475,7 @@ pub(crate) fn decide_retried(
         !facts.tried.is_empty(),
         "a retry that comes here names a worker it tried"
     );
-    decide_as::<false, true>(engine, pool, workers, live, facts, cx)
+    decide_as::<false, true, false>(engine, pool, workers, live, facts, cx)
 }
 
 /// [`decide`] for a request whose binding's canary is asked where the
@@ -447,14 +498,15 @@ pub(crate) fn decide_by_request(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    decide_as::<true, false>(engine, pool, workers, live, facts, cx)
+    decide_as::<true, false, false>(engine, pool, workers, live, facts, cx)
 }
 
-/// The body of [`decide`], of [`decide_by_request`] under `ASKED` and of
-/// [`decide_retried`] under `RETRY`. Each form is a parameter of the
-/// type, so [`decide`] holds no test of either.
+/// The body of [`decide`], of [`decide_by_request`] under `ASKED`, of
+/// [`decide_retried`] under `RETRY` and of [`decide_or_again`] under
+/// `AGAIN`. Each form is a parameter of the type, so [`decide`] holds no
+/// test of any.
 #[inline(always)]
-fn decide_as<const ASKED: bool, const RETRY: bool>(
+fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     engine: &Engine,
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
@@ -529,9 +581,27 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             None
         } else if ASKED {
             engine.drawn_by_request(facts, &unsaid, pool.len())
+        } else if AGAIN {
+            // The same question by an entry of this form's own: the plain
+            // form's stays the one caller of its entry.
+            engine.drawn_or_again(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
+        // A host that asks to be asked again is answered here on every
+        // road but the draw that claims nothing, over a request held to no
+        // places: that draw holds the holders named to its filters where
+        // they join it, and answers for itself. No draw stands behind the
+        // answer made here, and the scratch is told so: the ask that
+        // follows takes up none. The form is [`decide_or_again`]'s: no
+        // other form holds this test.
+        if AGAIN
+            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && facts.named.is_some_and(|named| named.asks_again())
+        {
+            scratch.forget_draw();
+            return Decision::again();
+        }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
             // A request held to places is asked no draw at any size of its
             // list: the whole pass opens its set with the places, so no
@@ -539,7 +609,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             // by one on its way there. The test stands here for the draw's
             // own, which asks none ([`Engine::decide_drawn`]).
             if cx.places.is_none() {
-                return pool.draw(
+                return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
             }

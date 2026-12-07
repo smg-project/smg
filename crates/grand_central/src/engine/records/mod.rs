@@ -93,7 +93,9 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
-pub(crate) use self::single::{decide_by_canary, decide_by_request, decide_retried, pick_drawn};
+pub(crate) use self::single::{
+    decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
+};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch},
@@ -2701,6 +2703,24 @@ fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
     buffers.scratch.first_alone(false);
     buffers.scratch.no_whole();
     decide(&mut buffers)
+}
+
+/// Keeps the draw that the thread's last borrow left with its scratch for
+/// the ask that follows, and drops one that any other borrow came behind
+/// ([`Scratch::keep_left`]): the decision made on that borrow wrote the
+/// rows and the scratch the draw stood in. An ask behind an answer states
+/// it ahead of its own borrow ([`single::decide_or_again`]), which takes
+/// the scratch's word back as every borrow does. Buffers that a decision
+/// holds are left as they are: an ask made from inside that decision takes
+/// buffers of its own, which hold no draw.
+#[cold]
+#[inline(never)]
+fn keep_left() {
+    BUFFERS.with(|buffers| {
+        if let Ok(mut buffers) = buffers.try_borrow_mut() {
+            buffers.scratch.keep_left();
+        }
+    });
 }
 
 #[cfg(test)]

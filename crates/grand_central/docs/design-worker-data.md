@@ -367,9 +367,9 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A table read between the chain index's link of a model's first block and its count for that worker reads the worker as holding none.
   The index then names nobody for that worker until the table's next read, as for any worker's first block under an index that already holds one.
   Counting ahead of the link, in the index's own crate, ends it.
-- **[built]** A naming that fills the picker's sample is held to the pass's own test before the decision.
+- **[built]** A naming that fills the picker's sample is held to the pass's own test.
   Past the sample the holders named are a draw: of the index's deepest holders, or of a tree's match.
-  A draw full of holders that the pass refuses would hide one that it takes.
+  A draw full of refused holders would hide one that the pass takes.
 
   A table of placements that a host lends has a rule of its own, above.
   There a boundary whose holders the pass refuses is passed for the next, and the test also asks whether a soft filter steps aside.
@@ -382,6 +382,11 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The index's lookup reads within the workers not refused.
   A tree's match is drawn again among its other workers, with no second walk of the tree.
 
+  A plain single decision is not asked that test ahead: its own draw puts the profile's filters to each holder named.
+  Where they keep none, the draw makes no decision, and the engine reads once more and asks it again.
+  So a full sample whose holder passes pays no test of its own.
+  Any other decision has the test asked ahead of it: one behind a step, a canary or a second profile, and one that draws nothing, as over a list of fewer than sixteen workers.
+
   The holders of that second read are asked in the lookup's own order: the deepest first, and those of one depth in a drawn order.
   Those that pass stand, a sample of them at most.
   Where none does, the first naming stands, and the pass rules on its rows itself.
@@ -390,6 +395,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The holders named first are a draw of the sample, tested behind the draw.
   Classic takes its deepest holders among the workers it may send to.
   Where none of the deepest it drew is one, it reads every such holder (`top_group`).
+
   And the samples are five: where every holder within five samples is refused, a holder that the pass takes is not named.
   The request is then decided among the first naming's rows, where classic follows that holder.
 
@@ -397,6 +403,10 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The second read is the index's: the hash table is not read again, and its holders past the sample are not asked.
   Where the naming asks the index nothing, a full sample stands as made and the test is not asked.
   That is so under a hash index whose host lends no table, until the model's first cache event.
+
+  A fourth bound is the count's.
+  A naming short of its sample is not read past, also where the sample cut its lookup: the record of sent prefixes and the index can name one worker twice, and it counts once.
+  The draw's own ask leaves that corner: whoever asks the test, it is asked by the count of holders that stand.
 
   The test answers none where the pass alone can say which rows stay, and the naming then stands as made.
   That is so under a filter that does not answer row by row, and under one that declares the naming's column or the key's counts.
