@@ -19,7 +19,11 @@
 //! Geometry: a length between [`SMALLEST`] and [`LARGEST`] is served from the
 //! class of its next power of two (ten classes, 256 KiB to 128 MiB), so one
 //! class serves every length up to its size and the pages past the length
-//! are never touched; a length outside the range is allocated as before. The
+//! are never touched; a length outside the range is allocated as before.
+//! A buffer beyond the top class that comes back while another one is out
+//! waits, inside the bound, for the next take it fits, and goes the moment
+//! none is out or at the next [`trim_if_quiet`]: a burst of long wires maps
+//! fewer of them, and the pool keeps none of them at rest. The
 //! pool holds at most [`BOUND`] bytes of capacity in the classes between the
 //! lowest and the top one, and beside them 64 MiB of idle buffers of the
 //! lowest class and one idle buffer of the top class, process-wide; a buffer
@@ -119,6 +123,12 @@ struct Idle {
     /// classes between the lowest and the top one), the ones set aside among
     /// them.
     held: usize,
+    /// Buffers above the top class that came back while another one was
+    /// out, kept inside [`BOUND`] for the next take above the top class
+    /// they fit; freed the moment none is out.
+    over: Vec<Vec<u8>>,
+    /// The buffers above the top class handed out and not back yet.
+    out_over: usize,
 }
 
 /// The process's pool.
@@ -203,6 +213,8 @@ impl BufferPool {
                 classes: [const { Vec::new() }; CLASSES],
                 aside: [const { Vec::new() }; CLASSES],
                 held: 0,
+                over: Vec::new(),
+                out_over: 0,
             }),
         }
     }
@@ -213,7 +225,7 @@ impl BufferPool {
 
     /// A buffer of `len` bytes for a producer that writes every one of them.
     /// Its bytes are a previous request's (the [`SENTINEL`] in a debug
-    /// build), zeros only when it is fresh or outside the pooled range.
+    /// build), zeros only when it is fresh or shorter than [`SMALLEST`].
     pub(crate) fn take(&self, len: usize) -> Vec<u8> {
         self.infallible(len, class_capacity(len), |capacity| vec![0u8; capacity])
     }
@@ -284,7 +296,8 @@ impl BufferPool {
     }
 
     /// The buffer of the plain takes: `len` bytes out of `class` (the
-    /// capacity of the class that serves it) or, with none, allocated.
+    /// capacity of the class that serves it) or, with none, a buffer beyond
+    /// the top class kept for it, else allocated.
     /// `fresh` allocates a buffer of a class, zeroed or empty with the class's
     /// capacity; `outside` a zeroed one of a length no class serves.
     fn sized<E>(
@@ -295,7 +308,20 @@ impl BufferPool {
         outside: impl Fn(usize) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, E> {
         let Some(capacity) = class else {
-            return outside(len);
+            if len <= LARGEST {
+                return outside(len);
+            }
+            let buf = match self.kept_over(len) {
+                Some(mut buf) => {
+                    buf.resize(len, 0);
+                    #[cfg(debug_assertions)]
+                    buf.fill(SENTINEL);
+                    buf
+                }
+                None => outside(len)?,
+            };
+            self.idle().out_over += 1;
+            return Ok(buf);
         };
         // A fresh buffer is an allocation of the whole class. Zeroed, its
         // pages past `len` stay untouched and the ones below it are faulted
@@ -351,11 +377,15 @@ impl BufferPool {
 
     /// `buf` back for the next request: kept when it is a class's buffer and
     /// the bound has room (in the lowest and the top class, when the class
-    /// holds fewer idle buffers than its own count), freed as before
-    /// otherwise. Any buffer may be offered.
+    /// holds fewer idle buffers than its own count), or a buffer beyond the
+    /// top class while another such buffer is out and the bound has room;
+    /// freed as before otherwise. Any buffer may be offered.
     pub(crate) fn recycle(&self, buf: Vec<u8>) {
         let capacity = buf.capacity();
         let Some(index) = class_index(capacity) else {
+            if capacity > LARGEST {
+                self.recycle_over(buf);
+            }
             return;
         };
         // A buffer turned away is freed after the lock is released.
@@ -385,10 +415,54 @@ impl BufferPool {
         drop(turned_away);
     }
 
+    /// The kept buffer above the top class with the least capacity that
+    /// takes `len` bytes, when one is kept.
+    fn kept_over(&self, len: usize) -> Option<Vec<u8>> {
+        let mut guard = self.idle();
+        let idle = &mut *guard;
+        let at = idle
+            .over
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= len)
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(at, _)| at)?;
+        let buf = idle.over.swap_remove(at);
+        idle.held -= buf.capacity();
+        Some(buf)
+    }
+
+    /// `buf`, above the top class, back: kept while another such buffer is
+    /// out and the bound has room for it; freed otherwise, and with it every
+    /// one kept when none is out.
+    fn recycle_over(&self, buf: Vec<u8>) {
+        let capacity = buf.capacity();
+        let turned_away = {
+            let mut guard = self.idle();
+            let idle = &mut *guard;
+            idle.out_over = idle.out_over.saturating_sub(1);
+            if idle.out_over > 0 && idle.held + capacity <= BOUND {
+                idle.held += capacity;
+                idle.over.push(buf);
+                Vec::new()
+            } else {
+                let mut gone = Vec::new();
+                if idle.out_over == 0 {
+                    idle.held -= idle.over.iter().map(Vec::capacity).sum::<usize>();
+                    gone = std::mem::take(&mut idle.over);
+                }
+                gone.push(buf);
+                gone
+            }
+        };
+        drop(turned_away);
+    }
+
     /// Frees the idle buffers the call before this one set aside that no
     /// take needed since, sets the buffers idle now aside in their place and
     /// returns the bytes of capacity freed: 0 at the first call and whenever
-    /// every buffer set aside was taken again.
+    /// every buffer set aside was taken again, beside the buffers beyond the
+    /// top class, which a trim frees at once.
     pub(crate) fn trim_if_quiet(&self) -> usize {
         // The lock is held for moving the buffers' handles; the buffers are
         // freed after it is released.
@@ -398,8 +472,15 @@ impl BufferPool {
                 classes,
                 aside,
                 held,
+                over,
+                out_over,
             } = &mut *idle;
             let mut stale = Vec::with_capacity(aside.iter().map(Vec::len).sum());
+            *held -= over.iter().map(Vec::capacity).sum::<usize>();
+            stale.append(over);
+            // A buffer counted out that never comes back would keep the
+            // count above zero: it starts again here.
+            *out_over = 0;
             for (index, (came_back, left)) in classes.iter_mut().zip(aside).enumerate() {
                 if own_count(index).is_none() {
                     *held -= left.len() * (SMALLEST << index);
@@ -499,9 +580,9 @@ pub(crate) fn recycle_image(image: DynamicImage) {
 /// `buf` as a payload: a `Bytes` over it whose buffer returns to the pool
 /// when the last reference drops (the request encoded and sent), where
 /// `Bytes::from(buf)` would free it. A buffer that is not a class's is
-/// wrapped as before.
+/// wrapped as before, but for one beyond the top class, which comes back.
 pub fn recycled_bytes(buf: Vec<u8>) -> Bytes {
-    if class_index(buf.capacity()).is_none() {
+    if class_index(buf.capacity()).is_none() && buf.capacity() <= LARGEST {
         return Bytes::from(buf);
     }
     Bytes::from_owner(Recycled {
@@ -667,6 +748,53 @@ mod tests {
         pool.recycle(Vec::with_capacity(SMALLEST / 2));
         pool.recycle(Vec::with_capacity(2 * LARGEST));
         assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_buffer_beyond_the_top_class_is_kept_only_while_another_is_out() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let first = pool.take(len);
+        let second = pool.take(len);
+        let at = first.as_ptr();
+        // It comes back while the second is out: kept, inside the bound.
+        pool.recycle(first);
+        assert_eq!(pool.held(), len);
+        let again = pool.take(len);
+        assert_eq!((again.as_ptr(), again.len()), (at, len));
+        assert_eq!(pool.held(), 0);
+        pool.recycle(again);
+        assert_eq!(pool.held(), len);
+        // The last one out frees every one kept.
+        pool.recycle(second);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn buffers_beyond_the_top_class_stay_inside_the_bound_and_go_at_a_trim() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let mut out: Vec<_> = (0..3).map(|_| pool.take(len)).collect();
+        pool.recycle(out.pop().expect("three are out"));
+        // A second one beside the first would pass the bound: freed.
+        pool.recycle(out.pop().expect("two are out"));
+        assert_eq!(pool.held(), len);
+        // The trim frees it although one is still out.
+        assert_eq!(pool.trim_if_quiet(), len);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_payload_beyond_the_top_class_comes_back_to_the_pool() {
+        static MINE: BufferPool = BufferPool::new();
+        with_pool(&MINE, || {
+            let len = LARGEST + 1;
+            let out = take(len);
+            drop(recycled_bytes(take(len)));
+            assert_eq!(MINE.held(), len);
+            recycle(out);
+            assert_eq!(MINE.held(), 0);
+        });
     }
 
     #[test]
