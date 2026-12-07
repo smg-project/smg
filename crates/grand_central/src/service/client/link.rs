@@ -1165,18 +1165,14 @@ impl State {
     /// nothing is entered under a lease whose decode does not.
     fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
         let Some(own) = own else {
-            let chosen = |held: &&mut Decode| held.side.stands_chosen();
-            if let (Some(called), Some(held)) =
-                (decode, self.decodes.get_mut(&lease).filter(chosen))
-            {
-                held.side = called;
+            if let (Some(called), Some(held)) = (decode, self.decodes.get_mut(&lease)) {
+                held.called(called);
             }
             return;
         };
         self.leases.insert(lease, own);
         if let Some(side) = decode {
-            let named = side.named();
-            self.decodes.insert(lease, Decode { side, named });
+            self.decodes.insert(lease, Decode::of(side));
         }
     }
 
@@ -1218,11 +1214,8 @@ impl State {
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
-                    let held = &mut decode.get_mut().side;
-                    if held.stands_chosen() {
+                    if !decode.get_mut().stays_behind_its_prefill() {
                         decode.remove();
-                    } else {
-                        held.dated_anew();
                     }
                 }
             }
@@ -1282,8 +1275,7 @@ impl State {
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
         self.decodes
-            .retain(|lease, decode| own.contains_key(lease) || !decode.side.lapsed(now));
-        let decodes = self.decodes.values().map(|decode| &decode.side);
+            .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
         let held = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && held > HELLO_LEASES {
@@ -1292,7 +1284,8 @@ impl State {
         let whole = read && held <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if whole {
-            leases = self.leases.values().chain(decodes).cloned().collect();
+            let decodes = self.decodes.values().map(Decode::listed);
+            leases = self.leases.values().cloned().chain(decodes).collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
