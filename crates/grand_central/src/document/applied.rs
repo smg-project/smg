@@ -836,8 +836,8 @@ impl AppliedSpec {
     /// no `prefix_tokens`, decided when the document was applied. No
     /// request of such a binding carries a key, and that stage scores
     /// every worker 0 for a request with none: the ring places nothing
-    /// for the binding. The engine in a host's own process says so where
-    /// it takes the document.
+    /// for the binding. The engine says so where it takes the document,
+    /// a store's engine too.
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
@@ -984,8 +984,9 @@ fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> boo
 }
 
 /// The profiles `binding` names for the requests a routing key keys: its
-/// own, each side's, its shadow's and its canary's. The encode side is
-/// left out: a ring places an item there by the item's content.
+/// own, each side's, its shadow's and its canary's. The encode side of an
+/// `epd` plan is left out: a ring places an item there by the item's
+/// content, whatever keys the request.
 #[cfg(feature = "in-process")]
 fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
     fn keyed<'a>((side, name): (&String, &'a String)) -> Option<&'a String> {
@@ -1010,8 +1011,9 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
 /// key, by `key_sources` place for place, while a profile they name scores
 /// by a `consistent-hash` stage with no `prefix_tokens`
 /// ([`AppliedSpec::keyless_rings`]). A stage named bare stands at its
-/// defaults, which name no depth. A binding of the encode phase alone is
-/// passed over, as the encode side is ([`keyed_profiles`]).
+/// defaults, which name no depth. A binding of one profile counts at
+/// every phase it covers, the encode phase among them: its request stands
+/// alone there, keyed by the binding's own sources.
 #[cfg(feature = "in-process")]
 fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> Box<[u32]> {
     let by_key_alone = |name: &String| {
@@ -1021,12 +1023,7 @@ fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> B
             bare => bare.name() == "consistent-hash",
         })
     };
-    let keyless = |binding: &BindingSpec| {
-        let phases = &binding.matcher.phase;
-        let encodes_alone =
-            !phases.is_empty() && phases.iter().all(|&phase| phase == Phase::Encode);
-        !encodes_alone && keyed_profiles(binding).into_iter().any(by_key_alone)
-    };
+    let keyless = |binding: &BindingSpec| keyed_profiles(binding).into_iter().any(by_key_alone);
     let bindings = document.bindings.iter().zip(key_sources).enumerate();
     let places = bindings.filter(|(_, (binding, sources))| sources.is_none() && keyless(binding));
     places
