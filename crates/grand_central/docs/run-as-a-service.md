@@ -266,10 +266,11 @@ Each of the two keeps decisions only under a spec that sets `explain.sample`: un
 
 ## Rate limits under the controller
 
-A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each caller or for all callers together.
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each tenant or for all tenants together.
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
+A limit by tenant counts a caller by the tenant id that its gateway states, so give every gateway the same tenant keys.
 
 A budget for one kind of token works there too, for single requests and prefill-decode pairs.
 For an encode request it does not work there yet.
@@ -279,10 +280,10 @@ The spec's `share` is the part of each budget that one gateway may hand out by i
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
 
-A caller's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
+A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
-A change of leader adds one full bucket once: the new leader's counters start full.
+So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
 A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
