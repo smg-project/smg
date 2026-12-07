@@ -338,3 +338,23 @@ fn the_balance_rule_weighs_no_kept_place() {
     book(&scorer, &rest, 1, 400, SECOND);
     assert_eq!(leader(&scorer, &rest, 2_000, SECOND), Some(pool[1].id));
 }
+
+/// The sizes of two kept places side by side go to one worker: the
+/// nearest below them that the decision seats, and the nearest above
+/// where the one below is no survivor.
+#[test]
+fn two_kept_places_side_by_side_hand_their_sizes_to_one_worker() {
+    let (scorer, pool) = booked(NEVER, 1.5, &[10, 20, 30, 40]);
+    left(&scorer, pool[1].id);
+    left(&scorer, pool[2].id);
+    assert_eq!(kept_of(&scorer, "m"), [pool[1].id, pool[2].id]);
+    let rest = view(&pool, &[0, 3]);
+    // The second and the third quarter of the span are the kept places'.
+    for tokens in [1_500, 2_500] {
+        assert_eq!(leader(&scorer, &rest, tokens, SECOND), Some(pool[0].id));
+    }
+    assert_eq!(leader(&scorer, &rest, 3_500, SECOND), Some(pool[3].id));
+    let above_alone = led_by(&scorer, &prefill("m", 1_500, SECOND), &rest, &[1]);
+    assert_eq!(above_alone, Some(1), "the worker below is no survivor");
+    assert_eq!(kept_of(&scorer, "m"), [pool[1].id, pool[2].id]);
+}

@@ -367,7 +367,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
   Its sizes go to the worker below it meanwhile, else to the one above.
   When it serves the model again, it takes its range back and no other range moves.
 
-- The next worker that joins settles the kept places.
+- The next worker that registers, of any model or role, settles the kept places at each model's next prefill request.
   A worker that is back by then keeps its place, and any other loses it: the sizes are split evenly among the workers left.
 
 - A model whose last worker left keeps its booked sizes, and its next workers' ranges are cut from them.
@@ -380,6 +380,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 **Limits.**
 The stage keeps the booked sizes of at most 64 models that have no worker.
+Each of them keeps its window of bookings, so 64 such windows may stand.
 Past that, the model that lost its workers first starts again from an even split.
 
 **Differences from the gateway's built-in `bucket`.**
