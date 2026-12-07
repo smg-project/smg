@@ -475,10 +475,20 @@ impl Controller {
     /// stage's own ring where the frame states none. A host's own process
     /// places it by the canary profile's own word, and may pick another
     /// worker. So the validator refuses through it a canary whose profile
-    /// reads a ring by a place of its own. A decision made for a frame
-    /// takes no estimate of a request's uncached tokens yet either, so the
-    /// validator refuses through it a binding that matches by that
-    /// estimate (`match.uncached_tokens`).
+    /// reads a ring by a place of its own.
+    ///
+    /// It says with that word that it takes a request's estimated uncached
+    /// tokens. No frame carries an estimate: the decision of a single
+    /// request's frame takes it, of the frame's block hashes over the
+    /// controller's own list and its own index of cache events. So the
+    /// validator takes through it a match by that estimate
+    /// (`match.uncached_tokens`) on a binding of the plan `single`, and
+    /// refuses it on a pair's binding and on an encode request's. A frame
+    /// is made where no estimate is taken: its key, its ring places and
+    /// the profile it names were read off the binding that its whole
+    /// prompt finds. So the validator holds each two bindings that the
+    /// estimate tells apart to one key and to one reading of the ring, and
+    /// lets no request name its profile on either.
     ///
     /// It takes through it two bindings of one model that read a ring by
     /// two rules, in a document that matches by a fact of the request. A

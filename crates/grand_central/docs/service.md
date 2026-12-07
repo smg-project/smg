@@ -498,6 +498,10 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
+- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
+  Set that field to the size of your workers' cache blocks.
+  With another size no block of a prompt matches the service's index of cache events, for any stage.
+
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load.
   A parent gateway that registered it as a worker counts each load poll of it as failed.
 
@@ -919,7 +923,14 @@ The call takes no principal.
   A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
 
 - No frame states a request's estimated uncached tokens.
-  The controller refuses a spec with a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens), by the field's path.
+  The controller takes the estimate itself, where it decides a single request's frame.
+  It is the frame's prompt less the blocks that the deepest holder of its own list holds, by its own index of cache events.
+
+- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on a `single` binding, and refuses it on a `pd-pair` or an `epd` binding by the field's path.
+  The same section says what else it refuses there, and what a gateway that decides by itself estimates.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `asking_by_placing_calls` refuses the push by the field's path, and its own engine keeps the spec it ran before.
 
 - A request's session key is the one its frame states (`RequestFacts.session_key`).
   The controller derives none.

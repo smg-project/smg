@@ -973,15 +973,17 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
     }
 }
 
-/// A controller says no word that a request's estimated uncached tokens
-/// are taken: no frame carries an estimate, and a decision made for one
-/// takes none. So it takes the word off whatever catalog it is handed, and
-/// refuses a match by the estimate by the field's own path, in the words
-/// of a host that takes none. It refuses the field so in every shape of
-/// its binding: alone, beside an admission that holds requests, beside
-/// `override: allowed`, and under a plan of several sides.
+/// A controller takes a request's estimated uncached tokens itself, where
+/// it decides a single request's frame: no frame carries an estimate. So
+/// it says the word over whatever catalog it is handed. It takes a match
+/// by the estimate on a binding of the plan `single`, alone and beside an
+/// admission that holds requests. Under a plan of several sides it refuses
+/// the field by the field's own path, in the words of a host that takes no
+/// estimate: no pair's frame and no encode request's is estimated. Beside
+/// `override: allowed` it refuses that word by its own path: a frame's
+/// name was read where no estimate chose its binding.
 #[test]
-fn a_controller_refuses_a_match_by_the_estimate_over_any_catalog() {
+fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
     // A document whose first binding matches by the estimate and states
     // `rest` beside its match, with the admission `batch` where `held`.
     let shaped = |held: bool, rest: &str| {
@@ -1006,31 +1008,208 @@ fn a_controller_refuses_a_match_by_the_estimate_over_any_catalog() {
     let says = || StageRegistry::builtin().estimating_uncached_tokens();
     let alone = r#""profile": "cold""#;
     assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
-    let shapes = [
+    let taken = [
         (false, alone),
         (true, r#""profile": "cold", "admission": "batch""#),
-        (false, r#""profile": "cold", "override": "allowed""#),
+    ];
+    let field = "bindings[0].match.uncached_tokens";
+    let refused = [
         (
-            false,
-            r#""plan": "pd-pair", "profiles": { "prefill": "cold", "decode": "warm" }"#,
+            r#""profile": "cold", "override": "allowed""#,
+            "bindings[0].override",
+            "a profile that a request names where its estimated uncached tokens choose its binding",
         ),
         (
-            false,
+            r#""plan": "pd-pair", "profiles": { "prefill": "cold", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
+        ),
+        (
             r#""plan": "epd",
                "profiles": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
         ),
     ];
-    for (held, rest) in shapes {
-        for handed in [StageRegistry::builtin(), says()] {
-            let served = Controller::served_catalog(handed);
-            let refused = match shaped(held, rest).validate_in(&served, &[]) {
+    for handed in [StageRegistry::builtin(), says()] {
+        let served = Controller::served_catalog(handed);
+        for (held, rest) in taken {
+            let checked = shaped(held, rest).validate_in(&served, &[]);
+            assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
+        }
+        for (rest, at, lacks) in refused {
+            let told = match shaped(false, rest).validate_in(&served, &[]) {
                 Err(SpecError::NotInBuild { path, what }) => (path, what),
                 other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
             };
-            let at = "bindings[0].match.uncached_tokens".to_owned();
-            assert_eq!(refused, (at, "the uncached-tokens matcher"), "{rest}");
+            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
         }
     }
+}
+
+/// A frame is made where no estimate is taken: its key and its places on
+/// its gateway's ring were read off the binding that its whole prompt
+/// finds. So a controller holds each two bindings that the estimate tells
+/// apart to one key and to one reading of a hash ring. Two that differ are
+/// refused by the later binding's field, with the place of the earlier
+/// one. Two bindings that a fact of the frame tells apart keep a key each,
+/// in the same document: the frame states that fact at both ends.
+#[test]
+fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_states() {
+    // A document whose two profiles read the ring as `rings` say, and whose
+    // first two bindings take one model's requests: the first by the
+    // estimate with `first` beside it, the second with `second`. Its two
+    // last bindings take another model's, the first of them by the
+    // prompt's size, with a key each. Its view lists the header that a
+    // case's sessions rule names.
+    let shaped = |rings: [&str; 2], first: &str, second: &str| {
+        let profile =
+            |score: &str| format!(r#"{{ "filter": ["healthy"], {score} "pick": "best" }}"#);
+        let [cold, warm] = rings.map(profile);
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-session"] }},
+              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
+                {{ "match": {{ "model": "m" }}, {second} }},
+                {{ "match": {{ "model": "n", "prompt_tokens": {{ "min": 4096 }} }},
+                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-long" }}] }} }},
+                {{ "match": {{ "model": "n" }},
+                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-short" }}] }} }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |rings, first: &str, second: &str| {
+        let checked = shaped(rings, first, second).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotAlikeInBuild { path, what, other } => (path, what, other),
+            other => panic!("not refused as unlike: {other:?}"),
+        })
+    };
+    let plain = ["", ""];
+    let (cold, warm) = (r#""profile": "cold""#, r#""profile": "warm""#);
+    assert_eq!(checked(plain, cold, warm), Ok(()));
+
+    // One key: the same sources on both, or none on either.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    let keyed =
+        |header: &str| format!(r#""routing_key": {{ "sources": [{{ "header": "{header}" }}] }}"#);
+    let with = |profile: &str, rest: &str| format!("{profile}, {rest}");
+    let (one, other) = (keyed("x-session"), keyed("x-user"));
+    assert_eq!(checked(plain, &with(cold, &one), &with(warm, &one)), Ok(()));
+    let told = |field: &str| Err((format!("bindings[1].{field}"), key, 0));
+    let apart = checked(plain, &with(cold, &one), &with(warm, &other));
+    assert_eq!(apart, told("routing_key"));
+    assert_eq!(checked(plain, &with(cold, &one), warm), told("routing_key"));
+    let sticky = r#""sessions": { "sticky_header": "x-session" }"#;
+    assert_eq!(checked(plain, cold, &with(warm, sticky)), told("sessions"));
+    let both = checked(plain, &with(cold, sticky), &with(warm, sticky));
+    assert_eq!(both, Ok(()));
+
+    // One reading of the ring: the same rule on both, one profile on both,
+    // or no ring on either.
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    let hashed = |tokens: u32| {
+        format!(r#""score": [{{ "consistent-hash": {{ "prefix_tokens": {tokens} }} }}],"#)
+    };
+    let (near, wide) = (hashed(256), hashed(512));
+    let (near, wide) = (near.as_str(), wide.as_str());
+    let unlike = || Err(("bindings[1].profile".to_owned(), ring, 0));
+    assert_eq!(checked([near, near], cold, warm), Ok(()));
+    assert_eq!(checked([near, wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, warm), unlike());
+    assert_eq!(checked(["", wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, cold), Ok(()));
+}
+
+/// A request's whole prompt may find no binding where its frame is made: a
+/// binding states an upper end of the estimate, and no binding takes what
+/// it leaves. That frame states no key and no place on a ring, and the
+/// estimate may still give the request to the binding. So a controller
+/// refuses a key on such a binding, and a profile that reads a hash ring,
+/// each by the binding's own field. A lower end alone leaves no such
+/// request, and neither does a binding behind it that takes every request.
+///
+/// A request names its profile on neither of two bindings that share a
+/// request: the later one is refused by the word's path too.
+#[test]
+fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
+    // A document of two profiles, the first of which reads the ring as
+    // `ring` says. Its first binding takes a model's requests by the
+    // estimate's `range`, with `rest` beside its profile. `behind` is the
+    // binding behind it, or nothing. Its view lists the header of a key.
+    let shaped = |ring: &str, range: &str, rest: &str, behind: &str| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-session"] }},
+              "profiles": {{
+                "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
+                "warm": {{ "filter": ["healthy"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
+                  "profile": "cold"{rest} }}
+                {behind}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |ring, range, rest: &str, behind: &str| {
+        let checked = shaped(ring, range, rest, behind).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotInBuild { path, what } => (path, what),
+            other => panic!("not refused as lacking: {other:?}"),
+        })
+    };
+    let (most, least) = (r#"{ "max": 2048 }"#, r#"{ "min": 2048 }"#);
+    let keyed = r#", "routing_key": { "sources": [{ "header": "x-session" }] }"#;
+    let sticky = r#", "sessions": { "sticky_header": "x-session" }"#;
+    let told = |at: &str, what: &'static str| Err((at.to_owned(), what));
+
+    // An upper end, and nothing behind it: a longer prompt's frame states
+    // no key.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked("", most, keyed, ""),
+        told("bindings[0].routing_key", key)
+    );
+    assert_eq!(
+        checked("", most, sticky, ""),
+        told("bindings[0].sessions", key)
+    );
+    assert_eq!(checked("", most, "", ""), Ok(()));
+    // And no place on a ring.
+    let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked(hashed, most, "", ""),
+        told("bindings[0].profile", ring)
+    );
+    // A lower end alone: the whole prompt finds the binding wherever the
+    // estimate does.
+    assert_eq!(checked("", least, keyed, ""), Ok(()));
+    assert_eq!(checked(hashed, least, "", ""), Ok(()));
+    // A binding behind it takes every request, under the same key: a
+    // frame states that key at either end.
+    let same = format!(r#", {{ "profile": "warm"{keyed} }}"#);
+    assert_eq!(checked("", most, keyed, &same), Ok(()));
+
+    // No request names its profile on the later of two that share one.
+    let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
+    let name =
+        "a profile that a request names where its estimated uncached tokens choose its binding";
+    assert_eq!(
+        checked("", least, "", named),
+        told("bindings[1].override", name)
+    );
 }
 
 /// A controller lends its ring to a request whose frame states its place,

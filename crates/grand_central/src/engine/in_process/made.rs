@@ -1146,6 +1146,41 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 }
 
+impl Loaded<'_, '_> {
+    /// [`Made::held_blocks`] for a host that makes its requests of frames,
+    /// a controller: the leading blocks of the request of `facts` that a
+    /// worker of `members` holds by the model's index of cache events
+    /// ([`super::overlap::deepest_held`]). Such a host takes the count
+    /// where it decides a single request's frame, over the list the frame
+    /// is decided over, and states it in the request it makes of the
+    /// frame. `facts` hold the frame's block hashes and the decision's
+    /// instant.
+    ///
+    /// A request that hands back a ticket of its own is asked no list, as
+    /// under a placing call: it states the count its ticket keeps
+    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)).
+    /// `asker` names the ticket and the gateway whose request it is. So
+    /// the ask at a ticket's turn finds the binding whose admission issued
+    /// the ticket.
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn held_blocks_of_frame(
+        self,
+        members: &super::PoolMembers,
+        facts: &RequestFacts<'_>,
+        asker: &super::Asker,
+    ) -> u16 {
+        let ticket = asker.ticket;
+        let kept = ticket.and_then(|id| self.tickets.held_blocks(id, asker.gateway, facts.model));
+        kept.unwrap_or_else(|| {
+            let spec = &self.document.spec;
+            let ids = members.records(spec, self.clock()).ids();
+            let (pool, workers) = (members.affinity(), members.workers());
+            super::overlap::deepest_held(&self.affinity, pool, spec, workers, ids, facts)
+        })
+    }
+}
+
 /// What a request states of a lent ring ([`Made::stated`]): its keys, the
 /// ring its decision is lent, its places on it, and a pair's decode side's
 /// own places where the two sides are stated apart
