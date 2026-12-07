@@ -201,15 +201,12 @@ fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
     for usage in ["5", "[1]", r#""usage""#] {
         assert_eq!(read(usage), None, "{usage}");
     }
-    // An object keyed first by the raw value token of serde_json reads as
-    // the JSON text of its string, and that text is read whole: a text that
-    // goes on past its value reads none.
+    // A usage that is an object keyed first by the raw value token of
+    // serde_json reads none, also where its string is the JSON text of the
+    // counts: the parser refuses to lend such a value.
     let token = "$serde_json::private::RawValue";
     let text = r#"{\"prompt_tokens\":5,\"completion_tokens\":1}"#;
-    assert_eq!(
-        read(&format!(r#"{{"{token}":"{text}"}}"#)),
-        counts(5, 1, None)
-    );
+    assert_eq!(read(&format!(r#"{{"{token}":"{text}"}}"#)), None);
     assert_eq!(read(&format!(r#"{{"{token}":"{text} x"}}"#)), None);
 }
 

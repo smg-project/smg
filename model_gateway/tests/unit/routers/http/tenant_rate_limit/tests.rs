@@ -231,18 +231,20 @@ fn usage_that_cannot_be_read_whole_is_none() {
 
 /// An answer reads as a `serde_json::Value` reads it: an object keyed first
 /// by the raw-value token of `serde_json` as the JSON text of its value, and
-/// a text a `Value` refuses as no usage.
+/// a text a `Value` refuses as no usage. A `usage` that has such an object
+/// reads none: the parser refuses to lend that value.
 #[test]
 fn usage_reads_as_a_parsed_value_would() {
     let token = "$serde_json::private::RawValue";
     let counts = r#"{"prompt_tokens": 2, "completion_tokens": 5}"#;
     let entry = format!(r#"{{"text": "x", "meta_info": {counts}}}"#);
+    for body in [
+        json!({"usage": {token: counts}}),
+        json!({"usage": {"prompt_tokens": {token: "2"}, "completion_tokens": 5}}),
+    ] {
+        assert_eq!(parse("/v1/chat/completions", body.clone()), None, "{body}");
+    }
     for (route, body) in [
-        ("/v1/chat/completions", json!({"usage": {token: counts}})),
-        (
-            "/v1/chat/completions",
-            json!({"usage": {"prompt_tokens": {token: "2"}, "completion_tokens": 5}}),
-        ),
         // Not first, the token is a key like any other.
         (
             "/v1/chat/completions",
