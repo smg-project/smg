@@ -417,12 +417,15 @@ fn taken(unread: &Mutex<Option<Status>>) -> Option<Status> {
 /// gRPC status, and one it made of an answer it could not read: a message
 /// over the recorder's size limit (`OUT_OF_RANGE`), one cut short or with
 /// a compressed flag it could not follow (`INTERNAL`), an encoding it does
-/// not take (`UNIMPLEMENTED`).
+/// not take (`UNIMPLEMENTED`). The status of the transport stays the source
+/// of the one handed on: that source is how the call knows it writes no line.
 fn unreached(status: Status) -> Status {
     match std::error::Error::source(&status) {
         Some(_) => {
             let words = format!("the recorder's upstream: {}", status.message());
-            Status::new(status.code(), words)
+            let mut unreached = Status::new(status.code(), words);
+            unreached.set_source(Arc::new(status));
+            unreached
         }
         None => status,
     }
@@ -432,7 +435,8 @@ fn unreached(status: Status) -> Status {
 /// it ended (the engine's completion, a status, or the gateway letting go),
 /// where it holds a request message that reads as a request of its wire:
 /// a call that held none (the engine not reached, the request message not
-/// read) writes no line.
+/// read) writes no line, nor does one the transport ended with an error
+/// (what the engine would have answered is not known).
 struct Exchange {
     kept: Kept,
     path: String,
@@ -445,6 +449,10 @@ struct Tapped {
     request: Option<Bytes>,
     choices: BTreeMap<u32, Choice>,
     status: Option<Refusal>,
+    /// The call ended with an error of the transport (a status with a
+    /// source): what the engine would have answered is not known, and the
+    /// call writes no line.
+    lost: bool,
     /// A frame numbered a choice at or past [`CHOICES`]: nothing is kept of
     /// it but this.
     strayed: bool,
@@ -601,7 +609,9 @@ impl Exchange {
                 _ => None,
             })
             .collect();
-        self.tapped().status = Some(Refusal {
+        let mut tapped = self.tapped();
+        tapped.lost = std::error::Error::source(status).is_some();
+        tapped.status = Some(Refusal {
             code: status.code() as i32,
             message: status.message().to_string(),
             trailers,
@@ -821,6 +831,9 @@ impl Drop for Exchange {
             .tapped
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
+        if tapped.lost {
+            return;
+        }
         let Some((input_ids, asked)) = tapped.request.take().and_then(|b| asked(wire, &b)) else {
             return;
         };
@@ -1109,6 +1122,61 @@ mod tests {
             Gateway::TokenSpeed(Box::new(whole)).to_labels(),
             "the gateway reads the kept answer as it reads the engine's"
         );
+    }
+
+    /// A call the transport ended with an error writes no line: what the
+    /// engine would have answered is not known. A status the engine sent
+    /// still writes its line.
+    #[tokio::test]
+    async fn a_call_the_transport_broke_under_writes_no_line() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate";
+        let request = |input_ids: Vec<u32>| {
+            let request = ts::GenerateRequest {
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids,
+                    original_text: String::new(),
+                }),
+                ..Default::default()
+            };
+            Bytes::from(request.encode_to_vec())
+        };
+        let chunk = ts::GenerateResponse {
+            response: Some(ts::generate_response::Response::Chunk(
+                ts::GenerateStreamChunk {
+                    token_ids: vec![5],
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+
+        let broken = exchange(dir.path(), path);
+        broken.asked(&request(vec![1, 2, 3]));
+        broken.answered(&Bytes::from(chunk.encode_to_vec()));
+        let reset = std::io::Error::new(ErrorKind::ConnectionReset, "connection reset");
+        broken.refused(&unreached(Status::from_error(Box::new(reset))));
+        drop(broken);
+
+        let refused = exchange(dir.path(), path);
+        refused.asked(&request(vec![4, 5]));
+        refused.refused(&Status::invalid_argument(
+            "a constraint the engine does not take",
+        ));
+        drop(refused);
+
+        let record = std::fs::read_to_string(dir.path().join("session.jsonl")).unwrap_or_default();
+        let lines: Vec<Value> = record
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a line of the record"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "no line for the call the transport broke under"
+        );
+        assert_eq!(lines[0]["input_ids"], json!([4, 5]));
+        assert_eq!(lines[0]["status"]["code"], json!(3));
     }
 
     /// A frame that numbers a choice its request did not ask leaves no line
