@@ -691,9 +691,16 @@ impl<G: Generation> Objects<G> {
     /// had taken out of that world, that its object's end has returned:
     /// the count is let go behind that end, and this read takes it with
     /// it.
+    ///
+    /// A host that places its controller's answer asks it too. Inside the
+    /// write of a key's next life the registry lists the old life's object
+    /// under the next life's entry, and a target is not placed on that one.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
-        expect(dead_code, reason = "a controller's deciding thread asks it")
+        not(any(test, feature = "controller", feature = "follower")),
+        expect(
+            dead_code,
+            reason = "a controller's deciding thread and a follower's placing ask it"
+        )
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0

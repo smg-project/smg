@@ -1958,10 +1958,11 @@ impl<G: Generation> WorkerRegistry<G> {
     /// A caller whose target depends on the current status reads it in
     /// `f`, under the lock, never before the call: a status read outside
     /// the lock may be gone by the time the write lands.
-    /// Two other status writes reach a registered worker, and neither
-    /// publishes anything: the removal's [`Self::demote_before_removal`], and
+    /// Three other status writes reach a registered worker, and none
+    /// publishes anything: the removal's [`Self::demote_before_removal`],
     /// the mark [`Self::register_or_replace_clearing_drain`] clears in
-    /// `replace_as`.
+    /// `replace_as`, and the `Pending` that
+    /// [`Self::register_or_replace_starting_anew`] lays there.
     fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,
