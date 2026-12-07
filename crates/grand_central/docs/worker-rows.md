@@ -211,6 +211,15 @@ The controller probes its workers while it leads.
 - The controller's own registration of a worker it found sends the signal too, whatever the row's policy.
   Its job dialed the worker and read its models, so the row is ready at the registration's end, and the probes judge it from there.
 
+- A registration of a found worker whose read of the engine came back with nothing reads it again, strictly.
+  Where a call of that read fails, or it reads what the first read did not, nothing is written.
+
+- A new worker then gets no row, and a standing row stays as it was.
+  The source's next pass asks the registration again.
+
+- An engine that has no such call has nothing to confirm: its worker is registered as it was read.
+  A read that got some of the engine's facts is not read again: a call of it that failed leaves a gap, as before.
+
 - That signal goes to a row the registration's write registered, and to a URL's next life.
   A row it left unmoved or changed in place keeps its status.
   A worker on the host-local wire waits for its handshake.

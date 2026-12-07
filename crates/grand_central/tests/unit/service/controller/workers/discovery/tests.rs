@@ -1340,3 +1340,54 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
     assert!(bed.stays_at(2).await, "the address was owed to one pass");
     bed.stop().await
 }
+
+/// A found worker whose engine fails its model info is registered by a
+/// later pass of its source, once the engine serves its cards. A
+/// controller finds one worker by its file source while the engine fails
+/// that call. Three seconds of passes write no row: the worker does not
+/// stand under no model of its own. The engine then serves its cards, and
+/// the row stands ready under the engine's model.
+#[tokio::test]
+async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later_pass(
+) -> Result<(), Box<dyn Error>> {
+    use mock_worker::overrides::InfoAnswer;
+
+    use crate::store::WorkerStatus;
+
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
+    let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
+    engine.set_model_info(InfoAnswer::Failing);
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let controller = Controller::bind(config).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let unread = until(Duration::from_secs(3), || workers.read_row_under(&url)).await;
+        engine.set_model_info(InfoAnswer::Served);
+        let ready = || {
+            let row = workers.read_row_under(&url);
+            row.filter(|row| row.status == WorkerStatus::Ready)
+        };
+        let read = until(SERVED, ready).await;
+        let _ = stop.send(());
+        (unread, read)
+    };
+    let (served, (unread, read)) = tokio::join!(serve, passes);
+    served?;
+    let unread = unread.map(|row| (row.status, row.facts.models));
+    assert_eq!(
+        unread, None,
+        "a row stands while the engine fails its model info"
+    );
+    let read = read.expect("the worker is registered once its engine serves its cards");
+    assert_eq!(read.facts.models, ["served"]);
+    Ok(())
+}
