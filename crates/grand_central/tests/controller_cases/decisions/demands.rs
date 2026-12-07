@@ -84,17 +84,17 @@ async fn encoded(
 /// states a runtime, media by reference under its registering party's
 /// pipeline, a window and a way to decide a constraint. One states another
 /// runtime, a pipeline of its own and another way, and no window. One
-/// states nothing. Two prefills are added beside them, each on one of the
-/// two runtimes.
+/// states no such block. Two prefills are added beside them, each on one of
+/// the two runtimes. Each of the five states that it takes no image.
 ///
 /// A gateway that speaks protocol 2 alone reads a `Leader` range of 2 to
 /// 3 and is welcomed on 2: the older version this build speaks. A demand
 /// its frame states is read there as on the newer one.
 /// Every pick of a demand names workers that meet it and no other. A
 /// demand no worker meets is shed with no endpoint, under that demand's
-/// own stage. So is a demand for vision, until one more single worker's
-/// registration states that it takes images: that worker is then its every
-/// pick.
+/// own stage. So is a demand for vision while each registration states
+/// that its worker takes no image. One more single worker's registration
+/// then states that it takes images: that worker is its every pick.
 ///
 /// A prefill frame states its demand too, and its list is held as a
 /// prefill is: to a runtime, and to no way to decide a constraint. So does
@@ -248,6 +248,9 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
                     health_policy
                 });
                 worker_spec.demand_facts = block;
+                // Each says that it takes no image: a new row that states
+                // no word of them takes them.
+                worker_spec.vision = Some(false);
                 worker_spec
             });
             request.mode = Mode::Add as i32;
@@ -260,7 +263,10 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             match added.event {
                 Some(Event::Registered(row)) => {
                     assert_eq!(row.demand_facts, block, "the answer tells the block");
-                    assert!(!row.vision, "no registration here says it takes images");
+                    assert!(
+                        !row.vision,
+                        "every registration here says it takes no image"
+                    );
                     ids.push(row.id);
                 }
                 other => panic!("a registration's answer: {other:?}"),
@@ -637,11 +643,21 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
 /// names that encoder for its item.
 ///
 /// A frame that demands vision is its encoder's to meet. It is shed under
-/// the encode pass's stage for vision while no encoder's registration
-/// states that it takes images. Once one more encoder registers and
-/// states that it does, such a frame's item goes to that encoder.
+/// the encode pass's stage for vision while the one encoder's registration
+/// states that it takes no image: the encoder's second registration states
+/// no word of images, and its row keeps the first one's. Once one more
+/// encoder registers and states that it takes images, such a frame's item
+/// goes to that encoder.
+///
+/// A new row whose registration states no word of images takes them, as a
+/// worker the controller found does: a third encoder registers so, and the
+/// frames that demand vision name it beside the second. A fourth states no
+/// word either, under a `supports_vision` label that says `false`: it is
+/// told as one that takes no image, and no such frame names it.
 #[tokio::test]
 async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its_end() {
+    use std::collections::BTreeSet;
+
     use smg_grand_central::service::proto::{
         register_worker_request::Mode, worker_event::Event, EncodeHandoff, EncodeOffer,
         RegisterWorkerRequest, WireMode, WorkerSpec,
@@ -649,6 +665,9 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
     const GATEWAY: &str = "gateway-e";
     const MODEL: &str = "model-e";
     const CONNECTOR: &str = "connector-e";
+    /// The asks a demand for vision is given once two encoders meet it:
+    /// together they name both.
+    const ASKS: u32 = 48;
     let mut controller = Controller::bind(config()).await.expect("bind");
     for name in ["gateway", "control"] {
         controller
@@ -769,8 +788,14 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             panic!("a registration's answer: {:?}", added.event);
         };
         assert_eq!(prefill.encode, consuming, "the answer tells the block");
-        for (name, role) in [("d0", proto::Role::Decode), ("e0", proto::Role::Encode)] {
-            let added = register(worker(name, role, None), Mode::Add)
+        // The encoder states that it takes no image, and no end.
+        for (name, role, vision) in [
+            ("d0", proto::Role::Decode, None),
+            ("e0", proto::Role::Encode, Some(false)),
+        ] {
+            let mut spec = worker(name, role, None);
+            spec.vision = vision;
+            let added = register(spec, Mode::Add)
                 .await
                 .expect("the add is taken")
                 .into_inner();
@@ -838,8 +863,10 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         }
 
         // A frame that demands vision holds its item's encoder to it. This
-        // encoder states that it takes no image: the frame is shed under
-        // the encode pass's own stage for vision.
+        // encoder's first registration states that it takes no image. Its
+        // second states no word of images, so the row keeps the first one's:
+        // the frame is shed under the encode pass's own stage for vision.
+        assert!(!encoder.vision, "a registration that states none keeps it");
         let mut pixels = proto::Demands::default();
         pixels.vision = true;
         asked += 1;
@@ -870,6 +897,42 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
                 Err(why) => panic!("{why}"),
             }
         }
+
+        // Two more encoders register with the same end and no word of
+        // images. The first has no `supports_vision` label, so its new row
+        // takes images, as a worker the controller found does. The second's
+        // label says `false`, so its row takes none. Each answer tells the
+        // bit. The frames that demand vision name the first beside the
+        // encoder that states the word, and never the second.
+        let silent = worker("e2", proto::Role::Encode, producing.clone());
+        let added = register(silent, Mode::Add)
+            .await
+            .expect("the add is taken")
+            .into_inner();
+        let Some(Event::Registered(unsaid)) = added.event else {
+            panic!("a registration's answer: {:?}", added.event);
+        };
+        assert!(unsaid.vision, "a new row that states no word takes images");
+        let mut spec = worker("e3", proto::Role::Encode, producing);
+        spec.labels = [("supports_vision".to_owned(), "false".to_owned())].into();
+        let added = register(spec, Mode::Add)
+            .await
+            .expect("the add is taken")
+            .into_inner();
+        let Some(Event::Registered(labelled)) = added.event else {
+            panic!("a registration's answer: {:?}", added.event);
+        };
+        assert!(!labelled.vision, "a label that says `false` takes none");
+        let mut named = BTreeSet::new();
+        for _ in 0..ASKS {
+            asked += 1;
+            match encoded(&requests, &mut answers, asked, MODEL, Some(pixels)).await {
+                Ok(Ok(encoders)) => named.extend(encoders),
+                Ok(Err(stage)) => panic!("frame {asked} is shed by {stage}"),
+                Err(why) => panic!("{why}"),
+            }
+        }
+        assert_eq!(named, BTreeSet::from([seeing.id, unsaid.id]), "vision");
 
         stop.send(()).expect("the serve is listening for the stop");
     };

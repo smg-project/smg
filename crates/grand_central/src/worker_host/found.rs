@@ -57,13 +57,16 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
     (ids, widest.filter(|&window| window > 0))
 }
 
-/// Whether a worker of `spec` takes images, as a gateway's own selection
-/// reads its labels: every worker but one whose `supports_vision` label
-/// says `false`. A worker under no such label takes them, and so does one
-/// whose label says anything else.
-fn takes_images(spec: &WorkerSpec) -> bool {
-    let says = spec.labels.get(SUPPORTS_VISION_LABEL);
-    says.is_none_or(|says| says != "false")
+/// Whether a worker takes images, as a gateway's own selection reads its
+/// labels: every worker but one whose `supports_vision` label says `false`.
+/// A worker under no such label takes them, and so does one whose label
+/// says anything else. `label` reads the worker's label of a name.
+///
+/// Both doors read a worker by this one rule: the reading of a found worker
+/// ([`facts`]), and a registration call's new row that states no word of
+/// its own.
+pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -> bool {
+    label(SUPPORTS_VISION_LABEL).is_none_or(|says| says != "false")
 }
 
 /// The facts a provider states of a worker it found, from the object to the
@@ -148,7 +151,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode: standing.encode.clone(),
-        vision: takes_images(spec),
+        vision: takes_images(|name| spec.labels.get(name)),
         max_running: standing.max_running,
         kv_block_size: spec
             .kv_block_size

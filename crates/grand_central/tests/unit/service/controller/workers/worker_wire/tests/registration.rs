@@ -14,6 +14,8 @@ fn a_bare_registration_is_one_checked_rank_under_the_stores_defaults() {
             role: Role::Single,
             wire_modes: WireModes::GRPC,
             dp_size: 1,
+            // No word on images and no label of them: a new row takes them.
+            vision: true,
             ..WorkerFacts::default()
         }
     );
@@ -116,6 +118,8 @@ fn a_registration_states_its_row_field_by_field() {
                 kv_usage_permille: Overload::default().kv_usage_permille,
                 waiting_requests: Some(40),
             },
+            // No word on images and no label of them: a new row takes them.
+            vision: true,
             ..WorkerFacts::default()
         }
     );
@@ -269,27 +273,46 @@ fn a_block_of_demand_facts_is_the_rows_whole_and_one_left_out_keeps_the_rows() {
 }
 
 /// Whether a worker takes images is its registration's where it states
-/// it. A registration that states none keeps the row's, and a new row
-/// takes no images.
+/// it. A registration that states none keeps the row's. A new row that
+/// states none is read as a found worker's row is, by the registration's
+/// own `supports_vision` label: it takes images unless that label says
+/// `false`.
 #[test]
 fn a_registration_states_whether_its_worker_takes_images_and_one_that_states_none_keeps_the_rows() {
     let with = |vision: bool| proto::WorkerSpec {
         vision: Some(vision),
         ..spec()
     };
+    let labelled = |says: &str, vision: Option<bool>| proto::WorkerSpec {
+        vision,
+        labels: [("supports_vision".to_owned(), says.to_owned())].into(),
+        ..spec()
+    };
     let stated = |stated: &proto::WorkerSpec, standing: Option<&WorkerFacts>| {
         facts(stated, standing).map(|made| made.vision)
     };
-    assert_eq!(stated(&spec(), None), Ok(false));
+    // A new row that states none: images under no label and under a label
+    // that says anything but `false`.
+    assert_eq!(stated(&spec(), None), Ok(true));
+    assert_eq!(stated(&labelled("true", None), None), Ok(true));
+    assert_eq!(stated(&labelled("no", None), None), Ok(true));
+    assert_eq!(stated(&labelled("false", None), None), Ok(false));
+    // A new row that states the bit: the bit, whatever its label says.
     assert_eq!(stated(&with(true), None), Ok(true));
     assert_eq!(stated(&with(false), None), Ok(false));
+    assert_eq!(stated(&labelled("false", Some(true)), None), Ok(true));
+    assert_eq!(stated(&labelled("true", Some(false)), None), Ok(false));
 
     // Over a standing row: a registration that states none keeps the
-    // row's, and one that states it is the row's, either way.
+    // row's, whatever its labels say, and one that states it is the row's,
+    // either way.
     let seeing = facts(&with(true), None).expect("a registration");
     assert_eq!(stated(&spec(), Some(&seeing)), Ok(true));
+    assert_eq!(stated(&labelled("false", None), Some(&seeing)), Ok(true));
     assert_eq!(stated(&with(false), Some(&seeing)), Ok(false));
-    let blind = facts(&spec(), None).expect("a registration");
+    let blind = facts(&with(false), None).expect("a registration");
+    assert_eq!(stated(&spec(), Some(&blind)), Ok(false));
+    assert_eq!(stated(&labelled("true", None), Some(&blind)), Ok(false));
     assert_eq!(stated(&with(true), Some(&blind)), Ok(true));
 }
 

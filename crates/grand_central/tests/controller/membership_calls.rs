@@ -614,8 +614,8 @@ async fn the_store_holds_the_rows_the_door_answered() {
             demand_facts.decoding = 3;
             demand_facts
         });
-        // It states that its worker takes images too.
-        stating.vision = Some(true);
+        // It states that its worker takes no image too.
+        stating.vision = Some(false);
         // And its worker's end of the encode handoff.
         stating.encode = Some({
             let mut encode_offer = proto::EncodeOffer::default();
@@ -684,10 +684,11 @@ async fn the_store_holds_the_rows_the_door_answered() {
         };
         assert_eq!(held(&rows[0]), (0, (false, false), 0, 0));
         assert_eq!(held(&rows[1]), (7, (true, false), 32_768, 3));
-        // So does whether the worker takes images. A registration that
-        // states none is told as taking none.
-        assert_eq!(told.each_ref().map(|told| told.vision), [false, true]);
-        assert_eq!([rows[0].facts.vision, rows[1].facts.vision], [false, true]);
+        // So does whether the worker takes images. A new row whose
+        // registration states none is told as taking them: no
+        // `supports_vision` label of its own says otherwise.
+        assert_eq!(told.each_ref().map(|told| told.vision), [true, false]);
+        assert_eq!([rows[0].facts.vision, rows[1].facts.vision], [true, false]);
         // So does the worker's end of the encode handoff. A new worker's
         // registration that states no block is told none.
         assert_eq!(

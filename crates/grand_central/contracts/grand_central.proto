@@ -1547,8 +1547,10 @@ message WorkerSpec {
   // present is the row's, whole: an empty one states none. Unset keeps the
   // row's.
   DemandFacts demand_facts = 15;
-  // Whether the worker takes images. Unset keeps the row's, and a new row
-  // that states none takes no images.
+  // Whether the worker takes images. Unset keeps the row's. A new row that
+  // states none takes them by its `supports_vision` label, as a worker the
+  // controller's discovery found does: none where the label says `false`,
+  // images under any other value and under no such label.
   optional bool vision = 16;
   // The worker's end of the encode handoff. A block that is present is the
   // row's, whole: an empty one states no end. Unset keeps the row's.

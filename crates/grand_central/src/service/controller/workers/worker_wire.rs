@@ -38,7 +38,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::{runtime, wire_number},
+    worker_host::{runtime, takes_images, wire_number},
 };
 
 /// What a new row names itself: its wire, and its role.
@@ -777,8 +777,10 @@ pub(crate) fn rank_registration(
 /// unsaid) or over the store's defaults, where a new row names its wire and
 /// its role itself. Two facts are the registration's,
 /// whole, whatever stood: the labels, and the health policy, so nobody's
-/// "do not check" outlives the registration that said it. The incarnation
-/// is the caller's to number.
+/// "do not check" outlives the registration that said it. One fact of a
+/// new row is read off those labels where the registration states none:
+/// whether the worker takes images ([`takes_images`]), as a found worker's
+/// row is read. The incarnation is the caller's to number.
 ///
 /// A name is taken as written, so one that holds a blank or a control
 /// character is refused, never mended: the URL, the runtime and each model
@@ -920,9 +922,15 @@ fn over(
         facts.demand_facts = demand_facts(block, "spec.demand_facts.decoding")?;
     }
     // Whether the worker takes images is the registration's where it states
-    // it: one that states none keeps the row's.
-    if let Some(vision) = spec.vision {
-        facts.vision = vision;
+    // it. One that states none keeps the row's, and a new row then takes
+    // them as a found worker's row does: by the registration's own
+    // `supports_vision` label, none where that label says `false`.
+    match spec.vision {
+        Some(vision) => facts.vision = vision,
+        None if standing.is_none() => {
+            facts.vision = takes_images(|name| spec.labels.get(name));
+        }
+        None => {}
     }
     // The worker's end of the encode handoff is the block's, whole: an
     // empty one states nothing, and one left out keeps the row's. Its
