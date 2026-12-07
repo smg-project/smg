@@ -25,7 +25,9 @@
 //! placement and at every end (the default); `ended`, a session at every
 //! placement and none at any end, so each end a placement tells is dropped
 //! at the link's door; `none`, no session at any placement, so no
-//! placement is made to tell.
+//! placement is made to tell; `counted`, as `stands`, over a controller
+//! that holds a row for each worker, so it records each end it is told on
+//! that worker's circuit breaker.
 //!
 //! The cell is read under Callgrind with the collection held to the two
 //! functions of a request (`--toggle-collect='*asked_placing::placed*'`
@@ -35,6 +37,14 @@
 //! The controller's threads and the link's writer stand outside it. A run
 //! stays under half the link's frame queue, 32,768 requests, so that every
 //! end the placements tell is taken.
+//!
+//! What the controller executes for one told end is read in the `counted`
+//! cell, with the collection held to its session's arm of a `Completed`
+//! frame (`--toggle-collect='*controller::session::completed'`): the
+//! instructions inside it over the ends it read, which the calls of the
+//! holder's lookup count. The cell ends its session by a frame the
+//! controller refuses by name, a second `Hello`, behind the last end: the
+//! controller has read every end by then.
 //!
 //! The road where the controller answers has a program of its own
 //! (`asked_answered`), over the same host and controller (`host`): a
@@ -62,6 +72,7 @@ use std::{
 use host::{dialed, serve, Host, MODEL};
 use smg_grand_central::{
     engine::{PlaceRequest, WorkerLists},
+    service::proto::{gateway_frame::Frame, Hello},
     tracking::{Outcome, PlacementSide, TransportClass},
 };
 
@@ -111,19 +122,23 @@ fn main() {
         match arg.as_str() {
             "--requests" => requests = number().expect("a count of requests"),
             "--workers" => workers = number().expect("a count of workers"),
-            "--session" => session = args.next().expect("stands, ended or none"),
+            "--session" => session = args.next().expect("stands, counted, ended or none"),
             // What `cargo bench` hands every target.
             _ => {}
         }
     }
     assert!(requests < 32_768, "a run stays under half the frame queue");
-    let known = ["stands", "ended", "none"].contains(&session.as_str());
+    let known = ["stands", "counted", "ended", "none"].contains(&session.as_str());
     assert!(known, "no session word {session}");
-    // A controller that is asked nothing holds no worker.
-    let served = serve(0);
-    assert!(served.rows.is_empty(), "no worker at the controller");
+    // A controller that is asked nothing holds no worker. Where its cost
+    // of a told end is counted it holds a row for each, numbered as the
+    // host's: an end the host tells then names a worker it holds.
+    let held = if session == "counted" { workers } else { 0 };
+    let served = serve(held);
+    assert_eq!(served.rows.len(), held, "the controller's rows");
     let (dials, link) = dialed(served.addr);
-    let (host, _) = Host::over(workers, link);
+    let (host, rows) = Host::over(workers, link);
+    assert!(held == 0 || rows == served.rows, "numbered alike");
     // The controller's stop ends the link's session.
     let mut serving = Some(served);
     let mut end_session = || {
@@ -142,6 +157,12 @@ fn main() {
         end_session();
     }
     sides.into_iter().for_each(ended);
+    if session == "counted" {
+        // The controller reads each end ahead of the frame behind it, and
+        // ends the session at a second Hello: every end was read by then.
+        host.link.queue_frame(Frame::Hello(Hello::default()));
+        dials.block_on(host.link.closed());
+    }
     println!(
         "policy_asked_placing/self_placed/{workers} session={session} requests={requests} owed={owed}"
     );

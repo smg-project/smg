@@ -45,8 +45,8 @@ RUN_DIR="${TAU2_RUN_DIR:-/tmp/tau2_ab}"
 VLLM_TOOL_PARSER="${TAU2_VLLM_TOOL_PARSER:-qwen3_xml}"
 VLLM_REASONING_PARSER="${TAU2_VLLM_REASONING_PARSER-qwen3}"
 # SMG (arm B) parser flags — SMG registry names, NOT vLLM's. Same `-` rule: an
-# explicit empty value passes through (omits the flag → SMG auto-detect, e.g.
-# harmony for gpt-oss); only an unset var defaults.
+# explicit empty value passes through (omits the flag → SMG picks the table by
+# the model, e.g. by the model card for gpt-oss); only an unset var defaults.
 SMG_TOOL_PARSER="${TAU2_SMG_TOOL_PARSER-qwen_xml}"
 SMG_REASONING_PARSER="${TAU2_SMG_REASONING_PARSER-qwen3}"
 
@@ -154,7 +154,7 @@ case "$ARM" in
       # host (concurrent arm/leg) panics with "metrics server bind failed".
       --prometheus-port "$ARM_B_METRICS_PORT"
     )
-    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → harmony pipeline).
+    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → its gpt_oss table).
     [ -n "$SMG_TOOL_PARSER" ] && smg_cmd+=(--tool-call-parser "$SMG_TOOL_PARSER")
     [ -n "$SMG_REASONING_PARSER" ] && smg_cmd+=(--reasoning-parser "$SMG_REASONING_PARSER")
     start arm_b_gateway "$RUN_DIR/arm_b_gateway.log" "${smg_cmd[@]}"

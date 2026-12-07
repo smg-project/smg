@@ -110,7 +110,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
 
 /// A pinned request is none of the requests its policy sent, through
 /// the service as in a gateway's own process: the case of the same name
-/// in `tests/classic/sticky_override.rs`, asked by frames, with its
+/// in `tests/classic/sticky_override/sends.rs`, asked by frames, with its
 /// counts. Two workers each hold one request, a lease on file, and the
 /// second reports 5,000 tokens waiting. A key's first request of 1,000
 /// tokens goes to the first worker, placed by the policy, and its next
@@ -319,7 +319,7 @@ async fn the_session_table_lists_a_worker_the_store_removed_until_it_returns() {
     };
     let pinned = picked(&bed.ask(keyed(1, 1_001)).await);
     assert_eq!(absent(&bed), 0, "every worker stands");
-    let row = bed.store.row(pinned).expect("the row");
+    let row = bed.reads.objects.read_row(pinned).expect("the row");
     let objects = &bed.reads.objects;
     let removed = objects.remove(&bed.store, pinned, row.revision);
     assert!(removed.is_some(), "the store took the worker out");

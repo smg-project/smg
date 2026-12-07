@@ -4,14 +4,29 @@
 //! decision runs and by nothing else of its document.
 
 use super::*;
-use crate::document::{
-    spec::{Assignment, ShadowSpec},
-    PRESETS,
+use crate::{
+    document::{
+        spec::{Assignment, ShadowSpec},
+        PRESETS,
+    },
+    stages::registry::StageRegistry,
 };
 
 /// The model of the binding a case asks about, and the other binding's.
 const MINE: &str = "model-a";
 const OTHER: &str = "model-b";
+
+/// The word of `engine` for a request of `model` that states nothing more:
+/// a pair's, or with `encode` that of a request the encode side lays its
+/// pass for. The word is asked by a request, and but for the last case no
+/// binding of these documents asks a fact of one.
+fn at_rest(engine: &Engine, model: &str, encode: bool) -> bool {
+    let request = RequestFacts {
+        model,
+        ..RequestFacts::default()
+    };
+    engine.rows_stand_under(&request, || encode)
+}
 
 /// `document` with its one binding held to [`MINE`], and a second binding
 /// behind it: the pair of [`OTHER`] under the preset `other` on both
@@ -93,6 +108,7 @@ fn a_document_stands_whole_exactly_where_each_of_its_bindings_does() {
         "passthrough",
         "consistent_hashing",
         "manual",
+        "bucket",
     ];
     assert_eq!(whole, rest);
 }
@@ -106,21 +122,18 @@ fn a_binding_answers_for_itself_beside_one_that_scores() {
     let (every, words) = built(&beside("round_robin", "random"));
     assert_eq!(words, (true, [false; 2]));
     for model in [MINE, OTHER, "model-c"] {
-        assert!(every.rows_stand_under(model, || false), "{model}");
+        assert!(at_rest(&every, model, false), "{model}");
     }
     let (none, words) = built(&beside("least_load", "power_of_two"));
     assert_eq!(words, (false, [false; 2]));
     for model in [MINE, OTHER, "model-c"] {
-        assert!(!none.rows_stand_under(model, || false), "{model}");
+        assert!(!at_rest(&none, model, false), "{model}");
     }
     let (some, words) = built(&beside("round_robin", "least_load"));
     assert_eq!(words, (false, [true; 2]));
-    assert!(some.rows_stand_under(MINE, || false));
-    assert!(
-        !some.rows_stand_under(OTHER, || false),
-        "its own stages score"
-    );
-    assert!(!some.rows_stand_under("model-c", || false), "no binding");
+    assert!(at_rest(&some, MINE, false));
+    assert!(!at_rest(&some, OTHER, false), "its own stages score");
+    assert!(!at_rest(&some, "model-c", false), "no binding");
     // A binding of the single plan answers no pair: beside a pair binding
     // that scores, no decision looks a binding up.
     let single = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -137,7 +150,7 @@ fn a_binding_answers_for_itself_beside_one_that_scores() {
     let (pairs, words) = built(&joined(scored, "round_robin"));
     assert_eq!(pairs.by_binding, ByBinding::Pairs);
     assert_eq!(words, (false, [true; 2]));
-    assert!(pairs.rows_stand_under(OTHER, || false));
+    assert!(at_rest(&pairs, OTHER, false));
 }
 
 /// A pair runs its two sides' profiles and no encode profile. Under a
@@ -151,22 +164,16 @@ fn a_pair_rests_beside_an_encode_side_that_scores() {
     let (engine, words) = built(&ringed.expect("the presets"));
     assert_eq!(words, (false, [true, false]));
     assert_eq!(engine.by_binding, ByBinding::Pairs, "its one pair binding");
-    assert!(
-        engine.rows_stand_under(MINE, || false),
-        "the pair's two lists"
-    );
-    assert!(
-        !engine.rows_stand_under(MINE, || true),
-        "the request's three"
-    );
+    assert!(at_rest(&engine, MINE, false), "the pair's two lists");
+    assert!(!at_rest(&engine, MINE, true), "the request's three");
     let plain = PolicySpec::epd_presets(side, side, side);
     let (engine, words) = built(&plain.expect("the presets"));
     assert_eq!(words, (true, [false; 2]));
-    assert!(engine.rows_stand_under(MINE, || false) && engine.rows_stand_under(MINE, || true));
+    assert!(at_rest(&engine, MINE, false) && at_rest(&engine, MINE, true));
     let scored = PolicySpec::epd_presets(side, "least_load", side);
     let (engine, words) = built(&scored.expect("the presets"));
     assert_eq!(words, (false, [false; 2]));
-    assert!(!engine.rows_stand_under(MINE, || false) && !engine.rows_stand_under(MINE, || true));
+    assert!(!at_rest(&engine, MINE, false) && !at_rest(&engine, MINE, true));
     // A count of a session's requests is the document's need: it holds
     // the pairs of a document whose every pair binding stands, too.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
@@ -179,7 +186,7 @@ fn a_pair_rests_beside_an_encode_side_that_scores() {
     let (engine, words) = built(&capped);
     assert_eq!(engine.by_binding, ByBinding::Pairs);
     assert_eq!(words, (false, [true, false]));
-    assert!(!engine.rows_stand_under(MINE, || false), "a key's cap");
+    assert!(!at_rest(&engine, MINE, false), "a key's cap");
 }
 
 /// A side's shadow reads the rows its live decision wrote: a binding
@@ -196,8 +203,98 @@ fn a_binding_whose_shadow_scores_does_not_rest() {
         document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
         built(&document).0
     };
-    assert!(shadowed("random").rows_stand_under(MINE, || false));
-    assert!(!shadowed("least_load").rows_stand_under(MINE, || false));
+    assert!(at_rest(&shadowed("random"), MINE, false));
+    assert!(!at_rest(&shadowed("least_load"), MINE, false));
+}
+
+/// A pair its binding's canary takes runs the canary's side profiles, so
+/// each joins the binding's word. A binding whose canary reads no count
+/// rests as before, and one whose canary scores on a side does not. The
+/// engine's byte is read again there: beside a single binding that
+/// scores, every pair binding stood and no pair looked its binding up, so
+/// a pair under that canary would rest on the word of the others.
+#[test]
+fn a_binding_whose_canary_scores_does_not_rest() {
+    let canaried = |preset: &str| {
+        let scored = PolicySpec::preset("least_load").expect("a built-in preset");
+        let mut document = joined(scored, "round_robin");
+        let twin = PolicySpec::preset(preset).expect("a built-in preset");
+        let twin = twin.profiles[preset].clone();
+        document.profiles.insert("twin".into(), twin);
+        let canary = serde_json::json!({ "profiles": { "decode": "twin" }, "percent": 5 });
+        document.bindings[1].canary = serde_json::from_value(canary).ok();
+        assert!(document.bindings[1].canary.is_some(), "the canary reads");
+        let says = StageRegistry::builtin().following_first_decisions();
+        let engine = document.validate_in(&says, &[]).expect("validates");
+        let words = (engine.rows_stand, engine.some_stand);
+        (engine, words)
+    };
+    let (rests, words) = canaried("random");
+    assert_eq!(rests.by_binding, ByBinding::Pairs);
+    assert_eq!(words, (false, [true; 2]));
+    assert!(at_rest(&rests, OTHER, false));
+    let (scores, words) = canaried("least_load");
+    assert_eq!(scores.by_binding, ByBinding::None);
+    assert_eq!(words, (false, [false; 2]));
+    assert!(
+        !at_rest(&scores, OTHER, false),
+        "its canary's decode side scores"
+    );
+}
+
+/// An encode request its binding's canary takes runs the canary's encode
+/// profile on its encode side, so that profile joins the binding's word of
+/// such a request, by the encode side's rule: no scorer. `bucket` holds
+/// one scorer that reads no count. It rests as a pair's side, and its own
+/// word says so where no binding runs it as its own encode side. So a
+/// document of round robin on three sides, which stands whole, stands
+/// whole no more once its canary names `bucket` for the encode side: a
+/// pair rests as it did, with no lookup, and an encode request asks its
+/// binding, which says no. Beside a pair binding that scores, the
+/// binding's two words part the same way. A canary whose encode profile
+/// draws leaves the document whole. So does one that names no encode
+/// profile: such a document stands as it stood before a canary named that
+/// side.
+#[test]
+fn a_canarys_encode_profile_that_scores_takes_an_encode_requests_rest() {
+    let side = "round_robin";
+    // Round robin on three sides, under a canary that names `twin` for the
+    // side `named`: the profile of `bucket` where `scored` is set, and else
+    // a copy of the binding's own profile of that side. `beside` joins a
+    // pair binding of another model that scores.
+    let canaried = |named: &str, scored: bool, beside: bool| {
+        let plain = PolicySpec::epd_presets(side, side, side).expect("the presets");
+        let document = PolicySpec::epd_presets("bucket", side, side);
+        let mut document = document.expect("the presets");
+        let own = plain.profiles["encode"].clone();
+        let bucket = document.profiles.insert("encode".to_owned(), own);
+        let twin = match bucket {
+            Some(bucket) if scored => bucket,
+            _ => plain.profiles[named].clone(),
+        };
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = serde_json::json!({ "profiles": { named: "twin" }, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(canary).ok();
+        assert!(document.bindings[0].canary.is_some(), "the canary reads");
+        if beside {
+            document = joined(document, "least_load");
+        }
+        let says = StageRegistry::builtin().following_first_decisions();
+        let engine = document.validate_in(&says, &[]).expect("validates");
+        let words = (engine.rows_stand, engine.some_stand, engine.by_binding);
+        let rests = [false, true].map(|encode| at_rest(&engine, MINE, encode));
+        (words, rests)
+    };
+    let whole = ((true, [false; 2], ByBinding::None), [true; 2]);
+    assert_eq!(canaried("encode", false, false), whole, "one that draws");
+    assert_eq!(canaried("decode", false, false), whole, "no encode profile");
+    let parted = (false, [true, false]);
+    let (words, rests) = canaried("encode", true, false);
+    assert_eq!(words, (parted.0, parted.1, ByBinding::Pairs));
+    assert_eq!(rests, [true, false], "a pair, then an encode request");
+    let (words, rests) = canaried("encode", true, true);
+    assert_eq!(words, (parted.0, parted.1, ByBinding::Asked));
+    assert_eq!(rests, [true, false], "beside a binding that scores");
 }
 
 /// A binding's own rule and its own pickers say how its sides are
@@ -218,7 +315,7 @@ fn a_binding_answers_for_its_own_rule() {
             binding.sessions = Some(rule);
         }
         let engine = built(&document).0;
-        [MINE, OTHER].map(|model| engine.rows_stand_under(model, || false))
+        [MINE, OTHER].map(|model| at_rest(&engine, model, false))
     };
     let (random, none) = (Assignment::Random, u16::MAX);
     assert_eq!(ruled([(random, none), (random, none)]), [true, true]);
@@ -243,15 +340,12 @@ fn a_binding_answers_for_its_own_rule() {
 fn a_binding_under_the_ring_with_no_load_bound_rests() {
     let (ringed, words) = built(&beside("consistent_hashing", "least_load"));
     assert_eq!(words, (false, [true; 2]));
-    assert!(ringed.rows_stand_under(MINE, || false));
-    assert!(!ringed.rows_stand_under(OTHER, || false));
+    assert!(at_rest(&ringed, MINE, false));
+    assert!(!at_rest(&ringed, OTHER, false));
     let (bounded, words) = built(&beside("prefix_hash", "round_robin"));
     assert_eq!(words, (false, [true; 2]));
-    assert!(
-        !bounded.rows_stand_under(MINE, || false),
-        "its bound reads the count"
-    );
-    assert!(bounded.rows_stand_under(OTHER, || false));
+    assert!(!at_rest(&bounded, MINE, false), "its bound reads the count");
+    assert!(at_rest(&bounded, OTHER, false));
     let mut document = beside("consistent_hashing", "round_robin");
     for name in ["prefill", "decode"] {
         let ring = spec::ConsistentHashParams {
@@ -263,16 +357,67 @@ fn a_binding_under_the_ring_with_no_load_bound_rests() {
     }
     let (stated, _) = built(&document);
     assert!(
-        !stated.rows_stand_under(MINE, || false),
+        !at_rest(&stated, MINE, false),
         "a stated bound reads the count"
     );
-    assert!(stated.rows_stand_under(OTHER, || false));
+    assert!(at_rest(&stated, OTHER, false));
     let ring = "consistent_hashing";
     let three = PolicySpec::epd_presets(ring, ring, ring);
     let (three, words) = built(&three.expect("the presets"));
     assert_eq!(words, (false, [true, false]));
-    assert!(three.rows_stand_under(MINE, || false), "the pair's lists");
-    assert!(!three.rows_stand_under(MINE, || true), "its encoders too");
+    assert!(at_rest(&three, MINE, false), "the pair's lists");
+    assert!(!at_rest(&three, MINE, true), "its encoders too");
+}
+
+/// `bucket` reads no count that a worker object holds, under the picker
+/// of the best score: a pair binding under it answers yes for itself
+/// beside a binding that scores, and so does a pair of `bucket` and a
+/// side that reads no count. A second scorer beside it reads the count,
+/// and so does a picker that compares counts under it. On an encode side
+/// a `bucket` profile is held to a read, as the ring's is: under `bucket`
+/// on all three sides a pair rests and an encode request does not. Under
+/// an encode side that reads no count the encode request rests too.
+#[test]
+fn a_binding_under_bucket_rests() {
+    let (bucketed, words) = built(&beside("bucket", "least_load"));
+    assert_eq!(words, (false, [true; 2]));
+    assert!(at_rest(&bucketed, MINE, false));
+    assert!(!at_rest(&bucketed, OTHER, false));
+    for other in ["random", "round_robin", "passthrough", "consistent_hashing"] {
+        for (prefill, decode) in [("bucket", other), (other, "bucket")] {
+            let pair = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
+            let (mixed, _) = built(&joined(pair, "least_load"));
+            assert!(at_rest(&mixed, MINE, false), "{prefill}, {decode}");
+        }
+    }
+    // Both sides of the pair restaged.
+    let restaged = |restage: &dyn Fn(&mut spec::ProfileSpec)| {
+        let mut document = beside("bucket", "round_robin");
+        for name in ["prefill", "decode"] {
+            restage(document.profiles.get_mut(name).expect("the side's profile"));
+        }
+        built(&document).0
+    };
+    let scored = restaged(&|profile| profile.score.push("least-requests".into()));
+    assert!(
+        !at_rest(&scored, MINE, false),
+        "a second scorer reads the count"
+    );
+    assert!(at_rest(&scored, OTHER, false));
+    let compared = restaged(&|profile| profile.pick = "count-first".into());
+    assert!(
+        !at_rest(&compared, MINE, false),
+        "count-first: it reads the count"
+    );
+    assert!(at_rest(&compared, OTHER, false));
+    let three = PolicySpec::epd_presets("bucket", "bucket", "bucket");
+    let (three, words) = built(&three.expect("the presets"));
+    assert_eq!(words, (false, [true, false]));
+    assert!(at_rest(&three, MINE, false), "the pair's lists");
+    assert!(!at_rest(&three, MINE, true), "its encoders too");
+    let drawn = PolicySpec::epd_presets("round_robin", "bucket", "bucket");
+    let (drawn, _) = built(&drawn.expect("the presets"));
+    assert!(at_rest(&drawn, MINE, true), "an encode side that draws");
 }
 
 /// A picker of a host's own that leaves the placement to its binding's
@@ -329,4 +474,49 @@ fn a_picker_of_any_name_placed_by_its_rule_holds_its_document_to_a_read() {
     };
     assert!(under(Box::new(Random)), "the stock picker reads no count");
     assert!(!under(Box::new(ByItsRule)), "placed by the fewest requests");
+}
+
+/// Where a fact of the request chooses among a model's `epd` bindings, the
+/// word is the word of the binding the request takes, for its pair's two
+/// lists and for the three of a request the encode side lays its pass for.
+/// Here the long prompts' binding scores its prefills by their load, and
+/// every other request's runs round robin on its three sides: a short
+/// prompt's rows rest, and a long prompt's are read. No one binding is the
+/// model's.
+#[test]
+fn a_request_under_a_match_rests_by_the_binding_it_takes() {
+    use crate::document::spec::Bounds;
+
+    let three = |prefill| {
+        PolicySpec::epd_presets("round_robin", prefill, "round_robin").expect("the presets")
+    };
+    let mut sized = three("round_robin");
+    let scored = three("least_load").profiles["prefill"].clone();
+    sized.profiles.insert("long".to_owned(), scored);
+    let mut long = sized.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    long.profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    sized.bindings.insert(0, long);
+    let (engine, words) = built(&sized);
+    assert_eq!(words, (false, [true; 2]));
+    assert!(engine.binding(MINE, Phase::Prefill).is_none());
+    let asked = |tokens| RequestFacts {
+        model: MINE,
+        prompt_tokens: tokens,
+        ..RequestFacts::default()
+    };
+    for encode in [false, true] {
+        assert!(
+            engine.rows_stand_under(&asked(4_095), || encode),
+            "encode {encode}: the short prompt's binding stands"
+        );
+        assert!(
+            !engine.rows_stand_under(&asked(4_096), || encode),
+            "encode {encode}: the long prompt's binding scores"
+        );
+    }
 }

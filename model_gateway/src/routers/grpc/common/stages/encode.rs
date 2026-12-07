@@ -36,7 +36,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
@@ -57,7 +56,11 @@ use smg_worker::{
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::{bootstrap_rendezvous, mint_room},
+    pd_protocol::{DpPlacement, EncodeHandoff},
+    PipelineStage,
+};
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
@@ -65,7 +68,7 @@ use crate::routers::{
     grpc::{
         backend_client::{
             backend_client_if_initialized, send_sglang_encode_rpc, send_tokenspeed_encode_frame,
-            send_tokenspeed_encode_rpc, BackendClient,
+            send_tokenspeed_encode_rpc, BackendClient, EncodeDispatchFailure,
         },
         client::GrpcClient,
         context::{ClientSelection, EncodeOutputs, RequestContext, RequestType, WorkerSelection},
@@ -420,8 +423,7 @@ fn build_plan(
     let encode_assignments = workers
         .encode_assignments()
         .filter(|assignments| !assignments.is_empty())
-        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?
-        .to_vec();
+        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?;
 
     if encode_assignments.len() != items.len() {
         return Err(anyhow!(
@@ -443,11 +445,10 @@ fn build_plan(
             ));
         }
 
-        // 63-bit room: no in-flight dedup, so a 2^31 space birthday-collides
-        // under load (silent embedding cross-wire). See the proto field doc.
-        let bootstrap_room = rand::rng().random_range(0..i64::MAX);
-
         let worker = &assignment.worker;
+        // The encoder and prefill use the same room for the embedding. Its
+        // residue sends a rank-aware assignment to the selected encoder.
+        let bootstrap_room = mint_room(DpPlacement::RoomResidue, worker, i64::MAX);
         let backend = backend_client_if_initialized(worker.as_ref())?;
         let (bootstrap_host, bootstrap_port) = bootstrap_rendezvous(
             worker.bootstrap_host(),
@@ -551,6 +552,7 @@ fn backend_name(client: &BackendClient) -> &'static str {
 
 /// Bounded handoff budget for E encode, P layout export, and D admission; once D is
 /// submitted, total decode duration (streaming or buffered) follows `--grpc-request-timeout-secs`.
+/// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.
 const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum total media reference bytes accepted ahead of encoder dispatch (256 MiB encoder
@@ -612,7 +614,8 @@ pub(crate) fn plan_prepared_input(
     for part in plan.parts() {
         match part {
             MediaContentPart::ImageUrl { detail, .. }
-            | MediaContentPart::ImageBase64 { detail, .. } => details.push(*detail),
+            | MediaContentPart::ImageBase64 { detail, .. }
+            | MediaContentPart::VideoUrl { detail, .. } => details.push(*detail),
             MediaContentPart::AudioUrl { .. }
             | MediaContentPart::AudioBase64 { .. }
             | MediaContentPart::AudioData { .. } => {
@@ -640,9 +643,9 @@ pub(crate) fn plan_prepared_input(
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
     // The prepared-input wire carries a reference's URL and detail alone:
-    // an item's per-item hints have no field there, so a hinted request is
-    // refused, never served unsized.
-    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+    // an item's sizing/sampling hints have no field there, so a hinted request
+    // is refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
         return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
     }
     let mut total_bytes: usize = 0;
@@ -673,6 +676,15 @@ pub(crate) fn plan_prepared_input(
     }))
 }
 
+/// Convert a multimodal [`ImageDetail`] hint into the managed encoder wire enum.
+fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
+    match detail {
+        ImageDetail::Low => PreparedDetail::Low,
+        ImageDetail::High => PreparedDetail::High,
+        ImageDetail::Auto => PreparedDetail::Auto,
+    }
+}
+
 /// Compute a deterministic SHA-256 routing digest for one media item and its OpenAI detail level.
 fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     let mut hasher = Sha256::new();
@@ -689,8 +701,8 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 
 impl PreparedInputPlan {
     /// Per-item routing hashes in prompt occurrence order.
-    pub(crate) fn hashes(&self) -> Vec<Vec<u8>> {
-        self.digests.clone()
+    pub(crate) fn hashes(&self) -> &[Vec<u8>] {
+        &self.digests
     }
 
     /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
@@ -721,7 +733,7 @@ impl PreparedInputPlan {
         let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
         let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            if !seen_urls.insert(assignment.worker.url().to_owned()) {
+            if !seen_urls.insert(assignment.worker.url()) {
                 continue;
             }
             let e = assignment
@@ -766,15 +778,14 @@ impl PreparedInputPlan {
             .zip(self.details)
             .map(|(item, detail)| {
                 if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video { url: item.url }
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
                 } else {
                     PreparedMedia::Image {
                         url: item.url,
-                        detail: detail.map(|detail| match detail {
-                            ImageDetail::Low => PreparedDetail::Low,
-                            ImageDetail::High => PreparedDetail::High,
-                            ImageDetail::Auto => PreparedDetail::Auto,
-                        }),
+                        detail: detail.map(to_prepared_detail),
                     }
                 }
             });
@@ -833,7 +844,7 @@ pub(crate) struct PreparedInputPart {
 
 impl PreparedInputPart {
     /// Dispatch the part to its assigned encoder worker while holding its load guard.
-    async fn dispatch(self, timeout: Duration) -> Result<(), String> {
+    async fn dispatch(self, timeout: Duration) -> Result<(), EncodeDispatchFailure> {
         send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout).await
     }
 }
@@ -853,7 +864,7 @@ impl PreparedInputJob {
     }
 
     /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.
-    pub(crate) async fn dispatch(mut self) -> Result<(), String> {
+    pub(crate) async fn dispatch(mut self) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {

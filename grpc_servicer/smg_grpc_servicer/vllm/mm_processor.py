@@ -73,6 +73,9 @@ ENV_MAX_ITEMS = "SMG_VLLM_MM_MAX_ITEMS"
 ENV_TURBOJPEG = "SMG_VLLM_MM_TURBOJPEG"
 ENV_FETCH_TIMEOUT_MS = "SMG_VLLM_MM_FETCH_TIMEOUT_MS"
 ENV_VIDEO_FETCH_TIMEOUT_MS = "SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS"
+ENV_FETCH_MAX_RETRIES = "SMG_VLLM_MM_FETCH_MAX_RETRIES"
+ENV_FETCH_INITIAL_BACKOFF_MS = "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS"
+ENV_FETCH_MAX_BACKOFF_MS = "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS"
 ENV_ALLOW_PRIVATE_MEDIA_HOSTS = "SMG_MM_ALLOW_PRIVATE_MEDIA_HOSTS"
 TURBOJPEG_FLAG = "--mm-turbojpeg"
 
@@ -938,6 +941,13 @@ _MM_SETTING_SPECS: dict[str, tuple[str, str, Any]] = {
     "turbojpeg": (TURBOJPEG_FLAG, ENV_TURBOJPEG, TURBOJPEG_PREFER),
     "fetch_timeout_ms": ("--mm-fetch-timeout-ms", ENV_FETCH_TIMEOUT_MS, 10_000),
     "video_fetch_timeout_ms": ("--mm-video-fetch-timeout-ms", ENV_VIDEO_FETCH_TIMEOUT_MS, 30_000),
+    "fetch_max_retries": ("--mm-fetch-max-retries", ENV_FETCH_MAX_RETRIES, 0),
+    "fetch_initial_backoff_ms": (
+        "--mm-fetch-initial-backoff-ms",
+        ENV_FETCH_INITIAL_BACKOFF_MS,
+        50,
+    ),
+    "fetch_max_backoff_ms": ("--mm-fetch-max-backoff-ms", ENV_FETCH_MAX_BACKOFF_MS, 5_000),
     "allow_private_media_hosts": (
         "--mm-allow-private-media-hosts",
         ENV_ALLOW_PRIVATE_MEDIA_HOSTS,
@@ -953,13 +963,24 @@ _MM_INT_SETTINGS = frozenset(
         "sidecar_max_queue",
         "fetch_timeout_ms",
         "video_fetch_timeout_ms",
+        "fetch_initial_backoff_ms",
+        "fetch_max_backoff_ms",
     }
 )
+_MM_NON_NEGATIVE_INT_SETTINGS = frozenset({"fetch_max_retries"})
 # The variables that are not legacy spellings of their flag: documented beside
 # it as a supported way to set the value (as the router's SMG_MM_TURBOJPEG
 # is), so no deprecation line when the launcher defines the flag.
 _ENV_NOT_LEGACY = frozenset(
-    {"turbojpeg", "fetch_timeout_ms", "video_fetch_timeout_ms", "allow_private_media_hosts"}
+    {
+        "turbojpeg",
+        "fetch_timeout_ms",
+        "video_fetch_timeout_ms",
+        "fetch_max_retries",
+        "fetch_initial_backoff_ms",
+        "fetch_max_backoff_ms",
+        "allow_private_media_hosts",
+    }
 )
 _MM_BOOL_SETTINGS = frozenset({"allow_private_media_hosts"})
 
@@ -983,6 +1004,9 @@ class MmSettings:
     turbojpeg: str | None = None
     fetch_timeout_ms: int | None = None
     video_fetch_timeout_ms: int | None = None
+    fetch_max_retries: int | None = None
+    fetch_initial_backoff_ms: int | None = None
+    fetch_max_backoff_ms: int | None = None
     allow_private_media_hosts: bool | None = None
     sources: Mapping[str, str] = dataclasses.field(default_factory=dict, compare=False)
     # The settings whose flag the launcher defines (`from_args`), set or not.
@@ -1057,6 +1081,31 @@ class MmSettings:
                 continue
             values[name] = default
             sources[name] = SOURCE_DEFAULT
+        if (
+            "fetch_initial_backoff_ms" in values
+            and "fetch_max_backoff_ms" in values
+            and values["fetch_max_backoff_ms"] < values["fetch_initial_backoff_ms"]
+        ):
+            initial_label = (
+                ENV_FETCH_INITIAL_BACKOFF_MS
+                if sources["fetch_initial_backoff_ms"] == SOURCE_ENV
+                else (flags or {}).get(
+                    "fetch_initial_backoff_ms",
+                    _MM_SETTING_SPECS["fetch_initial_backoff_ms"][0],
+                )
+            )
+            max_label = (
+                ENV_FETCH_MAX_BACKOFF_MS
+                if sources["fetch_max_backoff_ms"] == SOURCE_ENV
+                else (flags or {}).get(
+                    "fetch_max_backoff_ms",
+                    _MM_SETTING_SPECS["fetch_max_backoff_ms"][0],
+                )
+            )
+            raise ValueError(
+                f"{max_label} ({values['fetch_max_backoff_ms']}) must be >= "
+                f"{initial_label} ({values['fetch_initial_backoff_ms']})"
+            )
         return MmSettings(**values, sources=sources, flags_defined=self.flags_defined)
 
 
@@ -1067,6 +1116,18 @@ _MM_FLAG_HELP: dict[str, str] = {
     ),
     "fetch_timeout_ms": "Image/audio download timeout in milliseconds (--mm-processor smg; default 10000).",
     "video_fetch_timeout_ms": "Video download timeout in milliseconds (--mm-processor smg; default 30000).",
+    "fetch_max_retries": (
+        "Maximum retries for transient media URL fetch failures (--mm-processor smg; 0 disables "
+        "retries, default 0)."
+    ),
+    "fetch_initial_backoff_ms": (
+        "Initial exponential backoff delay before the first media URL fetch retry, in "
+        "milliseconds (--mm-processor smg; positive, default 50)."
+    ),
+    "fetch_max_backoff_ms": (
+        "Maximum exponential backoff delay between media URL fetch retries, in milliseconds "
+        "(--mm-processor smg; positive and >= initial backoff, default 5000)."
+    ),
     "allow_private_media_hosts": (
         "Let worker-side media fetches (--mm-processor inprocess|redis) reach loopback, "
         "link-local and private addresses, which they refuse by default as the router does."
@@ -1114,7 +1175,7 @@ def add_mm_arguments(parser: argparse.ArgumentParser) -> list[str]:
         elif name == "turbojpeg":
             kwargs["type"] = _choice
             kwargs["choices"] = list(VALID_TURBOJPEG)
-        elif name in _MM_INT_SETTINGS:
+        elif name in _MM_INT_SETTINGS or name in _MM_NON_NEGATIVE_INT_SETTINGS:
             kwargs["type"] = int
         elif name in _MM_BOOL_SETTINGS:
             kwargs["action"] = "store_const"
@@ -1202,6 +1263,10 @@ def _validate_flag(name: str, flag: str, value: Any) -> Any:
         if int(value) <= 0:
             raise ValueError(f"{flag}={value} must be positive")
         return int(value)
+    if name in _MM_NON_NEGATIVE_INT_SETTINGS:
+        if int(value) < 0:
+            raise ValueError(f"{flag}={value} must be non-negative")
+        return int(value)
     if name in _MM_BOOL_SETTINGS:
         return _parse_bool(flag, value)
     return value
@@ -1228,6 +1293,9 @@ def _read_env(name: str, env: Mapping[str, str], env_name: str) -> Any:
         return resolve_mm_turbojpeg(env) if raw is not None and raw.strip() else None
     if name in _MM_INT_SETTINGS:
         return env_int_opt(env, env_name)
+    if name in _MM_NON_NEGATIVE_INT_SETTINGS:
+        raw = env.get(env_name)
+        return env_int(env, env_name, 0, minimum=0) if raw is not None and raw.strip() else None
     if name in _MM_BOOL_SETTINGS:
         raw = env.get(env_name)
         return _parse_bool(env_name, raw) if raw is not None and raw.strip() else None

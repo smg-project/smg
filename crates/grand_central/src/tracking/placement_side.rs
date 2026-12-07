@@ -23,12 +23,14 @@
 //! the words above where none was. A host that asks no handle changes
 //! nothing: the end is said at the side's drop.
 //!
-//! A handle reaches a stage only under a document one of whose stages
-//! takes an end
-//! ([`EventKind::Completed`](super::lease::EventKind::Completed)). Under
-//! any other document a side keeps its placement by itself, as it does
-//! with no handle: the handle it hands out is empty, allocates nothing and
-//! takes no lock, and a report through it says nothing. Under a document
+//! A handle is heard only under a document that takes an end
+//! ([`EventKind::Completed`](super::lease::EventKind::Completed)): one of
+//! its stages does, or one of its admissions states a rate limit of tokens,
+//! which a request's end trues up, or a load limit beside a count of sends,
+//! which a send leaves at that end. Under any other document a side keeps
+//! its placement by itself, as it does with no handle: the handle it hands
+//! out is empty, allocates nothing and takes no lock, and a report through
+//! it says nothing. Under a document
 //! that takes an end, a side shares its placement with its handles: one
 //! allocation a side, and a lock of the side's own at its send, at each
 //! report and at its drop. The document asked is the one the placement
@@ -77,12 +79,12 @@
 //! may let the prefill side go before that call or behind it.
 
 use std::{fmt, sync::Arc, time::Instant};
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
 use super::{
@@ -91,10 +93,13 @@ use super::{
 };
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
-    PlaceRequest, Unplaced,
+    fingerprint, PlaceRequest, Unplaced,
 };
-#[cfg(feature = "client")]
-use crate::{engine::DecodeAsked, worker_host::Objects};
+#[cfg(feature = "follower")]
+use crate::{
+    engine::{DecodeAsked, GivenUp},
+    worker_host::Objects,
+};
 
 /// One side of a placed request, kept by its host from that side's send to
 /// its end ([`Placement::sides`]).
@@ -120,7 +125,7 @@ pub struct PlacementSide {
 
 /// How a side keeps the placement it speaks of.
 enum Kept {
-    /// By itself: no stage takes an end, so no handle reports one.
+    /// By itself: its document takes no end, so no handle reports one.
     Own(Of),
     /// With the handles on its end ([`SideEnd`]), behind the side's lock.
     Told(Arc<Mutex<Told>>),
@@ -141,6 +146,19 @@ struct Pair {
     /// The prefill side's last word, where it is held back for the decode
     /// side's: its end, or the release of a prefill that never went out.
     held_end: Option<End>,
+    /// The routing key the decode call's decision read, where the pair's
+    /// first decision read another key or none
+    /// ([`Placement::decode_again_keyed`]): kept from that call until the
+    /// holder of the decode's load guard takes it
+    /// ([`PlacementSide::decode_key`]). The call's request is gone by
+    /// then, so the key is copied here, for such a call alone.
+    decode_key: Option<Box<str>>,
+    /// The fingerprint of the routing key the decode's load guard counts
+    /// the request under, as the holder of that guard says it ahead of the
+    /// decode call ([`PlacementSide::counted_under`]): `0` for a guard
+    /// that counts under no key. `None` where nobody says it: a host that
+    /// drives the placement itself.
+    counted: Option<u64>,
 }
 
 /// A side's end, as it is said: the outcome a handle reported and the
@@ -159,6 +177,13 @@ struct Told {
     of: Of,
     /// What a handle last reported.
     reported: Option<End>,
+    /// The tokens the side's readers stated ([`SideEnd::add_tokens`]): the
+    /// request's and its answer's, each summed.
+    tokens_in: u32,
+    tokens_out: u32,
+    /// The cached part of the request's tokens, as the side's readers
+    /// stated it ([`SideEnd::add_cached_tokens`]), summed.
+    tokens_cached: u32,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -175,7 +200,7 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
     }
     // A controller the placement tells hears nothing of an end with no
     // outcome, and the placement owes it that end no more.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     placement.tell(side, None);
     let Some(held) = placement.held.guard_mut() else {
         return;
@@ -252,11 +277,32 @@ impl Of {
             return Err(Unplaced::Refused(refused));
         };
         let mut pair = pair.lock();
-        let decode = Arc::clone(pair.placement.decode_taken(request)?);
+        let counted = pair.counted;
+        let (decode, key) = pair.placement.decode_taken(request, counted)?;
+        let decode = Arc::clone(decode);
+        // The key the call read where the first decision read another: the
+        // decode's load guard counts the request under it from here.
+        pair.decode_key = key.map(Box::from);
         // The decode no longer stands chosen: a prefill's end that waited
         // for this side's word is said behind the decode the call took.
         pair.end_held_prefill();
         Ok(decode)
+    }
+
+    /// [`PlacementSide::decode_key`].
+    fn decode_key(&self) -> Option<Box<str>> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Shared(pair) => pair.lock().decode_key.take(),
+        }
+    }
+
+    /// [`PlacementSide::counted_under`].
+    fn counted_under(&self, key: Option<&str>) {
+        if let Self::Shared(pair) = self {
+            let key = key.map_or(0, |key| fingerprint(key.as_bytes()));
+            pair.lock().counted = Some(key);
+        }
     }
 
     /// Whether the placement still owes an event.
@@ -287,13 +333,19 @@ impl Of {
 impl Drop for Told {
     /// The side's end, once the side and every handle on it are gone: with
     /// the outcome last reported, or with none at the instant the side was
-    /// dropped at. Nothing is said where the placement owed no event at
-    /// that drop.
+    /// dropped at. An outcome carries the tokens the side's readers stated,
+    /// added to what its reporter wrote there. Nothing is said where the
+    /// placement owed no event at that drop.
     fn drop(&mut self) {
         let Some(at) = self.dropped else {
             return;
         };
-        let end = self.reported.unwrap_or(End { at, outcome: None });
+        let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if let Some(outcome) = &mut end.outcome {
+            outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
+            outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+            outcome.tokens_cached = outcome.tokens_cached.saturating_add(self.tokens_cached);
+        }
         self.of.ended(self.side, end);
     }
 }
@@ -311,53 +363,74 @@ impl Placement<'static> {
     /// pair's placement whose decode worker was taken out, and on any other
     /// leased placement that a decode worker was written into.
     ///
-    /// Where a stage of the document the placement was decided under
-    /// takes an end, each side shares the placement with the handles on
-    /// its end ([`PlacementSide::side_end`]): one allocation a side. Under
-    /// any other document a side keeps it by itself. A document put in
-    /// force since the decision changes neither: a word of the placement's
-    /// lease goes to the stages that stood at its issue.
+    /// Where the document the placement was decided under takes an end, for
+    /// a stage, a rate limit of tokens or a load limit's count of sends,
+    /// each side shares the placement with the handles on its end
+    /// ([`PlacementSide::side_end`]): one allocation a side. Under any
+    /// other document a side keeps it by itself. A document put in force
+    /// since the decision changes neither: a word of the placement's lease
+    /// goes to the stages that stood at its issue.
     ///
     /// A placement that still tells its controller a side's end
     /// (`Asked::place`) answers sides that share it with their handles too,
     /// under any document and under no lease: the outcome a handle reports
     /// is what the controller is told. A pair of it with no lease shares
     /// its one placement, as a leased pair does.
+    ///
+    /// In line at its host's call: no call stands between a single
+    /// request's placement and the side its host keeps. A pair's two sides
+    /// are made behind one call.
     #[must_use]
-    pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+    #[inline(always)]
+    pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
+        if self.decode.is_some() {
+            return self.pair_sides();
+        }
         let profile = self.profile;
+        if !self.shared().1 {
+            // One expression, so that a build can write the side where
+            // it is returned. Handed through a call, the placement is
+            // copied at each step on the way.
+            let whole = PlacementSide {
+                side: Side::Single,
+                profile,
+                kept: Kept::Own(Of::Whole(self)),
+            };
+            return (whole, None);
+        }
+        let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
+        (whole, None)
+    }
+
+    /// Whether a pair's two sides share the placement, and whether each
+    /// side shares it with the handles on its end: the first under a lease,
+    /// the second under a document that takes an end, and both where the
+    /// placement still tells its controller a side's end.
+    #[inline]
+    fn shared(&self) -> (bool, bool) {
         let lease = self.held.guard();
-        let pair = self.decode.is_some();
         debug_assert!(
-            lease.is_none_or(|held| held.target().pair.is_some() == pair),
+            lease.is_none_or(|held| held.target().pair.is_some() == self.decode.is_some()),
             "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
         let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
         // A tell takes an end as a stage does, and a pair's two sides share
-        // the placement that tells, lease or none. Read where no stage
-        // takes an end: the sides of one that does are those already.
-        #[cfg(feature = "client")]
-        let (leased, told) = if !told && self.encoders.owes_tell() {
-            (true, true)
-        } else {
-            (leased, told)
-        };
-        if !pair {
-            if !told {
-                // One expression, so that a build can write the side where
-                // it is returned. Handed through a call, the placement is
-                // copied at each step on the way.
-                let whole = PlacementSide {
-                    side: Side::Single,
-                    profile,
-                    kept: Kept::Own(Of::Whole(self)),
-                };
-                return (whole, None);
-            }
-            let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
-            return (whole, None);
+        // the placement that tells, lease or none. Read where the document
+        // takes no end: the sides of one that does are those already.
+        #[cfg(feature = "follower")]
+        if !told && self.encoders.owes_tell() {
+            return (true, true);
         }
+        (leased, told)
+    }
+
+    /// A pair's two sides, behind one call: what [`Self::sides`] answers of
+    /// a placement that names a decode worker. The crate's own pair asks
+    /// them here, where it has read that worker already.
+    pub(super) fn pair_sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+        let profile = self.profile;
+        let (leased, told) = self.shared();
         let decode_profile = self.decode_profile.unwrap_or(profile);
         if !leased {
             // A pair of which nothing is owed shares nothing: no value is
@@ -379,12 +452,15 @@ impl Placement<'static> {
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
+            decode_key: None,
+            counted: None,
         }));
         let shared = Arc::clone(&pair);
         if !told {
-            // As a single request's side above: each side is written where
-            // the pair is returned. Handed through a call, a side is copied
-            // whole on the way: one shared pointer in a placement's room.
+            // As a single request's side in `Self::sides`: each side is
+            // written where the pair is returned. Handed through a call, a
+            // side is copied whole on the way: one shared pointer in a
+            // placement's room.
             return (
                 PlacementSide {
                     side: Side::Prefill,
@@ -406,15 +482,18 @@ impl Placement<'static> {
 
 impl PlacementSide {
     /// `side` of the placement `of`, shared with the handles on its end: a
-    /// side under a document one of whose stages takes an end.
+    /// side under a document that takes an end.
     ///
-    /// A side kept by itself is built in [`Placement::sides`] directly, so
-    /// that neither a placement nor a side is moved through here.
+    /// A side kept by itself is built where [`Placement::sides`] answers
+    /// it, so that neither a placement nor a side is moved through here.
     fn told(side: Side, profile: &'static str, of: Of) -> Self {
         let handles = Arc::new(Mutex::new(Told {
             side,
             of,
             reported: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cached: 0,
             dropped: None,
         }));
         Self {
@@ -426,7 +505,9 @@ impl PlacementSide {
 
     /// The label of the profile that picked this side, as its placement
     /// names it: [`Placement::profile`], and for a pair's decode side
-    /// [`Placement::decode_profile`]. What a host counts the side under.
+    /// [`Placement::decode_profile`]. For a pair the binding's canary
+    /// decided, each is the canary's profile of the side. What a host
+    /// counts the side under.
     #[must_use]
     pub fn profile(&self) -> &'static str {
         self.profile
@@ -438,9 +519,9 @@ impl PlacementSide {
     /// every handle: it is said when the side and the last of them are
     /// gone.
     ///
-    /// The handle is empty under a document none of whose stages takes an
-    /// end, and for a side of a placement that holds no lease: it
-    /// allocates nothing and takes no lock.
+    /// The handle is empty under a document that takes no end, and for a
+    /// side of a placement that holds no lease: it allocates nothing and
+    /// takes no lock.
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
@@ -513,9 +594,40 @@ impl PlacementSide {
             Kept::Told(told) => told.lock().of.decode_again(self.side, request),
         }
     }
+
+    /// The routing key the side's decode call read
+    /// ([`Self::decode_again`]), where the pair's first decision read
+    /// another key or none ([`Placement::decode_again_keyed`]): taken once,
+    /// by the answer that holds the decode's load guard
+    /// ([`Placed::decode_again`](super::Placed::decode_again)), which
+    /// counts the request under it from that call on. `None` behind any
+    /// other call, and for a side that shares no pair's placement.
+    pub(crate) fn decode_key(&self) -> Option<Box<str>> {
+        match &self.kept {
+            Kept::Own(of) => of.decode_key(),
+            Kept::Told(told) => told.lock().of.decode_key(),
+        }
+    }
+
+    /// Says the routing key the decode's load guard counts the request
+    /// under, ahead of the side's decode call: the answer that holds that
+    /// guard says it ([`Placed::decode_again`](super::Placed::decode_again)).
+    /// The call's decision then reads its first decode without the request
+    /// under that key, and under no other. `None` says a guard that counts
+    /// under no key. A side that shares no pair's placement keeps nothing.
+    ///
+    /// A host that drives the placement itself says nothing here: its call
+    /// goes by the key the pair's first decision read
+    /// ([`PlaceRequest::counted_on_decode`]).
+    pub(crate) fn counted_under(&self, key: Option<&str>) {
+        match &self.kept {
+            Kept::Own(of) => of.counted_under(key),
+            Kept::Told(told) => told.lock().of.counted_under(key),
+        }
+    }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl PlacementSide {
     /// [`Placement::decode_asked`], the call of the pair's decode side:
     /// the first half of [`Self::decode_again`] for a host that runs under
@@ -532,7 +644,8 @@ impl PlacementSide {
         let call = |of: &Of| match (self.side, of) {
             (Side::Decode, Of::Shared(pair)) => {
                 let mut pair = pair.lock();
-                DecodeAsked::of(pair.placement.held.guard_mut(), objects, request, wait)
+                let (named, held) = (pair.placement.named, pair.placement.held.guard_mut());
+                DecodeAsked::of(held, objects, request, wait, named)
             }
             _ => DecodeAsked::refused(objects, Some(DecodeRefused::NotChosen)),
         };
@@ -561,6 +674,51 @@ impl PlacementSide {
         asked: DecodeAsked<'_, G>,
         request: &PlaceRequest<'_>,
     ) -> Result<Arc<dyn Worker>, Unplaced> {
+        self.decode_placed_with(asked, request, &mut None)
+    }
+
+    /// [`Self::decode_placed`], and beside its answer why the call gave a
+    /// pick up ([`Placement::decode_placed_saying`]): for a host that
+    /// keeps a placement's sides and counts or logs it where it places.
+    ///
+    /// The word is [`GivenUp::PastDeadline`] where the answer was past
+    /// its side's dispatch deadline at this half, and
+    /// [`GivenUp::NoTargetHeld`] where none of its decodes held. In
+    /// both the side the call issued is given up, and the first
+    /// decision's decode is sent. `None` for every other answer:
+    ///
+    /// - a decode taken;
+    /// - a frame that did not leave;
+    /// - the controller's own refusal of the call;
+    /// - a decision that placed nobody, which is its shed or its queue;
+    /// - an answer that was lost, as where its session ended under the
+    ///   call;
+    /// - a call refused by name: one out of turn at either half, an
+    ///   answer of another placement's call, or a side that is not a
+    ///   pair's decode side. What such an answer issued is given back
+    ///   all the same, and the refusal names why;
+    /// - a placement the host's own engine made, whose second half is
+    ///   the engine's own call.
+    pub fn decode_placed_saying<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> (Result<Arc<dyn Worker>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.decode_placed_with(asked, request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    /// The second half's one body ([`Self::decode_placed`]): the pair's
+    /// lock, the placement's call under it, and the prefill's held end.
+    /// `gave_up` is handed on to that call: nothing is written to it
+    /// here.
+    fn decode_placed_with<G: Generation>(
+        &self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+        gave_up: &mut Option<GivenUp>,
+    ) -> Result<Arc<dyn Worker>, Unplaced> {
         let side = self.side;
         let placed = |of: &Of| {
             let (Side::Decode, Of::Shared(pair)) = (side, of) else {
@@ -568,7 +726,12 @@ impl PlacementSide {
                 return Err(Unplaced::Refused(refused));
             };
             let mut pair = pair.lock();
-            let decode = asked.placed(&mut pair.placement, request)?;
+            let counted = pair.counted;
+            let (decode, key) = asked.placed(&mut pair.placement, request, gave_up, counted)?;
+            // The key the host's own engine read where the first decision
+            // read another, kept for the decode's load guard as the
+            // engine's own call keeps it.
+            pair.decode_key = key.map(Box::from);
             pair.end_held_prefill();
             Ok(decode)
         };
@@ -626,8 +789,8 @@ impl fmt::Debug for PlacementSide {
 /// the words of a side with no handle, with the instant that side was
 /// dropped at.
 ///
-/// The default handle is empty, as is the one a side hands out where no
-/// stage takes an end: a report through it says nothing, and it holds
+/// The default handle is empty, as is the one a side hands out where its
+/// document takes no end: a report through it says nothing, and it holds
 /// nothing.
 #[derive(Clone, Default)]
 pub struct SideEnd(Option<Arc<Mutex<Told>>>);
@@ -688,6 +851,35 @@ impl SideEnd {
             at,
             outcome: Some(outcome),
         });
+    }
+
+    /// The answer this handle's holder read took `tokens_in` tokens of its
+    /// request and gave `tokens_out`: what a host says through its own
+    /// handle ([`RequestEnd::add_tokens`](super::RequestEnd::add_tokens)).
+    /// Each call adds, saturating, so each reader of a side states its
+    /// part. The outcome the side ends with carries the two sums. A side
+    /// that ends with no outcome states none.
+    pub(crate) fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_in = told.tokens_in.saturating_add(tokens_in);
+        told.tokens_out = told.tokens_out.saturating_add(tokens_out);
+    }
+
+    /// `tokens_cached` of the request's tokens came from a cache, as this
+    /// handle's holder read its answer: what a host says through its own
+    /// handle
+    /// ([`RequestEnd::add_cached_tokens`](super::RequestEnd::add_cached_tokens)).
+    /// Each call adds, saturating, and the outcome the side ends with
+    /// carries the sum. A side that ends with no outcome states none.
+    pub(crate) fn add_cached_tokens(&self, tokens_cached: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_cached = told.tokens_cached.saturating_add(tokens_cached);
     }
 }
 

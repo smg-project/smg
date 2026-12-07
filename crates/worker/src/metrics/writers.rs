@@ -419,11 +419,21 @@ mod handles {
             if kept.generation != u64::MAX && kept.generation >= generation {
                 return kept;
             }
-            // The first record of the new generation installs its set; a
-            // record that raced it uses the winner's, so no handle it built
-            // is thrown away.
+            Self::install(slot, &kept, generation)
+        }
+
+        /// The first record of the new generation installs its set; a
+        /// record that raced it uses the winner's, so no handle it built
+        /// is thrown away. Out of line, so the read keeps a small frame.
+        #[cold]
+        #[inline(never)]
+        fn install(
+            slot: &ArcSwap<Self>,
+            kept: &Guard<Arc<Self>>,
+            generation: u64,
+        ) -> Guard<Arc<Self>> {
             let _ = slot.compare_and_swap(
-                &kept,
+                kept,
                 Arc::new(Self {
                     generation,
                     ..Self::default()
@@ -704,7 +714,8 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_kv_index_cap_refusals",
         "Stores the chain index declined because a run's child table or hash array would \
-         outgrow an arena chunk (the fan-out and run-length caps; cumulative), by model"
+         outgrow an arena chunk (the fan-out and run-length caps) or the arena or the run slab \
+         is at its end (cumulative), by model"
     );
     describe_gauge!(
         "smg_kv_index_blocks",
@@ -949,8 +960,19 @@ impl Metrics {
         value: f64,
         build: impl FnOnce() -> metrics::Gauge,
     ) {
-        match worker.kept() {
-            Some(kept) => slot(&kept).get_or_init(build).set(value),
+        let kept = worker.kept();
+        Self::set_kept_gauge(kept.as_deref().map(Arc::as_ref), slot, value, build);
+    }
+
+    /// [`Self::set_worker_gauge`] under handles already read.
+    fn set_kept_gauge(
+        kept: Option<&handles::Kept>,
+        slot: impl FnOnce(&handles::Kept) -> &OnceLock<metrics::Gauge>,
+        value: f64,
+        build: impl FnOnce() -> metrics::Gauge,
+    ) {
+        match kept {
+            Some(kept) => slot(kept).get_or_init(build).set(value),
             None => build().set(value),
         }
     }
@@ -1176,17 +1198,51 @@ impl Metrics {
     /// Count a KV event batch by what the subscriber did with it.
     pub fn record_kv_event_batch(worker_url: &str, disposition: &'static str) {
         Self::with_kv_event_handles(worker_url, |kept| {
-            kept.batches
-                .entry(disposition)
-                .or_insert_with(|| {
-                    counter!(
-                        "smg_kv_event_batches_total",
-                        "worker" => intern_string(worker_url),
-                        "disposition" => disposition
-                    )
-                })
-                .increment(1);
+            Self::count_kv_event_batch(kept, worker_url, disposition);
         });
+    }
+
+    /// The records of one applied batch through one lookup of the worker's
+    /// handles: the blocks its stores named under `stored_op` and the blocks
+    /// its removals named (each when there were any), its lag when known,
+    /// and the batch by `disposition`.
+    pub(crate) fn record_kv_event_applied(
+        worker_url: &str,
+        stored_op: &'static str,
+        stored_blocks: usize,
+        removed_blocks: usize,
+        lag: Option<f64>,
+        disposition: &'static str,
+    ) {
+        Self::with_kv_event_handles(worker_url, |kept| {
+            if stored_blocks > 0 {
+                Self::count_kv_event_blocks(kept, worker_url, stored_op, stored_blocks);
+            }
+            if removed_blocks > 0 {
+                Self::count_kv_event_blocks(kept, worker_url, "removed", removed_blocks);
+            }
+            if let Some(seconds) = lag {
+                Self::observe_kv_event_lag(kept, worker_url, seconds);
+            }
+            Self::count_kv_event_batch(kept, worker_url, disposition);
+        });
+    }
+
+    fn count_kv_event_batch(
+        kept: &mut handles::KvEventHandles,
+        worker_url: &str,
+        disposition: &'static str,
+    ) {
+        kept.batches
+            .entry(disposition)
+            .or_insert_with(|| {
+                counter!(
+                    "smg_kv_event_batches_total",
+                    "worker" => intern_string(worker_url),
+                    "disposition" => disposition
+                )
+            })
+            .increment(1);
     }
 
     /// Count a sequence gap and the batches it skipped.
@@ -1229,12 +1285,16 @@ impl Metrics {
     /// Observe how old a batch was when it was applied.
     pub fn record_kv_event_lag(worker_url: &str, seconds: f64) {
         Self::with_kv_event_handles(worker_url, |kept| {
-            kept.lag
-                .get_or_insert_with(
-                    || histogram!(KV_EVENT_LAG_SECONDS, "worker" => intern_string(worker_url)),
-                )
-                .record(seconds);
+            Self::observe_kv_event_lag(kept, worker_url, seconds);
         });
+    }
+
+    fn observe_kv_event_lag(kept: &mut handles::KvEventHandles, worker_url: &str, seconds: f64) {
+        kept.lag
+            .get_or_insert_with(
+                || histogram!(KV_EVENT_LAG_SECONDS, "worker" => intern_string(worker_url)),
+            )
+            .record(seconds);
     }
 
     /// Count the blocks an applied batch's events named (`stored` or
@@ -1242,17 +1302,26 @@ impl Metrics {
     /// index is offered.
     pub fn record_kv_event_blocks(worker_url: &str, op: &'static str, blocks: usize) {
         Self::with_kv_event_handles(worker_url, |kept| {
-            kept.blocks
-                .entry(op)
-                .or_insert_with(|| {
-                    counter!(
-                        "smg_kv_event_blocks_total",
-                        "worker" => intern_string(worker_url),
-                        "op" => op
-                    )
-                })
-                .increment(blocks as u64);
+            Self::count_kv_event_blocks(kept, worker_url, op, blocks);
         });
+    }
+
+    fn count_kv_event_blocks(
+        kept: &mut handles::KvEventHandles,
+        worker_url: &str,
+        op: &'static str,
+        blocks: usize,
+    ) {
+        kept.blocks
+            .entry(op)
+            .or_insert_with(|| {
+                counter!(
+                    "smg_kv_event_blocks_total",
+                    "worker" => intern_string(worker_url),
+                    "op" => op
+                )
+            })
+            .increment(blocks as u64);
     }
 
     /// Count the stores a batch placed without their parent (as new chains
@@ -1385,6 +1454,40 @@ impl Metrics {
     /// per-worker handle is), or through a key built per call when handles
     /// are not kept.
     pub fn record_worker_cb_outcome(worker: &WorkerHandles, outcome: &'static str) {
+        Self::count_worker_cb_outcome(worker.kept().as_deref().map(Arc::as_ref), worker, outcome);
+    }
+
+    /// Record a breaker outcome and set the two consecutive counts it left,
+    /// through one read of the handles `worker` keeps.
+    pub(crate) fn record_worker_cb_outcome_and_counts(
+        worker: &WorkerHandles,
+        outcome: &'static str,
+        failures: u32,
+        successes: u32,
+    ) {
+        let kept = worker.kept();
+        let kept = kept.as_deref().map(Arc::as_ref);
+        Self::count_worker_cb_outcome(kept, worker, outcome);
+        Self::set_kept_gauge(
+            kept,
+            |kept| &kept.cb_failures,
+            f64::from(failures),
+            || Self::worker_cb_failures_gauge(worker),
+        );
+        Self::set_kept_gauge(
+            kept,
+            |kept| &kept.cb_successes,
+            f64::from(successes),
+            || Self::worker_cb_successes_gauge(worker),
+        );
+    }
+
+    /// [`Self::record_worker_cb_outcome`] under handles already read.
+    fn count_worker_cb_outcome(
+        kept: Option<&handles::Kept>,
+        worker: &WorkerHandles,
+        outcome: &'static str,
+    ) {
         let build = || {
             counter!(
                 "smg_worker_cb_outcomes_total",
@@ -1392,7 +1495,7 @@ impl Metrics {
                 "outcome" => outcome
             )
         };
-        match (worker.kept(), outcome) {
+        match (kept, outcome) {
             (Some(kept), crate::metrics_labels::CB_SUCCESS) => {
                 kept.cb_outcome_success.get_or_init(build).increment(1);
             }
@@ -1431,12 +1534,7 @@ impl Metrics {
             worker,
             |kept| &kept.cb_failures,
             f64::from(count),
-            || {
-                gauge!(
-                    "smg_worker_cb_consecutive_failures",
-                    "worker" => intern_string(&worker.url)
-                )
-            },
+            || Self::worker_cb_failures_gauge(worker),
         );
     }
 
@@ -1446,13 +1544,22 @@ impl Metrics {
             worker,
             |kept| &kept.cb_successes,
             f64::from(count),
-            || {
-                gauge!(
-                    "smg_worker_cb_consecutive_successes",
-                    "worker" => intern_string(&worker.url)
-                )
-            },
+            || Self::worker_cb_successes_gauge(worker),
         );
+    }
+
+    fn worker_cb_failures_gauge(worker: &WorkerHandles) -> metrics::Gauge {
+        gauge!(
+            "smg_worker_cb_consecutive_failures",
+            "worker" => intern_string(&worker.url)
+        )
+    }
+
+    fn worker_cb_successes_gauge(worker: &WorkerHandles) -> metrics::Gauge {
+        gauge!(
+            "smg_worker_cb_consecutive_successes",
+            "worker" => intern_string(&worker.url)
+        )
     }
 
     // ========================================================================

@@ -747,6 +747,11 @@ async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
     init();
     let (addr_b, handler_b) = plain_node("B").await;
     let (addr_c, handler_c) = plain_node("C").await;
+    // B holds C, as a member of a mesh that has gossiped does.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), node_state("C", addr_c));
 
     let answer = Dialer::new(None)
         .ping(
@@ -797,6 +802,11 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         stale.clone(),
     )])));
     let dialer = Dialer::new(None);
+    // B holds C where the asker does, at the stale address.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), stale.clone());
 
     let answer = dialer
         .ping(
@@ -812,7 +822,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         "the node at the stale address answers as itself"
     );
     assert!(
-        !GossipController::record_relayed_answer(&table, "C", &addr_b.to_string(), &answer),
+        !GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
         "X's answer was taken as C's"
     );
     {
@@ -826,6 +836,11 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         assert!(!table.contains_key("X"), "X's answer entered the table");
     }
 
+    // B has learned C's own address.
+    handler_b
+        .state
+        .write()
+        .insert("C".to_string(), node_state("C", addr_c));
     let answer = dialer
         .ping(
             &node_state("B", addr_b),
@@ -836,7 +851,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         .await
         .expect("B relayed the probe to C");
     assert!(
-        GossipController::record_relayed_answer(&table, "C", &addr_b.to_string(), &answer),
+        GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
         "C's own answer was refused"
     );
     assert_eq!(
@@ -960,7 +975,7 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         entry.status = NodeStatus::Suspected as i32;
         entry.version += 1;
     }
-    GossipController::record_in_table(&handler_a.state, &answer);
+    GossipController::record_in_table(&handler_a.state, "A", &answer);
     assert_eq!(
         status_on(&handler_a, "C"),
         Some(NodeStatus::Alive as i32),

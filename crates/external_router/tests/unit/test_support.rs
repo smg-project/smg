@@ -196,10 +196,10 @@ impl ExternalWorker for StubWorker {
 
 /// A worker source over a fixed set of workers; it selects none of them.
 #[cfg_attr(
-    not(any(feature = "openai", feature = "gemini")),
+    not(any(feature = "anthropic", feature = "openai", feature = "gemini")),
     expect(
         dead_code,
-        reason = "read by the health answers' and the Gemini step's tests alone"
+        reason = "read by the health answers', the Gemini step's and the Messages tool loop's tests alone"
     )
 )]
 #[derive(Debug, Default)]

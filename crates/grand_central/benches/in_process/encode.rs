@@ -19,8 +19,10 @@
 //! place_held` state a route's rule with the one call (the bench's `ruled`
 //! file). Under `place_ruled` the rule takes every worker: the first
 //! decision places, and the rule is asked of its picks alone. Under
-//! `place_held` it is asked of the pair's two lists as well. It is asked
-//! of no encoder under either.
+//! `place_held` it is asked of the pair's two lists as well. In a cell
+//! either of whose pair's pickers takes turns it is asked of the two
+//! lists ahead of the first decision, under both entries. It is asked of
+//! no encoder under either.
 //!
 //! A cell named `encode_held_...` holds its request to places of each of
 //! the three lists: every worker of the list, as a gateway states the
@@ -80,7 +82,7 @@ use smg_worker::{identity::basic::Worker, load::state::TestFeed, worker::WorkerT
 use tokio::runtime::Builder;
 
 use super::{
-    measure, mix,
+    end_tokens, labelled, measure, mix,
     pair::{self, typed, Open},
     place, published, reports, ruled, signals, Cell, Host, ListOrder, Run, Shadowed, Stated, MODEL,
 };
@@ -148,7 +150,7 @@ fn keys(seed: u64) -> [Identity<'static>; ITEMS] {
 /// The end of a served side, as its host says it.
 fn end(side: Side, served: WorkerId) -> Outcome {
     let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-    end.tokens_in = 1_024;
+    end.tokens_in = end_tokens();
     end
 }
 
@@ -176,6 +178,9 @@ struct Sides {
     /// The ring the host lends for the items in the cell `encode_ring`: the
     /// encoders in their list's order.
     ring: Option<ListOrder>,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's encode request as its host states it: the request of
@@ -362,6 +367,7 @@ impl Sides {
             request.encode = Some(items);
             request.ring = ring;
             request.admits = admits;
+            request.admits_kept = self.kept;
             request
         };
         let mut answer = host.engine.place(&request);
@@ -405,9 +411,22 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("encode_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision, and the
-    // rule for a list over its thresholds is a pair's cell's to run.
-    assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
+    // A shadow at a binding of another model is a single request's cell's
+    // to name, and the rule for a list over its thresholds is a pair's
+    // cell's to run.
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "an encode cell names no shadow at another model");
+    let elsewhere = run.labels_at.is_some();
+    assert!(
+        !elsewhere,
+        "an encode cell lists a label at its first binding"
+    );
+    // The cell's requests state no tenant, and none is counted for a
+    // budget that refuses.
+    assert!(
+        !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
+        "an encode cell's requests state no tenant, and each is placed"
+    );
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"
@@ -431,9 +450,17 @@ pub(super) fn runs(run: &Run) -> bool {
     );
     // The run's rule of its route, where its entry states one.
     let rule = one_call && ruled::stated(run);
+    // Under `--labels N` the first worker of each `N` of a list carries the
+    // label the document's first binding lists.
     let side = |side: &str, count: usize, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
-        (0..count).map(|at| typed(url(at), worker_type)).collect()
+        let made = |at: usize| match run.labels {
+            every if every != 0 && at.is_multiple_of(every) => {
+                labelled::typed(url(at), worker_type)
+            }
+            _ => typed(url(at), worker_type),
+        };
+        (0..count).map(made).collect()
     };
     let prefills = side("prefill", run.workers, WorkerType::Prefill);
     let decodes = side("decode", run.workers, WorkerType::Decode);
@@ -443,8 +470,21 @@ pub(super) fn runs(run: &Run) -> bool {
     let fewest = if prepared { ITEMS } else { 1 };
     let encoders = side("encoder", (run.workers / 8).max(fewest), WorkerType::Encode);
     ENCODERS.store(encoders.len(), Ordering::Relaxed);
-    let document = document();
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let mut document = document();
+    if run.labels != 0 {
+        labelled::held(&mut document, 0);
+    }
+    if run.shadow == Shadowed::Twin {
+        pair::shadow_each_side(&mut document);
+    }
+    super::admitted::named(run, &mut document);
+    // A document that lists a label is applied as a host that holds a
+    // binding's labels applies it.
+    let validated: fn(&PolicySpec) -> AppliedSpec = match run.labels {
+        0 => |document: &PolicySpec| AppliedSpec::validate(document).expect("a valid document"),
+        _ => labelled::applied,
+    };
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode and names the one encode class.
@@ -476,6 +516,7 @@ pub(super) fn runs(run: &Run) -> bool {
         }),
         ring: matches!(name, "encode_ring" | "encode_ring_prepared")
             .then(|| ListOrder::of(&encoders)),
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

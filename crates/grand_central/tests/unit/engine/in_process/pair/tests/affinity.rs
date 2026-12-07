@@ -1168,7 +1168,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Target::default()
         });
         let first = *prefill.first().expect("a prefill");
-        targets.pair_under(&first, verdict, prefill.placing());
+        targets.pair_under(&first, verdict, prefill.placing(), false);
         Decision::Pick(Pick {
             targets,
             ..Pick::default()
@@ -1214,7 +1214,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     };
     let key = decode_session(&facts);
     let seen = table.lookup(key, 5_000, &rule);
-    let made = table.claim(key, seen, id(102), 5_000);
+    let made = table.claim(key, seen, id(102), 5_000, &rule);
     assert_eq!(made, Claim::Made(id(102)));
     let claimed = SessionVerdict::Claimed(id(102));
     let none = || (Session::NONE, WorkerId(0));

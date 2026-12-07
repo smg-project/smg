@@ -1,14 +1,14 @@
 //! The controller's protocol as Rust: the messages, the service and its
-//! client, generated from the two contract files when the `controller`
+//! client, generated from the two contract files when the `protocol`
 //! feature is on. The engine alone runs nothing here and needs no `protoc`.
 
-#[cfg(not(feature = "controller"))]
+#[cfg(not(feature = "protocol"))]
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
 /// One step for the server and the client, so the two cannot drift.
-#[cfg(feature = "controller")]
+#[cfg(feature = "protocol")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const CONTRACTS: [&str; 2] = [
         "contracts/policy_plugin.proto",
@@ -28,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // proto3 `optional` needs the flag below protoc 3.15, the oldest the
         // repository's build scripts run under.
         .protoc_arg("--experimental_allow_proto3_optional")
+        // Every generated message, enum and oneof is non-exhaustive, so a
+        // later wire field, value or case breaks no host's build: a host
+        // builds a message from its default and matches with a rest arm.
+        .type_attribute(".", "#[non_exhaustive]")
         .compile_protos(&CONTRACTS, &["contracts"])?;
     Ok(())
 }

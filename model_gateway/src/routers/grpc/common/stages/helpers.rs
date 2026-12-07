@@ -103,8 +103,7 @@ impl SamplingDefaultsMask {
             }),
             // Transcription builds its mask from the synthesized chat request
             // via `from_chat_request`, not this path.
-            RequestType::Responses(_)
-            | RequestType::Embedding(_)
+            RequestType::Embedding(_)
             | RequestType::Classify(_)
             | RequestType::Decisions(_)
             | RequestType::Transcription { .. } => None,
@@ -378,7 +377,8 @@ impl IdStamp {
 /// before the first worker's defaults are applied. Retry re-application
 /// restores the masked fields from this baseline first, so attempt N's
 /// effective params are exactly (request values) + (worker N's defaults) —
-/// never contaminated by a previous attempt's worker.
+/// never contaminated by a previous attempt's worker. Only the masked
+/// fields are captured; every other entry stays at its default.
 #[derive(Clone)]
 pub(crate) enum SamplingBaseline {
     Sglang(sglang_proto::SamplingParams),
@@ -389,12 +389,32 @@ pub(crate) enum SamplingBaseline {
 
 impl SamplingBaseline {
     fn capture(request: &ProtoGenerateRequest) -> Option<Self> {
+        // The fields `restore_masked` reads and no more: a whole clone would
+        // copy the stop strings, the logit bias and the constraint text.
+        macro_rules! masked_fields {
+            ($params:expr, $proto:ident) => {
+                $params.as_ref().map(|params| $proto::SamplingParams {
+                    temperature: params.temperature,
+                    top_p: params.top_p,
+                    top_k: params.top_k,
+                    min_p: params.min_p,
+                    repetition_penalty: params.repetition_penalty,
+                    ..Default::default()
+                })
+            };
+        }
         match request {
-            ProtoGenerateRequest::Sglang(req) => req.sampling_params.clone().map(Self::Sglang),
-            ProtoGenerateRequest::Vllm(req) => req.sampling_params.clone().map(Self::Vllm),
-            ProtoGenerateRequest::Mlx(req) => req.sampling_params.clone().map(Self::Mlx),
+            ProtoGenerateRequest::Sglang(req) => {
+                masked_fields!(req.sampling_params, sglang_proto).map(Self::Sglang)
+            }
+            ProtoGenerateRequest::Vllm(req) => {
+                masked_fields!(req.sampling_params, vllm_proto).map(Self::Vllm)
+            }
+            ProtoGenerateRequest::Mlx(req) => {
+                masked_fields!(req.sampling_params, mlx_proto).map(Self::Mlx)
+            }
             ProtoGenerateRequest::TokenSpeed(req) => {
-                req.sampling_params.clone().map(Self::TokenSpeed)
+                masked_fields!(req.sampling_params, tokenspeed_proto).map(Self::TokenSpeed)
             }
             ProtoGenerateRequest::Trtllm(_) => None,
         }
@@ -485,6 +505,14 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     /// engine's own, serialized only when a request takes it; `None` where
     /// no tag leaves the request unconstrained (the `auto` tag).
     fn schema(&self) -> Option<&serde_json::Value>;
+
+    /// Whether the tag starts at the first generated token whatever the
+    /// worker's start: a JSON answer's on a prompt that opened the answer
+    /// itself, where no thought's close comes for an engine's reasoning
+    /// parser to hand over at. `false` where the start decides.
+    fn starts_at_once(&self) -> bool {
+        false
+    }
 }
 
 /// A request's tool constraint as each attempt's worker must take it. Request
@@ -508,6 +536,9 @@ pub(crate) enum ToolConstraintStamp {
         /// the first token: the shaping leaves such a tag as it is, so every
         /// retry says so with it (`regular::symphony::Prepared::Constraint`).
         first_token: bool,
+        /// Whether the request asked the engine to expect a reasoning phase
+        /// before a first-token grammar suppresses it on SGLang.
+        require_reasoning: bool,
     },
     /// The table's tag the selected worker took, shaped for where its engine
     /// starts the grammar: the `auto` tag its policy chose, or a JSON
@@ -519,7 +550,12 @@ pub(crate) enum ToolConstraintStamp {
     /// where the first worker got a tag: a plan built without one carries no
     /// stamp, so a retry's worker the table would give one goes without it
     /// too.
-    Table(Arc<dyn TagForStart>),
+    Table {
+        tag: Arc<dyn TagForStart>,
+        /// Whether the request asked the engine to expect a reasoning phase
+        /// before a first-token grammar suppresses it on SGLang.
+        require_reasoning: bool,
+    },
 }
 
 impl ToolConstraintStamp {
@@ -532,11 +568,13 @@ impl ToolConstraintStamp {
     /// `own_format`, the `response_format` as the builder read it (`None`
     /// where the constraint set it aside). `first_token` says the table
     /// built the tag for an engine that starts the grammar at the first
-    /// token.
+    /// token; `require_reasoning` is the request's reasoning expectation
+    /// before any first-token grammar suppression.
     pub(crate) fn capture(
         unshaped: Option<(String, String)>,
         parser: Option<&str>,
         first_token: bool,
+        require_reasoning: bool,
         request: &ProtoGenerateRequest,
         own_format: Option<&ResponseFormat>,
     ) -> Option<Self> {
@@ -554,6 +592,7 @@ impl ToolConstraintStamp {
             constraint,
             parser: parser.map(str::to_string),
             first_token,
+            require_reasoning,
         })
     }
 
@@ -565,6 +604,7 @@ impl ToolConstraintStamp {
     /// `response_format` outrank an `auto` tag, as for [`Self::capture`].
     pub(crate) fn capture_table(
         tag: Arc<dyn TagForStart>,
+        require_reasoning: bool,
         request: &ProtoGenerateRequest,
     ) -> Option<Self> {
         let carried = request.structural_tag().is_some()
@@ -572,7 +612,10 @@ impl ToolConstraintStamp {
         if !carried {
             return None;
         }
-        Some(Self::Table(tag))
+        Some(Self::Table {
+            tag,
+            require_reasoning,
+        })
     }
 
     /// Write the constraint, shaped for `workers`, over the request's
@@ -600,11 +643,12 @@ impl ToolConstraintStamp {
         // the request says so where its dialect has a switch for the gate
         // behind a reasoning parser, as the first attempt's build did
         // (`GenerateRequestBuildOptions`).
-        let first_token = match self {
+        let (first_token, require_reasoning) = match self {
             Self::Registry {
                 constraint,
                 parser,
                 first_token,
+                require_reasoning,
             } => {
                 let (shaped, led) = utils::tool_constraints_for_worker(
                     tool_parser_factory,
@@ -616,14 +660,18 @@ impl ToolConstraintStamp {
                 if let Some((_, tag)) = shaped {
                     request.set_structural_tag(tag);
                 }
-                led || *first_token
+                (led || *first_token, *require_reasoning)
             }
-            Self::Table(tag) => {
+            Self::Table {
+                tag,
+                require_reasoning,
+            } => {
                 let decoding = utils::WorkerDecoding::of(Some(workers));
                 let shaped = tag
                     .tag_for(decoding.start, decoding.vocabulary)
                     .map_err(failed)?;
-                let first_token = shaped.is_some() && decoding.start == GrammarStart::FirstToken;
+                let first_token = tag.starts_at_once()
+                    || (shaped.is_some() && decoding.start == GrammarStart::FirstToken);
                 match (shaped, tag.schema()) {
                     // A JSON answer's: the tag, or the request's own schema
                     // where the table gives this worker none, the one in the
@@ -637,10 +685,10 @@ impl ToolConstraintStamp {
                     (Some(tag), None) => request.restore_structural_tag(tag),
                     (None, None) => request.clear_structural_tag(),
                 }
-                first_token
+                (first_token, *require_reasoning)
             }
         };
-        request.set_grammar_from_first_token(first_token);
+        request.set_grammar_from_first_token(first_token, require_reasoning);
         Ok(())
     }
 }
@@ -1061,6 +1109,46 @@ pub(crate) async fn assemble_prompt_media(
     Ok(Some(data))
 }
 
+/// The ids of the stop tokens a table sends the engine (`Format::engine_stops`
+/// of the Symphony crate), for the built request to carry ahead of its finalize
+/// step: for each, the id the tokenizer the worker serves holds its text under.
+/// Where that tokenizer holds the text as no single token, a model that itself
+/// marks the table (`marked_by_the_model`: by its cards or by its name in the
+/// registry, `regular::symphony::marked_by_the_model`) is sent the id the table
+/// names, the one of the format's own encoding; a model a parser name of the
+/// labels or the flags gives the table is sent no id for that stop, since the
+/// format's own id is some other token of its vocabulary. Empty for a table
+/// that names none and under `ignore_eos`, which asks the engine to run past
+/// its end.
+pub(crate) fn table_stop_ids(
+    ctx: &RequestContext,
+    stops: &[(String, u32)],
+    marked_by_the_model: bool,
+    ignore_eos: bool,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    if ignore_eos {
+        return ids;
+    }
+    for (text, own_id) in stops {
+        let mut held = Vec::new();
+        encode_single_token_stops(
+            std::slice::from_ref(text),
+            &mut held,
+            ctx.tokenizer_arc().as_ref(),
+        );
+        let id = match held.first() {
+            Some(id) => *id,
+            None if marked_by_the_model => *own_id,
+            None => continue,
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// What a built generate request gets before it is planned, in the order the
 /// dispatch needs: the string `stop`s its engine cannot match resolved by the
 /// client, which reports the router's residual trim obligations; the PD
@@ -1097,6 +1185,8 @@ pub(crate) fn finish_generate_request(
     }
 
     if let Some(plan) = ctx.state.multimodal_refs.take() {
+        // The plan as worker selection assembled it, where it did.
+        let assembled = ctx.state.assembled_media_refs.take();
         if builder.is_zmq() {
             return Err(error::bad_request(
                 "multimodal_not_supported",
@@ -1110,8 +1200,11 @@ pub(crate) fn finish_generate_request(
             ctx.state.encode_outputs,
             Some(EncodeOutputs::PreparedInput(_))
         ) {
-            let refs = assemble_media_refs(&plan)
-                .map_err(|e| error::bad_request(e.code(), e.to_string()))?;
+            let refs = match assembled {
+                Some(refs) => refs,
+                None => assemble_media_refs(&plan)
+                    .map_err(|e| error::bad_request(e.code(), e.to_string()))?,
+            };
             proto_request
                 .set_media_refs(refs)
                 .map_err(|e| error::bad_request("multimodal_not_supported", e))?;
@@ -1178,17 +1271,13 @@ fn inject_kv_bootstrap_room(
 }
 
 /// A fresh rendezvous room in `0..bound`. Under `DpPlacement::RoomResidue`
-/// a dp-aware prefill worker's room is congruent to its rank, the residue
+/// a dp-aware worker's room is congruent to its rank, the residue
 /// the engine places by (`room % dp_size`): the room's low bits carry that
 /// structure, so do not shard on them elsewhere. A `dp_size` the room
 /// cannot carry (at or above `bound`) gets a free room, like a worker of
 /// one rank.
-fn mint_room(dp_placement: DpPlacement, prefill_worker: &Arc<dyn Worker>, bound: i64) -> i64 {
-    match (
-        dp_placement,
-        prefill_worker.dp_rank(),
-        prefill_worker.dp_size(),
-    ) {
+pub(super) fn mint_room(dp_placement: DpPlacement, worker: &Arc<dyn Worker>, bound: i64) -> i64 {
+    match (dp_placement, worker.dp_rank(), worker.dp_size()) {
         (DpPlacement::RoomResidue, Some(rank), Some(dp))
             if dp > 1 && rank < dp && i64::try_from(dp).is_ok_and(|dp| dp < bound) =>
         {

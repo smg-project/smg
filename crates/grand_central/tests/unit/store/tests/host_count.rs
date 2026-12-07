@@ -702,7 +702,7 @@ fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
     record.lease.booked = p;
     record.lease.session = KEY;
     decode.session = KEY;
-    let lease = store.issue_decided_pair(record, decode, |_| ());
+    let lease = store.issue_decided_pair(record, decode, (false, 0), |_| ());
     let lease = lease.expect(minted).id;
     assert_eq!(read(), [(2, 2), (2, 2), (1, 1)], "a pair's filing");
     assert!(leases.dispatched(gateway, lease, on(Side::Decode, 1), now));

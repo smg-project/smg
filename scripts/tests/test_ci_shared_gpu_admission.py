@@ -136,16 +136,6 @@ def test_gpu_job_waits_for_resource_validation(enabled, resources, result, cance
     assert eval(expression, {"__builtins__": {}}) is expected
 
 
-def test_shared_container_preserves_image_fallback_without_legacy_options():
-    root = Path(__file__).resolve().parents[2]
-    job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]["run"]
-    shared, legacy = job["container"].split(" || (inputs.container_image != ''", 1)
-    assert "toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE)" in shared
-    assert '"options"' not in shared
-    assert "toJSON(inputs.container_options)" in legacy
-    assert "|| vars.SMG_CI_GPU_CONTAINER_IMAGE" in legacy
-
-
 @pytest.mark.parametrize(
     "resources,expected",
     [("", 60), ('{"gpus_per_node":1}', 420), ('{"gpus_per_node":1,"exclusive":true}', 60)],

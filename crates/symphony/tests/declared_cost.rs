@@ -581,9 +581,10 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
 
 /// What a call's open (at the end of a text delta), its three argument deltas and its close
 /// allocate today, delta by delta: the call's id and its start's events, the fragments the JSON
-/// syntax owns as the value grows, the close's events; the text cut before the opener is
-/// borrowed.
-const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [4, 4, 6, 2, 2];
+/// syntax owns as the value grows (the first argument delta takes the room of a usual object, so
+/// the next two do not grow the copy), the close's events; the text cut before the opener and
+/// the source of the call's end are borrowed.
+const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [3, 5, 5, 0, 2];
 
 /// A call opened at the end of a text delta, fed its arguments in three deltas and closed:
 /// what each delta allocates is the call's own (its id, its name, the fragments the syntax
@@ -622,7 +623,7 @@ fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
         "a call's open, three argument deltas and close allocated {:?} times (the two calls \
          before {:?}, {:?}): the text cut before the opener is borrowed, the call's own id and \
          name and the fragments the syntax owns are what remains; a copy of the cut text and a \
-         fresh event list for the start's events take the open's count from 4 to 6",
+         fresh event list for the start's events take the open's count from 3 to 5",
         costs[2], costs[0], costs[1]
     );
     engine

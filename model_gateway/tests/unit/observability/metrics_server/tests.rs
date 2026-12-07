@@ -1,12 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use http::HeaderMap;
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
+use serde_json::json;
+use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
 use smg_worker::test_support::ready_worker;
 
 use super::*;
 use crate::{
-    config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
+    config::types::{ManualAssignmentMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig},
     observability::metrics::test_support::{
         fault_kinds, session_keys, shadow_kinds, shadowing_spec,
     },
@@ -32,7 +33,10 @@ async fn scraped_around(
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (handle, host) = (recorder.handle(), "127.0.0.1".to_string());
-    let (addr, _server) = start_metrics_server(handle, host, 0, engine).await.unwrap();
+    let (addr, _server) =
+        start_metrics_server(handle, host, 0, engine, ConnectionTimeouts::disabled())
+            .await
+            .unwrap();
     let url = format!("http://{addr}/metrics");
     let mut scrapes = Vec::new();
     let mut steps = steps.iter_mut();
@@ -153,6 +157,98 @@ async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_start
     assert_eq!(session_keys(&classic), None, "{classic}");
 }
 
+/// The six admission families the engine writes, each with its kind.
+const ADMISSION_FAMILIES: [(&str, &str); 6] = [
+    ("smg_policy_admission_requests_total", "counter"),
+    ("smg_policy_admission_tickets_total", "counter"),
+    ("smg_policy_admission_held", "gauge"),
+    ("smg_policy_admission_wait_seconds", "histogram"),
+    ("smg_policy_admission_load_limit_use_ratio", "gauge"),
+    ("smg_policy_admission_load_limit_workers", "gauge"),
+];
+
+/// A scrape of a gateway that started Grand Central under a spec with an
+/// admission on shows that engine's admission series. The engine writes
+/// them behind the page's other text and no recorder of the gateway holds
+/// one, so each family stands under one `# TYPE` line on the whole page.
+///
+/// The first scrape reads the held band's count at zero, ahead of any
+/// request, and shows no load limit: no model was asked. A request of that band
+/// is placed between two scrapes of the one endpoint. The second scrape
+/// counts it and shows the load limit of its model with the one worker it
+/// counts.
+///
+/// An engine whose spec turns no admission on shows none of the six
+/// names, and neither does a gateway that started no engine.
+#[tokio::test]
+async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with() {
+    let config = RouterConfig::default();
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let admission = json!({
+        "enabled": true,
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(admission).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let spec = config.hosted_policy(&document, &config.stage_table(None));
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, spec.expect("a spec this gateway takes"));
+    let admitting = policies.engine().expect("the engine the registry holds");
+    let registry = WorkerRegistry::new();
+    let worker = ready_worker("http://h:1", MODEL);
+    registry.register(worker).expect("the worker registers");
+    // One request of the `bulk` band, which the admission holds. The case
+    // keeps its placement to its own end.
+    let mut placed = Vec::new();
+    let mut bulk = || {
+        let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
+        let stated = || Stated::nothing().of_caller(0, -100);
+        let one = select_single(&registry, &policies, MODEL, pool, None, inputs, stated);
+        placed.push(one.expect("the engine places the request"));
+    };
+    let scrapes = scraped_around(Some(admitting), &mut [&mut bulk]).await;
+    let passed = |count: u8| {
+        format!(
+            "smg_policy_admission_requests_total{{admission=\"batch\",band=\"-100\",result=\"passed\"}} {count}\n"
+        )
+    };
+    let [first, second] = &scrapes[..] else {
+        panic!("two scrapes: {scrapes:?}");
+    };
+    assert!(first.contains(&passed(0)), "{first}");
+    assert!(
+        !first.contains("smg_policy_admission_load_limit_"),
+        "{first}"
+    );
+    assert!(second.contains(&passed(1)), "{second}");
+    let workers = format!(
+        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",load_limit=\"0\"}} 1\n"
+    );
+    assert!(second.contains(&workers), "{second}");
+    for (family, kind) in ADMISSION_FAMILIES {
+        let heads = second.matches(&format!("# TYPE {family} ")).count();
+        assert_eq!(heads, 1, "{family}: {second}");
+        let head = format!("# TYPE {family} {kind}\n");
+        assert!(second.contains(&head), "{family}: {second}");
+    }
+    drop(placed);
+
+    let preset = PolicySpec::preset("round_robin").expect("a stock preset");
+    let plain = AppliedSpec::validate(&preset).expect("a valid policy document");
+    let plain: &'static InProcess = Box::leak(Box::new(InProcess::new(plain)));
+    for unadmitting in [Some(plain), None] {
+        let scrape = scraped(unadmitting).await;
+        assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
+    }
+}
+
 #[tokio::test]
 async fn ipv6_host_binds_ipv6_with_or_without_brackets() {
     // Nothing to assert on a host without an IPv6 loopback.
@@ -163,9 +259,15 @@ async fn ipv6_host_binds_ipv6_with_or_without_brackets() {
         .build_recorder()
         .handle();
     for host in ["[::1]", "::1"] {
-        let (addr, _server) = start_metrics_server(handle.clone(), host.to_string(), 0, None)
-            .await
-            .unwrap();
+        let (addr, _server) = start_metrics_server(
+            handle.clone(),
+            host.to_string(),
+            0,
+            None,
+            ConnectionTimeouts::disabled(),
+        )
+        .await
+        .unwrap();
         assert!(addr.ip().is_ipv6(), "host {host} bound {addr}");
         let resp = http_client()
             .get(format!("http://{addr}/metrics"))
@@ -181,9 +283,15 @@ async fn unparsable_host_is_an_error_not_an_ipv4_fallback() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let err = start_metrics_server(handle, "metrics-host".to_string(), 0, None)
-        .await
-        .unwrap_err();
+    let err = start_metrics_server(
+        handle,
+        "metrics-host".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.contains("invalid bind host 'metrics-host'"),
         "got: {err}"
@@ -206,9 +314,15 @@ async fn port_zero_binds_ephemeral_and_serves_metrics() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .unwrap();
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap();
     assert_ne!(addr.port(), 0);
 
     let resp = http_client()
@@ -229,8 +343,50 @@ async fn busy_port_returns_error_instead_of_panicking() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()
         .handle();
-    let err = start_metrics_server(handle, "127.0.0.1".to_string(), busy.port(), None)
-        .await
-        .unwrap_err();
+    let err = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        busy.port(),
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("failed to bind metrics server"), "got: {err}");
+}
+
+/// The metrics and the probe listener end a connection that sends no
+/// request at the header read bound, as the data listener does.
+#[tokio::test]
+async fn side_listeners_end_a_connection_that_sends_no_request() {
+    use tokio::io::AsyncReadExt;
+
+    use crate::{
+        observability::inflight_tracker::InFlightRequestTracker,
+        server::health::{start_probe_listener, ProbeState},
+    };
+
+    let timeouts = ConnectionTimeouts {
+        header_read: Some(Duration::from_millis(200)),
+        idle: None,
+    };
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let host = "127.0.0.1".to_string();
+    let (metrics_addr, _server) = start_metrics_server(recorder.handle(), host, 0, None, timeouts)
+        .await
+        .unwrap();
+    let state = ProbeState::new(InFlightRequestTracker::new());
+    let probe_addr = start_probe_listener("127.0.0.1", 0, state, timeouts).unwrap();
+    for addr in [metrics_addr, probe_addr] {
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while matches!(silent.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "{addr}: a connection that sent nothing is still open"
+        );
+    }
 }

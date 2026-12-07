@@ -446,3 +446,149 @@ async fn another_task_runs_while_the_tokens_of_a_long_whole_chat_answer_are_repl
         "the replay of a long answer held the thread to its end"
     );
 }
+
+/// The replay keeps no second copy of the answer's text: what it allocates
+/// follows the answer's tokens alone. Two answers of the same tokens, the
+/// one thought in characters of one byte and the other in characters of four,
+/// cost the replay the same, though the second is the longer by three bytes
+/// a character of its thought. The reasoning tokens count as they did.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_replay_of_a_whole_chat_answer_allocates_by_its_tokens_not_its_bytes() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const THOUGHT: usize = 1_000;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    // The bytes the thread allocates to read `output` whole, and the answer;
+    // the vocabulary of `counting` decides whether the tokens are replayed.
+    let read = |output: &str, counting: Arc<CountsDecodedTokens>| {
+        let (stream, server) = runtime.block_on(scripted_stream(vec![whole(output)], "0"));
+        let tokenizer: Arc<dyn Tokenizer> = counting;
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+        let reader = ResponseProcessor::new(
+            ToolParserFactory::new(),
+            ReasoningParserFactory::new(),
+            utils::ParserResolver::with_flags(
+                Arc::new(WorkerRegistry::new()),
+                None,
+                Some("qwen3".to_string()),
+            ),
+        );
+        let mut result = None;
+        let bytes = bytes_allocated_during(|| {
+            result = Some(runtime.block_on(reader.process_non_streaming_chat_response(
+                context::ExecutionResult::Single {
+                    stream,
+                    dispatch_start: Instant::now(),
+                },
+                chat_spec(false),
+                dispatch(),
+                tokenizer,
+                &mut decoder,
+                false,
+            )));
+        });
+        server.abort();
+        let (response, _) = result
+            .expect("a read")
+            .unwrap_or_else(|response| panic!("{}", response.status()));
+        (bytes, serde_json::to_value(&response).expect("an answer"))
+    };
+    // The bytes the replay adds to the read of `output`.
+    let replay = |output: &str| {
+        let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
+        let (replayed, answer) = read(output, Arc::clone(&counting));
+        assert_eq!(
+            counting.eager.load(Ordering::Relaxed),
+            output.chars().count(),
+            "every token was replayed once"
+        );
+        assert_eq!(
+            answer["usage"]["completion_tokens_details"]["reasoning_tokens"], THOUGHT,
+            "{answer}"
+        );
+        let (plain, _) = read(output, Arc::new(CountsDecodedTokens::default()));
+        replayed
+            .checked_sub(plain)
+            .expect("the replay adds to the read")
+    };
+    let output = |character: char| {
+        format!(
+            "<think>\u{FFFD}{}</think>b",
+            character.to_string().repeat(THOUGHT - 1)
+        )
+    };
+    let (narrow, wide) = (output('a'), output('\u{1F600}'));
+    let longer = wide.len() - narrow.len();
+
+    // The first read pays for what is built once.
+    replay(&narrow);
+    let (narrow_bytes, wide_bytes) = (replay(&narrow), replay(&wide));
+    assert!(
+        wide_bytes.abs_diff(narrow_bytes) < longer as u64,
+        "the replay allocated {narrow_bytes} B for an answer of {} B and {wide_bytes} B \
+         for one of the same tokens {longer} B longer",
+        narrow.len()
+    );
+}
+
+/// A long whole message is read a chunk of tokens at a time under the
+/// isolation, as a long whole chat answer is: on the test's one thread
+/// another task finds the output partly decoded, which it cannot while the
+/// read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_message_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (message, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&message).expect("a message");
+    assert_eq!(
+        answer["content"][0]["text"].as_str().map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long message held the thread to its end"
+    );
+}

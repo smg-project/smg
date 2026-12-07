@@ -12,7 +12,7 @@ use std::{
 
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{InProcess, PublishedList, WorkerId},
+    engine::{InProcess, PublishedList, Role, WorkerId},
     service::{
         client::Link,
         controller::{Config, Controller, Listener, Scope, State},
@@ -37,15 +37,17 @@ fn spec() -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The row of the worker at `at`, written through `objects`: the id the
-/// store gave it. A host and a controller that each write the same workers
-/// in the same order, through a store of their own, number them alike.
-fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize) -> WorkerId {
+/// The row of the worker at `at`, of `role`, written through `objects`:
+/// the id the store gave it. A host and a controller that each write the
+/// same workers in the same order, through a store of their own, number
+/// them alike.
+fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize, role: Role) -> WorkerId {
     let key = format!("http://worker-{at}.fleet:8000");
     let stated = WorkerFacts {
         key: key.clone(),
         engine: key,
         incarnation: 1,
+        role,
         models: vec![MODEL.to_owned()],
         dp_size: 1,
         ..WorkerFacts::default()
@@ -54,18 +56,19 @@ fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize) -> WorkerId {
     written.expect("the store takes the write").id()
 }
 
-/// The controller's own rows of `workers` workers, each ready by its
-/// connect signal: the ids its store gave them. Each object's HTTP client
-/// is built here, ahead of the first decision: left to the controller's
-/// runtime, the builds would run beside a session's first frames.
-fn fill(objects: &Objects<Members>, store: &MemoryStore, workers: usize) -> Vec<WorkerId> {
-    let ready = |at: usize| {
-        let id = row(objects, store, at);
+/// The controller's own rows of a fleet, a worker a role of `roles`, each
+/// ready by its connect signal: the ids its store gave them. Each object's
+/// HTTP client is built here, ahead of the first decision: left to the
+/// controller's runtime, the builds would run beside a session's first
+/// frames.
+fn fill(objects: &Objects<Members>, store: &MemoryStore, roles: &[Role]) -> Vec<WorkerId> {
+    let ready = |(at, role): (usize, &Role)| {
+        let id = row(objects, store, at, *role);
         let revision = objects.read_row(id).expect("the row").revision;
         objects.connect_row(store, id, revision);
         id
     };
-    let rows = (0..workers).map(ready).collect();
+    let rows = roles.iter().enumerate().map(ready).collect();
     for member in objects.registry().get_all() {
         // A worker's accessor panics where no client builds at all.
         let built = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -104,6 +107,12 @@ impl Served {
 /// nothing holds none: it reads each end a host tells as a row it does not
 /// know.
 pub(super) fn serve(workers: usize) -> Served {
+    serve_fleet(spec(), vec![Role::Single; workers])
+}
+
+/// [`serve`] under `document`, for a fleet of a worker a role of `roles`,
+/// in their order: a pair's prefills and its decodes.
+pub(super) fn serve_fleet(document: AppliedSpec, roles: Vec<Role>) -> Served {
     let (ready, bound) = mpsc::channel();
     let serving = move || {
         let built = runtime::Builder::new_multi_thread()
@@ -128,8 +137,8 @@ pub(super) fn serve(workers: usize) -> Served {
                 let told = controller.identity_as_told("gateway");
                 told.expect("a listener of the configuration");
                 let store = controller.store();
-                store.apply(spec()).expect("above the unbound start");
-                let rows = fill(&controller.workers(), &store, workers);
+                store.apply(document).expect("above the unbound start");
+                let rows = fill(&controller.workers(), &store, &roles);
                 let addresses = controller.addresses();
                 let addr = addresses.of(Scope::Gateway);
                 let addr = addr.expect("the gateway scope is mounted");
@@ -185,9 +194,16 @@ impl Host {
     /// A host of `workers` workers over `link`, and the ids of their rows
     /// in its holder, in the list's order.
     pub(super) fn over(workers: usize, link: Link) -> (Self, Vec<WorkerId>) {
+        Self::of(spec(), &vec![Role::Single; workers], link)
+    }
+
+    /// [`Self::over`] under `document`, for a fleet of a worker a role of
+    /// `roles`: its list holds them in that order.
+    pub(super) fn of(document: AppliedSpec, roles: &[Role], link: Link) -> (Self, Vec<WorkerId>) {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
-        let rows: Vec<WorkerId> = (0..workers).map(|at| row(&objects, &store, at)).collect();
+        let written = |(at, role): (usize, &Role)| row(&objects, &store, at, *role);
+        let rows: Vec<WorkerId> = roles.iter().enumerate().map(written).collect();
         let object = |row: &WorkerId| {
             let id = objects.object(*row).expect("the row's object");
             let worker = objects.registry().get(&id).expect("it stands");
@@ -196,7 +212,7 @@ impl Host {
         };
         let workers: Arc<[Arc<dyn Worker>]> = rows.iter().map(object).collect();
         let host = Self {
-            engine: Box::leak(Box::new(InProcess::new(spec()))),
+            engine: Box::leak(Box::new(InProcess::new(document))),
             link,
             list: PublishedList::new(workers),
             objects,

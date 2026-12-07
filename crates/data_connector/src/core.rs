@@ -150,7 +150,8 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
 /// answers it) that a caller of `tenant` may see: the newest records down to
 /// the first one stored under another tenant, where the history ends as it
 /// would at a missing record. Empty when the chain's head itself is not
-/// visible.
+/// visible. The cut is made in the list it is handed: the hidden records
+/// leave it and no second list is built.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -159,7 +160,8 @@ pub fn visible_chain(
         .iter()
         .rposition(|response| !response.is_visible_to(tenant))
         .map_or(0, |index| index + 1);
-    responses.split_off(hidden_up_to)
+    responses.drain(..hidden_up_to);
+    responses
 }
 
 /// Result alias for conversation storage operations
@@ -821,6 +823,10 @@ impl Failure {
 #[path = "../tests/unit/core/failure_tests.rs"]
 mod failure_tests;
 
+/// The most records a walk of a response chain keeps where its caller names
+/// no depth: the newest ones, as many as this.
+pub(crate) const CHAIN_DEPTH_LIMIT: usize = 100;
+
 /// Trait for response storage
 #[async_trait]
 pub trait ResponseStorage: Send + Sync {
@@ -941,7 +947,9 @@ pub trait ResponseStorage: Send + Sync {
 
     /// The part of [`Self::get_response_chain`] a caller of `tenant` may see:
     /// the newest records down to the first it may not see (this walk reads
-    /// that one and stops); none for a hidden, missing or unstored id.
+    /// that one and stops), and no more of them than `CHAIN_DEPTH_LIMIT`, the
+    /// depth the in-memory store walks to; none for a hidden, missing or
+    /// unstored id.
     ///
     /// The Responses loaders read history through this method, not through
     /// [`Self::get_response_chain`]: a backend that overrides that one with a
@@ -955,6 +963,9 @@ pub trait ResponseStorage: Send + Sync {
         let mut seen = HashSet::new();
         let mut next = Some(response_id.clone());
         while let Some(id) = next.take() {
+            if chain.responses.len() >= CHAIN_DEPTH_LIMIT {
+                break;
+            }
             if seen.contains(&id) {
                 return Err(ResponseStorageError::InvalidChain(format!(
                     "cycle detected at response {}",

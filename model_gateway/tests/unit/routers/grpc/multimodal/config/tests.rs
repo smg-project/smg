@@ -49,6 +49,49 @@ fn image_fingerprint_is_hashed_once_per_request_shape() {
     assert_eq!(hashes.get(), 5);
 }
 
+/// On SGLang pools only a family whose processor reads the inclusive crop
+/// window selector takes configs of its own: another family's request looks
+/// nothing up and builds nothing, while the reader's first request builds
+/// the one overlay a later request shares, and vLLM pools take none.
+#[test]
+fn only_a_family_that_reads_the_window_selector_builds_an_overlay() {
+    use llm_multimodal::ModelMetadata;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let mock = MockTokenizer::new();
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let registry = ModelRegistry::default();
+    let loaded = |model_type: &str| {
+        let config = serde_json::json!({ "model_type": model_type });
+        let spec = registry
+            .lookup(&ModelMetadata {
+                model_id: "test",
+                tokenizer: &tokenizer,
+                config: &config,
+            })
+            .unwrap();
+        let config = MultimodalModelConfig::new(config, PreProcessorConfig::default(), None);
+        (spec, config)
+    };
+
+    let (spec, other) = loaded("qwen2_vl");
+    assert!(other.for_runtime(spec, RuntimeType::Sglang).is_none());
+    assert!(other.runtime_overlays.read().is_empty());
+
+    let (spec, reader) = loaded("step3_vl");
+    let first = reader.for_runtime(spec, RuntimeType::Sglang).unwrap();
+    assert_eq!(
+        first
+            .preprocessor_config
+            .get_extra::<bool>(INCLUSIVE_WINDOW_KEY),
+        Some(true)
+    );
+    let second = reader.for_runtime(spec, RuntimeType::Sglang).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(reader.for_runtime(spec, RuntimeType::Vllm).is_none());
+    assert_eq!(reader.runtime_overlays.read().len(), 1);
+}
+
 #[test]
 fn a_config_builds_its_audio_processor_once_and_keeps_its_refusal() {
     use bytes::Bytes;
@@ -879,6 +922,98 @@ async fn components_enforce_media_fetch_timeouts() {
     }
 }
 
+/// The shared router connector wires the configured retry settings: disabled by
+/// default (fails on the first 503) and retrying when `mm_fetch_max_retries` is
+/// set.
+#[tokio::test]
+async fn components_enforce_media_fetch_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use llm_multimodal::{MediaFault, MediaSource};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::config::RouterConfig;
+
+    let spawn_flaky_server = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_task = Arc::clone(&hits);
+        #[expect(clippy::disallowed_methods, reason = "local loopback test server")]
+        tokio::spawn(async move {
+            for attempt in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_for_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response: &[u8] = if attempt == 0 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/media.bin"), hits)
+    };
+
+    // Default (max_retries = 0) fails after one attempt.
+    let (url, hits) = spawn_flaky_server().await;
+    let default_settings = MultimodalSettings::resolve_with(
+        &RouterConfig {
+            mm_allow_private_media_hosts: true,
+            ..RouterConfig::default()
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    let default_components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &default_settings,
+    )
+    .unwrap();
+    let err = default_components
+        .media_connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.fault(), MediaFault::Transient);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Explicit retry configuration recovers on the second attempt.
+    let (url, hits) = spawn_flaky_server().await;
+    let retry_settings = MultimodalSettings::resolve_with(
+        &RouterConfig {
+            mm_allow_private_media_hosts: true,
+            mm_fetch_max_retries: Some(2),
+            mm_fetch_initial_backoff_ms: Some(1),
+            mm_fetch_max_backoff_ms: Some(5),
+            ..RouterConfig::default()
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    let retry_components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &retry_settings,
+    )
+    .unwrap();
+    let media = retry_components
+        .media_connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .unwrap();
+    assert_eq!(media.bytes.as_ref(), b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
 /// Under `require` the components come up exactly when the library did:
 /// a host without it is refused with the library and the gauge named, a
 /// host with it starts as before.
@@ -983,4 +1118,49 @@ async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
         };
         assert_eq!(laid, canvas, "{preprocessor} at {width}x{height}");
     }
+}
+
+/// A request that finds the vision processors of its model built reads them
+/// while another reader holds the entry: the read takes the shard for
+/// reading, where the build of a missing entry takes it for writing and
+/// would wait for that reader.
+#[test]
+fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use llm_multimodal::ModelMetadata;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let mock = MockTokenizer::new();
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let registry = ModelRegistry::default();
+    let model = serde_json::json!({"model_type": "qwen3_omni_moe"});
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: "test",
+            tokenizer: &tokenizer,
+            config: &model,
+        })
+        .unwrap();
+    let config = MultimodalModelConfig::new(model.clone(), PreProcessorConfig::default(), None);
+    let built = config.vision_processors(spec);
+
+    let held = config.vision_processors.get(spec.name()).unwrap();
+    let (ended, lookups) = mpsc::channel();
+    thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..8 {
+                let read = config.vision_processors(spec);
+                ended.send(Arc::ptr_eq(&built, &read)).unwrap();
+            }
+        });
+        let seen: Vec<bool> = (0..8)
+            .map_while(|_| lookups.recv_timeout(Duration::from_secs(30)).ok())
+            .collect();
+        drop(held);
+        assert_eq!(
+            seen, [true; 8],
+            "lookups that ended while another reader held the entry"
+        );
+    });
 }

@@ -216,97 +216,6 @@ async fn the_streamed_list_item_has_the_typed_items_shape() {
     }
 }
 
-/// The typed text-delta event writes the frame the `json!` event wrote,
-/// byte for byte (the same keys in the same order, the same escaping, the
-/// same sequence number), and accumulates the text the same way.
-#[tokio::test]
-async fn the_typed_text_delta_is_the_json_event_frame_byte_for_byte() {
-    let frames = |mut emitter: ResponseStreamEventEmitter, typed: bool| async move {
-        let (tx, mut rx) = sse_channel();
-        for (index, delta) in ["héllo \"there\"\n", "", "\u{1F600} tab\t"]
-            .into_iter()
-            .enumerate()
-        {
-            if typed {
-                emitter
-                    .send_text_delta(delta, 1, "msg_1", index, &tx)
-                    .await
-                    .unwrap();
-            } else {
-                // The event as the `json!` map wrote it before the typed form.
-                emitter.accumulated_text.push_str(delta);
-                let event = json!({
-                    "type": OutputTextEvent::DELTA,
-                    "sequence_number": emitter.next_sequence(),
-                    "output_index": 1,
-                    "item_id": "msg_1",
-                    "content_index": index,
-                    "delta": delta
-                });
-                emitter.send_event(&event, &tx).await.unwrap();
-            }
-        }
-        drop(tx);
-        let mut frames = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            frames.push(bytes);
-        }
-        (frames, emitter.accumulated_text.clone())
-    };
-    let new = |seq| ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), seq);
-    let (json_frames, json_text) = frames(new(7), false).await;
-    let (typed_frames, typed_text) = frames(new(7), true).await;
-    assert_eq!(typed_frames, json_frames);
-    assert_eq!(typed_text, json_text);
-    assert!(std::str::from_utf8(&typed_frames[0])
-        .unwrap()
-        .starts_with("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":"));
-}
-
-/// A call's arguments fragment sent typed writes the frame the `json!`
-/// event wrote, byte for byte, under the function call's event name and
-/// under the MCP call's.
-#[tokio::test]
-async fn the_typed_arguments_delta_is_the_json_event_frame_byte_for_byte() {
-    let frames = |mut emitter: ResponseStreamEventEmitter, typed: bool| async move {
-        let (tx, mut rx) = sse_channel();
-        for kind in [
-            FunctionCallEvent::ARGUMENTS_DELTA,
-            McpEvent::CALL_ARGUMENTS_DELTA,
-        ] {
-            for delta in ["{\"city\":\"Pa", "", "r\u{ed}s\"}\n\u{1F600}"] {
-                if typed {
-                    emitter
-                        .send_arguments_delta_best_effort(kind, delta, 1, "fc_1", &tx)
-                        .await;
-                } else {
-                    // The event as the `json!` map wrote it before the typed form.
-                    let event = json!({
-                        "type": kind,
-                        "sequence_number": emitter.next_sequence(),
-                        "output_index": 1,
-                        "item_id": "fc_1",
-                        "delta": delta
-                    });
-                    emitter.send_event(&event, &tx).await.unwrap();
-                }
-            }
-        }
-        drop(tx);
-        let mut frames = Vec::new();
-        while let Some(Ok(bytes)) = rx.recv().await {
-            frames.push(bytes);
-        }
-        frames
-    };
-    let new = || ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    let typed_frames = frames(new(), true).await;
-    assert_eq!(typed_frames, frames(new(), false).await);
-    assert!(std::str::from_utf8(&typed_frames[3])
-        .unwrap()
-        .starts_with("event: response.mcp_call_arguments.delta\ndata: {\"type\":\"response.mcp_call_arguments.delta\",\"sequence_number\":3,"));
-}
-
 /// The five typed lifecycle events write the frames the `json!` events
 /// wrote, byte for byte (the same keys in the same order, the same
 /// escaping, the same sequence numbers), the text part's text included,
@@ -419,9 +328,9 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
 #[tokio::test]
 async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-    );
+    ));
     let (tx, _rx) = sse_channel();
     let (index, id) = emitter.allocate_output_index(OutputItemKind::Message);
     let item = json!({
@@ -570,41 +479,6 @@ fn text_delta_frames_write_the_bytes_of_the_serialized_event() {
     }
 }
 
-/// The frame of an event: its `type` on the `event:` line and the JSON on
-/// the `data:` line, the text escaped as JSON; an error frame has no
-/// `event:` line.
-#[tokio::test]
-async fn an_event_frame_names_its_type_and_an_error_frame_does_not() {
-    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    let (tx, mut rx) = sse_channel();
-    emitter
-        .send_text_delta("héllo \"there\"\n", 1, "msg_1", 0, &tx)
-        .await
-        .unwrap();
-    emitter
-        .emit_error("engine unavailable", Some("server_error"), &tx)
-        .await;
-    drop(tx);
-    let mut frames = Vec::new();
-    while let Some(Ok(bytes)) = rx.recv().await {
-        frames.push(String::from_utf8(bytes.to_vec()).unwrap());
-    }
-    let delta = OutputTextEvent::DELTA;
-    assert_eq!(
-        frames,
-        [
-            format!(
-                "event: {delta}\ndata: {{\"type\":\"{delta}\",\"sequence_number\":0,\
-                     \"output_index\":1,\"item_id\":\"msg_1\",\"content_index\":0,\
-                     \"delta\":\"héllo \\\"there\\\"\\n\"}}\n\n"
-            ),
-            "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"engine \
-                 unavailable\",\"param\":null,\"sequence_number\":1}\n\n"
-                .to_string(),
-        ]
-    );
-}
-
 /// A run that ends as failed before its terminal (the tool-call limit)
 /// stores what the stream carries: `failed`, the error, the items still
 /// held by the emitter, the usage; the terminal drains them afterwards.
@@ -644,58 +518,13 @@ async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
     assert_eq!(terminal["response"]["output"][0]["name"], "lookup");
 }
 
-#[tokio::test]
-async fn the_error_event_is_remembered_for_the_stream_runner() {
-    let mut emitter =
-        ResponseStreamEventEmitter::new("resp_test".to_string(), "test-model".to_string(), 1);
-    assert!(emitter.take_error().is_none());
-    let (tx, mut rx) = sse_channel();
-    emitter
-        .emit_error("Pipeline execution failed", Some("pipeline_error"), &tx)
-        .await;
-    let frame = rx.recv().await.expect("the error frame").expect("a frame");
-    assert!(frame.starts_with(b"data: "), "{frame:?}");
-    let error = emitter.take_error().expect("remembered");
-    assert_eq!(error["code"], "pipeline_error");
-    assert_eq!(error["message"], "Pipeline execution failed");
-    assert!(emitter.take_error().is_none(), "taken once");
-}
-
-/// The emitter's error event is the frame every router writes for a
-/// failed Responses stream, at the emitter's own sequence number.
-#[tokio::test]
-async fn the_error_frame_is_the_shared_responses_error_frame() {
-    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    let (tx, mut rx) = sse_channel();
-    emitter.send_created(&tx).await.unwrap();
-    emitter
-        .emit_error(
-            "Stream read error: connection reset",
-            Some("stream_error"),
-            &tx,
-        )
-        .await;
-    drop(tx);
-    let _created = rx.recv().await.expect("the created frame");
-    let frame = rx.recv().await.expect("the error frame").expect("a frame");
-    assert_eq!(
-        frame,
-        SseEncoder::new().encode_responses_error(
-            "stream_error",
-            "Stream read error: connection reset",
-            1
-        )
-    );
-    assert!(rx.recv().await.is_none(), "nothing follows the error event");
-}
-
 /// The terminal event echoes the request's sampling numbers unwidened
 /// (`0.7`, not `0.699999988079071`) and in the spelling of a 64-bit JSON
 /// number: a `top_p` of 0.000001 reads `1e-6`, not `0.000001`.
 #[tokio::test]
 async fn the_terminal_event_echoes_the_request_numbers_as_written() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({
             "model": "test-model",
             "input": "hi",
@@ -703,7 +532,7 @@ async fn the_terminal_event_echoes_the_request_numbers_as_written() {
             "top_p": 0.000001
         }))
         .unwrap(),
-    );
+    ));
     let (tx, mut rx) = sse_channel();
     emitter.emit_terminal(None, None, &tx).await.unwrap();
     let frame = rx
@@ -750,7 +579,7 @@ async fn signal_stream_startup_returns_sse_after_success() {
     let (_sse_tx, sse_rx) = sse_channel();
     let mut startup = Some(startup_tx);
 
-    assert!(signal_stream_startup(&mut startup, Ok(None)));
+    assert!(signal_stream_startup(&mut startup, Ok(Relayed::default())));
     assert!(startup.is_none());
 
     let response = await_stream_startup(startup_rx, sse_rx).await;
@@ -764,18 +593,30 @@ async fn signal_stream_startup_returns_sse_after_success() {
 }
 
 /// A started stream's answer names the parser the barrier brought, as the
-/// chat answer it relays does; a start without one names none.
+/// chat answer it relays does, and bears the header of the issued session
+/// id the barrier brought; a start without either names none and bears none.
 #[tokio::test]
 async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    for parser in [Some(HeaderValue::from_static("symphony")), None] {
+    let talk = http::HeaderName::from_static("x-talk");
+    let issued = IssuedHeader(talk.clone(), HeaderValue::from_static("0123"));
+    for (parser, issued) in [
+        (Some(HeaderValue::from_static("symphony")), Some(issued)),
+        (None, None),
+    ] {
         let (startup_tx, startup_rx) = stream_startup_channel();
         let (_sse_tx, sse_rx) = sse_channel();
         let mut startup = Some(startup_tx);
 
-        assert!(signal_stream_startup(&mut startup, Ok(parser.clone())));
+        let relayed = Relayed {
+            parser: parser.clone(),
+            issued: issued.clone(),
+        };
+        assert!(signal_stream_startup(&mut startup, Ok(relayed)));
 
         let response = await_stream_startup(startup_rx, sse_rx).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
+        let id = issued.as_ref().map(|IssuedHeader(_, id)| id);
+        assert_eq!(response.headers().get(&talk), id);
     }
 }

@@ -476,6 +476,9 @@ def test_smg_media_options_follow_the_engine_config(tmp_path, monkeypatch):
         "max_item_bytes": 10,
         "fetch_timeout_ms": 10000,
         "video_fetch_timeout_ms": 30000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 50,
+        "fetch_max_backoff_ms": 5000,
         "video_frame_budget": None,
         "video_loader_rule": None,
         "turbojpeg": None,
@@ -663,6 +666,9 @@ def test_smg_media_options_carry_the_processor_kwargs_from_where_the_engine_keep
         "max_item_bytes": 10,
         "fetch_timeout_ms": 10000,
         "video_fetch_timeout_ms": 30000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 50,
+        "fetch_max_backoff_ms": 5000,
         "video_frame_budget": None,
         "video_loader_rule": None,
         "turbojpeg": None,
@@ -1266,11 +1272,17 @@ def _parallel(**overrides) -> SimpleNamespace:
     return parallel
 
 
-def _stub_engine_core_launch(monkeypatch, parallel: SimpleNamespace) -> dict:
+def _stub_engine_core_launch(
+    monkeypatch, parallel: SimpleNamespace, *, is_moe: bool = True
+) -> dict:
     """Stub what `launch_engine_cores` imports from vLLM; returns the record
     of `create_engine_config` calls and the headless config it hands out."""
     recorded: dict = {"configs": []}
-    headless_config = SimpleNamespace(parallel_config=parallel, shutdown_timeout=0)
+    headless_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_moe=is_moe),
+        parallel_config=parallel,
+        shutdown_timeout=0,
+    )
     recorded["headless_config"] = headless_config
 
     class EngineArgs:
@@ -1479,6 +1491,66 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     unexpected = sorted(set(kwargs) - set(signature.parameters))
     assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     # The required parameters are all given too; pyo3 refuses the call otherwise.
+    signature.bind(**kwargs)
+
+
+def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_takes(
+    monkeypatch, tmp_path
+):
+    """Multi-node MoE `serve_rust` also binds its `parallel_config` keyword
+    against the compiled binding's signature."""
+    servicer = pytest.importorskip("smg.servicer")
+    signature = inspect.signature(servicer.VllmGrpcServer)
+    parallel = _parallel(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.5",
+        data_parallel_master_port=31005,
+        _data_parallel_master_port_list=[31001, 31002],
+        _coord_store_port=0,
+        data_parallel_rpc_port=13345,
+    )
+    _stub_engine_core_launch(monkeypatch, parallel, is_moe=True)
+    _stub_engine_exceptions(monkeypatch)
+    _install_fake_servicer(monkeypatch, FakeServer)
+    monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
+    base_facts = rust.model_info_from_config(_config())
+    monkeypatch.setattr(
+        rust,
+        "model_info_from_config",
+        lambda *_a, **_k: {
+            **base_facts,
+            "data_parallel_size": 4,
+            "kv_events_endpoint": "",
+        },
+    )
+    constructed: dict = {}
+
+    async def fake_supervise(server, engine, *, drain_secs, **_kwargs):
+        constructed["kwargs"] = server.kwargs
+        return 0
+
+    monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+    args = argparse.Namespace(
+        model_tag="org/m",
+        model="org/m",
+        grpc=True,
+        host="0.0.0.0",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        data_parallel_start_rank=0,
+        kv_events_config=None,
+    )
+    assert asyncio.run(rust.serve_rust(args)) == 0
+
+    kwargs = constructed["kwargs"]
+    assert "parallel_config" in kwargs
+    unexpected = sorted(set(kwargs) - set(signature.parameters))
+    assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     signature.bind(**kwargs)
 
 
@@ -2372,7 +2444,7 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
@@ -2477,6 +2549,38 @@ def test_smg_media_options_forward_download_timeouts(source, monkeypatch):
     assert options["video_fetch_timeout_ms"] == 120000
 
 
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_smg_media_options_forward_fetch_retry_settings(source, monkeypatch):
+    """Pass resolved media fetch retry settings through launcher-to-Rust options."""
+    from smg_grpc_servicer.vllm import mm_processor
+
+    monkeypatch.setattr(mm_processor, "vllm_default_video_frames", lambda: None)
+    parser = argparse.ArgumentParser()
+    mm_processor.add_mm_arguments(parser)
+    flags = [
+        "--mm-fetch-max-retries",
+        "3",
+        "--mm-fetch-initial-backoff-ms",
+        "100",
+        "--mm-fetch-max-backoff-ms",
+        "2000",
+    ]
+    env = {
+        "SMG_VLLM_MM_FETCH_MAX_RETRIES": "3",
+        "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+        "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "2000",
+    }
+    settings = mm_processor.MmSettings.from_args(
+        parser.parse_args(flags if source == "flag" else [])
+    ).resolve(env=env)
+    options = rust.smg_media_options(
+        _config(is_multimodal_model=True), settings, None, encoder_budget=0
+    )
+    assert options["fetch_max_retries"] == 3
+    assert options["fetch_initial_backoff_ms"] == 100
+    assert options["fetch_max_backoff_ms"] == 2000
+
+
 def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The Rust servicer advertises the vocabulary of structural-tag nodes the
     # engine's xgrammar takes, read off the installed distribution: `older`
@@ -2540,3 +2644,1194 @@ def test_model_info_advertises_the_encoder_cache_connector():
         "ec_producer",
         [],
     )
+
+
+def test_resolve_multinode_dp_returns_none_for_same_host_launches():
+    """Single-rank and single-node DP launches stay on the same-host ipc:// wire."""
+    for args in (
+        argparse.Namespace(model="org/m"),
+        argparse.Namespace(model="org/m", data_parallel_size=4),
+        argparse.Namespace(model="org/m", data_parallel_size=4, data_parallel_size_local=4),
+        argparse.Namespace(
+            model="org/m",
+            data_parallel_size=1,
+            tensor_parallel_size=2,
+            nnodes=2,
+            node_rank=1,
+        ),
+        argparse.Namespace(
+            model="org/m",
+            data_parallel_size=4,
+            data_parallel_size_local=4,
+            data_parallel_backend="ray",
+        ),
+        argparse.Namespace(
+            model="org/m",
+            data_parallel_size=4,
+            data_parallel_size_local=4,
+            data_parallel_start_rank=0,
+            data_parallel_address="127.0.0.1",
+            data_parallel_rpc_port=13345,
+        ),
+    ):
+        assert rust.resolve_multinode_dp(args) is None
+
+
+@pytest.mark.parametrize(
+    ("address", "expected_host"),
+    [
+        ("10.0.0.5", "10.0.0.5"),
+        ("leader.vllm.svc", "leader.vllm.svc"),
+        ("fd00::5", "fd00::5"),
+        ("[fd00::5]", "fd00::5"),
+    ],
+)
+def test_resolve_multinode_dp_resolves_leader_plan_for_ipv4_hostname_and_ipv6(
+    address, expected_host
+):
+    """IPv4, hostnames, and bare/bracketed IPv6 resolve into a normalized plan."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address=address,
+        data_parallel_rpc_port=13345,
+        data_parallel_start_rank=0,
+    )
+    plan = rust.resolve_multinode_dp(args)
+    assert plan == rust.MultinodeDpPlan(
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address=expected_host,
+        data_parallel_rpc_port=13345,
+    )
+    # Matching env handshake port is accepted; omitted CLI port falls back to env.
+    matching = rust.resolve_multinode_dp(args, handshake_port=13345)
+    assert matching == plan
+    args_without_port = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address=address,
+        data_parallel_start_rank=0,
+    )
+    from_env = rust.resolve_multinode_dp(args_without_port, handshake_port=23456)
+    assert from_env is not None and from_env.data_parallel_rpc_port == 23456
+    # Conflicting env handshake port and CLI --data-parallel-rpc-port fail fast.
+    with pytest.raises(
+        rust.ServicerConfigError,
+        match=rf"{rust.HANDSHAKE_PORT_ENV}=23456 conflicts with --data-parallel-rpc-port 13345",
+    ):
+        rust.resolve_multinode_dp(args, handshake_port=23456)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        ({"data_parallel_hybrid_lb": True}, "data-parallel-hybrid-lb"),
+        ({"data_parallel_external_lb": True}, "data-parallel-external-lb"),
+        ({"data_parallel_rank": 0}, "data-parallel-rank"),
+        ({"data_parallel_rank": 2}, "data-parallel-rank"),
+        ({"data_parallel_start_rank": 4}, "leader node"),
+        ({"data_parallel_size": 4, "data_parallel_size_local": 0}, "positive integer"),
+        ({"data_parallel_size": 4, "data_parallel_size_local": 8}, "cannot exceed"),
+        ({"data_parallel_size": 4, "nnodes": 0}, "--nnodes must be a positive integer"),
+        ({"data_parallel_size": 4, "nnodes": 3}, "evenly divisible by --nnodes"),
+        (
+            {"data_parallel_size": 8, "data_parallel_size_local": 4},
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "127.0.0.1",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "localhost",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "::1",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "*",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "0.0.0.0",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "::",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "user@10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "without userinfo",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "tcp://10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "no scheme or path",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5:13345",
+                "data_parallel_rpc_port": 13345,
+            },
+            "without a port",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "[not-ipv6]",
+                "data_parallel_rpc_port": 13345,
+            },
+            "IPv6 literal",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "[fd00::5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "malformed brackets",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5 extra",
+                "data_parallel_rpc_port": 13345,
+            },
+            "no scheme or path",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "[::1]",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "[::]",
+                "data_parallel_rpc_port": 13345,
+            },
+            "reachable non-loopback --data-parallel-address",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+            },
+            "--data-parallel-rpc-port",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 0,
+            },
+            "1..65535",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": -1,
+            },
+            "1..65535",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 70000,
+            },
+            "1..65535",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": "abc",
+            },
+            "1..65535",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 50051,
+            },
+            "must differ from the gRPC and metrics ports",
+        ),
+        (
+            {
+                "data_parallel_size": 2,
+                "tensor_parallel_size": 2,
+                "nnodes": 4,
+                "node_rank": 1,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "--node-rank 0 or unset, got 1",
+        ),
+        (
+            {
+                "data_parallel_size": 4,
+                "data_parallel_size_local": 2,
+                "node_rank": "bad",
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "--node-rank must be 0 or unset",
+        ),
+        (
+            {
+                "data_parallel_size": 2,
+                "nnodes": 4,
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "total parallel world size.*divisible by --nnodes",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_backend": "ray",
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "--data-parallel-backend ray",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "data_parallel_size_local": 4,
+                "data_parallel_backend": " RAY ",
+                "data_parallel_address": "10.0.0.5",
+                "data_parallel_rpc_port": 13345,
+            },
+            "--data-parallel-backend ray",
+        ),
+    ],
+)
+def test_resolve_multinode_dp_refuses_unsupported_and_invalid_flags(kwargs, pattern):
+    """Unsupported LB modes, invalid ranks, unreachable addresses, and bad ports fail fast."""
+    args = argparse.Namespace(model="org/m", **kwargs)
+    with pytest.raises(rust.ServicerConfigError, match=pattern):
+        rust.resolve_multinode_dp(args, excluded_ports=(50051, 29100))
+
+
+@pytest.mark.parametrize(
+    "kv_events_config",
+    [
+        None,
+        "",
+        {"enable_kv_cache_events": False, "publisher": "zmq", "endpoint": "tcp://*:5557"},
+        {"enable_kv_cache_events": True, "publisher": "null", "endpoint": "tcp://*:5557"},
+        {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://*:0"},
+        {"enable_kv_cache_events": True, "endpoint": "tcp://*:0"},
+        {
+            "enable_kv_cache_events": True,
+            "publisher": "zmq",
+            "endpoint": "tcp://*:0",
+            "replay_endpoint": "tcp://*:0",
+        },
+        json.dumps({"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://*:0"}),
+        SimpleNamespace(
+            enable_kv_cache_events=True,
+            publisher="zmq",
+            endpoint="tcp://*:0",
+            replay_endpoint=None,
+        ),
+        {
+            "enable_kv_cache_events": True,
+            "publisher": "zmq",
+            "endpoint": "tcp://*:0",
+            "replay_endpoint": "tcp://10.0.0.5:6557",
+        },
+        {
+            "enable_kv_cache_events": True,
+            "publisher": "zmq",
+            "endpoint": "tcp://*:0",
+            "replay_endpoint": "tcp://10.0.0.6:13345",
+        },
+    ],
+)
+def test_resolve_multinode_dp_accepts_routable_and_ephemeral_kv_events_config(kv_events_config):
+    """Multi-node DP accepts `tcp://*:0` (vLLM's bind-and-resolve-IP mode),
+    reachable per-node addresses, and disabled/non-ZMQ configs."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        kv_events_config=kv_events_config,
+    )
+    assert rust.resolve_multinode_dp(args) is not None
+
+
+@pytest.mark.parametrize(
+    ("kv_events_config", "pattern"),
+    [
+        (
+            {"enable_kv_cache_events": True},
+            r"tcp://\*:0",
+        ),
+        (
+            json.dumps({"enable_kv_cache_events": True}),
+            r"tcp://\*:0",
+        ),
+        (
+            json.dumps({"enable_kv_cache_events": True, "endpoint": "tcp://*:5557"}),
+            r"wildcard or loopback.*endpoint.*tcp://\*:0",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://10.0.0.5:5557"},
+            r"connects instead of binding.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://leader.vllm.svc:5557",
+            },
+            r"connects instead of binding.*tcp://\*:0",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq"},
+            r"tcp://\*:0",
+        ),
+        (
+            json.dumps({"enable_kv_cache_events": True, "publisher": "zmq"}),
+            r"tcp://\*:0",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://*:5557"},
+            r"wildcard or loopback.*endpoint.*tcp://\*:0",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://0.0.0.0:5557"},
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://[::]:5557"},
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://[::]:0"},
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://:::5557"},
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://127.0.0.1:5557",
+            },
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://localhost:5557",
+            },
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "tcp://[::1]:5557"},
+            r"wildcard or loopback.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock"},
+            r"node-local.*endpoint",
+        ),
+        (
+            {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": "inproc://kv"},
+            r"node-local.*endpoint",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://*:6557",
+            },
+            r"wildcard or loopback.*replay_endpoint",
+        ),
+        (
+            SimpleNamespace(
+                enable_kv_cache_events=True,
+                publisher="zmq",
+                endpoint="tcp://*:0",
+                replay_endpoint="tcp://127.0.0.1:6557",
+            ),
+            r"wildcard or loopback.*replay_endpoint",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.8:0",
+            },
+            r"ephemeral port 0.*replay_endpoint.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://[fd00::5]:0",
+            },
+            r"ephemeral port 0.*replay_endpoint.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://[fd00::5]:0",
+            },
+            r"ephemeral port 0.*endpoint.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://[fd00::5]:5557",
+            },
+            r"fixed IPv6.*ZMQ_IPV6.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://[fd00::5]:6557",
+            },
+            r"fixed IPv6.*ZMQ_IPV6.*tcp://\*:0",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:13345",
+            },
+            r"conflicts with the leader data-parallel handshake.*10\.0\.0\.5:13345",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:13342",
+            },
+            r"ports 13342\.\.13345.*conflicts with the leader data-parallel handshake",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:50050",
+            },
+            r"ports 50050\.\.50053.*conflicts with the leader gRPC/metrics listener",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:29098",
+            },
+            r"ports 29098\.\.29101.*conflicts with the leader gRPC/metrics listener",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:65533",
+            },
+            r"spans ports 65533\.\.65536, exceeding 65535",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": " tcp://*:0 ",
+            },
+            r"endpoint.*leading or trailing whitespace",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": " tcp://*:0 ",
+            },
+            r"replay_endpoint.*leading or trailing whitespace",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "udp://10.0.0.5:5557",
+            },
+            r"requires a tcp://.*endpoint",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5:bogus",
+            },
+            r"numeric port 1\.\.65535",
+        ),
+        (
+            {
+                "enable_kv_cache_events": True,
+                "publisher": "zmq",
+                "endpoint": "tcp://*:0",
+                "replay_endpoint": "tcp://10.0.0.5",
+            },
+            r"numeric port 1\.\.65535",
+        ),
+    ],
+)
+def test_resolve_multinode_dp_refuses_unroutable_kv_events_config(kv_events_config, pattern):
+    """Fixed-port wildcards, loopback, node-local/non-tcp schemes, missing or
+    non-numeric ports, whitespace-padded endpoints, colliding/overflowing
+    replay port ranges, and omitted endpoints in `--kv-events-config` fail
+    fast on multi-node DP (even in `prepare`)."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        kv_events_config=kv_events_config,
+    )
+    with pytest.raises(rust.ServicerConfigError, match=pattern):
+        rust.resolve_multinode_dp(args, excluded_ports=(50051, 29100), require_port=False)
+
+
+def test_resolve_multinode_dp_refuses_hostname_vs_ip_replay_port_overlap():
+    """When the leader handshake uses a hostname and replay uses a literal IP
+    (or vice versa), overlapping port ranges are refused conservatively without
+    DNS lookups."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="leader.vllm.svc",
+        data_parallel_rpc_port=13345,
+        kv_events_config={
+            "enable_kv_cache_events": True,
+            "publisher": "zmq",
+            "endpoint": "tcp://*:0",
+            "replay_endpoint": "tcp://10.0.0.5:13344",
+        },
+    )
+    with pytest.raises(
+        rust.ServicerConfigError,
+        match=r"ports 13344\.\.13345.*conflicts with the leader data-parallel handshake",
+    ):
+        rust.resolve_multinode_dp(args, require_port=False)
+
+
+def test_resolve_multinode_dp_rejects_invalid_rpc_port_even_before_env_or_require_port():
+    """An invalid CLI `--data-parallel-rpc-port` is rejected even when optional or overridden."""
+    for bad_port in (0, -1, 70000, "abc"):
+        args = argparse.Namespace(
+            model="org/m",
+            data_parallel_size=8,
+            data_parallel_size_local=4,
+            data_parallel_address="10.0.0.5",
+            data_parallel_rpc_port=bad_port,
+        )
+        with pytest.raises(rust.ServicerConfigError, match="1..65535"):
+            rust.resolve_multinode_dp(args, require_port=False)
+        with pytest.raises(rust.ServicerConfigError, match="1..65535"):
+            rust.resolve_multinode_dp(args, handshake_port=13345)
+
+
+def test_headless_namespace_preserves_multinode_dp_plan(monkeypatch):
+    """Multi-node DP preserves local rank count, address, port, and start rank 0."""
+    _stub_frontend_args(monkeypatch)
+    args = argparse.Namespace(
+        model="org/m",
+        host="0.0.0.0",
+        port=50051,
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+    plan = rust.resolve_multinode_dp(args)
+    assert plan is not None
+    ns = rust.headless_namespace(
+        args, handshake_port=13345, data_parallel_size=8, multinode_dp=plan
+    )
+    assert ns.data_parallel_size == 8
+    assert ns.data_parallel_size_local == 4
+    assert ns.data_parallel_address == "10.0.0.5"
+    assert ns.data_parallel_rpc_port == 13345
+    assert ns.data_parallel_start_rank == 0
+    assert ns.data_parallel_hybrid_lb is False and ns.data_parallel_external_lb is False
+
+
+def test_default_kv_events_config_skips_auto_publisher_for_multinode_dp_but_keeps_explicit(
+    monkeypatch,
+):
+    """The Rust launcher skips automatic KV events on multi-node DP while
+    preserving explicit config; the legacy Python servicer call keeps its
+    default port-probing behavior."""
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    multi = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        kv_events_config=None,
+    )
+    assert rust.VllmLauncher().kv_events_default(multi) is None
+    assert multi.kv_events_config is None
+    assert rust.default_kv_events_config(multi, environ={}, skip_multinode=True) is None
+    assert multi.kv_events_config is None
+
+    # Default (Python servicer) path keeps probing when skip_multinode=False.
+    python_multi = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        kv_events_config=None,
+    )
+    assert rust.default_kv_events_config(python_multi, environ={}) is not None
+    assert python_multi.kv_events_config is not None
+
+    explicit = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": "tcp://*:0",
+    }
+    multi_explicit = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        kv_events_config=explicit,
+    )
+    assert rust.VllmLauncher().kv_events_default(multi_explicit) is None
+    assert multi_explicit.kv_events_config is explicit
+
+
+def test_serve_rust_wires_tcp_transport_and_local_engine_count_for_multinode_dp(
+    monkeypatch, tmp_path
+):
+    """Multi-node MoE DP end to end on the leader: the Rust server binds
+    `tcp://<dp_address>:<rpc_port>` waiting for all global DP ranks, forwards
+    the leader's rendezvous `parallel_config`, and reuses one headless config
+    so `CoreEngineProcManager` spawns only the leader's local ranks."""
+    parallel = _parallel(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.5",
+        data_parallel_master_port=31005,
+        _data_parallel_master_port_list=[31001, 31002, 31003, 31004],
+        _coord_store_port=0,
+        data_parallel_rpc_port=13345,
+    )
+    recorded = _stub_engine_core_launch(monkeypatch, parallel)
+    _stub_engine_exceptions(monkeypatch)
+    _install_fake_servicer(monkeypatch, FakeServer)
+    monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
+    base_facts = rust.model_info_from_config(_config())
+    # Ensure model_info_from_config reports the global data_parallel_size=4.
+    monkeypatch.setattr(
+        rust,
+        "model_info_from_config",
+        lambda *_a, **_k: {
+            **base_facts,
+            "data_parallel_size": 4,
+            "kv_events_endpoint": "",
+        },
+    )
+    supervised: dict = {}
+
+    async def fake_supervise(server, engine, *, drain_secs, **_kwargs):
+        supervised["server"], supervised["engine"] = server, engine
+        return 0
+
+    monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+    args = argparse.Namespace(
+        model_tag="org/m",
+        model="org/m",
+        grpc=True,
+        host="0.0.0.0",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        data_parallel_start_rank=0,
+        kv_events_config=None,
+    )
+    assert asyncio.run(rust.serve_rust(args)) == 0
+
+    server_kwargs = supervised["server"].kwargs
+    assert server_kwargs["ipc_base_url"] == "tcp://10.0.0.5:13345"
+    assert server_kwargs["handshake_address"] == "tcp://10.0.0.5:13345"
+    assert server_kwargs["engine_count"] == 4
+    (manager,) = _FakeManager.instances
+    assert server_kwargs["parallel_config"] == {
+        "data_parallel_master_ip": "10.0.0.5",
+        "data_parallel_master_port": 31005,
+        "_data_parallel_master_port_list": [31001, 31002, 31003, 31004],
+        "_coord_store_port": 0,
+        "data_parallel_size": 4,
+    }
+    assert manager.kwargs["vllm_config"] is recorded["headless_config"]
+    assert sum(headless for _, _, headless in recorded["configs"]) == 1
+    assert manager.kwargs["local_engine_count"] == 2
+    assert manager.kwargs["start_index"] == 0
+    assert manager.kwargs["handshake_address"] == "tcp://10.0.0.5:13345"
+
+
+def test_dp_rendezvous_config_handles_missing_optional_fields_and_copies_port_list():
+    """Older vLLM releases may omit `_data_parallel_master_port_list` or
+    `_coord_store_port` (or leave them `None`); required fields are still
+    extracted, absent optional fields are omitted, and port lists are copied so
+    subsequent pops on the live config cannot mutate the snapshot."""
+    older = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_master_ip="10.0.0.5",
+            data_parallel_master_port=31005,
+            data_parallel_size=4,
+        )
+    )
+    assert rust._dp_rendezvous_config(older) == {
+        "data_parallel_master_ip": "10.0.0.5",
+        "data_parallel_master_port": 31005,
+        "data_parallel_size": 4,
+    }
+
+    ports = [31001, 31002]
+    newer = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_master_ip="10.0.0.5",
+            data_parallel_master_port=31005,
+            _data_parallel_master_port_list=ports,
+            _coord_store_port=None,
+            data_parallel_size=4,
+        )
+    )
+    snapshot = rust._dp_rendezvous_config(newer)
+    ports.pop(0)
+    assert snapshot == {
+        "data_parallel_master_ip": "10.0.0.5",
+        "data_parallel_master_port": 31005,
+        "_data_parallel_master_port_list": [31001, 31002],
+        "data_parallel_size": 4,
+    }
+
+
+def test_serve_rust_omits_parallel_config_for_multinode_dense_dp(monkeypatch, tmp_path):
+    """Dense multi-node DP ranks call `reconfigure_for_independent_dp_rank()`
+    before handshake; the leader must omit `parallel_config` from INIT so
+    ranks keep independent `dp_size=1, dp_rank=0` instead of deadlocking."""
+    parallel = _parallel(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_master_ip="10.0.0.5",
+        data_parallel_master_port=31005,
+        _data_parallel_master_port_list=[31001, 31002, 31003, 31004],
+        _coord_store_port=0,
+        data_parallel_rpc_port=13345,
+    )
+    _stub_engine_core_launch(monkeypatch, parallel, is_moe=False)
+    _stub_engine_exceptions(monkeypatch)
+    _install_fake_servicer(monkeypatch, FakeServer)
+    monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
+    base_facts = rust.model_info_from_config(_config())
+    monkeypatch.setattr(
+        rust,
+        "model_info_from_config",
+        lambda *_a, **_k: {
+            **base_facts,
+            "data_parallel_size": 4,
+            "kv_events_endpoint": "",
+        },
+    )
+    supervised: dict = {}
+
+    async def fake_supervise(server, engine, *, drain_secs, **_kwargs):
+        supervised["server"], supervised["engine"] = server, engine
+        return 0
+
+    monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+    args = argparse.Namespace(
+        model_tag="org/m",
+        model="org/m",
+        grpc=True,
+        host="0.0.0.0",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        data_parallel_start_rank=0,
+        kv_events_config=None,
+    )
+    assert asyncio.run(rust.serve_rust(args)) == 0
+
+    server_kwargs = supervised["server"].kwargs
+    assert server_kwargs["ipc_base_url"] == "tcp://10.0.0.5:13345"
+    assert server_kwargs["engine_count"] == 4
+    assert "parallel_config" not in server_kwargs
+
+
+def test_needs_dp_rendezvous_matches_vllm_coordinated_dp_gate():
+    """Rendezvous is sent only when `dp_size > 1` and the model is MoE."""
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(
+                model_config=SimpleNamespace(is_moe=True),
+                parallel_config=SimpleNamespace(data_parallel_size=2),
+            )
+        )
+        is True
+    )
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(
+                model_config=SimpleNamespace(is_moe=False),
+                parallel_config=SimpleNamespace(data_parallel_size=2),
+            )
+        )
+        is False
+    )
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(
+                model_config=SimpleNamespace(is_moe=True),
+                parallel_config=SimpleNamespace(data_parallel_size=1),
+            )
+        )
+        is False
+    )
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(
+                model_config=SimpleNamespace(get_num_experts=lambda: 64),
+                parallel_config=SimpleNamespace(data_parallel_size=4),
+            )
+        )
+        is True
+    )
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(
+                model_config=SimpleNamespace(get_num_experts=lambda: 0),
+                parallel_config=SimpleNamespace(data_parallel_size=4),
+            )
+        )
+        is False
+    )
+    assert (
+        rust._needs_dp_rendezvous(
+            SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=4))
+        )
+        is False
+    )
+
+
+def test_vllm_launcher_facts_normalizes_bracketed_ipv6_dp_address(monkeypatch):
+    """Bracketed IPv6 `--data-parallel-address` is unbracketed before
+    `AsyncEngineArgs.from_cli_args` without mutating the caller's namespace."""
+    seen: list[argparse.Namespace] = []
+
+    class EngineArgs:
+        disable_log_stats = False
+
+        def __init__(self, args):
+            seen.append(args)
+
+        def create_engine_config(self, usage_context):
+            return _config()
+
+    _install(
+        monkeypatch,
+        "vllm.engine.arg_utils",
+        AsyncEngineArgs=SimpleNamespace(from_cli_args=lambda args: EngineArgs(args)),
+    )
+    _install(monkeypatch, "vllm.usage.usage_lib", UsageContext=SimpleNamespace(OPENAI_API_SERVER=1))
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="[fd00::5]",
+        data_parallel_rpc_port=13345,
+    )
+    launcher = rust.VllmLauncher()
+    launcher.facts(args)
+    assert len(seen) == 1
+    assert seen[0].data_parallel_address == "fd00::5"
+    assert args.data_parallel_address == "[fd00::5]"
+
+
+@pytest.mark.parametrize(
+    "ec_transfer_config",
+    [
+        {"ec_connector": "ECMooncakeConnector", "ec_role": "ec_consumer"},
+        {"ec_connector": "ECMooncakeConnector", "ec_role": "ec_both"},
+        json.dumps({"ec_connector": "ECMooncakeConnector", "ec_role": "ec_consumer"}),
+        SimpleNamespace(
+            ec_connector="ECMooncakeConnector", ec_role="ec_consumer", is_ec_consumer=True
+        ),
+    ],
+)
+def test_resolve_multinode_dp_refuses_ec_mooncake_consumer(ec_transfer_config):
+    """Multi-node DP fails fast on ECMooncakeConnector consumers whose remote
+    rank endpoints cannot be derived from the leader's ec_ip."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        ec_transfer_config=ec_transfer_config,
+    )
+    with pytest.raises(rust.ServicerConfigError, match="ECMooncakeConnector"):
+        rust.resolve_multinode_dp(args, require_port=False)
+
+
+@pytest.mark.parametrize(
+    "ec_transfer_config",
+    [
+        None,
+        "",
+        {"ec_connector": "ECMooncakeConnector", "ec_role": "ec_producer"},
+        {"ec_connector": "ECCPUConnector", "ec_role": "ec_consumer"},
+        SimpleNamespace(
+            ec_connector="ECMooncakeConnector", ec_role="ec_producer", is_ec_consumer=False
+        ),
+    ],
+)
+def test_resolve_multinode_dp_allows_non_mooncake_consumer_ec_configs(ec_transfer_config):
+    """Producers and non-Mooncake EC connectors remain allowed on multi-node DP."""
+    args = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=8,
+        data_parallel_size_local=4,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        ec_transfer_config=ec_transfer_config,
+    )
+    assert rust.resolve_multinode_dp(args) is not None
+
+
+def test_resolve_multinode_dp_derives_local_size_from_nnodes():
+    """When `--data-parallel-size-local` is omitted and `--nnodes > 1`,
+    multi-node DP derives `dp_local` from `nnodes` (and leaves `dp_size=1`
+    multi-node TP/PP on the same-host wire)."""
+    dp4_2nodes = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=4,
+        nnodes=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+        kv_events_config=None,
+    )
+    assert rust._is_multinode_dp_args(dp4_2nodes) is True
+    assert rust.default_kv_events_config(dp4_2nodes, environ={}, skip_multinode=True) is None
+    assert rust.resolve_multinode_dp(dp4_2nodes) == rust.MultinodeDpPlan(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+
+    dp2_4nodes = argparse.Namespace(
+        model="org/m",
+        data_parallel_size=2,
+        tensor_parallel_size=2,
+        nnodes=4,
+        node_rank=0,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+    assert rust.resolve_multinode_dp(dp2_4nodes) == rust.MultinodeDpPlan(
+        data_parallel_size=2,
+        data_parallel_size_local=1,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+
+    # Single DP rank spanning 2 nodes (multi-node TP/PP, not multi-node DP).
+    dp1_2nodes = argparse.Namespace(model="org/m", data_parallel_size=1, nnodes=2)
+    assert rust._is_multinode_dp_args(dp1_2nodes) is False
+    assert rust.resolve_multinode_dp(dp1_2nodes) is None
+
+
+def test_vllm_launcher_engine_endpoints_refuses_vllm_config_ec_mooncake_consumer():
+    """Even when `args.ec_transfer_config` is absent, a resolved
+    `vllm_config.ec_transfer_config` with an ECMooncakeConnector consumer is
+    rejected before launching multi-node DP."""
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = SimpleNamespace(
+        ec_transfer_config=SimpleNamespace(
+            ec_connector="ECMooncakeConnector", ec_role="ec_consumer", is_ec_consumer=True
+        )
+    )
+    args = argparse.Namespace(
+        model="org/m",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+    knobs = SimpleNamespace(handshake_port=None)
+    with pytest.raises(rust.ServicerConfigError, match="ECMooncakeConnector"):
+        launcher.engine_endpoints(
+            args, knobs, {"data_parallel_size": 4}, listener_ports=(50051, None)
+        )
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the metrics port among
+    them, which ``target.port`` does not cover): the launcher passes them on
+    to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    args = argparse.Namespace(model="org/m", port=50051)
+    assert rust.VllmLauncher().kv_events_default(args, exclude=(29100,)) is not None
+    assert {50051, 29100} <= asked[-1]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "ports"),
+    [
+        ({}, ()),
+        ({"data_parallel_size": 1}, ()),
+        ({"data_parallel_size": 2}, (rust.DEFAULT_DATA_PARALLEL_RPC_PORT,)),
+        ({"data_parallel_size": 2, "data_parallel_rpc_port": 20000}, (20000,)),
+        ({"enable_elastic_ep": True}, (rust.DEFAULT_DATA_PARALLEL_RPC_PORT,)),
+    ],
+    ids=["no-dp", "dp-1", "dp-default-port", "dp-named-port", "elastic-ep"],
+)
+def test_the_engine_handshake_port_is_named_under_data_parallelism(overrides, ports):
+    """vLLM's frontend binds its engine handshake on the data-parallel RPC
+    port over TCP when an engine is off this host or the group is elastic,
+    after the publishers' ports were drawn; without data parallelism the
+    handshake is IPC and nothing is named."""
+    args = argparse.Namespace(model="org/m", port=50051, **overrides)
+    assert rust.engine_handshake_ports(args) == ports
+
+
+def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypatch):
+    """Under the Python servicer the switch hands the TCP engine handshake's
+    port to the publishers' draw, beside the gRPC port the rule keeps clear."""
+    from smg_grpc_servicer.vllm import launcher_switch
+
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust, "require_python_media_mode", lambda args: None)
+    served = []
+
+    async def serve_grpc(args):
+        served.append(args)
+
+    switched = launcher_switch.with_servicer_switch(serve_grpc)
+    asyncio.run(
+        switched(
+            argparse.Namespace(
+                servicer_impl=None,
+                model="org/m",
+                port=50051,
+                kv_events_config=None,
+                data_parallel_size=2,
+                data_parallel_rpc_port=29550,
+            )
+        )
+    )
+    assert len(served) == 1
+    assert {50051, 29550} <= asked[-1]

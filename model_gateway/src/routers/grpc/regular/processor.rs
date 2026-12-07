@@ -201,13 +201,17 @@ impl ResponseProcessor {
         // token are in the list like the content: a client reads the
         // model's margin at every position of the output, and the list's
         // length is the completion's token count on both sides.
-        let logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        let logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         // Step 6: Build ChatChoice
         let choice = ChatChoice {
@@ -260,25 +264,34 @@ impl ResponseProcessor {
             reader.tail(text, &mut flushed, &mut events)?;
         }
         let reason = finish_after_local_stop(stopped || stop_decoder.is_stopped(), complete);
+        let matched_stop = matched_stop_value(stop_decoder, complete);
         let who = Who {
             request_id,
             model,
             choice: index as u32,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(
+            engine_finish(reason, matched_stop.as_ref()),
+            who,
+            &mut events,
+        )?;
         let reasoning_tokens =
             finished(events.as_slice()).map_or(0, |finished| finished.reasoning_tokens);
         let mut choice = adapt::chat::message(index as u32, &events);
-        choice.matched_stop = matched_stop_value(stop_decoder, complete);
+        choice.matched_stop = matched_stop;
         // The output's logprobs as the engine reports them, one entry per generated token, as
         // on the older path: a message without content keeps them like any other.
-        choice.logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        choice.logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
         Ok((choice, reasoning_tokens))
     }
 
@@ -318,12 +331,17 @@ impl ResponseProcessor {
             reader.tail(text, &mut flushed, &mut events)?;
         }
         let reason = finish_after_local_stop(stopped || stop_decoder.is_stopped(), complete);
+        let matched_stop = matched_stop_value(stop_decoder, complete);
         let who = Who {
             request_id: &dispatch.request_id,
             model: &dispatch.model,
             choice: 0,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(
+            engine_finish(reason, matched_stop.as_ref()),
+            who,
+            &mut events,
+        )?;
         let mut output = adapt::messages::output(&events);
         // A `tool_use` block carries `{}` only where the parser said the arguments are none;
         // arguments that are JSON no `input` value holds would leave as `{}` with no word, so the
@@ -1255,16 +1273,23 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
-                let logprobs = completion_req.logprobs.and_then(|top_logprobs| {
-                    complete.output_logprobs().map(|proto_logprobs| {
-                        utils::convert_proto_to_completion_logprobs(
+                let scored = completion_req.logprobs.and_then(|top_logprobs| {
+                    complete
+                        .output_logprobs()
+                        .map(|proto_logprobs| (top_logprobs, proto_logprobs))
+                });
+                let logprobs = match scored {
+                    Some((top_logprobs, proto_logprobs)) => Some(
+                        utils::completion_logprobs_in_chunks(
                             proto_logprobs,
-                            tokenizer,
                             top_logprobs,
                             &mut text_offset,
+                            utils::token_decoder(tokenizer),
                         )
-                    })
-                });
+                        .await,
+                    ),
+                    None => None,
+                };
 
                 choices.push(CompletionChoice {
                     text,
@@ -1567,9 +1592,13 @@ async fn eager_token_ends(
     let mut ids = Vec::new();
     let mut prefix = String::new();
     let mut prefix_index = 0;
-    let mut observed = String::new();
+    // The part of `text` the replay has not reached. Each delta is compared
+    // with it in place, so the replayed text is never copied; the first
+    // mismatch stops the replay.
+    let text = text.as_bytes();
+    let mut rest = text;
     let mut ends = Vec::with_capacity(token_ids.len());
-    utils::decode_in_chunks(token_ids, |chunk| {
+    let mismatched = utils::decode_in_chunks(token_ids, |chunk| {
         for &token_id in chunk {
             if let Some(delta) = tokenizer.decode_step_eager(
                 token_id,
@@ -1578,15 +1607,19 @@ async fn eager_token_ends(
                 &mut prefix_index,
                 skip_special_tokens,
             )? {
-                observed.push_str(&delta);
+                let n = rest.len().min(delta.len());
+                if rest[..n] != delta.as_bytes()[..n] {
+                    return Ok(true);
+                }
+                rest = &rest[n..];
             }
-            ends.push(observed.len().min(text.len()));
+            ends.push(text.len() - rest.len());
         }
         anyhow::Ok(false)
     })
     .await
     .ok()?;
-    observed.starts_with(text).then_some(ends)
+    (!mismatched && rest.is_empty()).then_some(ends)
 }
 
 /// Tokens of the output whose text overlaps the reasoning span, given the

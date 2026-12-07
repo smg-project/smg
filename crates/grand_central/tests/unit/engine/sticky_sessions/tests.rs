@@ -149,7 +149,10 @@ fn a_respills_move_beside_an_open_claim_ends_where_the_commits_alone_end() {
                 let ends = [true, false].map(|moved| {
                     let table = SessionTable::new(rule.sweep_micros);
                     let seen = table.lookup(s(1), 10, &rule);
-                    assert_eq!(table.claim(s(1), seen, claimed, 0), Claim::Made(claimed));
+                    assert_eq!(
+                        table.claim(s(1), seen, claimed, 0, &rule),
+                        Claim::Made(claimed)
+                    );
                     if moved {
                         table.respilled(s(1), taken, 0);
                         assert_eq!(table.pins(s(1)), Some([taken, claimed]));

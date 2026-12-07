@@ -1158,6 +1158,12 @@ impl DecisionScope for PluginBinding {
     fn close(&self) {
         PluginBinding::close(self);
     }
+
+    /// The plugin's own frame, or the default one where its row states
+    /// none: what one decision waits for its answer at the longest.
+    fn frame_micros(&self) -> u32 {
+        self.plugin.inner.frame.frame_micros(u32::MAX)
+    }
 }
 
 /// The shared stage adapters read the bound decision through this: the gRPC

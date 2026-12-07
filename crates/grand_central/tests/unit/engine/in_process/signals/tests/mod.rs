@@ -172,7 +172,8 @@ fn built_of(document: &PolicySpec) -> Built {
     let (read, seen) = (Read::default(), Arc::new(Mutex::new(Vec::new())));
     let issued = Arc::new(Mutex::new(Vec::new()));
     let (kept, saw, heard) = (Arc::clone(&read), Arc::clone(&seen), Arc::clone(&issued));
-    let mut stages = StageRegistry::builtin();
+    // The engine over worker lists holds a binding's labels.
+    let mut stages = StageRegistry::builtin().holding_labels();
     let added = stages.scorer_with("reads-held", move |build| {
         Ok(Box::new(ReadsHeld {
             held: build.signal_column("held")?,
@@ -474,6 +475,7 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -1257,4 +1259,78 @@ fn a_request_that_stands_alone_reads_the_signal_of_its_own_phases_binding() {
     let singles = PublishedList::new(Arc::clone(&list));
     let single = asks(7, &singles, Some(&loads));
     assert_eq!(read_at(&built, &single, now), []);
+}
+
+/// A request whose binding holds its workers to labels (`match.labels`),
+/// under a profile that reads a named signal, is decided with its list's
+/// cells among the workers that carry the labels. The stage is asked about
+/// those rows and no other, and reads each one's own value.
+#[test]
+fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_labels() {
+    let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "signals":{"held":{"unit":"tokens"}},
+        "profiles":{"p":{"score":["reads-held"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+    let built = built(document);
+    let gold = |at: usize| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("tier", "gold")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let plain = |at: usize| ready_worker(&url(at), MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = [plain(0), gold(1), plain(2), gold(3)].into();
+    let members = PublishedList::new(Arc::clone(&list));
+    let loads = stepped(4, 10.0);
+    let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
+    assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
+}
+
+/// Such a request beside a request field has its binding found once. The
+/// labels' road finds it, and the copy the signals' road decides over is
+/// lent it on: no decision of the request runs the table's lookup again.
+/// The first binding asks a prompt of eight tokens or more, so the request
+/// is the next one's, which holds its workers to `tier=gold`.
+#[test]
+fn a_labelled_request_that_reads_a_signal_beside_a_request_field_finds_its_binding_once() {
+    use crate::engine::Engine;
+
+    let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "signals":{"held":{"unit":"tokens"}},
+        "profiles":{"p":{"score":["reads-held"],"pick":"best"},
+                    "long":{"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+          {"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+    let built = built(document);
+    let gold = |at: usize| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("tier", "gold")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let plain = |at: usize| ready_worker(&url(at), MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = [plain(0), gold(1), plain(2), gold(3)].into();
+    let members = PublishedList::new(Arc::clone(&list));
+    let loads = stepped(4, 10.0);
+    Engine::resolved_how();
+    let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
+    assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
+    let (lent, found) = Engine::resolved_how();
+    assert!(
+        lent >= 1 && found == 0,
+        "{lent} by the word, {found} by the table"
+    );
 }

@@ -31,6 +31,31 @@ pub(super) fn intern_tenant(tenant: &str) -> TenantId {
     Arc::clone(entry.key())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tenant rows the trees wrote on this thread: the count the read-first
+    /// cases of both trees read.
+    pub(super) static TENANT_ROW_WRITES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Ensure `tenant` holds a row in `rows`, leaving a row that stands untouched:
+/// read first, and take the write-locked entry with its clone of the handle
+/// only when the row is missing. Every insert of both trees ensures the two
+/// root rows of its tenant, so a tenant that holds them costs two shared reads
+/// and no write to the map or to the count of the handle.
+#[inline]
+pub(super) fn ensure_tenant_row<V: Default>(
+    rows: &DashMap<TenantId, V, FxBuildHasher>,
+    tenant: &TenantId,
+) {
+    if !rows.contains_key(tenant.as_ref()) {
+        #[cfg(test)]
+        TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
+        rows.entry(Arc::clone(tenant)).or_default();
+    }
+}
+
 /// Trait for prefix match results.
 ///
 /// This trait provides a common interface for accessing match results

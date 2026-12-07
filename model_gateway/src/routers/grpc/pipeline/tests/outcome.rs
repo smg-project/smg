@@ -122,7 +122,7 @@ async fn the_engine_hears_an_answer_read_whole_by_its_status() {
     let response = complete(&pipeline, &components, completion_request(false), None).await;
 
     assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(said(&heard), lease("completed Ok 200"));
+    assert_eq!(said(&heard), lease("completed Ok 200 in 2 out 1"));
     // A stream dropped unmarked sends its abort off the reader's task.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let aborted = aborted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,7 +156,34 @@ async fn the_engine_hears_a_streamed_answers_end_where_its_stream_ends() {
 
     gate.store(true, Ordering::SeqCst);
     client.await.expect("the client read the body to its end");
-    assert_eq!(said_after(&heard, 3).await, lease("completed Ok 200"));
+    assert_eq!(
+        said_after(&heard, 3).await,
+        lease("completed Ok 200 in 2 out 1")
+    );
+}
+
+/// An answer whose engine says that a part of its prompt came from its
+/// cache states that part behind its two counts, read whole and streamed.
+#[tokio::test]
+async fn the_engine_hears_the_cached_part_of_an_answers_prompt() {
+    for stream in [false, true] {
+        let scheduler = GatedScheduler {
+            cached: 1,
+            ..Default::default()
+        };
+        let (pipeline, heard, components, _worker) = hearing(scheduler, NO_DEADLINE).await;
+
+        let response = complete(&pipeline, &components, completion_request(stream), None).await;
+        assert_eq!(response.status(), http::StatusCode::OK, "stream {stream}");
+        let client = read_body(response);
+        client.await.expect("the client read the body to its end");
+
+        assert_eq!(
+            said_after(&heard, 3).await,
+            lease("completed Ok 200 in 2 out 1 cached 1"),
+            "stream {stream}"
+        );
+    }
 }
 
 /// A call the worker fails opens no stream, so the execution stage tells
@@ -205,7 +232,7 @@ async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
     let response = request.await.expect("the request ran");
     assert_eq!(response.status(), http::StatusCode::OK);
     assert!(started.elapsed() >= BACKOFF, "the retry waited its backoff");
-    assert_eq!(said(&heard)[3..], lease("completed Ok 200"));
+    assert_eq!(said(&heard)[3..], lease("completed Ok 200 in 2 out 1"));
 }
 
 /// A stream the engine ends with its own report is told as the worker's
@@ -330,7 +357,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
             .expect("the body is read to its end");
         assert_eq!(
             said_after(&heard, 3).await,
-            lease("completed Ok 200"),
+            lease("completed Ok 200 in 3 out 2"),
             "stream: {stream}"
         );
     }
@@ -342,7 +369,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     let (pipeline, heard, components, _worker) = hearing(later, NO_DEADLINE).await;
     let response = complete(&pipeline, &components, batch(false), None).await;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(said(&heard), lease("completed ServerError 500"));
+    assert_eq!(said(&heard), lease("completed ServerError 500 in 2 out 1"));
 
     let scheduler = GatedScheduler {
         fail_first: true,

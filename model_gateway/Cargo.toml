@@ -17,6 +17,7 @@ categories = ["web-programming", "network-programming"]
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
+gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]
@@ -129,6 +130,9 @@ serde_json = { version = "1.0", default-features = false, features = ["std", "pr
 bytes.workspace = true
 http-body = "1.0"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "native-tokio", "webpki-tokio"], optional = true }
 futures-util = "0.3"
 pin-project-lite = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -149,8 +153,8 @@ url = "2.5.8"
 tokio-stream = { version = "0.1", features = ["sync"] }
 rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+x509-parser = { version = "0.18", optional = true }
 openssl = "0.10.81"
-openai-harmony = "0.0.8"
 arc-swap = "1.9.1"
 once_cell = "1.21.4"
 sha2 = "0.11"
@@ -194,10 +198,8 @@ lazy_static = "1.5"
 wasm-encoder = "0.263"
 opentelemetry-proto = { version = "0.33", features = ["gen-tonic"] }
 serial_test = "3.5"
-rsa = { version = "0.9", features = ["sha2"] }
-# The mTLS integration test reads its PEM certificates and keys with it.
-rustls-pemfile = "2.2"
-jsonwebtoken = { version = "10.4", features = ["rust_crypto"] }
+rsa = "0.10"
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 validator = "0.20.0"
 tracing-test = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
@@ -337,11 +339,11 @@ tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
 # Linux and macOS. Those two take it, and a controller's address is refused
 # at the start elsewhere.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-smg-grand-central = { workspace = true, features = ["client"] }
+smg-grand-central = { workspace = true, features = ["follower"] }
 
 # The crate's controller, for this crate's own test targets on those two
 # targets: the cases of a gateway under a controller serve one for the
-# follower to dial. `client` turns it on already: this line names the
-# cases' own need, for the day `client` stops bringing it.
+# follower to dial. `follower` builds no part of it: this line names the
+# cases' own need.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 smg-grand-central = { workspace = true, features = ["controller"] }

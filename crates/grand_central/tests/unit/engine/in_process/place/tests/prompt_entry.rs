@@ -54,10 +54,7 @@ impl<'a> Entry<'a> {
 impl PromptEntry for Entry<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.asked.set(self.asked.get() + 1);
-        Some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: 0,
-        })
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
     }
 }
 
@@ -600,7 +597,7 @@ fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
 
 /// `holder`'s cache events store the prompt `tokens` whole in `index`, by
 /// the hashes `engine` reads a prompt under.
-fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
+pub(super) fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
     let number = index.intern_worker(holder.url()).expect("a worker number");
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut stated = RequestFacts::default();

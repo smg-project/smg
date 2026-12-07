@@ -984,23 +984,25 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
     assert!(compared > 50_000, "{compared} tokens compared");
 }
 
-#[test]
-fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
-    // A file with a bare ByteFallback decoder that marks one byte token
-    // (`<0x81>`) special: with special tokens skipped the stream drops that
-    // id from the pending bytes, so the window of a lost run drops it too.
-    // Kept there it stood where a byte of the run belongs, and the stream
-    // gave more replacement characters than the full decode.
+/// A file with a bare ByteFallback decoder (no piece table) that marks one
+/// byte token special: the word `x` (1), every byte (`<0x00>`..`<0xFF>` =
+/// 2..=257) and `<0x81>` among the added tokens.
+fn bare_byte_fallback_marking_a_byte_special() -> Arc<dyn crate::TokenizerTrait> {
+    bare_byte_fallback(true)
+}
+
+/// The bare ByteFallback file with `<0x81>` among its added tokens, special
+/// or not.
+fn bare_byte_fallback(byte_is_special: bool) -> Arc<dyn crate::TokenizerTrait> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
     for byte in 0u32..=255 {
         vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
     }
-    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
     let definition = serde_json::json!({
         "version": "1.0", "added_tokens": [{
-            "id": marked, "content": "<0x81>", "special": true, "single_word": false,
+            "id": 0x81 + 2, "content": "<0x81>", "special": byte_is_special, "single_word": false,
             "lstrip": false, "rstrip": false, "normalized": false
         }],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
@@ -1008,8 +1010,18 @@ fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
     });
     let native =
         tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-    let tokenizer: Arc<dyn crate::TokenizerTrait> =
-        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
+}
+
+#[test]
+fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
+    // The file marks one byte token (`<0x81>`) special: with special tokens
+    // skipped the stream drops that id from the pending bytes, so the window
+    // of a lost run drops it too. Kept there it stood where a byte of the
+    // run belongs, and the stream gave more replacement characters than the
+    // full decode.
+    let tokenizer = bare_byte_fallback_marking_a_byte_special();
+    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
     let heads = [
         vec![word, stray, marked, stray, stray, stray],
         vec![word, stray, stray, marked, stray, stray],
@@ -1029,6 +1041,65 @@ fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
             let full = tokenizer.decode(&ids, true).unwrap();
             if text != full {
                 differing.push(format!("ids={ids:?}: stream {text:?}, full {full:?}"));
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// A byte token the file marks special, behind a run the stream already
+/// told lost. Skipped with the special tokens, it renders nothing and leaves
+/// no id in the window; kept, it is one more byte of the run. Both ways the
+/// stream gives the text of the full decode, whatever follows.
+#[test]
+fn marked_byte_token_behind_a_lost_run_streams_as_the_decode_reads_it() {
+    use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
+    let tokenizer = bare_byte_fallback_marking_a_byte_special();
+    let stream = |ids: &[u32], skip_special_tokens: bool| {
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer.clone(),
+            StopSequenceConfig::default(),
+            skip_special_tokens,
+        );
+        let mut text = String::new();
+        for &id in ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        text
+    };
+    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
+    // The word and four stray bytes, a run the stream tells lost.
+    let lost = [word, stray, stray, stray, stray];
+    let middles = [vec![marked], vec![marked; 8], vec![stray, marked, marked]];
+    let tails = [
+        vec![],
+        vec![word],
+        vec![stray, word],
+        vec![stray, stray, word],
+        vec![0xC3 + 2, 0xA9 + 2, word],
+        vec![stray, stray, stray, stray, stray, stray, word],
+    ];
+    let replacements = |text: &str| text.matches('\u{FFFD}').count();
+    let one = [lost.as_slice(), [marked, word].as_slice()].concat();
+    assert_eq!(replacements(&stream(&one, true)), 4, "skipped");
+    assert_eq!(replacements(&stream(&one, false)), 5, "kept");
+    let mut differing = Vec::new();
+    for skip_special_tokens in [true, false] {
+        for middle in &middles {
+            for tail in &tails {
+                let ids = [lost.as_slice(), middle.as_slice(), tail.as_slice()].concat();
+                let text = stream(&ids, skip_special_tokens);
+                let full = tokenizer.decode(&ids, skip_special_tokens).unwrap();
+                if text != full {
+                    differing.push(format!(
+                        "skip={skip_special_tokens} ids={ids:?}: stream {text:?}, full {full:?}"
+                    ));
+                }
             }
         }
     }
@@ -1424,6 +1495,178 @@ fn byte_fallback_stream_end_releases_held_text_but_not_a_cut_character() {
         .map(|(ids, full, streamed)| (ids.as_slice(), true, full.as_str(), *streamed))
         .collect();
     assert_decodes(&tokenizer, &cases);
+}
+
+/// A byte behind a lost run stays on that run through a special token the
+/// stream skips: the token renders nothing and does not split the run, so
+/// the byte is one more replacement character, as it is in the same stream
+/// without the token and in the full decode. It is not a character the end
+/// of the stream cut short, also where it is a lead byte.
+#[test]
+fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
+    use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let stream = |ids: &[u32]| {
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+        let mut text = String::new();
+        for &id in ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        text
+    };
+    // The word, three lead bytes and an invalid byte (the run is lost at its
+    // fourth byte), then a lead byte, of two or of three, as the last token.
+    let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
+    for last in [0xC3 + 2, lead_of_three] {
+        let plain = [
+            word,
+            lead_of_three,
+            lead_of_three,
+            lead_of_three,
+            invalid,
+            last,
+        ];
+        let mut with_special = plain.to_vec();
+        with_special.insert(5, special);
+        let full = tokenizer.decode(&with_special, true).unwrap();
+        assert_eq!(full.matches('\u{FFFD}').count(), 5, "the full decode");
+        assert_eq!(stream(&plain), full, "without the special token");
+        assert_eq!(stream(&with_special), full, "with the special token");
+    }
+}
+
+/// A seed that ends in a lost run is context the stream keeps. A special
+/// token the stream skips behind it renders nothing and does not split the
+/// run: the bytes behind the token stream as they do without it, step by
+/// step and at the end of the stream, a lead byte as the last token too.
+#[test]
+fn byte_fallback_seeded_lost_run_goes_on_behind_a_skipped_special_token() {
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
+    let lost = [lead_of_three, lead_of_three, lead_of_three, invalid];
+    // The text of each generated byte, the end of the stream last, and what
+    // the special tokens rendered.
+    let steps = |seed: &[u32], generated: &[u32]| {
+        let mut sequence =
+            crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.to_vec(), true);
+        let (mut texts, mut by_special) = (Vec::new(), String::new());
+        for &id in generated {
+            let text = sequence.append_token(id).unwrap();
+            if id == special {
+                by_special.push_str(&text);
+            } else {
+                texts.push(text);
+            }
+        }
+        texts.push(sequence.finish().unwrap());
+        (texts, by_special)
+    };
+    let mut differing = Vec::new();
+    for seed in [[&[word][..], &lost[..]].concat(), lost.to_vec()] {
+        for last in [0xC3 + 2, lead_of_three, invalid, u32::from(b'a') + 2] {
+            for (plain, with_special) in [
+                (vec![last], vec![special, last]),
+                (vec![last, last], vec![special, last, last]),
+                (vec![last, last], vec![last, special, last]),
+            ] {
+                let (want, got) = (steps(&seed, &plain), steps(&seed, &with_special));
+                if want != got {
+                    differing.push(format!(
+                        "seed {seed:?} then {with_special:?}: {got:?}, without the token {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// Bytes behind a lost run and a special token the stream skips cost what
+/// they cost without the token: each streams its replacement character at
+/// once, and the window stays the lost run instead of growing with them.
+#[test]
+fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() {
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let (word, invalid, special) = (1u32, 0xFF + 2, 258);
+    // A lost run, then 1,024 two-byte characters: bytes of the same run, one
+    // replacement character each in the full decode.
+    let read = |with_special: bool| {
+        let mut ids = vec![word, invalid, invalid, invalid, invalid];
+        if with_special {
+            ids.push(special);
+        }
+        for _ in 0..1024 {
+            ids.extend([0xC3 + 2, 0xA9 + 2]);
+        }
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+        let (mut text, mut steps_with_text, mut max_window) = (String::new(), 0, 0);
+        let before = rendered_ids();
+        for &id in &ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+                steps_with_text += 1;
+            }
+            max_window = max_window.max(decoder.sequence_window_len());
+        }
+        let rendered = rendered_ids() - before;
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        let full = tokenizer.decode(&ids, true).unwrap();
+        assert_eq!(text, full, "the whole text, special token: {with_special}");
+        (steps_with_text, max_window, rendered)
+    };
+    let plain = read(false);
+    assert!(
+        plain.1 <= 8 && plain.2 <= 64,
+        "the run without the token: {plain:?}"
+    );
+    assert_eq!(
+        read(true),
+        plain,
+        "steps with text, largest window, ids rendered"
+    );
+}
+
+/// A byte behind a lost run is asked the skip test only in a file that marks
+/// a byte token special: only there can a byte be a token the stream skips.
+/// In every other file the bytes of a lost run go on without the test.
+#[test]
+fn byte_fallback_lost_run_asks_the_skip_test_of_a_byte_only_where_one_is_marked_special() {
+    use crate::{huggingface::skip_tests, StopSequenceConfig, StopSequenceDecoder};
+    let (word, stray) = (1u32, 0x80 + 2);
+    // The skip tests of 64 bytes behind a run the stream already told lost.
+    let asked = |tokenizer: Arc<dyn crate::TokenizerTrait>| {
+        let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+        for id in [word, stray, stray, stray, stray, stray] {
+            decoder.process_token(id).unwrap();
+        }
+        let before = skip_tests();
+        for _ in 0..64 {
+            decoder.process_token(stray).unwrap();
+        }
+        skip_tests() - before
+    };
+    assert_eq!(
+        [
+            asked(byte_fallback_full_tokenizer(Vec::new())),
+            asked(bare_byte_fallback(false)),
+            asked(bare_byte_fallback(true)),
+        ],
+        [0, 0, 64],
+        "a piece table whose special token is no byte, no table and `<0x81>` \
+         an added token that is not special, no table and `<0x81>` special"
+    );
 }
 
 /// A byte-level stream keeps complete held text and invalid bytes, but drops
@@ -1948,29 +2191,65 @@ fn skipped_specials_leave_every_step_as_it_was() {
     };
     let (fused, fused_wrapped) = fused_words();
     let (pieces, pieces_wrapped) = word_pieces();
-    // A vocabulary's special tokens, then its other ids; the byte fallback
+    // The same decoders over ids with a gap; the `Fuse` one with an added
+    // token the model does not hold (`[NEW]`, 4): kept, it renders its text.
+    let (gapped, gapped_wrapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "[EOS]": 3, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    assert_eq!(gapped.token_to_id("[NEW]"), Some(4));
+    assert_eq!(tokenizers::Model::id_to_token(gapped.get_model(), 4), None);
+    let (gapped_pieces, gapped_pieces_wrapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "hello": 1, "##ing": 2, "[SEP]": 4, "far": 20}),
+        serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        &[(4, "[SEP]")],
+    );
+    // A vocabulary's special tokens and ids it has no token for (a gap in
+    // its ids, an id beyond its last), then its other ids; the byte fallback
     // one: x, a space byte, the bytes of é and 日, a stray continuation, 0xFF.
     let vocabularies = [
         (
             "fuse",
             Some(fused),
             fused_wrapped,
-            vec![3, 5],
+            vec![3, 5, 9],
             vec![1, 2, 4],
+        ),
+        (
+            "fuse, a gap",
+            Some(gapped),
+            gapped_wrapped,
+            vec![3, 4, 12, 1_000],
+            vec![1, 20],
         ),
         (
             "wordpiece",
             Some(pieces),
             pieces_wrapped,
-            vec![4, 5],
+            vec![4, 5, 9],
             vec![1, 2, 3, 6, 7],
+        ),
+        (
+            "wordpiece, a gap",
+            Some(gapped_pieces),
+            gapped_pieces_wrapped,
+            vec![4, 12, 1_000],
+            vec![1, 2, 20],
         ),
         (
             "byte fallback",
             None,
             byte_fallback_full_tokenizer(vec![]),
-            vec![258],
+            vec![258, 100_000],
             vec![1, 34, 197, 171, 232, 153, 167, 130, 257],
+        ),
+        (
+            "byte fallback, a gap",
+            None,
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+            vec![258, 280, 100_000],
+            vec![1, 34, 197, 171, 232, 153, 167, 130, 257, 300],
         ),
     ];
     let mut state = 0x2545_F491u32;
@@ -2051,6 +2330,290 @@ fn skipped_specials_leave_every_step_as_it_was() {
         }
     }
     assert!(compared > 100_000, "{compared} steps compared");
+}
+
+#[test]
+fn unknown_id_run_costs_each_token_no_render() {
+    // 4,096 ids the vocabulary has no token for (a gap in its ids, an id
+    // beyond its last), behind one token of text and as the first tokens of
+    // a stream, special tokens skipped and kept: every decode drops such an
+    // id, so the window step takes each without a render and the ids the
+    // renders read stay a handful a token. They grew with the square of the
+    // run before: every such id rendered the window so far.
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 4_096;
+    let fuse = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "[EOS]": 3, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]")],
+    );
+    let wordpiece = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "hello": 1, "[SEP]": 4, "far": 20}),
+        serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        &[(4, "[SEP]")],
+    );
+    // Each vocabulary with its token of text (1), a gap in its ids and an
+    // id beyond its last; the one with no gap (the model is not asked
+    // there) with two ids beyond its last.
+    let vocabularies = [
+        ("fuse", fuse.1, 12u32, 1_000u32),
+        ("fuse, no gap", fused_words().1, 6, 1_000),
+        ("wordpiece", wordpiece.1, 12, 1_000),
+        (
+            "byte fallback",
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+            280,
+            100_000,
+        ),
+    ];
+    let mut roads = Vec::new();
+    for text_first in [true, false] {
+        for stop_matching in [false, true] {
+            for skip in [true, false] {
+                roads.push((text_first, stop_matching, skip));
+            }
+        }
+    }
+    for (name, tokenizer, gap, beyond) in vocabularies {
+        for unknown in [gap, beyond] {
+            for &(text_first, stop_matching, skip) in &roads {
+                let mut ids = vec![unknown; RUN];
+                if text_first {
+                    ids.insert(0, 1);
+                }
+                ids.push(1);
+                let config = StopSequenceConfig::default();
+                let mut decoder = if stop_matching {
+                    StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, skip)
+                } else {
+                    StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                };
+                let before = rendered_ids();
+                let mut emitted = String::new();
+                for &id in &ids {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        emitted.push_str(&delta);
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let rendered = rendered_ids() - before;
+                let case = format!(
+                    "{name} id={unknown} first={text_first} matching={stop_matching} skip={skip}"
+                );
+                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                assert!(
+                    rendered > 0 && rendered <= 8 * ids.len() as u64,
+                    "{case}: the renders read {rendered} ids for {} tokens",
+                    ids.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
+    // 256 ids the vocabulary has no token for between two tokens of text,
+    // special tokens skipped and kept. Each vocabulary is built in memory,
+    // so the load read no largest id and nothing copies the vocabulary to
+    // learn one: the model's own lookup answers for an id, which makes no
+    // text for an id without a token, and a set remembers the ids it
+    // answered for with a token. So every such id asks the model, and a
+    // token met before asks it nothing. The stream's text is the decode's
+    // on each.
+    use crate::{
+        huggingface::model_lookups, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 256;
+    // `[EOS]` (3) and `[NEW]` (4) follow the model's three tokens.
+    let (outside_native, outside) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "y": 2}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    assert_eq!(outside_native.token_to_id("[NEW]"), Some(4));
+    assert_eq!(
+        tokenizers::Model::id_to_token(outside_native.get_model(), 3),
+        None
+    );
+    // The same two added tokens behind a model whose ids leave 2 out.
+    let (_, gapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    // The same behind a model whose largest id lies far past the count of
+    // its tokens, where the set of a tokenizer built in memory ends.
+    let (_, sparse) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "far": 5_000}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    // Two texts on one id (1) hide the gap at 2: four texts fill the count
+    // up to the largest id (3), a token of the model. Built in memory, the
+    // model itself answers for the hidden id: no token.
+    let (hidden_native, hidden) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "twin": 1, "far": 3}),
+        serde_json::json!({"type": "Fuse"}),
+        &[],
+    );
+    let hidden_model = hidden_native.get_model();
+    assert_eq!(tokenizers::Model::get_vocab_size(hidden_model), 4);
+    assert_eq!(tokenizers::Model::id_to_token(hidden_model, 2), None);
+    assert_eq!(
+        tokenizers::Model::id_to_token(hidden_model, 3).as_deref(),
+        Some("far")
+    );
+    // Each vocabulary with an id it has no token for (the first past its
+    // last where it has no gap, else a gap) and the id that ends the stream:
+    // the largest id where it is a token of the model, whose text comes at
+    // its own step.
+    let vocabularies = [
+        ("added tokens outside the model", outside, 5u32, 1u32),
+        ("added tokens inside the model", fused_words().1, 6, 1),
+        ("a gap", gapped, 2, 1),
+        ("a far id past a gap", sparse, 2, 1),
+        ("two texts on one id hide a gap", hidden, 2, 3),
+    ];
+    for (name, tokenizer, absent, last) in vocabularies {
+        for unknown in [absent, 1_000] {
+            for skip in [true, false] {
+                let mut ids = vec![unknown; RUN];
+                ids.insert(0, 1);
+                ids.push(last);
+                let mut decoder = StopSequenceDecoder::new(
+                    tokenizer.clone(),
+                    StopSequenceConfig::default(),
+                    skip,
+                );
+                let before = model_lookups();
+                let mut emitted = String::new();
+                let mut last_step = String::new();
+                for (index, &id) in ids.iter().enumerate() {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        if index + 1 == ids.len() {
+                            last_step.push_str(&delta);
+                        }
+                        emitted.push_str(&delta);
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let asked = model_lookups() - before;
+                let case = format!("{name} id={unknown} skip={skip}");
+                let whole = tokenizer.decode(&ids, skip).unwrap();
+                assert_eq!(emitted, whole, "{case}");
+                // The id that ends the stream is a token: its text comes at
+                // its own step. The end of the stream would give a held id
+                // its text back, so the joined text alone does not tell.
+                let before_last = tokenizer.decode(&ids[..ids.len() - 1], skip).unwrap();
+                assert_eq!(last_step, whole[before_last.len()..], "{case}: the last id");
+                assert!(
+                    asked >= RUN as u64,
+                    "{case}: the model was asked {asked} times"
+                );
+                // Both tokens of the stream were met: a second stream of
+                // them asks the model nothing.
+                let before = model_lookups();
+                let mut again = StopSequenceDecoder::new(
+                    tokenizer.clone(),
+                    StopSequenceConfig::default(),
+                    skip,
+                );
+                for id in [1, last] {
+                    again.process_token(id).unwrap();
+                }
+                assert_eq!(
+                    model_lookups() - before,
+                    0,
+                    "{case}: a token met before asked the model"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_run_is_told_through_an_id_without_a_token() {
+    // A byte run that cannot become valid any more, with an id the vocabulary
+    // has no token for among its pending bytes (a gap in the ids, an id
+    // beyond the last): every decode drops such an id, so the pending bytes
+    // are read without it and the run is told lost as it is without the id.
+    // Each later byte then streams its replacement character at once, also
+    // where the stream ends in bytes that start a character. Before, the id
+    // hid the run: every byte rendered the window so far and the text came
+    // when the stream ended.
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 512;
+    // The same vocabulary under a bare `ByteFallback` decoder: no table
+    // reads it, so the check asks the added vocabulary and the model.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("[UNK]".into(), serde_json::json!(0));
+    vocab.insert("x".into(), serde_json::json!(1));
+    for byte in 0u32..=255 {
+        vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
+    }
+    vocab.insert("[EOS]".into(), serde_json::json!(258));
+    vocab.insert("far".into(), serde_json::json!(300));
+    let bare = special_run_vocabulary(
+        vocab.into(),
+        serde_json::json!({"type": "ByteFallback"}),
+        &[(258, "[EOS]")],
+    )
+    .1;
+    let fixtures = [
+        (
+            "piece table",
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+        ),
+        ("no table", bare),
+    ];
+    let (word, stray, start) = (1u32, 0x80 + 2, 0xE6 + 2);
+    for (unknown, (name, tokenizer)) in [280u32, 100_000]
+        .into_iter()
+        .flat_map(|unknown| fixtures.iter().map(move |pair| (unknown, pair)))
+    {
+        for skip in [true, false] {
+            for tail in [vec![start, start], vec![word]] {
+                let mut ids = vec![word, stray, unknown];
+                ids.extend(std::iter::repeat_n(stray, RUN));
+                ids.extend(&tail);
+                let config = StopSequenceConfig::default();
+                let mut decoder = StopSequenceDecoder::new(tokenizer.clone(), config, skip);
+                let before = rendered_ids();
+                let mut emitted = String::new();
+                let mut steps_with_text = 0usize;
+                for &id in &ids {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        emitted.push_str(&delta);
+                        steps_with_text += 1;
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let rendered = rendered_ids() - before;
+                let case = format!("{name} id={unknown} skip={skip} tail={tail:?}");
+                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                assert!(
+                    steps_with_text > RUN / 2,
+                    "{case}: {steps_with_text} steps handed out text"
+                );
+                assert!(
+                    rendered <= 8 * ids.len() as u64,
+                    "{case}: the renders read {rendered} ids for {} tokens",
+                    ids.len()
+                );
+            }
+        }
+    }
 }
 
 #[test]

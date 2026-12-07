@@ -607,6 +607,7 @@ impl Bed {
             requires_media_refs: request.refs.is_some(),
             pipeline: pin,
             hints: request.hints,
+            detail: false,
         });
         let media = MediaDemands {
             media_refs: request.refs.is_some(),
@@ -616,6 +617,7 @@ impl Bed {
             // Hints ride the references a request forwards: one builder
             // states the two ([`hinted`]).
             hints: request.hints,
+            detail: false,
         };
         let context = request
             .window
@@ -645,6 +647,10 @@ impl Bed {
                 None,
                 wire,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
+                None,
             ) {
                 Ok(worker) => worker,
                 Err(miss) => {

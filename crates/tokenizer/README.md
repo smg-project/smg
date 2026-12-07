@@ -170,7 +170,11 @@ gateway's request schema.
    2. Strings that look like OpenAI model names (`gpt-*`, `davinci`, `curie`, `babbage`, `ada`) use
       `TiktokenTokenizer`.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
-- Chat templates can be injected with `create_tokenizer_with_chat_template`.
+- Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
+  beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
+  `create_tokenizer_from_file`, `create_tokenizer_async_with_chat_template` and
+  `create_tokenizer_with_chat_template_blocking` read them as the release before the Python chat
+  renderer did.
 - Async creation uses `tokio` for network access. The blocking variant reuses or spins up a runtime
   when called from synchronous contexts.
 - SentencePiece (`.model`) and GGUF files are detected but currently return a clear `not supported`
@@ -193,6 +197,71 @@ gateway's request schema.
   `anyhow::Error`, keeping parity with Hugging Face error messages.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
+
+### Python chat renderer fallback
+
+For text requests to `/v1/chat/completions`, SMG selects the renderer when
+it registers the tokenizer. Existing native selection rules take precedence,
+including the Rust renderer for DeepSeek V4.1. Otherwise SMG uses the explicit
+chat template or discovers Jinja in the checkpoint. Jinja load and render
+errors are reported through the existing error paths.
+
+Python fallback is disabled by default. Pass `--trust-remote-code` at SMG
+startup to authorize the tokenizer source specified by `--tokenizer-path` or,
+when it is unset, `--model-path`. A registration must use that same source
+value to enable Python. When there is no Jinja, SMG loads that checkpoint
+with Transformers `AutoTokenizer` and `trust_remote_code=True`. Put
+`python3`, Transformers, and the tokenizer's Python dependencies in the
+gateway environment. A Hub registration uses one resolved commit for its
+tokenizer files and Python modules. SMG stages symlinked Python modules with
+their relative paths intact before loading them. A local registration uses
+the supplied directory or the directory beside the tokenizer file. An
+existing snapshot directory can pin a specific revision. Clients send
+messages and template kwargs through the existing API.
+
+The gateway reuses one Python process per loaded tokenizer and renders one
+conversation at a time with `tokenize=False`. It passes text strings, parsed
+history tool arguments, and tool definitions. SMG encodes the returned prompt
+with its tokenizer and `add_special_tokens=false`. If there is no custom
+override, chat reports the missing renderer while the tokenizer remains
+available for plain text encoding. On a trusted registration, SMG logs a
+warning if the checkpoint advertises Jinja that SMG cannot select.
+
+Symphony uses the selected format table to read the initial reasoning state
+from the Python-rendered assistant prefix. The prefix must use framing and
+reasoning markers the table recognizes, such as `<|im_start|>assistant`
+followed by `<think>` for `qwen3_tagged`. When legacy parsing handles the
+response, including when Symphony falls back because no table matches,
+reasoning opened by the Python prompt can appear in `content` with its closing
+marker.
+
+A request has 30 seconds to queue and receive its render reply. Once the
+request reaches the subprocess, the exchange has its own 30-second budget.
+SMG drains the reply even after the caller times out. An exchange timeout
+or pipe failure stops the child. The next render starts a replacement from
+the same checkpoint after a one-second backoff. A later tokenizer
+registration retries a failed Python startup.
+
+This release covers text tokenizers that return one prompt string and have a
+vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
+for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
+such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
+segment boundaries is deferred.
+
+Run the process and template argument tests with standard `python3`.
+
+```sh
+cargo test -p llm-tokenizer --lib python_chat
+```
+
+Run the portable offline regression with Transformers installed.
+
+```sh
+cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+```
+
+Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
+to run the same token-ID comparison with that checkpoint.
 
 ## Streaming and Stateful Helpers
 ### `DecodeStream` (`stream.rs`)
@@ -223,6 +292,37 @@ The caching subsystem provides multi-level caching for tokenizer results:
 - `L1Cache`: Prefix-based cache that can reuse partial encoding results
 - `CachedTokenizer`: Wrapper that adds caching to any tokenizer implementation
 - `TokenizerFingerprint`: Content-based fingerprinting for cache key generation
+
+### What an L1 key is and what a longer text costs
+
+- **Keys.** A lookup scans the input for the tokenizer's special tokens and takes a key at every
+  boundary: the blake3 digest of the text since the boundary before, keyed by that boundary's key (the
+  first key is a digest of the `add_special_tokens` flag). A key names the flag and every segment up to
+  its boundary, so two inputs share a key where they share that prefix. The scan and the keys run on the
+  calling thread: every lookup reads the whole input in the scan and reads it again up to its deepest
+  boundary for the keys, a cost that grows with the length of the text and that the encoder's thread
+  pool does not shorten.
+- **A hit** reuses the ids of the deepest boundary it finds and encodes only the text behind it, on the
+  thread pool where that text is long enough. It also stores up to two prefixes: the next boundary behind
+  the match and the deepest boundary of the input, where the next turn can match.
+- **A miss** encodes the input segment by segment, on the thread pool where the text up to the deepest
+  boundary is long enough, and stores the prefixes at boundaries of geometrically spaced token lengths
+  and at the deepest.
+- **Memory.** An entry keeps the ids of its whole prefix, not its text, and is charged those ids and a
+  fixed overhead against `l1_max_memory` (the gateway's `--tokenizer-cache-l1-max-memory`). Every turn
+  stores its conversation's history again, so a conversation takes room in proportion to its length
+  times its turns; a full cache makes room for an insert by evicting the oldest of a sample of entries,
+  as many times as it takes.
+- **When it pays.** A hit saves the encode of the prefix it matches: the earlier turns, when the next
+  turn of a conversation reaches the same process while the turn before is still cached, or a system
+  prompt (with its tool schemas) that many requests share, which the first requests that carry it store
+  and later ones match. A request whose cached prefix is short against its text (a new conversation
+  behind a shared system prompt, a turn served by another replica, a turn whose prefix was evicted)
+  pays the lookup and the stores on top of encoding most of the text, and can take longer than with the
+  cache off. `cargo bench -p llm-tokenizer --bench prefix_cache` measures the next turn, the miss and a
+  working set twice the budget against the cache off; `PREFIX_BENCH_SCENARIOS=agent` runs instead the
+  group of long conversations, with rows for the turn before missing, for the shared system prompt
+  alone cached and for turns split between two caches.
 
 ## Testing
 - Unit tests cover the mock tokenizer, the `Tokenizer` wrapper, incremental decoding helpers, and

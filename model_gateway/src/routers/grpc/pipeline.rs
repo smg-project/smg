@@ -30,17 +30,17 @@ use openai_protocol::{
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_external_router::header_utils::insert_routed_worker_id;
+use smg_grand_central::tracking::Placed;
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
 use super::{
     common::{
         response_formatting::TokenCounts,
-        responses::{ResponsesContext, StreamStartupSender},
+        responses::{streaming::Relayed, StreamStartupSender},
         stages::{pd_protocol::PdProtocol, *},
     },
     context::*,
-    harmony,
     mode::Mode,
     regular::{
         processor,
@@ -102,7 +102,6 @@ pub(crate) enum Endpoint {
     Chat,
     Messages,
     Completion,
-    Harmony,
     Embeddings,
     Classify,
     Decisions,
@@ -111,7 +110,7 @@ pub(crate) enum Endpoint {
 
 /// Construction dependencies shared by every endpoint pipeline.
 ///
-/// The parser factories/overrides are consumed only by the chat/messages/harmony
+/// The parser factories/overrides are consumed only by the chat/messages
 /// processors; completion builds its own default-factory processors and
 /// embeddings/classify build none.
 #[derive(Clone)]
@@ -140,7 +139,7 @@ pub(crate) struct PipelineDeps {
 }
 
 impl PipelineDeps {
-    /// Full deps for the chat/messages/harmony endpoints, which consume the
+    /// Full deps for the chat/messages endpoints, which consume the
     /// configured parser factories/overrides.
     #[expect(
         clippy::too_many_arguments,
@@ -349,7 +348,7 @@ impl RequestPipeline {
     /// Build the pipeline for `endpoint` in the given disaggregation `mode`,
     /// mapping `mode` to the per-stage worker-selection, execution-plan, and
     /// PD-injection params. `None` for endpoint/mode combinations that have no
-    /// pipeline: Harmony has no EPD variant, and embeddings/classify are
+    /// pipeline: embeddings/classify are
     /// single-worker only.
     pub(crate) fn build(endpoint: Endpoint, mode: Mode, deps: &PipelineDeps) -> Option<Self> {
         // PD and EPD are both served by the "pd" backend metrics bucket; only
@@ -434,24 +433,6 @@ impl RequestPipeline {
                         processor,
                         streaming_processor,
                     )),
-                }
-            }
-            Endpoint::Harmony => {
-                // Harmony has no EPD variant.
-                if matches!(mode, Mode::EncodePrefillDecode) {
-                    return None;
-                }
-                PipelineStages {
-                    preparation: Box::new(harmony::stages::HarmonyPreparationStage::new()),
-                    rate_limit,
-                    worker_selection,
-                    encode: None,
-                    request_building: Box::new(harmony::stages::HarmonyRequestBuildingStage::new(
-                        plan_settings,
-                    )),
-                    response_processing: Box::new(
-                        harmony::stages::HarmonyResponseProcessingStage::new(),
-                    ),
                 }
             }
             Endpoint::Embeddings => {
@@ -928,7 +909,9 @@ impl RequestPipeline {
     fn routed_response(ctx: &DispatchContext, mut response: Response) -> Response {
         if let Some(trace) = ctx.cache_trace.as_ref() {
             if let Ok(value) = http::HeaderValue::from_str(trace) {
-                response.headers_mut().insert("x-smg-cache-trace", value);
+                response
+                    .headers_mut()
+                    .insert(cache_trace::REQUEST_HEADER, value);
             }
         }
         // Which parser read a chat completion, so a client comparing the two can tell.
@@ -938,14 +921,39 @@ impl RequestPipeline {
                 http::HeaderValue::from_static(parser.name()),
             );
         }
-        if let Some(workers) = ctx.workers.as_ref() {
-            let worker = match workers {
-                WorkerSelection::Single { worker } => worker.worker(),
-                WorkerSelection::Disaggregated { decode, .. } => decode.worker(),
-            };
-            insert_routed_worker_id(response.headers_mut(), worker.redacted_url());
+        if let Some(placed) = Self::placed(ctx) {
+            insert_routed_worker_id(response.headers_mut(), placed.worker().redacted_url());
+            // The session id the request was issued, where the spec issues
+            // one. The response's extensions keep the header too, for the
+            // Responses road: it builds its own answer of this one's parts,
+            // and does not know the name the binding reads.
+            if let Some(issued) = placement::issued_session_header(placed) {
+                response.headers_mut().insert(&issued.0, issued.1.clone());
+                response.extensions_mut().insert(issued);
+            }
         }
         response
+    }
+
+    /// The answer a response of `ctx` is attributed to: the worker of a
+    /// single request, and a pair's decode.
+    fn placed(ctx: &DispatchContext) -> Option<&Placed> {
+        Some(match ctx.workers.as_ref()? {
+            WorkerSelection::Single { worker } => worker,
+            WorkerSelection::Disaggregated { decode, .. } => decode,
+        })
+    }
+
+    /// What a Responses answer carries of the chat answer of `ctx`: the
+    /// parser that read it, as the chat route names it, and the header of
+    /// the session id its request was issued, where the spec issues one
+    /// ([`placement::issued_session_header`]).
+    fn relayed(ctx: &DispatchContext) -> Relayed {
+        let named = |parser: ParserChoice| http::HeaderValue::from_static(parser.name());
+        Relayed {
+            parser: ctx.parser.map(named),
+            issued: Self::placed(ctx).and_then(placement::issued_session_header),
+        }
     }
 
     /// One router request under this pipeline's labels, the count the
@@ -1168,17 +1176,14 @@ impl RequestPipeline {
             match outcome {
                 Ok(outcome) => {
                     // The parser that read the answer, as the Responses stream's
-                    // own answer names it: a stream answers early, its header
-                    // set by `routed_response`.
-                    let parser = match &outcome {
-                        RunOutcome::Early(response) => {
-                            response.headers().get(symphony::HEADER).cloned()
-                        }
-                        RunOutcome::Final(dctx, _) => dctx
-                            .parser
-                            .map(|parser| http::HeaderValue::from_static(parser.name())),
+                    // own answer names it, and the session id the request
+                    // was issued: a stream answers early, its headers set
+                    // by `routed_response`.
+                    let relayed = match &outcome {
+                        RunOutcome::Early(response) => Relayed::of(response),
+                        RunOutcome::Final(dctx, _) => Self::relayed(dctx),
                     };
-                    let _ = startup.send(Ok(parser));
+                    let _ = startup.send(Ok(relayed));
                     Ok(outcome)
                 }
                 Err(failure) => {
@@ -1608,8 +1613,10 @@ impl RequestPipeline {
     /// each takes the reservation a chat request takes (reserved at ingress
     /// under a charge id of its own, settled with the engine's counts, closed
     /// unsettled when the iteration fails). Two differences:
-    /// 1. Returns the completion with the parser that read it (what the chat
-    ///    route answers in `x-smg-parser`), as a Result for tool_loop composition
+    /// 1. Returns the completion with what the chat route answers in headers
+    ///    beside it ([`Relayed`]: the parser that read it, in `x-smg-parser`,
+    ///    and the session id the request was issued), as a Result for
+    ///    tool_loop composition
     /// 2. Disallows streaming (responses endpoint uses different SSE format)
     pub async fn execute_chat_for_responses(
         &self,
@@ -1618,7 +1625,7 @@ impl RequestPipeline {
         model_id: String,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
-    ) -> Result<(ChatCompletionResponse, Option<ParserChoice>), Response> {
+    ) -> Result<(ChatCompletionResponse, Relayed), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
             let mut ctx = Box::new(RequestContext::for_chat(
@@ -1647,7 +1654,7 @@ impl RequestPipeline {
                     rate_limit_cell
                         .settle(Self::recorded_settlement(&dctx.response))
                         .await;
-                    Ok((response, dctx.parser))
+                    Ok((response, Self::relayed(&dctx)))
                 }
                 Some(_) => {
                     error!(
@@ -1675,151 +1682,6 @@ impl RequestPipeline {
         if result.is_err() {
             // A failed iteration keeps its reserved debit, as a failed typed
             // request does (`GrpcRouter::execute_reserved`).
-            rate_limit_cell.close_unsettled().await;
-        }
-        result
-    }
-
-    /// Execute one Harmony Responses API iteration through the pipeline.
-    ///
-    /// Returns ToolCallsFound (continue serving) or Completed (final
-    /// response); called by harmony::responses::serve_harmony_responses()
-    /// per iteration. Each iteration takes the tenant rate-limit reservation
-    /// a chat request takes: reserved at ingress under a charge id of its own,
-    /// settled with the engine's counts the response stage recorded, closed
-    /// unsettled when the iteration fails. The request is the loop's shared
-    /// one: the iteration's context takes a reference to it, not a copy.
-    pub async fn execute_harmony_responses(
-        &self,
-        request: &Arc<openai_protocol::responses::ResponsesRequest>,
-        harmony_ctx: &ResponsesContext,
-        tenant_request_meta: Option<TenantRequestMeta>,
-    ) -> Result<harmony::ResponsesIterationResult, Response> {
-        let rate_limit_cell = Arc::new(RateLimitCell::new());
-        let run = {
-            let mut ctx = Box::new(RequestContext::for_responses(
-                Arc::clone(request),
-                None,                  // No headers needed for internal pipeline execution
-                request.model.clone(), // Model ID from request
-                harmony_ctx.components.clone(),
-            ));
-            ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
-            ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            self.run(ctx, None, None)
-        };
-        let result = match run.await {
-            Ok(RunOutcome::Early(response)) => {
-                error!(
-                    function = "execute_harmony_responses",
-                    "Unexpected early response during Responses iteration"
-                );
-                Err(response)
-            }
-            Ok(RunOutcome::Final(mut dctx, _)) => {
-                match dctx.response.responses_iteration_result.take() {
-                    Some(iteration_result) => {
-                        rate_limit_cell
-                            .settle(Self::recorded_settlement(&dctx.response))
-                            .await;
-                        Ok(*iteration_result)
-                    }
-                    None => {
-                        error!(
-                            function = "execute_harmony_responses",
-                            "No ResponsesIterationResult produced by pipeline"
-                        );
-                        Err(error::internal_error(
-                            "no_responses_iteration_result",
-                            "No ResponsesIterationResult produced by pipeline",
-                        ))
-                    }
-                }
-            }
-            Err(response) => Err(response),
-        };
-        if result.is_err() {
-            rate_limit_cell.close_unsettled().await;
-        }
-        result
-    }
-
-    /// Execute a Harmony Responses pipeline iteration with streaming support.
-    ///
-    /// Runs through dispatch and returns the raw ExecutionResult (with
-    /// stream) and LoadGuards for token-level streaming processing, with the
-    /// iteration's tenant rate-limit reservation (taken under a charge id of
-    /// its own) and the router's stop obligations (the string `stop`s the
-    /// engine cannot match, for the reader to scan for). The caller keeps
-    /// load_guards alive until stream processing completes, then settles the
-    /// reservation with the counts the stream brought
-    /// ([`RateLimitCell::settle`]) or closes it when the stream broke
-    /// ([`RateLimitCell::close_unsettled`]); a cell dropped before either
-    /// (the client left) abandons the reservation, its debit kept. The
-    /// request is the loop's shared one: the iteration's context takes a
-    /// reference to it, not a copy.
-    pub async fn execute_harmony_responses_streaming(
-        &self,
-        request: &Arc<openai_protocol::responses::ResponsesRequest>,
-        harmony_ctx: &ResponsesContext,
-        tenant_request_meta: Option<TenantRequestMeta>,
-        stream_start: Option<StreamStartupSender>,
-    ) -> Result<
-        (
-            ExecutionResult,
-            Option<LoadGuards>,
-            Arc<RateLimitCell>,
-            Vec<String>,
-        ),
-        Response,
-    > {
-        let rate_limit_cell = Arc::new(RateLimitCell::new());
-        let run = {
-            let mut ctx = Box::new(RequestContext::for_responses(
-                Arc::clone(request),
-                None,
-                request.model.clone(),
-                harmony_ctx.components.clone(),
-            ));
-            ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
-            ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            self.run_signalling(ctx, None, None, stream_start)
-        };
-        let result = match run.await {
-            Ok(RunOutcome::Early(response)) => {
-                error!(
-                    function = "execute_harmony_responses_streaming",
-                    "Unexpected early response during streaming Responses"
-                );
-                Err(response)
-            }
-            Ok(RunOutcome::Final(mut dctx, _)) => match dctx.response.execution_result.take() {
-                Some(execution_result) => {
-                    let load_guards = dctx.load_guards.take();
-                    // The string stops the engine will never match, for the
-                    // Harmony reader to scan the channel text for, as the
-                    // response stage hands them to a non-streamed iteration.
-                    let router_stops = std::mem::take(&mut dctx.response.router_stop_obligations);
-                    Ok((
-                        execution_result,
-                        load_guards,
-                        rate_limit_cell.clone(),
-                        router_stops,
-                    ))
-                }
-                None => {
-                    error!(
-                        function = "execute_harmony_responses_streaming",
-                        "No ExecutionResult produced by pipeline"
-                    );
-                    Err(error::internal_error(
-                        "no_execution_result_produced",
-                        "No ExecutionResult produced by pipeline",
-                    ))
-                }
-            },
-            Err(response) => Err(response),
-        };
-        if result.is_err() {
             rate_limit_cell.close_unsettled().await;
         }
         result

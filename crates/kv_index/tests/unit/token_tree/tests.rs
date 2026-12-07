@@ -1885,7 +1885,7 @@ fn test_remove_tenant_all_prunes_unrelated_subtrees() {
 
     let tenant = Arc::from("target");
     let mut nodes = Vec::new();
-    tree.collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
+    TokenTree::collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
 
     assert_eq!(nodes.len(), 1);
 
@@ -3074,4 +3074,64 @@ fn a_purge_beside_splits_by_another_tenant_leaves_the_purged_nothing_counted() {
         [("token tree", 0), ("string tree", 0)],
         "what each tree still counts for the purged tenant"
     );
+}
+
+/// The two root rows of a tenant are ensure-present: a new tenant takes both, and a tenant that
+/// holds them writes neither again, by the plain insert and by the fused match and insert.
+#[test]
+fn test_present_tenant_writes_no_root_row() {
+    let written = || crate::common::TENANT_ROW_WRITES.with(|writes| writes.get());
+    let tree = TokenTree::new();
+    let tokens: Vec<TokenId> = (0..1024).collect();
+    let before = written();
+
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "a new tenant takes its two root rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the plain insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the fused insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "the fused insert of a new tenant takes its two rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "a tenant the fused insert entered writes no row again"
+    );
+}
+
+#[test]
+fn dropping_the_tree_leaves_a_held_entry_its_children() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+    for pages in (1..=3).rev() {
+        tree.insert_tokens(&tokens[..pages * PAGE_SIZE], "w0");
+    }
+    let only_child = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+    let middle = only_child(&only_child(&tree.root));
+    let leaf = Arc::downgrade(&only_child(&middle));
+
+    drop(tree);
+    assert_eq!(middle.children.len(), 1, "a held entry keeps its children");
+    assert!(leaf.upgrade().is_some());
+
+    drop(middle);
+    assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }

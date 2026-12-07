@@ -2114,3 +2114,35 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
         rust.server_facts(_GrammarServerArgs(grammar_backend="xgrammar"))["server_args_json"]
     )
     assert "structural_tag_vocabulary" not in current
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the servicer's metrics
+    port among them, which ``target.port`` does not cover): the launcher
+    passes them on to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust, "kv_events_unpublishable", lambda server_args, model_config: None)
+    launcher = rust.TokenSpeedLauncher()
+    launcher._cached_model_config = _model_config_of("full_attention")
+    assert launcher.kv_events_default(FakeServerArgs(), exclude=(29100,)) is not None
+    assert {50051, 29100} <= asked[-1]
+
+
+@pytest.mark.parametrize(
+    ("mode", "port", "ports"),
+    [("prefill", 20000, (20000,)), ("decode", 20000, ()), ("null", 20000, ()), ("prefill", 0, ())],
+    ids=["prefill", "decode", "single", "prefill-no-port"],
+)
+def test_the_launcher_names_the_bootstrap_port_bound_beside_the_engine(mode, port, ports):
+    """A prefill side's KV bootstrap server binds its port after the port
+    draws, whoever starts it: ``serve`` keeps the draws clear of it."""
+    args = FakeServerArgs(disaggregation_mode=mode, disaggregation_bootstrap_port=port)
+    assert rust.bootstrap_ports(args) == ports
+    assert rust.TokenSpeedLauncher().listener_ports(args) == ports

@@ -125,6 +125,7 @@ use crate::{
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
+    server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
 /// How often the maintainer re-derives readiness from the registry even
@@ -695,8 +696,8 @@ fn mark_probe(mut response: Response) -> Response {
 
 /// Spawn the readiness maintainer: recomputes the snapshot on every
 /// `WorkerRegistry` event (bursts coalesced into one recompute) and on a
-/// checkpoint interval that catches what no event carries: tokenizer
-/// registrations and removals (a lagged broadcast recomputes in the event
+/// checkpoint interval that catches what no event carries, which the doc of
+/// `CHECKPOINT_INTERVAL` lists (a lagged broadcast recomputes in the event
 /// arm itself). The loop runs on the caller's runtime — if that runtime is
 /// starved the snapshot goes stale but probes still answer in O(1), which
 /// is the failure mode we want (stale-but-served, never timed out).
@@ -825,12 +826,14 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
 /// pattern): probes keep answering even when every request-runtime worker is
 /// busy, and the O(1) handlers never need extra worker threads. The thread
 /// and runtime live until process exit — probes must stay answerable through
-/// the whole drain window. Returns the bound address (useful when `port` is
-/// `0`).
+/// the whole drain window. `timeouts` bound a connection that carries no
+/// request, as on the data listener. Returns the bound address (useful when
+/// `port` is `0`).
 pub fn start_probe_listener(
     host: &str,
     port: u16,
     probe_state: Arc<ProbeState>,
+    timeouts: ConnectionTimeouts,
 ) -> Result<SocketAddr, String> {
     // Parse host+port exactly like the main listener (server.rs), through the
     // shared bind-host rule: IPv6 with or without brackets (`::`, `[::]`,
@@ -863,8 +866,8 @@ pub fn start_probe_listener(
                 }
             };
             runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
+                let server = match axum_server::from_tcp(listener) {
+                    Ok(server) => server.acceptor(http_acceptor(timeouts)),
                     Err(err) => {
                         error!("Failed to adopt probe listener socket: {err}");
                         return;
@@ -874,7 +877,10 @@ pub fn start_probe_listener(
                     "Probe listener serving /liveness, /readiness, /health on {local_addr} \
                      (dedicated current-thread runtime)"
                 );
-                if let Err(err) = axum::serve(listener, probe_router(probe_state)).await {
+                if let Err(err) = server
+                    .serve(probe_router(probe_state).into_make_service())
+                    .await
+                {
                     error!("Probe listener error: {err}");
                 }
             });

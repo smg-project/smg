@@ -11,8 +11,9 @@ use std::{
 use crate::{
     engine::{
         decision::{
-            Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, TARGET_WORKER, TRACE_TOP,
+            Decision, LiftedVeto, LimitAmount, Pair, Pick, Queue, Shed, ShedReason, Survivors,
+            Target, Targets, Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER,
+            MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -28,8 +29,9 @@ use crate::{
             identity::Form,
             released::{Reason, What},
         },
+        protocol::frame_ranges::MAX_RING_POSITIONS,
     },
-    tracking::lease::{self, Lease, LeaseId, LeaseKind, Said, Side},
+    tracking::lease::{self, Lease, LeaseId, LeaseKind, ReleaseReason, Said, Side},
 };
 
 /// A request as the wire carries it, and the block hashes left out of the
@@ -39,6 +41,10 @@ use crate::{
 /// frame to its size from the list's tail, so a longer copy would wait in
 /// the link's queue for nothing. The link counts the hashes left out with
 /// its own cut.
+///
+/// The request's places on the ring its host lent cross as it states them
+/// (`RequestFacts.ring_positions`), the first 64 of a longer list: the
+/// field's range. The ring itself crosses in no frame.
 ///
 /// `named` is what the target source of the request's binding answered for
 /// it ([`KeySources::target`](crate::document::KeySources::target)): the
@@ -103,6 +109,14 @@ pub(crate) fn request(
             block_size: facts.block_size,
             client_key: facts.client_key,
             session_key_from_rid: facts.session_key_from_rid,
+            // The places the request states, as many as a frame carries.
+            // What makes the request states them where the frame is to
+            // carry them: a value's own place, one entry, or the places
+            // of its heads, the deepest head's first.
+            ring_positions: {
+                let places = facts.ring_positions;
+                places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
+            },
         }),
         constraints: Some(proto::Constraints {
             excluded: constraints.excluded.iter().map(|id| id.0).collect(),
@@ -120,6 +134,18 @@ pub(crate) fn request(
         encode: None,
         named_worker: named.map(|number| number.unwrap_or(u32::MAX)),
         demands: stated_demands(constraints.demands),
+        // A frame made here alone names no profile. The placing call states
+        // the name its request names over it, on a session that reads one.
+        named_profile: Vec::new(),
+        // The placing call states the ticket its request hands back.
+        ticket: None,
+        // A frame made here alone states no size of its body. The placing
+        // call states its request's own over it, and a handle's own ask
+        // holds none to state.
+        body_tokens: 0,
+        // The placing call says whether its host holds requests. A
+        // handle's own ask says no: no call of a handle files a ticket.
+        holds_requests: false,
     };
     (asked, facts.block_hashes.len() - held)
 }
@@ -137,6 +163,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         input_window,
         output_window,
         decoding,
+        realtime,
     } = demands;
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
@@ -151,6 +178,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         input_window,
         output_window,
         decoding: u32::from(decoding),
+        realtime,
     })
 }
 
@@ -241,24 +269,37 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. So do three names of the engine's own that a host answers by,
+/// pool's. So do six names of the engine's own that a host answers by,
 /// which no stage of a document bears. One is the name a request is
 /// declined under where no binding takes it ([`BINDING`]): a host answers
 /// that no retry changes it. Another is the name a request that names its
 /// worker is shed under where that worker cannot take it
 /// ([`TARGET_WORKER`]): a host answers a shed under it as a decline,
-/// whatever its reason. The last is the name an encode request that states
+/// whatever its reason. The third is the name an encode request that states
 /// the later decode is declined under ([`DECODE_LATER`]): a host asks such
-/// a request again with no such word. The engine's third public name, of a
-/// request that names its profile, reaches no shed here: no frame names a
-/// profile. Any other stage is named by the controller's own document, and
-/// reads `controller`. `wires` and `vision` also name the controller's own
-/// shed of a gateway's reach and of an encode request's media, as they do
-/// in process: a frame that states no demand reads them by name too.
+/// a request again with no such word. The fourth is the name an admission
+/// sheds under at its cap ([`ADMISSION`]): a host answers it with the
+/// shed's retry hint. The fifth is the name a request is
+/// declined under where it names a profile its binding cannot take
+/// ([`PROFILE_OVERRIDE`]): a host answers it as its own engine's decline of
+/// that name. The last is the name a request is shed under where a limit
+/// of its admission refuses it ([`ADMISSION_LIMIT`]): a host answers that
+/// its caller is over a rate limit, with the shed's retry hint. Any other
+/// stage is named by the controller's own document, and reads
+/// `controller`. `wires` and `vision` also name the controller's own shed
+/// of a gateway's reach and of an encode request's media, as they do in
+/// process: a frame that states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
-        .chain([BINDING, TARGET_WORKER, DECODE_LATER])
+        .chain([
+            BINDING,
+            TARGET_WORKER,
+            DECODE_LATER,
+            ADMISSION,
+            PROFILE_OVERRIDE,
+            ADMISSION_LIMIT,
+        ])
         .find(|kept| *kept == stage)
         .unwrap_or(CONTROLLER)
 }
@@ -273,7 +314,8 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
         UnmetDemand::Pipeline => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
-        UnmetDemand::Decoding => None,
+        UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
+        UnmetDemand::Realtime => None,
     }
 }
 
@@ -326,6 +368,7 @@ pub(crate) fn decided_asking(
             emptied_by: emptied_by(&shed.emptied_by),
             retry_after_secs: narrow(shed.retry_after_secs, "shed.retry_after_secs")?,
             wait_allowed: shed.wait_allowed,
+            amount: limit_amount(shed.amount),
             // The message has no field for the side of a pair.
             side: None,
             trace,
@@ -554,6 +597,21 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
     }
 }
 
+/// The amount a shed names, where its sender wrote one that this build
+/// knows. A sender older than the field writes none. An amount of a newer
+/// sender reads as none too: the shed stands, and its answer says no word
+/// of an amount.
+fn limit_amount(number: i32) -> Option<LimitAmount> {
+    match proto::LimitAmount::try_from(number) {
+        Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
+        Ok(proto::LimitAmount::Tokens) => Some(LimitAmount::Tokens),
+        Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
+        Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
+        Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
+    }
+}
+
 fn trace(told: &proto::Trace) -> Result<Trace, Unread> {
     if told.top.len() > TRACE_TOP {
         return Err(unread("trace.top", "score count out of range"));
@@ -619,6 +677,17 @@ pub(crate) fn frame(lease: LeaseId, side: Side, said: Said) -> Frame {
             .into(),
         }),
     }
+}
+
+/// A host's word that it gives the ticket of number `ticket` up, by
+/// `reason`, as the session's frame. A ticket holds no lease, so the frame
+/// names no side.
+pub(crate) fn ticket_released(ticket: u64, reason: ReleaseReason) -> Frame {
+    Frame::Released(proto::Released {
+        what: Some(What::Ticket(ticket)),
+        reason: Reason::from(reason).into(),
+        side: proto::Side::Unspecified.into(),
+    })
 }
 
 #[cfg(test)]

@@ -35,9 +35,10 @@ pub(crate) mod view;
 pub(crate) mod warm_up;
 
 pub use decision::{
-    refuses_under, Decision, DecodePlacing, LiftedVeto, Overlap, OverlapSource, Pair, PairSide,
-    Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets, Trace,
-    BINDING, MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
+    refuses_under, Decision, DecodePlacing, LiftedVeto, LimitAmount, Overlap, OverlapSource, Pair,
+    PairSide, Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets,
+    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
+    TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
     AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,
@@ -51,6 +52,8 @@ pub use explain::{
     shadow::{ShadowCount, ShadowSide, SHADOW_ROWS},
     DecisionNames, DecisionRecord,
 };
+#[cfg(feature = "in-process")]
+pub use framework::admission::{AdmissionCount, AdmissionLoadLimitUse, AdmissionResult};
 pub use framework::{
     encode_classes::{hands_to, EncodeClasses, EncodeMember},
     pair_classes::PartnerClasses,
@@ -58,26 +61,37 @@ pub use framework::{
     EncoderFacts, Engine, Filter, FirstPartners, FirstPartnersError, InTheWay, NotAlone, PairPools,
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
-    RANK_FROM,
 };
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]
-pub use in_process::lists::{LentList, ListCell, ModelLists, PublishedList};
+pub use in_process::lent_trees::{EngineCaches, LentTree, LentTrees, TreeHost, TreeWord};
+#[cfg(feature = "in-process")]
+pub use in_process::lists::{wire_number, LentList, ListCell, ModelLists, PublishedList};
 #[cfg(feature = "in-process")]
 pub use in_process::membership::Members;
 #[cfg(feature = "in-process")]
 pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffinity};
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
-#[cfg(feature = "client")]
-pub use in_process::place::{Asked, DecodeAsked};
 #[cfg(feature = "in-process")]
-pub use in_process::place::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule};
+pub use in_process::place::Asked;
+#[cfg(feature = "follower")]
+pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
+pub use in_process::request::issued::IssuedSession;
+#[cfg(feature = "in-process")]
+pub use in_process::request::RuleCell;
+#[cfg(feature = "in-process")]
+pub use in_process::request::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule};
+#[cfg(feature = "in-process")]
+pub use in_process::request_hold::RequestHold;
+#[cfg(feature = "in-process")]
 pub use in_process::start::WorkerData;
+#[cfg(feature = "in-process")]
+pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
@@ -88,7 +102,7 @@ pub use prompt_hashes::{HashSeeds, PromptHashes};
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
-    SessionVerdict, ABSENT_WORKER_PIN_TTL_MICROS,
+    SessionVerdict,
 };
 pub use view::{
     fingerprint, key_of_session, permille, AffinityFacts, AffinityHolder, AffinityRows, Candidate,

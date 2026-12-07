@@ -49,7 +49,7 @@ fn validated(document: &str) -> AppliedSpec {
 
 /// An engine under `document` for the life of the process, as a host's
 /// start answers one.
-fn engine_under(document: &str) -> &'static InProcess {
+pub(super) fn engine_under(document: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(validated(document))))
 }
 
@@ -87,7 +87,7 @@ fn keeping_nobody() -> (LinkKeeper, TcpSocket) {
 }
 
 /// A file that holds `document`, for a controller to run.
-fn spec_file(document: &str) -> tempfile::NamedTempFile {
+pub(super) fn spec_file(document: &str) -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().expect("a policy file");
     std::fs::write(file.path(), document).expect("the document is written");
     file
@@ -95,7 +95,7 @@ fn spec_file(document: &str) -> tempfile::NamedTempFile {
 
 /// The answer the test gateway gave where it took the controller's first
 /// document, as the controller's spec read call lists it.
-fn taken() -> proto::GatewayAckRow {
+pub(super) fn taken() -> proto::GatewayAckRow {
     proto::GatewayAckRow {
         gateway_id: "test-gateway".to_owned(),
         generation: 1,
@@ -107,7 +107,7 @@ fn taken() -> proto::GatewayAckRow {
 /// Asks `controller` for the answers its gateways gave its pushed
 /// documents until `wanted` reads them. A gateway has a row there while
 /// its session stands and it gave an answer.
-async fn answers(
+pub(super) async fn answers(
     controller: &mut Serving,
     what: &str,
     wanted: impl Fn(&[proto::GatewayAckRow]) -> bool,

@@ -14,7 +14,8 @@
 //!   its rank, its wire, and its engine kind and labels as the document
 //!   lists them. It lists the pool's engines and numbers the pool. The
 //!   gateway keeps the value beside the list it was made from. No live
-//!   value of a worker is in it. What no worker object holds, the program
+//!   value of a worker is in it: it takes the handle of each worker's own
+//!   state and reads nothing of it. What no worker object holds, the program
 //!   that holds it says here too, once a worker
 //!   ([`PoolRecords::with_fixed_facts`]): whether the worker takes images,
 //!   the id it knows the worker by where it keeps ids of its own, and
@@ -35,7 +36,11 @@
 //! - **Once a decision.** What a worker object says is read where the
 //!   gateway keeps it, at the decision's instant ([`Live`]): ready,
 //!   breaker, overload, stall, requests in flight. So is the age of the
-//!   worker's report. [`PoolRecords::write`] writes every worker's record
+//!   worker's report. A list whose every worker has published that it is
+//!   available is written ready with no read of an object's routing
+//!   state: each count of requests in flight is one load of the worker's
+//!   own state, by the handle the list keeps ([`PoolRecords::counted`]).
+//!   [`PoolRecords::write`] writes every worker's record
 //!   into a buffer of its caller, and [`PoolRecords::read`] one worker's.
 //!   Neither waits for a lock. A write allocates nothing once the buffer has
 //!   grown to the pool, but for the one decision a snapshot that converts
@@ -63,6 +68,7 @@ pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     collections::BTreeMap,
     mem,
@@ -80,17 +86,17 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::published_word,
+    runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
 pub use self::single::decide;
-pub(crate) use self::single::{decide_by_canary, decide_by_request};
+pub(crate) use self::single::{decide_by_canary, decide_by_request, decide_retried, pick_drawn};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
-    framework::{Engine, Scratch, WholeRows},
+    framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
         SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
@@ -222,9 +228,12 @@ pub struct Live<'a> {
     /// object, where a stage of the document reads a worker's count of the
     /// key's requests in flight.
     counted_key: Option<&'a str>,
-    /// Whether a stage of the document reads a worker's count of session
-    /// keys with a request in flight.
-    sessions: bool,
+    /// The engine's two words on a row ([`RowWords`]): whether a stage of
+    /// the document reads a worker's count of session keys with a request
+    /// in flight, and whether a row is stamped the age of its report
+    /// ([`Self::age`]). One is, but for a front's own decision under a
+    /// document nothing of which can read that age ([`Self::of_front`]).
+    row: RowWords,
     /// Whether nobody reads the best rows of the decision's trace
     /// ([`Self::unread`]).
     unread: bool,
@@ -237,6 +246,48 @@ pub struct Live<'a> {
     /// Whether the decision's records are written at rest
     /// ([`Self::rested_where`]): no worker object is read to fill one.
     rest: bool,
+}
+
+/// Two words of a decision's engine on a row, in one byte of the decision's
+/// reads ([`Live`]): whether a stage of the document reads a worker's count
+/// of session keys with a request in flight, and whether a row is left
+/// without the age of its report.
+///
+/// One byte for the two, so the reads are no wider for the second word: a
+/// front copies them where it names its decision's own
+/// ([`Live::counted_under`], [`Live::rested_where`]). By count, a flag of
+/// its own read two instructions more at each copy. The first word alone
+/// is the byte a decision of [`Live::at`] always held.
+///
+/// The engine keeps a front's byte ready (`Engine::front_rows`), so a
+/// front's reads take the two words by the one load that took the first.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowWords(u8);
+
+impl RowWords {
+    /// A stage reads the count of session keys.
+    const SESSIONS: u8 = 1;
+    /// No row is stamped the age of its report.
+    const UNAGED: u8 = 1 << 1;
+
+    /// The two words: a count of session keys read where `sessions`, and
+    /// a row stamped the age of its report where `aged`.
+    #[inline(always)]
+    pub(crate) const fn said(sessions: bool, aged: bool) -> Self {
+        Self((sessions as u8) | ((!aged as u8) << 1))
+    }
+
+    /// Whether a stage reads the count of session keys.
+    #[inline(always)]
+    pub(crate) const fn sessions(self) -> bool {
+        self.0 & Self::SESSIONS != 0
+    }
+
+    /// Whether a row is stamped the age of its report.
+    #[inline(always)]
+    pub(crate) const fn aged(self) -> bool {
+        self.0 & Self::UNAGED == 0
+    }
 }
 
 #[cfg(test)]
@@ -269,18 +320,64 @@ impl<'a> Live<'a> {
         loads: Option<&'a Arc<LoadSnapshot>>,
         session_key: Option<&'a str>,
     ) -> Self {
+        let row = RowWords::said(engine.needs().active_sessions, true);
+        Self::made(engine, clock, now, loads, session_key, row)
+    }
+
+    /// The reads [`Self::at`] says, with `row`, the engine's two words on
+    /// a row: one body for a caller's own decision, whose rows are stamped
+    /// the age of their reports, and for a front's ([`Self::of_front`]).
+    #[inline(always)]
+    fn made(
+        engine: &Engine,
+        clock: &'a DecisionClock,
+        now: Instant,
+        loads: Option<&'a Arc<LoadSnapshot>>,
+        session_key: Option<&'a str>,
+        row: RowWords,
+    ) -> Self {
         let needs = engine.needs();
+        debug_assert_eq!(
+            row.sessions(),
+            needs.active_sessions,
+            "the words on a row follow the engine's needs"
+        );
         Self {
             clock,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
-            sessions: needs.active_sessions,
+            row,
             unread: false,
             first_alone: false,
             word: None,
             rest: false,
         }
+    }
+
+    /// [`Self::at`] for a decision that an in-process front makes itself,
+    /// over rows nothing but the document's stages is shown. The age of a
+    /// row's report is stamped only where one of them may read it
+    /// ([`Engine::reads_report_age`]): a plugin's view shows the age, and a
+    /// stage of a host's own reads its row whole. Under the stock stages
+    /// alone no row taken from a list's reported rows is stamped: they
+    /// read the sample's instant ([`Candidate::load_sampled_at_micros`])
+    /// beside the decision's ([`Self::now_micros`]). A record looked up
+    /// alone is stamped under every decision ([`Self::report_and_age`]),
+    /// and a row its caller writes by [`Self::at`] carries its age as
+    /// ever.
+    ///
+    /// By count, the stamp read 16 instructions a row of every list that a
+    /// decision wrote under a snapshot of reports.
+    #[must_use]
+    pub(crate) fn of_front(
+        engine: &Engine,
+        clock: &'a DecisionClock,
+        now: Instant,
+        loads: Option<&'a Arc<LoadSnapshot>>,
+        session_key: Option<&'a str>,
+    ) -> Self {
+        Self::made(engine, clock, now, loads, session_key, engine.front_rows())
     }
 
     /// These reads with every record of the decision written at rest: the
@@ -372,9 +469,11 @@ impl<'a> Live<'a> {
     /// `unread`: one kept behind a placement, which hands out no trace,
     /// under a document none of whose stages takes its issue and that
     /// keeps no sample. The front that runs the decision states the word
-    /// to the engine's scratch ([`Scratch::unread`]), which the borrow of
-    /// the thread's buffers hands it cleared, and no pass over the
-    /// decision's scores runs for the best rows of its trace.
+    /// to the engine's scratch ([`Scratch::unread`]), and no pass over the
+    /// decision's scores runs for the best rows of its trace. A single
+    /// request's borrow of the thread's buffers hands the scratch out with
+    /// the word cleared. A pair's buffers keep the word of their last
+    /// decision, so a pair's front states it at every decision.
     #[must_use]
     pub(crate) fn unread(self, unread: bool) -> Self {
         Self { unread, ..self }
@@ -410,19 +509,53 @@ impl<'a> Live<'a> {
 
     /// Writes the live half of `worker`'s record into `row`, whose fixed
     /// half stands, and says whether the worker carries a report: what the
-    /// worker object says ([`Self::object`]), the worker's report from the
-    /// load snapshot by one look-up of its address ([`report_into`]), and
-    /// the report's age at the decision ([`Self::age`]).
+    /// worker object says ([`Self::object_as`]), the worker's report from
+    /// the load snapshot by one look-up of its address ([`report_into`]),
+    /// and the report's age at the decision ([`Self::age`]).
     ///
     /// For a record written alone, where its list holds no rows of the
-    /// decision's snapshot ([`Reported`]).
-    #[inline]
-    fn write(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
-        self.object(worker, row);
+    /// decision's snapshot ([`Reported`]). `REST` is its caller's, as
+    /// [`Self::object_as`] takes it. The worker's object is read, or the
+    /// row is written at rest: a record read of its worker's state is
+    /// [`Self::write_counted`]'s.
+    ///
+    /// Out of line, as it always stood: a caller's frame is the one its
+    /// own rows need, whatever this write holds.
+    #[inline(never)]
+    fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+        self.object_as::<REST>(None, worker, row);
+        self.report_and_age(worker, row)
+    }
+
+    /// [`Self::write`] for a record not at rest whose list stands: with
+    /// `state`, the worker's own, and no read of the object's routing
+    /// state ([`Self::object_as`]). Out of line, as [`Self::write`] is.
+    #[inline(never)]
+    fn write_counted(
+        &self,
+        state: &WorkerRuntime,
+        worker: &dyn Worker,
+        row: &mut Candidate,
+    ) -> bool {
+        self.object_as::<false>(Some(state), worker, row);
+        self.report_and_age(worker, row)
+    }
+
+    /// The report's half of a record written alone, and whether the worker
+    /// carries one: the worker's report by one look-up of its address
+    /// ([`report_into`]), and the report's age ([`Self::stamp`]).
+    ///
+    /// Stamped under every decision, as it always was: whether a decision
+    /// stamps one is not asked here ([`Self::stamps`]). A record is looked
+    /// up alone under a snapshot only until one decision converts its
+    /// list's reports. By count, the question read two or three
+    /// instructions a record here, with a snapshot or with none.
+    #[inline(always)]
+    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
-        self.age(row);
+        self.stamp(row);
         reported
     }
 
@@ -434,26 +567,36 @@ impl<'a> Live<'a> {
     /// beside the breaker's, as a veto that holds is written: no rule
     /// lifts it.
     ///
-    /// Read at every decision and kept nowhere. The one decision that
-    /// fills its rows with no read of an object is a pair's or an encode
-    /// request's whose every list is wholly available
-    /// ([`Self::rested_where`]): its rows are written ready with no other
-    /// bit, as the object would say, and their counts stay at rest, which
-    /// nothing the decision runs reads.
-    #[inline]
-    fn object(&self, worker: &dyn Worker, row: &mut Candidate) {
-        if self.rest {
-            self.object_as::<true>(worker, row);
-        } else {
-            self.object_as::<false>(worker, row);
-        }
-    }
-
-    /// [`Self::object`] where the caller has asked whether the decision's
-    /// records are written at rest, `REST`: a write of a whole list asks
-    /// once, and its loop over the rows is compiled without the question.
+    /// Read at every decision and kept nowhere. Two decisions fill a row
+    /// with no read of the object's routing state, each over lists that
+    /// are wholly available. A pair's or an encode request's that reads no
+    /// count writes its rows ready with no other bit, as the object would
+    /// say, and their counts stay at rest ([`Self::rested_where`]). Any
+    /// other is handed the worker's own `state` where its list stands
+    /// ([`PoolRecords::counted`]): the row is written ready too, and its
+    /// count of requests in flight is one load of that state.
+    ///
+    /// `REST` is whether the decision's records are written at rest, as
+    /// the caller has asked: a write of a whole list asks once, and its
+    /// loop over the rows is compiled without the question. A write of one
+    /// record asks once a record ([`Singly::write`]), or once a decision
+    /// where its caller holds the answer ([`Singly::write_as`]).
+    /// So it is without the question of `state`, which a whole write hands
+    /// for every row or for none.
+    ///
+    /// With `state`, the worker's own, the object's routing state is not
+    /// read. The row reads ready with no other bit: what the object of a
+    /// worker that published available answers, by that word alone. Its
+    /// count of requests in flight is one load of the state, which is
+    /// where the object reads it. The two counts of sessions are read on
+    /// the object either way.
     #[inline(always)]
-    fn object_as<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) {
+    fn object_as<const REST: bool>(
+        &self,
+        state: Option<&WorkerRuntime>,
+        worker: &dyn Worker,
+        row: &mut Candidate,
+    ) {
         #[cfg(test)]
         RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         if REST {
@@ -463,13 +606,101 @@ impl<'a> Live<'a> {
             };
             return;
         }
-        (row.health, row.in_flight) = object_stated(worker);
+        (row.health, row.in_flight) = match state {
+            Some(state) => state_stated(state),
+            None => object_stated(worker),
+        };
         if let Some(key) = self.counted_key {
             row.session_in_flight =
                 u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
         }
-        if self.sessions {
+        if self.row.sessions() {
             row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+        }
+    }
+
+    /// Whether a stage of the document reads one of the two counts of
+    /// sessions a worker object alone keeps ([`Self::object_as`]): the
+    /// request's key is counted on a worker, or the keys in flight on it
+    /// are. A write that is handed every worker's own state asks it once a
+    /// list ([`Self::states_over`]).
+    #[inline(always)]
+    const fn counts_sessions(&self) -> bool {
+        self.counted_key.is_some() || self.row.sessions()
+    }
+
+    /// [`Self::object_as`] with `state`, the worker's own, for a decision
+    /// no stage of which reads a count of sessions
+    /// ([`Self::counts_sessions`]): the row is written what that writes it
+    /// there, ready with no other bit and its count of requests in flight
+    /// by one load of the state. No worker object is named.
+    #[inline(always)]
+    fn state_as(state: &WorkerRuntime, row: &mut Candidate) {
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        (row.health, row.in_flight) = state_stated(state);
+    }
+
+    /// What every worker's own state says, written over the rows of a list
+    /// that stand ([`PoolRecords::write_over`]), and each report's age
+    /// where `AGED`: the rows carry reports and the decision stamps their
+    /// age, which its caller has asked once a list
+    /// ([`PoolRecords::reported_over`]). `states` are the list's, a state
+    /// a worker ([`PoolRecords::counted`]).
+    ///
+    /// Whether a stage reads a count of sessions is asked once, ahead of
+    /// the rows ([`Self::counts_sessions`]). Where one does, each row is
+    /// written by its worker's object too ([`Self::object_as`]). Where none
+    /// does, the rows and the states are walked alone: no worker is named,
+    /// and no row asks the request's two questions again.
+    ///
+    /// By count, with the two questions asked of every row and its worker
+    /// named beside its state, a write over rows that carry a report read
+    /// 133 instructions more over a list of 8 rows and 1,085 over 64.
+    #[inline(always)]
+    fn states_over<const AGED: bool>(
+        &self,
+        rows: &mut [Candidate],
+        workers: &[Arc<dyn Worker>],
+        states: &[Arc<WorkerRuntime>],
+    ) {
+        if self.counts_sessions() {
+            for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
+                self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                if AGED {
+                    self.stamp(row);
+                }
+            }
+        } else {
+            for (row, state) in rows.iter_mut().zip(states) {
+                Self::state_as(state.as_ref(), row);
+                if AGED {
+                    self.stamp(row);
+                }
+            }
+        }
+    }
+
+    /// Whether the decision stamps a row the age of its report: every
+    /// decision but a front's own under a document nothing of which can
+    /// read that age ([`Self::of_front`]).
+    #[inline(always)]
+    const fn stamps(&self) -> bool {
+        self.row.aged()
+    }
+
+    /// Writes the age of `row`'s report at the decision ([`Self::stamp`]),
+    /// where the decision stamps one ([`Self::stamps`]).
+    ///
+    /// For a record a draw copies from the list's rows of its snapshot,
+    /// which asks once a record ([`Singly::write_as`]). A record looked up
+    /// alone is stamped under every decision ([`Self::report_and_age`]),
+    /// and a write of a whole list asks once a list
+    /// ([`PoolRecords::reported_over`]).
+    #[inline]
+    fn age(&self, row: &mut Candidate) {
+        if self.stamps() {
+            self.stamp(row);
         }
     }
 
@@ -481,7 +712,7 @@ impl<'a> Live<'a> {
     ///
     /// [`RequestFacts::now_micros`]: crate::engine::view::RequestFacts::now_micros
     #[inline]
-    fn age(&self, row: &mut Candidate) {
+    fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
             let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
             load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
@@ -489,11 +720,25 @@ impl<'a> Live<'a> {
     }
 }
 
+/// What a worker's own `state` says of its health and of its requests in
+/// flight, where the worker published that it is available
+/// ([`PoolRecords::counted`]): ready with no other bit, as the object of
+/// such a worker answers, and one load of the state, which is where the
+/// object reads its count ([`Live::object_as`]).
+#[inline(always)]
+fn state_stated(state: &WorkerRuntime) -> (Health, u32) {
+    let ready = Health {
+        healthy: true,
+        ..Health::default()
+    };
+    (ready, u32::try_from(state.load()).unwrap_or(u32::MAX))
+}
+
 /// What `worker`'s object says of its health and of its requests in
 /// flight: one read of the object for its status, its circuit breaker and
 /// its overload and liveness vetoes, as a decision's record states them
-/// ([`Live::object`]). A reader of the rows that makes no decision asks it
-/// too, so both read one object alike.
+/// ([`Live::object_as`]). A reader of the rows that makes no decision asks
+/// it too, so both read one object alike.
 #[inline(always)]
 pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     let state = worker.routing_state();
@@ -640,7 +885,7 @@ pub(super) fn stated_signals<'c>(
 /// that holds that snapshot and that list and by no other
 /// ([`Self::is_of`]). They are replaced whole, never changed, and they die
 /// with their list. Nothing a worker object says is in them: that is a
-/// decision's to write ([`Live::object`]), and so is the report's age
+/// decision's to write ([`Live::object_as`]), and so is the report's age
 /// ([`Live::age`]).
 #[derive(Debug)]
 struct Reported {
@@ -685,6 +930,19 @@ impl Reported {
     }
 }
 
+/// One cut of a list: the rows that carry every label selector of one
+/// mask a binding of the records' document holds its workers to.
+#[derive(Debug)]
+struct Cut {
+    mask: u64,
+    /// The positions of the rows that carry the mask, ascending
+    /// ([`PoolRecords::carrying_among`]).
+    places: Box<[u32]>,
+    /// The rotation key of the set of those rows ([`RoundRobin::set_key`]),
+    /// made with the cut ([`PoolRecords::cut_at`]).
+    key: u64,
+}
+
 /// The rows a list holds, as one decision read the slot: held for the
 /// decision through the calling thread's own protection, with no lock and
 /// no write another thread reads.
@@ -726,6 +984,11 @@ pub struct PoolRecords {
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
     /// id.
     places: Box<[(WorkerId, u32)]>,
+    /// The list's cut for each mask of label selectors a binding of the
+    /// records' document holds its workers to ([`Cut`]), in the order of
+    /// the document's masks: cut once a list, here. Empty under a document
+    /// that holds no binding to labels.
+    carrying: Box<[Cut]>,
     /// The positions of the pool's rows engine after engine, and each
     /// engine's end among them ([`Engines::new`]). Both empty where no
     /// engine of the pool holds several rows.
@@ -771,6 +1034,15 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The process's word of published routing states under which the
+    /// pass of a pick ahead of a whole decision last kept nobody of the
+    /// list, shifted left by eight, and in the low eight bits how many
+    /// such picks may still leave their pass out under that word
+    /// ([`Self::lost_under`], [`Self::lose`]). Zero from the list's
+    /// build: the word starts at one. A word of two to the 56th or more
+    /// equals no kept value: every such pick runs its pass.
+    #[cfg(feature = "in-process")]
+    lost: AtomicU64,
     /// The instant on the decision clock, in microseconds, before which
     /// no pair over this list as its prefills is asked by its draws
     /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
@@ -793,8 +1065,22 @@ pub struct PoolRecords {
     no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
-    /// with the rows a decision wrote whole ([`Self::whole_rows`]).
+    /// with the rows a decision wrote whole ([`Self::say_whole`]).
     whole_key: u64,
+    /// Each worker's own state, by position, as its object handed it when
+    /// the list was made ([`Worker::runtime_state`]): a handle, and no
+    /// value read of it. A worker's state is not swapped once the worker
+    /// can take a request, so a handle taken here is that worker's for as
+    /// long as the list holds it ([`Self::counted`]).
+    ///
+    /// Empty where a worker of the list is not of the worker crate's own
+    /// type or keeps no state. That type reads its count of requests in
+    /// flight on the state it hands. What an object of a host's own type
+    /// says of its count is that object's to say, so such a list is read
+    /// object by object. The object itself says its type: a host's type
+    /// around a worker of the crate's is the host's own here, whatever its
+    /// [`Worker::as_any`] answers.
+    states: Box<[Arc<WorkerRuntime>]>,
 }
 
 impl PoolRecords {
@@ -894,14 +1180,38 @@ impl PoolRecords {
             places.clear();
         }
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
+        // The rows that carry each mask a binding of the document holds
+        // its workers to, by position.
+        let carrying = spec.engine().label_masks().into_iter().map(|mask| {
+            let carries = |row: &&Candidate| row.labels & mask == mask;
+            let rows = fixed.iter().filter(carries).map(|row| row.position);
+            let places: Box<[u32]> = rows.collect();
+            let key = RoundRobin::set_key(&fixed, &places);
+            Cut { mask, places, key }
+        });
+        let carrying = carrying.collect();
         let number = clock.next_pool();
+        // The worker crate's own type alone: it reads its count of requests
+        // in flight on the state it hands. The object itself is asked for
+        // its type, as the worker trait's doc says: a host's type around
+        // such a worker may answer `Worker::as_any` with the worker it
+        // wraps, and what it says of its count is its own.
+        let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
+            .iter()
+            .map(|worker| {
+                let object: &dyn Any = &**worker;
+                object.downcast_ref::<BasicWorker>()?.runtime_state()
+            })
+            .collect();
         Self {
+            states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
             ids,
             demand_facts,
             places: places.into(),
+            carrying,
             engine_rows,
             engine_ends,
             number: number as u32,
@@ -917,8 +1227,30 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            #[cfg(feature = "in-process")]
+            lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
         }
+    }
+
+    /// The states a write that reads its workers reads each row's count of
+    /// requests in flight from, by position, where the list stands
+    /// ([`Self::stands`]): every worker of it has published that it is
+    /// available, so each row reads ready as its object would say, and the
+    /// count is one load of the worker's own state ([`Live::object_as`]).
+    /// `None` where the list keeps no states or does not stand: each
+    /// object is read, as it always was.
+    ///
+    /// The process's word is read here, ahead of the question and of every
+    /// row: a state published behind it is read by the next write, as one
+    /// published behind an object's read is.
+    #[inline]
+    fn counted(&self, workers: &[Arc<dyn Worker>]) -> Option<&[Arc<WorkerRuntime>]> {
+        if self.states.is_empty() {
+            return None;
+        }
+        self.stands(workers, published_word())
+            .then_some(&*self.states)
     }
 
     /// Whether every worker of the list, `workers`, says that its published
@@ -970,6 +1302,58 @@ impl PoolRecords {
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
+    }
+
+    /// How many picks ahead of a whole decision leave their pass out
+    /// under one kept word, before one passes over the list again
+    /// ([`Self::lose`]). Picks that take the count at the same moment
+    /// take one of it between them, so it can serve more
+    /// ([`Self::lost_under`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const LOST_SKIPS: u64 = 0xFF;
+
+    /// Whether a pick ahead of a whole decision whose turn found its
+    /// worker refused may leave its pass over the list out: such a pass
+    /// kept nobody of the list under `word`, a value of the process's
+    /// word of published states the caller read behind that refusal
+    /// ([`published_word`]), and the count kept with the word is not
+    /// spent ([`Self::lose`]). A yes takes one of the count.
+    ///
+    /// One load where the list keeps another word or none. The take is
+    /// one store of what the load read, less one, and no exchange: two
+    /// picks that read one count leave it one lower, and the count holds
+    /// by that much. A store that lands behind a newer word's keeps the
+    /// older word, which stands for no pick: the next pass that keeps
+    /// nobody keeps the word again.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lost_under(&self, word: u64) -> bool {
+        let lost = self.lost.load(Ordering::Acquire);
+        if lost >> 8 != word || (lost & Self::LOST_SKIPS) == 0 {
+            return false;
+        }
+        self.lost.store(lost - 1, Ordering::Release);
+        true
+    }
+
+    /// Keeps that the pass of a pick ahead of a whole decision kept
+    /// nobody of the list under `word`, a value of the process's word of
+    /// published states, with a full count ([`Self::lost_under`]). It is
+    /// the list's third kept answer of its workers' states, beside
+    /// whether every one stands available ([`Self::stands`]) and the
+    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    ///
+    /// What it keeps is a matter of speed alone: a whole decision stands
+    /// behind every pick that reads it, reads every worker and places by
+    /// the same rule. Two things end it. The word moves at every
+    /// published state that moves, and a read that moves a state itself
+    /// publishes it. The count ends it for a worker that publishes no
+    /// state: about [`Self::LOST_SKIPS`] picks, then one passes over the
+    /// list again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lose(&self, word: u64) {
+        self.lost
+            .store(word << 8 | Self::LOST_SKIPS, Ordering::Release);
     }
 
     /// How many workers the list holds.
@@ -1167,6 +1551,55 @@ impl PoolRecords {
         unmet
     }
 
+    /// The places of the list whose worker carries every label selector of
+    /// `mask`, a mask a binding of the records' document holds its workers
+    /// to ([`Engine::hold_to_labels`]): the list's own cut, ascending,
+    /// where the request is held to no place yet (`among`), and else the
+    /// places of `among` that are of the cut, in its order, written into
+    /// `kept`. A worker is judged by the bits its record holds
+    /// ([`Candidate::labels`]), cut once a list from its registration's
+    /// labels: no row is read here.
+    ///
+    /// No place for a mask the document holds no binding to: a list's
+    /// records are made under one document, with the engine's value of the
+    /// list under that document, and read under it alone.
+    pub(crate) fn carrying_among<'a>(
+        &'a self,
+        mask: u64,
+        among: Option<&[u32]>,
+        kept: &'a mut Vec<u32>,
+    ) -> &'a [u32] {
+        let cut = self.carrying(mask);
+        let Some(among) = among else {
+            return cut;
+        };
+        kept.clear();
+        let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
+        kept.extend(among.iter().copied().filter(of_the_cut));
+        kept
+    }
+
+    /// The list's own cut for `mask`, ascending
+    /// ([`Self::carrying_among`]): what a request held to no place yet is
+    /// held to. It is lent for as long as the records are, so a request of
+    /// the list's own time takes it where it stands: nothing is written.
+    pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        cut.map_or(&[], |cut| &cut.places)
+    }
+
+    /// The list's own cut at `at`, ascending: the places whose worker
+    /// carries every label selector of one mask, the one at that place
+    /// among the document's masks ([`Engine::label_masks`]). The cuts are
+    /// made in that order, once a list. With it, the rotation key of the
+    /// set of the cut's every row: the key a whole decision held to the
+    /// cut turns by where it keeps every row of it. `None` past the last
+    /// mask.
+    pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {
+        let cut = self.carrying.get(usize::from(at))?;
+        Some((&cut.places, cut.key))
+    }
+
     /// The generation of the document the records were read under. Records
     /// read under another generation's lists are made again.
     #[must_use]
@@ -1202,13 +1635,13 @@ impl PoolRecords {
         }
     }
 
-    /// What the list says to the engine's scratch of `rows`, its rows as one
-    /// decision wrote them whole ([`Self::write_over`]): where they stand,
-    /// how many they are and the list's key. The one place a front makes
-    /// the word.
+    /// States to the engine's `scratch` what the list says of `rows`, its
+    /// rows as one decision wrote them whole ([`Self::write_over`]): the
+    /// rows and the list's key ([`Scratch::whole`]). The one place a front
+    /// states the word.
     #[inline]
-    fn whole_rows(&self, rows: &[Candidate]) -> WholeRows {
-        WholeRows::said(rows, self.whole_key)
+    fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
+        scratch.whole(rows, self.whole_key);
     }
 
     /// Every worker's record for one decision, written into `rows` in the
@@ -1263,13 +1696,61 @@ impl PoolRecords {
         }
     }
 
+    /// [`Self::write`] into `kept`, the buffer a thread keeps for one list
+    /// of a pair between its decisions ([`KeptRows`]). Where the rows that
+    /// stand there are the ones this decision would copy, none is copied
+    /// ([`Self::write_over`]): a decision at rest behind one at rest
+    /// writes the age of each report and reads no worker, and one read
+    /// whole behind one read whole writes what each worker object says
+    /// over its row.
+    ///
+    /// A row is the row [`Self::write`] hands, but for what the caller
+    /// wrote on it behind the write before: its pair class and its two
+    /// admission bits stand as they were stamped. The caller stamps every
+    /// row behind this write, as a pair's decision and an encode request's
+    /// do. The one other thing it writes on a row that may stand is a
+    /// host's veto ([`vetoes::written`]), on rows read whole alone: their
+    /// health, which the next write read whole writes again whole, and
+    /// behind which a write at rest copies every row.
+    ///
+    /// Rows stand for a write of their own kind alone: one at rest behind
+    /// one that read its workers, and the other way round, is a whole one.
+    /// A row written at rest reads ready and carries the copy's counts,
+    /// which only the copy puts back behind a read of the workers.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn write_kept<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        kept: &'a mut KeptRows,
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        let KeptRows {
+            rows,
+            stands,
+            rested,
+        } = kept;
+        if *rested != live.rest {
+            *stands = Standing::default();
+            *rested = live.rest;
+        }
+        if live.rest {
+            self.write_over::<true, true>(workers, live, rows, stands)
+        } else {
+            self.write_over::<true, false>(workers, live, rows, stands)
+        }
+    }
+
     /// [`Self::write`] into `rows`, where `stands` says which rows they
     /// hold since the write before ([`Standing`]).
     ///
     /// Where they are this decision's own, copied from the rows it would
     /// copy now and carrying the counts it reads, the copied half stands:
-    /// what the worker object says and the report's age are written over
-    /// it in place, and no row is copied. Every other write is the whole
+    /// what each worker's own state says, or its object where the list
+    /// hands no states ([`Self::counted`]), is written over it in place,
+    /// and no row is copied. So is the report's age, where the decision
+    /// stamps one ([`Live::of_front`]), which is asked once a list
+    /// ([`Self::reported_over`]). Every other write is the whole
     /// one, and names its rows in `stands` before it writes them: rows cut
     /// short by an unwinding read are too few for their list, and are
     /// written whole again.
@@ -1280,9 +1761,12 @@ impl PoolRecords {
     ///
     /// `REST` is whether the decision's records are written at rest
     /// ([`Live::rested_where`]): asked once a list, so neither form's loop
-    /// over the rows asks it of a row. Only into a buffer that keeps no
-    /// rows: a row written at rest takes its counts from the copy, and
-    /// rows that stand carry the counts of the decision before.
+    /// over the rows asks it of a row. A row written at rest takes its
+    /// counts from the copy and reads ready, so rows stand at rest only
+    /// behind a write at rest, which the buffer's one writer sees to
+    /// ([`Self::write_kept`]): they hold what this write would put there,
+    /// and the report's age alone is written over them. Where the decision
+    /// stamps none, nothing is: the rows are left as they stand.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
         &'f self,
         workers: &[Arc<dyn Worker>],
@@ -1290,19 +1774,20 @@ impl PoolRecords {
         rows: &'a mut Vec<Candidate>,
         stands: &mut Standing,
     ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        debug_assert!(
-            !(KEEPS && REST),
-            "rows that stand are never written at rest"
-        );
         debug_assert_eq!(
             workers.len(),
             self.fixed.len(),
             "the records are those of the list they are written from"
         );
+        // Asked once a list: a list that stands is read for its counts
+        // alone.
+        let counted = if REST { None } else { self.counted(workers) };
+        // A row at rest carries the copy's counts whatever the request
+        // counts: its word names none.
         let of = |source| Standing {
             source: Some(source),
-            keyed: live.counted_key.is_some(),
-            sessions: live.sessions,
+            keyed: !REST && live.counted_key.is_some(),
+            sessions: !REST && live.row.sessions(),
         };
         let reported = match live.loads {
             Some(loads) => {
@@ -1320,22 +1805,15 @@ impl PoolRecords {
                 match reported {
                     Some(reported) => {
                         let of = of(reported.serial);
-                        if KEEPS && *stands == of && rows.len() == workers.len() {
-                            for (row, worker) in rows.iter_mut().zip(workers) {
-                                live.object_as::<REST>(worker.as_ref(), row);
-                                live.age(row);
-                            }
+                        // Asked once a list: neither form asks it of a row.
+                        if live.stamps() {
+                            Self::reported_over::<KEEPS, REST, true>(
+                                workers, live, rows, stands, counted, reported, of,
+                            );
                         } else {
-                            *stands = of;
-                            rows.clear();
-                            rows.extend(reported.rows.iter().zip(workers).map(
-                                |(reported, worker)| {
-                                    let mut row = *reported;
-                                    live.object_as::<REST>(worker.as_ref(), &mut row);
-                                    live.age(&mut row);
-                                    row
-                                },
-                            ));
+                            Self::reported_over::<KEEPS, REST, false>(
+                                workers, live, rows, stands, counted, reported, of,
+                            );
                         }
                         reported.all
                     }
@@ -1349,7 +1827,13 @@ impl PoolRecords {
                         let mut all = true;
                         rows.extend(self.fixed.iter().zip(workers).map(|(fixed, worker)| {
                             let mut row = *fixed;
-                            all &= live.write(worker.as_ref(), &mut row);
+                            let state = counted
+                                .and_then(|states| states.get(fixed.position as usize))
+                                .map(|state| state.as_ref());
+                            all &= match state {
+                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
+                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                            };
                             row
                         }));
                         all
@@ -1360,21 +1844,223 @@ impl PoolRecords {
             None => {
                 let of = of(self.serial);
                 if KEEPS && *stands == of && rows.len() == workers.len() {
-                    for (row, worker) in rows.iter_mut().zip(workers) {
-                        live.object_as::<REST>(worker.as_ref(), row);
+                    // Rows at rest with no report stand as they are.
+                    if let Some(states) = counted {
+                        live.states_over::<false>(rows, workers, states);
+                    } else if !REST {
+                        for (row, worker) in rows.iter_mut().zip(workers) {
+                            live.object_as::<REST>(None, worker.as_ref(), row);
+                        }
                     }
                 } else {
                     *stands = of;
                     rows.clear();
-                    rows.extend(self.fixed.iter().zip(workers).map(|(fixed, worker)| {
-                        let mut row = *fixed;
-                        live.object_as::<REST>(worker.as_ref(), &mut row);
-                        row
-                    }));
+                    if let Some(states) = counted {
+                        rows.extend(self.fixed.iter().zip(workers).zip(states).map(
+                            |((fixed, worker), state)| {
+                                let mut row = *fixed;
+                                live.object_as::<REST>(
+                                    Some(state.as_ref()),
+                                    worker.as_ref(),
+                                    &mut row,
+                                );
+                                row
+                            },
+                        ));
+                    } else {
+                        rows.extend(self.fixed.iter().zip(workers).map(|(fixed, worker)| {
+                            let mut row = *fixed;
+                            live.object_as::<REST>(None, worker.as_ref(), &mut row);
+                            row
+                        }));
+                    }
                 }
                 self.fixed.is_empty()
             }
         };
+        (rows.as_mut_slice(), self.facts(live, reported))
+    }
+
+    /// [`Self::write_over`]'s write from `reported`, the list's rows of
+    /// the decision's snapshot: the part of it that stamps a report's age,
+    /// compiled with the stamp where `AGED` and with none where not.
+    ///
+    /// Its caller asks once a list whether the decision stamps one
+    /// ([`Live::stamps`]). A decision that does runs the rows' loops as
+    /// they always stood, and one that does not asks no row. `of` is the
+    /// word of the rows this write leaves standing, and `counted` are the
+    /// list's states where it hands them ([`Self::counted`]). Rows at rest
+    /// that stand are left as they are where no age is stamped.
+    #[inline(always)]
+    fn reported_over<const KEEPS: bool, const REST: bool, const AGED: bool>(
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        rows: &mut Vec<Candidate>,
+        stands: &mut Standing,
+        counted: Option<&[Arc<WorkerRuntime>]>,
+        reported: &Reported,
+        of: Standing,
+    ) {
+        if KEEPS && *stands == of && rows.len() == workers.len() {
+            if REST {
+                if AGED {
+                    rows.iter_mut().for_each(|row| live.stamp(row));
+                }
+            } else if let Some(states) = counted {
+                live.states_over::<AGED>(rows, workers, states);
+            } else {
+                for (row, worker) in rows.iter_mut().zip(workers) {
+                    live.object_as::<REST>(None, worker.as_ref(), row);
+                    if AGED {
+                        live.stamp(row);
+                    }
+                }
+            }
+        } else {
+            *stands = of;
+            rows.clear();
+            if let Some(states) = counted {
+                rows.extend(reported.rows.iter().zip(workers).zip(states).map(
+                    |((reported, worker), state)| {
+                        let mut row = *reported;
+                        live.object_as::<REST>(Some(state.as_ref()), worker.as_ref(), &mut row);
+                        if AGED {
+                            live.stamp(&mut row);
+                        }
+                        row
+                    },
+                ));
+            } else {
+                rows.extend(reported.rows.iter().zip(workers).map(|(reported, worker)| {
+                    let mut row = *reported;
+                    live.object_as::<REST>(None, worker.as_ref(), &mut row);
+                    if AGED {
+                        live.stamp(&mut row);
+                    }
+                    row
+                }));
+            }
+        }
+    }
+
+    /// The part of its list a decision held to places may name and have
+    /// the records at its places alone written ([`Self::write_held`]): one
+    /// in this many, a third. A record written on its own costs about
+    /// twice a record of the whole write's sweep of the list, so past that
+    /// share the sweep is the cheaper write.
+    const HELD_PART: usize = 3;
+
+    /// [`Self::write_over`] for a decision held to `places` of the list
+    /// ([`Constraints::places`](super::view::Constraints::places)), under a
+    /// profile whose every stage reads a row alone and whose filters the
+    /// engine folds into one test of a row, as its caller has found
+    /// ([`single::decide`]): the records at the places are written, and
+    /// no other worker is read.
+    ///
+    /// Only over rows that stand ([`Standing`]). Where `rows` holds the
+    /// rows this decision would copy, carrying the counts it reads, what
+    /// each place's worker object says and its report's age are written
+    /// over the row at the place, as the whole write writes them over
+    /// every row. A row at no place keeps what the write before left on
+    /// it: its copied half is this decision's own, and what a worker
+    /// object said and the report's age are an earlier decision's. The
+    /// pass that decides a request held to places opens its set with
+    /// them. Its two looks at every row of the list read such a row as it
+    /// was left: whether any row is over its thresholds or doubted, where
+    /// a hard filter refuses every place, and whether every report is
+    /// current, for a caller that reads the first target alone. Under the
+    /// profiles this write is asked for, an older row moves neither
+    /// answer ([`Engine::folds`]). The next write that reads such a row
+    /// writes those values over it first, as every write over rows that
+    /// stand does.
+    ///
+    /// Every other write is the whole one, which leaves its rows standing
+    /// for the decisions behind it: a thread's first over a list, the
+    /// first under a new snapshot of reports, which converts them, and
+    /// one that reads another count of sessions than the rows carry. So
+    /// is the write of a decision held to more than a third of its list
+    /// ([`Self::HELD_PART`]): there the whole write's sweep is the cheaper
+    /// one.
+    ///
+    /// The facts are the whole write's. Whether every record carries a
+    /// report is the word of the list's rows, and no row is read for it.
+    /// A place past the list's end names no row.
+    fn write_held<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        rows: &'a mut Vec<Candidate>,
+        stands: &mut Standing,
+        places: &[u32],
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        debug_assert_eq!(
+            workers.len(),
+            self.fixed.len(),
+            "the records are those of the list they are written from"
+        );
+        if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
+            return self.write_over::<true, false>(workers, live, rows, stands);
+        }
+        // The rows this decision would copy, by their number, with their
+        // word on the reports: the list's rows of its snapshot, or its
+        // fixed rows where it reads no snapshot. A list that holds no rows
+        // of the snapshot is the whole write's, which converts them.
+        let source = match live.loads {
+            Some(loads) => self
+                .reported
+                .load()
+                .as_deref()
+                .filter(|reported| reported.is_of(loads))
+                .map(|reported| (reported.serial, reported.all)),
+            None => Some((self.serial, self.fixed.is_empty())),
+        };
+        let standing = |source| Standing {
+            source: Some(source),
+            keyed: live.counted_key.is_some(),
+            sessions: live.row.sessions(),
+        };
+        let reported = match source {
+            Some((source, reported))
+                if *stands == standing(source) && rows.len() == workers.len() =>
+            {
+                reported
+            }
+            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+        };
+        // Whether a place's report is stamped its age: asked once, ahead of
+        // the places, and under a snapshot alone. Rows that stand under
+        // none were copied from the list's fixed rows and carry no report.
+        let stamps = live.loads.is_some() && live.stamps();
+        // Asked once a list, ahead of every row, as the whole write asks:
+        // neither loop asks it of a row.
+        match self.counted(workers) {
+            Some(states) => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker), Some(state)) =
+                        (rows.get_mut(at), workers.get(at), states.get(at))
+                    else {
+                        continue;
+                    };
+                    live.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                    if stamps {
+                        live.stamp(row);
+                    }
+                }
+            }
+            None => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
+                        continue;
+                    };
+                    live.object_as::<false>(None, worker.as_ref(), row);
+                    if stamps {
+                        live.stamp(row);
+                    }
+                }
+            }
+        }
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
@@ -1497,7 +2183,11 @@ impl PoolRecords {
     /// The worker's report is read from the list's rows where the list
     /// holds those of the decision's snapshot, and by one look-up of the
     /// worker's address in the snapshot where it does not. A read of one
-    /// record converts no other worker's report.
+    /// record converts no other worker's report, and asks no worker
+    /// whether the list stands: it reads its own worker's object, as it
+    /// always did. A question of every worker would cost it more than
+    /// that one read, and a list that is only ever read record by record
+    /// keeps no answer a read could take.
     #[must_use]
     pub fn read(
         &self,
@@ -1508,7 +2198,14 @@ impl PoolRecords {
         let fixed = self.fixed.get(position as usize)?;
         workers.get(position as usize)?;
         let mut row = *fixed;
-        Singly::new(&self.reported, workers, live).write(fixed, &mut row);
+        // The writer holds no states, and the question of rest is asked in
+        // this frame: the write is compiled without a look for a state.
+        let singly = Singly::of_one(self, workers, live);
+        if live.rest {
+            singly.write_as::<true>(fixed, &mut row);
+        } else {
+            singly.write_as::<false>(fixed, &mut row);
+        }
         Some(row)
     }
 
@@ -1724,6 +2421,9 @@ impl LookUps {
 struct Singly<'a> {
     workers: &'a [Arc<dyn Worker>],
     live: &'a Live<'a>,
+    /// The list's states, where a record not at rest reads its count
+    /// alone ([`PoolRecords::counted`]).
+    states: Option<&'a [Arc<WorkerRuntime>]>,
     /// The list's rows, where they are of the decision's snapshot.
     held: Option<Held>,
     /// The records this decision wrote without the list's rows.
@@ -1731,16 +2431,55 @@ struct Singly<'a> {
 }
 
 impl<'a> Singly<'a> {
-    /// The writer over `workers` as `live` reads them, with the rows of
-    /// the list's slot `reported` where they are of the decision's
-    /// snapshot.
-    fn new(
-        reported: &ArcSwapOption<Reported>,
+    /// The writer over `workers`, the list `records` was made from, as
+    /// `live` reads them: with the list's rows where they are of the
+    /// decision's snapshot, and with its states where the list stands and
+    /// the decision's records do not rest ([`PoolRecords::counted`]). A
+    /// draw's: it asks the list's workers where the process's word moved.
+    fn new(records: &'a PoolRecords, workers: &'a [Arc<dyn Worker>], live: &'a Live<'a>) -> Self {
+        let states = if live.rest {
+            None
+        } else {
+            records.counted(workers)
+        };
+        Self::with(states, records, workers, live)
+    }
+
+    /// [`Self::new`] for the read of one record ([`PoolRecords::read`]):
+    /// with no states of the list, so that no worker is asked whether the
+    /// list stands. The record is read of its worker's object, or written
+    /// ready where the decision's records rest.
+    #[inline(always)]
+    fn of_one(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        Self::with(None, records, workers, live)
+    }
+
+    /// [`Self::new`] for a decision whose records rest, as its caller has
+    /// asked once ([`PoolRecords::decide_pair_drawn`]): with no states of
+    /// the list, and no question of rest here.
+    fn rested(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        debug_assert!(live.rest, "the caller asked: the decision's records rest");
+        Self::with(None, records, workers, live)
+    }
+
+    /// The writer with `states`, as one of its makers found them.
+    #[inline(always)]
+    fn with(
+        states: Option<&'a [Arc<WorkerRuntime>]>,
+        records: &'a PoolRecords,
         workers: &'a [Arc<dyn Worker>],
         live: &'a Live<'a>,
     ) -> Self {
         let held = live.loads.and_then(|loads| {
-            let held = reported.load();
+            let held = records.reported.load();
             held.as_deref()
                 .is_some_and(|reported| reported.is_of(loads))
                 .then_some(held)
@@ -1748,6 +2487,7 @@ impl<'a> Singly<'a> {
         Self {
             workers,
             live,
+            states,
             held,
             looked_up: Cell::new(0),
         }
@@ -1765,9 +2505,27 @@ impl<'a> Singly<'a> {
     /// list holds them, and by a look-up of the worker's own report where
     /// it does not. What the worker object says is read here either way,
     /// or written ready by a decision whose records rest
-    /// ([`Live::object`]).
+    /// ([`Live::object_as`]), or by one whose list stands, which reads the
+    /// count of the worker's own state.
+    ///
+    /// Whether the decision's records rest is asked here, once a record:
+    /// a caller that holds the answer writes without the question
+    /// ([`Self::write_as`]).
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
+        if self.live.rest {
+            self.write_as::<true>(fixed, row);
+        } else {
+            self.write_as::<false>(fixed, row);
+        }
+    }
+
+    /// [`Self::write`] where the caller has asked whether the decision's
+    /// records rest, `REST`: a pair's draws ask once a decision
+    /// ([`PoolRecords::decide_pair_drawn`]). A record at rest reads no
+    /// state, and pays no look at the list's.
+    #[inline(always)]
+    fn write_as<const REST: bool>(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;
         let Some(worker) = self.workers.get(at) else {
             *row = *fixed;
@@ -1778,18 +2536,29 @@ impl<'a> Singly<'a> {
             .as_deref()
             .and_then(|held| held.as_deref())
             .and_then(|reported| reported.rows.get(at));
+        let state = if REST { None } else { self.state_at(at) };
         match reported {
             Some(reported) => {
                 *row = *reported;
-                self.live.object(worker.as_ref(), row);
+                self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
             }
             None => {
                 *row = *fixed;
                 self.looked_up.set(self.looked_up.get() + 1);
-                self.live.write(worker.as_ref(), row);
+                match state {
+                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
+                    None => self.live.write::<REST>(worker.as_ref(), row),
+                };
             }
         }
+    }
+
+    /// The state of the worker at `at`, where the writer holds the list's.
+    #[inline(always)]
+    fn state_at(&self, at: usize) -> Option<&'a WorkerRuntime> {
+        let states = self.states?;
+        states.get(at).map(|state| state.as_ref())
     }
 }
 
@@ -1856,6 +2625,34 @@ struct Standing {
     /// handed zero in both, which only the copy puts back.
     keyed: bool,
     sessions: bool,
+}
+
+/// The rows of one list of a pair as a thread keeps them between its
+/// decisions, which rows they are ([`Standing`]) and whether they were
+/// written at rest ([`Live::rested_where`]): what
+/// [`PoolRecords::write_kept`] writes into. The words are private to the
+/// records. A writer that is handed the rows themselves ([`Self::taken`])
+/// leaves no word of what it wrote, so nothing it leaves stands for a later
+/// decision.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) struct KeptRows {
+    rows: Vec<Candidate>,
+    stands: Standing,
+    rested: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The buffer for a writer that keeps no word of its rows: a draw, a
+    /// record written alone, and a list whose rows the decision writes
+    /// over behind the write. No rows stand in it from this call on, and
+    /// the next [`PoolRecords::write_kept`] is a whole one.
+    #[inline]
+    pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
+        self.stands = Standing::default();
+        &mut self.rows
+    }
 }
 
 /// What one thread keeps for its decisions over records: the records and

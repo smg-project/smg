@@ -1073,8 +1073,400 @@ fn a_relayed_event_is_parsed_once() {
         "the relayed response.completed's allocation calls changed"
     );
 }
+/// A handler of a request that declares the function `app_fn` itself, with
+/// a session that does not expose it: the client runs that function.
+fn handler_with_a_client_function() -> StreamingToolHandler {
+    StreamingToolHandler::with_starting_index(0)
+        .with_client_functions(Some(Arc::new(HashSet::from(["app_fn".to_string()]))))
+}
+
+fn client_call_event(kind: &str, index: usize) -> (String, String) {
+    let event = format!("response.{kind}");
+    let data = match kind {
+        "function_call_arguments.done" => json!({
+            "type": event, "output_index": index, "item_id": "fc_app", "arguments": "{}"
+        }),
+        _ => json!({
+            "type": event,
+            "output_index": index,
+            "item": {
+                "type": "function_call", "id": "fc_app", "call_id": "call_app",
+                "name": "app_fn", "arguments": "{}"
+            }
+        }),
+    };
+    (event, data.to_string())
+}
+
+/// A call for a function the client runs is no pending call: each of its
+/// events is forwarded, none hands the turn to the tool loop, and the turn
+/// says it holds such a call.
+#[test]
+fn a_call_for_a_function_the_client_runs_is_never_handed_to_the_tool_loop() {
+    let mut handler = handler_with_a_client_function();
+    for kind in [
+        "output_item.added",
+        "function_call_arguments.done",
+        "output_item.done",
+    ] {
+        let (event, data) = client_call_event(kind, 0);
+        let action = handler.process_event(Some(&event), &data);
+        assert!(
+            matches!(action, StreamAction::Forward),
+            "{kind} is forwarded: {action:?}"
+        );
+        assert!(
+            handler.pending_calls.is_empty(),
+            "no pending call at {kind}"
+        );
+    }
+    assert!(handler.holds_client_call());
+    assert!(handler.take_pending_calls().is_empty());
+
+    let mut plain = StreamingToolHandler::with_starting_index(0);
+    let (event, data) = client_call_event("output_item.added", 0);
+    let _ = plain.process_event(Some(&event), &data);
+    assert!(!plain.holds_client_call());
+    assert_eq!(
+        plain.pending_calls.len(),
+        1,
+        "a request with no function of its own keeps the call pending"
+    );
+}
+
+/// The closing events of a call the client runs close no call of the
+/// session that still streams its arguments.
+#[test]
+fn the_closing_events_of_a_client_call_end_no_call_still_streaming() {
+    let mut handler = handler_with_a_client_function();
+    for value in [added(0, "fc_a", "call_a"), delta(0, "fc_a", "{\"q\":")] {
+        let _ = handler.process_parsed(None, &value);
+    }
+    for kind in [
+        "output_item.added",
+        "function_call_arguments.done",
+        "output_item.done",
+    ] {
+        let (event, data) = client_call_event(kind, 1);
+        let action = handler.process_event(Some(&event), &data);
+        assert!(
+            matches!(action, StreamAction::Forward),
+            "{kind} is forwarded: {action:?}"
+        );
+    }
+    assert!(
+        handler.take_pending_calls().is_empty(),
+        "the session's call still streams"
+    );
+    assert_eq!(handler.pending_calls.len(), 1);
+}
+
+fn empty_arguments_done() -> String {
+    json!({
+        "type": "response.function_call_arguments.done",
+        "output_index": 0,
+        "item_id": "fc_test"
+    })
+    .to_string()
+}
+
+/// An upstream may close the arguments of a call by a
+/// `function_call_arguments.done` event that carries none and write them on
+/// the closing item alone: the call is handed over once, at its closing
+/// item, with that item's arguments.
+#[test]
+fn an_arguments_done_event_with_no_arguments_waits_for_the_closing_item() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+
+    let at_arguments = handler.process_event(
+        Some("response.function_call_arguments.done"),
+        &empty_arguments_done(),
+    );
+    assert!(
+        matches!(at_arguments, StreamAction::Drop),
+        "nothing is handed over yet: {at_arguments:?}"
+    );
+    assert!(handler.take_pending_calls().is_empty());
+
+    let done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "id": "fc_test",
+            "call_id": "call_test",
+            "name": "image_generation",
+            "arguments": CLOSING_ARGUMENTS,
+            "status": "completed"
+        }
+    })
+    .to_string();
+    let at_item = handler.process_event(Some("response.output_item.done"), &done);
+    assert!(
+        matches!(
+            at_item,
+            StreamAction::ExecuteTools {
+                forward_triggering_event: false
+            }
+        ),
+        "{at_item:?}"
+    );
+    let handed: Vec<String> = handler
+        .take_pending_calls()
+        .into_iter()
+        .map(|call| call.arguments_buffer)
+        .collect();
+    assert_eq!(handed, [CLOSING_ARGUMENTS]);
+    assert!(
+        !handler.has_waiting_calls(),
+        "a call handed over waits for no closing item"
+    );
+}
+
+/// Where no closing item follows such an event, the end of the turn hands
+/// the call over with no arguments, as that event did.
+#[test]
+fn a_call_left_waiting_for_its_closing_item_is_handed_over_at_the_end_of_the_turn() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+    assert!(!handler.end_waiting_calls(), "a call still streaming waits");
+
+    let _ = handler.process_event(
+        Some("response.function_call_arguments.done"),
+        &empty_arguments_done(),
+    );
+    assert!(handler.end_waiting_calls());
+    let handed: Vec<String> = handler
+        .take_pending_calls()
+        .into_iter()
+        .map(|call| call.arguments_buffer)
+        .collect();
+    assert_eq!(handed, [""]);
+}
 
 /// Allocation calls of the relayed text delta above, today.
 const PINNED_DELTA_CALLS: usize = 13;
 /// Allocation calls of the relayed `response.completed` above, today.
 const PINNED_COMPLETED_CALLS: usize = 204;
+
+/// An item delta of the old shape at the index of a call the client runs is
+/// the client's event too: it is forwarded and makes no pending call.
+#[test]
+fn the_old_item_delta_of_a_client_call_makes_no_pending_call() {
+    let mut handler = handler_with_a_client_function();
+    let (event, data) = client_call_event("output_item.added", 0);
+    let _ = handler.process_event(Some(&event), &data);
+    let delta = json!({
+        "type": "response.output_item.delta", "output_index": 0,
+        "delta": { "type": "function_call", "arguments": "{}" }
+    })
+    .to_string();
+    let action = handler.process_event(Some("response.output_item.delta"), &delta);
+    assert!(matches!(action, StreamAction::Forward), "{action:?}");
+    assert!(handler.pending_calls.is_empty());
+}
+
+/// A call that item deltas of the old shape alone announce stays a pending
+/// call whatever its name, as before: its name may come in parts, so the
+/// rule for the client's functions reads the `output_item.added` event.
+#[test]
+fn a_call_the_old_item_delta_alone_announces_stays_a_pending_call() {
+    let mut handler = handler_with_a_client_function();
+    let delta = json!({
+        "type": "response.output_item.delta", "output_index": 0,
+        "delta": {
+            "type": "function_call", "call_id": "call_app", "name": "app_fn",
+            "arguments": "{}"
+        }
+    })
+    .to_string();
+    let action = handler.process_event(Some("response.output_item.delta"), &delta);
+    assert!(matches!(action, StreamAction::Buffer), "{action:?}");
+    assert_eq!(handler.pending_calls.len(), 1);
+    assert!(!handler.holds_client_call());
+}
+
+/// The open calls of a turn are found by output index: a closing event
+/// closes every entry of its index, one the upstream announced twice too,
+/// and a cut takes the rest in the order they opened, each with the
+/// arguments streamed for it.
+#[test]
+fn a_closing_event_closes_its_index_and_a_cut_takes_the_rest_in_order() {
+    let mut handler = handler_with_a_client_function();
+    for index in [0, 1, 2, 1, 3] {
+        let (event, data) = client_call_event("output_item.added", index);
+        handler.process_event(Some(&event), &data);
+    }
+    let delta = json!({
+        "type": "response.function_call_arguments.delta", "output_index": 3, "delta": "{\"a\":1}"
+    });
+    handler.process_event(
+        Some("response.function_call_arguments.delta"),
+        &delta.to_string(),
+    );
+    let (event, data) = client_call_event("output_item.done", 1);
+    handler.process_event(Some(&event), &data);
+
+    let open = handler.take_open_items();
+    let indices: Vec<usize> = open.iter().map(|(index, _)| *index).collect();
+    assert_eq!(indices, [0, 2, 3]);
+    assert!(
+        open[2].1["arguments"]
+            .as_str()
+            .is_some_and(|arguments| arguments.ends_with("{\"a\":1}")),
+        "{:?}",
+        open[2]
+    );
+}
+
+/// The steps a turn spends on its open items grow in step with the items it
+/// opens and closes: twice the items take less than three times the steps.
+#[test]
+fn the_steps_of_a_turn_grow_with_its_items() {
+    let steps = |calls: usize| {
+        let mut handler = handler_with_a_client_function();
+        for index in [0, 0].into_iter().chain(1..=calls) {
+            let (event, data) = client_call_event("output_item.added", index);
+            handler.process_event(Some(&event), &data);
+        }
+        for index in (1..=calls).rev() {
+            let (event, data) = client_call_event("output_item.done", index);
+            handler.process_event(Some(&event), &data);
+        }
+        handler.open_items.steps
+    };
+    let (one, two, four) = (steps(250), steps(500), steps(1000));
+    assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
+}
+
+/// The steps stay in step with the items when a turn opens many at once,
+/// closes all but one and then streams short-lived ones: a compaction of
+/// the few left open walks no map sized for the peak.
+#[test]
+fn the_steps_after_a_peak_grow_with_its_items() {
+    let steps = |calls: usize| {
+        let mut handler = handler_with_a_client_function();
+        let peak = (0..=calls).map(|index| ("output_item.added", index));
+        let closes = (1..=calls).rev().map(|index| ("output_item.done", index));
+        let short = (calls + 1..=2 * calls)
+            .flat_map(|index| [("output_item.added", index), ("output_item.done", index)]);
+        for (kind, index) in peak.chain(closes).chain(short) {
+            let (event, data) = client_call_event(kind, index);
+            handler.process_event(Some(&event), &data);
+        }
+        handler.open_items.steps
+    };
+    let (one, two, four) = (steps(250), steps(500), steps(1000));
+    assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
+}
+
+/// A delta allocates neither the key of the list it extends nor a string for
+/// the obfuscation text it carries, which is written into the buffer kept for
+/// it: a run of deltas allocates the growth of its buffers alone.
+mod kept_copies {
+    use serde_json::{json, Value};
+
+    use crate::{openai::mcp::StreamingToolHandler, test_support::counting_alloc};
+
+    const RUNS: usize = 64;
+
+    fn added(index: usize, item: Value) -> Value {
+        json!({"type": "response.output_item.added", "output_index": index, "item": item})
+    }
+
+    fn call() -> Value {
+        json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+            "arguments": ""
+        })
+    }
+
+    fn args_delta() -> Value {
+        json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_1",
+            "output_index": 1, "delta": "abcd", "obfuscation": "Xy12AbCd"
+        })
+    }
+
+    fn item_delta() -> Value {
+        json!({
+            "type": "response.output_item.delta", "output_index": 1,
+            "delta": {"type": "function_call", "arguments": "abcd", "obfuscation": "Xy12AbCd"}
+        })
+    }
+
+    /// Allocation calls of `RUNS` deltas, behind one delta that is not counted.
+    fn calls_of_runs(handler: &mut StreamingToolHandler, event: &Value) -> usize {
+        let _ = handler.process_parsed(None, event);
+        let before = counting_alloc::calls();
+        for _ in 0..RUNS {
+            let _ = handler.process_parsed(None, event);
+        }
+        counting_alloc::calls() - before
+    }
+
+    #[test]
+    fn a_text_delta_behind_a_hand_over_copies_no_key() {
+        let mut handler = StreamingToolHandler::with_starting_index(3);
+        handler.process_parsed(None, &added(1, call()));
+        handler.process_parsed(
+            None,
+            &json!({
+                "type": "response.function_call_arguments.done", "output_index": 1,
+                "item_id": "fc_1", "arguments": "{}"
+            }),
+        );
+        assert_eq!(handler.take_pending_calls().len(), 1);
+        let message = json!({
+            "type": "message", "id": "msg_2", "status": "in_progress", "role": "assistant",
+            "content": []
+        });
+        handler.process_parsed(None, &added(2, message));
+        let delta = json!({
+            "type": "response.output_text.delta", "item_id": "msg_2", "output_index": 2,
+            "content_index": 0, "delta": "abcd"
+        });
+
+        let calls = calls_of_runs(&mut handler, &delta);
+
+        assert!(calls < RUNS / 4, "{calls} calls for {RUNS} deltas");
+    }
+
+    #[test]
+    fn a_loop_call_delta_writes_its_obfuscation_in_place() {
+        for event in [args_delta(), item_delta()] {
+            let mut handler = StreamingToolHandler::with_starting_index(0);
+            handler.process_parsed(None, &added(1, call()));
+
+            let calls = calls_of_runs(&mut handler, &event);
+
+            assert!(calls < RUNS / 4, "{calls} calls for {RUNS} deltas: {event}");
+
+            // Behind the count: a delta with another text, then the closing
+            // event, hands over a call that holds the newer text.
+            let at = if event["type"] == "response.output_item.delta" {
+                "/delta/obfuscation"
+            } else {
+                "/obfuscation"
+            };
+            let mut newer = event.clone();
+            *newer.pointer_mut(at).expect("an obfuscation text") = json!("Zz98YxWv");
+            handler.process_parsed(None, &newer);
+            handler.process_parsed(
+                None,
+                &json!({
+                    "type": "response.function_call_arguments.done", "item_id": "fc_1",
+                    "output_index": 1, "arguments": "{}"
+                }),
+            );
+            let handed = handler.take_pending_calls();
+            assert_eq!(handed.len(), 1, "{event}");
+            assert_eq!(
+                handed[0].last_obfuscation.as_deref(),
+                Some("Zz98YxWv"),
+                "{event}"
+            );
+        }
+    }
+}

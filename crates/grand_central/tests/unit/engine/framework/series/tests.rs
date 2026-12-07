@@ -1,0 +1,346 @@
+//! The cases of the engine's series as text: what a scrape's page holds of
+//! an engine's counts and load limits, row for row. Each case hands the
+//! text the rows the engine's own readers tell (`Admitted::counts`,
+//! `Admitted::tickets`, `Admitted::uses`), so the text is held apart from
+//! what an engine counts. The cases of the counts themselves stand with the
+//! engine's own (tests/unit/engine/in_process/admitted), and so does the
+//! case that an engine with no admission on leaves a page as it was.
+//!
+//! No classic policy keeps an admission, so these series have no classic
+//! reference: the page is held to the design's table of series, name for
+//! name and label for label.
+
+use super::*;
+
+mod limits;
+
+/// One count as the engine tells it.
+fn count(
+    admission: &str,
+    band: Option<i32>,
+    result: AdmissionResult,
+    count: u64,
+) -> AdmissionCount<'_> {
+    AdmissionCount {
+        admission,
+        band,
+        result,
+        count,
+    }
+}
+
+/// One load limit as the engine tells it: the load limit at `.2` of the
+/// admission `.0` in the pool of the model `.1`, what its workers hold over
+/// what they can hold, and the workers it counts.
+type LoadLimit<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
+
+/// The tickets of `admission` as the engine tells them where none ended:
+/// each of `bands` at zero, the contract's four by number and the others
+/// as `None`, and no wait. Its document states no age.
+fn no_ticket<'a>(admission: &'a str, bands: &[Option<i32>]) -> TicketCounts<'a> {
+    let places = [Some(200), Some(100), Some(0), Some(-100), None];
+    TicketCounts {
+        admission,
+        ages: false,
+        ended: places.map(|band| bands.contains(&band).then_some((band, [0; 6]))),
+        waits: [0; 13],
+        waited_micros: 0,
+    }
+}
+
+/// The page of `counts`, of `tickets`, each with the tickets its admission
+/// holds now, and of `load_limits`, told in that order behind an earlier
+/// family's text: what the writer appends.
+fn page(
+    counts: &[AdmissionCount<'_>],
+    tickets: &[(TicketCounts<'_>, u32)],
+    load_limits: &[LoadLimit<'_>],
+) -> String {
+    let earlier = "# an earlier family's last line\n";
+    let mut text = Text::default();
+    counts.iter().for_each(|told| text.count(told));
+    for (told, waiting) in tickets {
+        text.tickets(told, *waiting);
+    }
+    for (names, (used, limit), workers) in load_limits {
+        text.load_limit(*names, ratio(*used, *limit), *workers);
+    }
+    let mut out = String::from(earlier);
+    text.write(&mut out);
+    assert!(out.starts_with(earlier), "{out}");
+    out.split_off(earlier.len())
+}
+
+/// The rows of `page` that are no head line of a family.
+fn rows(page: &str) -> Vec<&str> {
+    page.lines().filter(|row| !row.starts_with('#')).collect()
+}
+
+/// An engine that tells nothing writes nothing: its host's page shows
+/// none of the six names, and what stood on the page stands.
+#[test]
+fn nothing_told_writes_nothing() {
+    assert_eq!(page(&[], &[], &[]), "");
+}
+
+/// One admission that holds one of the contract's bands and every other
+/// band as one, with one load limit: the whole text. Each of the six families
+/// stands once, under its help and its type. A count is written as told,
+/// a zero too. No ticket is issued under count-only, so each band reads
+/// zero under each end of a ticket, and the admission reads zero tickets
+/// held and an empty histogram of the wait, under each of its bounds.
+#[test]
+fn a_page_holds_each_family_once_with_its_rows() {
+    let counts = [
+        count("low", Some(-100), AdmissionResult::Passed, 7),
+        count("low", Some(-100), AdmissionResult::WouldHold, 2),
+        count("low", None, AdmissionResult::Passed, 0),
+        count("low", None, AdmissionResult::WouldHold, 0),
+    ];
+    let tickets = [(no_ticket("low", &[Some(-100), None]), 0)];
+    let load_limits = [(("low", "sample-model", 0), (3.0, 12.0), 4)];
+    let expected = "\
+# HELP smg_policy_admission_requests_total Requests of a held band by their first answer.
+# TYPE smg_policy_admission_requests_total counter
+smg_policy_admission_requests_total{admission=\"low\",band=\"-100\",result=\"passed\"} 7
+smg_policy_admission_requests_total{admission=\"low\",band=\"-100\",result=\"would-hold\"} 2
+smg_policy_admission_requests_total{admission=\"low\",band=\"other\",result=\"passed\"} 0
+smg_policy_admission_requests_total{admission=\"low\",band=\"other\",result=\"would-hold\"} 0
+# HELP smg_policy_admission_tickets_total Tickets by their end.
+# TYPE smg_policy_admission_tickets_total counter
+smg_policy_admission_tickets_total{admission=\"low\",band=\"-100\",end=\"turn\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"-100\",end=\"waited\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"-100\",end=\"closed\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"-100\",end=\"client\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"-100\",end=\"abandoned\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"other\",end=\"turn\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"other\",end=\"waited\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"other\",end=\"closed\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"other\",end=\"client\"} 0
+smg_policy_admission_tickets_total{admission=\"low\",band=\"other\",end=\"abandoned\"} 0
+# HELP smg_policy_admission_held The tickets held now.
+# TYPE smg_policy_admission_held gauge
+smg_policy_admission_held{admission=\"low\"} 0
+# HELP smg_policy_admission_wait_seconds How long a ticket waited.
+# TYPE smg_policy_admission_wait_seconds histogram
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"0.01\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"0.05\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"0.1\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"0.5\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"1\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"5\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"10\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"30\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"60\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"300\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"900\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"3600\"} 0
+smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"+Inf\"} 0
+smg_policy_admission_wait_seconds_sum{admission=\"low\"} 0
+smg_policy_admission_wait_seconds_count{admission=\"low\"} 0
+# HELP smg_policy_admission_load_limit_use_ratio A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.
+# TYPE smg_policy_admission_load_limit_use_ratio gauge
+smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 0.25
+# HELP smg_policy_admission_load_limit_workers The workers a load limit counts. Zero says its reports are stale.
+# TYPE smg_policy_admission_load_limit_workers gauge
+smg_policy_admission_load_limit_workers{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 4
+";
+    assert_eq!(page(&counts, &tickets, &load_limits), expected);
+}
+
+/// Two admissions, the second's counts told between two bands of the first:
+/// each has its own rows once, in the order its tickets are told. An
+/// admission with no load limit yet has its counts and no row of a load
+/// limit, and a page with no load limit holds four families.
+#[test]
+fn each_admission_has_its_own_rows_once() {
+    let counts = [
+        count("low", Some(-100), AdmissionResult::Passed, 1),
+        count("bulk", Some(-100), AdmissionResult::Passed, 0),
+        count("low", Some(0), AdmissionResult::Passed, 3),
+        count("low", Some(0), AdmissionResult::WouldHold, 0),
+        count("bulk", Some(-100), AdmissionResult::WouldHold, 5),
+        count("low", Some(-100), AdmissionResult::WouldHold, 0),
+    ];
+    let tickets = [
+        (no_ticket("low", &[Some(0), Some(-100)]), 0),
+        (no_ticket("bulk", &[Some(-100)]), 0),
+    ];
+    let told = page(&counts, &tickets, &[]);
+    let of = |family: &str| -> Vec<&str> {
+        let own = |row: &&str| row.starts_with(family);
+        rows(&told).into_iter().filter(own).collect()
+    };
+    assert_eq!(
+        of("smg_policy_admission_held"),
+        [
+            "smg_policy_admission_held{admission=\"low\"} 0",
+            "smg_policy_admission_held{admission=\"bulk\"} 0",
+        ]
+    );
+    // Thirteen buckets, a sum and a count each.
+    assert_eq!(of("smg_policy_admission_wait_seconds").len(), 30);
+    assert_eq!(of("smg_policy_admission_requests_total").len(), 6);
+    // Three bands were told, each under the five ends of a ticket.
+    assert_eq!(of("smg_policy_admission_tickets_total").len(), 15);
+    assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+    assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
+}
+
+/// An admission that holds requests answers by four names, and each
+/// count is written under its answer's name. Its tickets are written as
+/// the engine counted them: each band's tickets under their end, in the
+/// order of the ends, and the tickets it holds now. A bucket of the wait
+/// counts every wait at or under its bound, so the cells are summed
+/// upward and the last sum is the histogram's count: one wait a ticket
+/// that ended. The waits' sum is told in seconds.
+#[test]
+fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
+    let counts = [
+        count("low", Some(0), AdmissionResult::Passed, 4),
+        count("low", Some(0), AdmissionResult::Held, 17),
+        count("low", Some(0), AdmissionResult::Full, 2),
+        count("low", Some(0), AdmissionResult::Closed, 1),
+    ];
+    let tickets = TicketCounts {
+        ended: [None, None, Some((Some(0), [4, 2, 1, 3, 1, 0])), None, None],
+        waits: [3, 0, 2, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1],
+        waited_micros: 1_234_567_000,
+        ..no_ticket("low", &[])
+    };
+    let told = page(&counts, &[(tickets, 6)], &[]);
+    let rows = rows(&told);
+    assert_eq!(
+        rows[..10],
+        [
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"passed\"} 4",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"held\"} 17",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"full\"} 2",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"closed\"} 1",
+            "smg_policy_admission_tickets_total{admission=\"low\",band=\"0\",end=\"turn\"} 4",
+            "smg_policy_admission_tickets_total{admission=\"low\",band=\"0\",end=\"waited\"} 2",
+            "smg_policy_admission_tickets_total{admission=\"low\",band=\"0\",end=\"closed\"} 1",
+            "smg_policy_admission_tickets_total{admission=\"low\",band=\"0\",end=\"client\"} 3",
+            "smg_policy_admission_tickets_total{admission=\"low\",band=\"0\",end=\"abandoned\"} 1",
+            "smg_policy_admission_held{admission=\"low\"} 6",
+        ]
+    );
+    let summed = [3, 3, 5, 5, 6, 6, 6, 6, 10, 10, 10, 10];
+    let buckets = WAIT_BOUNDS.iter().zip(summed).map(|(bound, under)| {
+        format!(
+            "smg_policy_admission_wait_seconds_bucket{{admission=\"low\",le=\"{bound}\"}} {under}"
+        )
+    });
+    let last = [
+        "smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"+Inf\"} 11",
+        "smg_policy_admission_wait_seconds_sum{admission=\"low\"} 1234.567",
+        "smg_policy_admission_wait_seconds_count{admission=\"low\"} 11",
+    ];
+    let wait: Vec<String> = buckets.chain(last.map(str::to_owned)).collect();
+    assert_eq!(rows[10..], wait);
+    assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+}
+
+/// The end `aged` is an ageing admission's: one whose entries of `bands`
+/// state a threshold writes it behind the five others, a zero too. An
+/// admission that states no such word writes its five ends as it did,
+/// and the sixth only where its name counted an aged ticket under an
+/// earlier document.
+#[test]
+fn the_end_aged_is_written_for_an_admission_that_ages() {
+    let ends = |tickets: TicketCounts<'_>| -> Vec<String> {
+        let told = page(&[], &[(tickets, 0)], &[]);
+        let own = |row: &&str| row.starts_with("smg_policy_admission_tickets_total");
+        let own = rows(&told).into_iter().filter(own);
+        own.map(str::to_owned).collect()
+    };
+    let aged = |count: u64| {
+        format!("smg_policy_admission_tickets_total{{admission=\"low\",band=\"0\",end=\"aged\"}} {count}")
+    };
+    let plain = no_ticket("low", &[Some(0)]);
+    let unaged = ends(plain);
+    assert_eq!(
+        unaged.len(),
+        5,
+        "no row is new without the word: {unaged:?}"
+    );
+    assert!(unaged.iter().all(|row| !row.contains("aged")), "{unaged:?}");
+
+    let ageing = ends(TicketCounts {
+        ages: true,
+        ..plain
+    });
+    assert_eq!(ageing[..5], unaged[..], "the five ends stand as they stood");
+    assert_eq!(ageing[5..], [aged(0)]);
+
+    let counted = ends(TicketCounts {
+        ended: [None, None, Some((Some(0), [0, 0, 0, 0, 0, 2])), None, None],
+        ..plain
+    });
+    assert_eq!(counted[5..], [aged(2)], "a name keeps what it counted");
+}
+
+/// Each bound of the wait is labelled by the seconds the engine counts
+/// it by, one label a bound and in the engine's order: a wait is counted
+/// in microseconds and read in seconds.
+#[test]
+fn a_bound_of_the_wait_is_labelled_by_the_seconds_it_is_counted_by() {
+    for (label, micros) in WAIT_BOUNDS.iter().zip(WAIT_BOUNDS_MICROS) {
+        let seconds: f64 = label.parse().expect("a number of seconds");
+        assert_eq!(seconds * 1_000_000.0, micros as f64, "{label}");
+    }
+}
+
+/// A load limit that counts no worker has no ceiling to stand under. Its
+/// pool has no room, so its ratio reads 1, where a crossed load limit
+/// begins, and its workers read zero: the alarm of stale reports. A load
+/// limit over its ceiling reads above 1.
+#[test]
+fn a_line_with_no_worker_reads_a_crossed_line() {
+    let load_limits = [
+        (("low", "m", 0), (0.0, 0.0), 0),
+        (("low", "m", 1), (9.0, 6.0), 3),
+    ];
+    assert_eq!(
+        rows(&page(&[], &[], &load_limits)),
+        [
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"0\"} 1",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"1\"} 1.5",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"0\"} 0",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"1\"} 3",
+        ]
+    );
+}
+
+/// A model's id is any text, and an admission's name is its document's.
+/// The three characters the text form escapes in a label's value are
+/// escaped in both, so a row stays one line with its labels.
+#[test]
+fn a_label_value_is_escaped() {
+    let odd = "a\"b\\c\nd";
+    let load_limits = [((odd, odd, 0), (1.0, 2.0), 1)];
+    let counts = [count(odd, None, AdmissionResult::WouldHold, 1)];
+    let told = page(&counts, &[(no_ticket(odd, &[None]), 0)], &load_limits);
+    let wait = |row: &&str| row.starts_with("smg_policy_admission_wait_seconds");
+    let name = "admission=\"a\\\"b\\\\c\\nd\"";
+    assert_eq!(rows(&told).into_iter().filter(wait).count(), 15);
+    for row in rows(&told).into_iter().filter(wait) {
+        assert!(row.contains(name), "{row}");
+    }
+    let others: Vec<&str> = rows(&told).into_iter().filter(|row| !wait(row)).collect();
+    assert_eq!(
+        others,
+        [
+            "smg_policy_admission_requests_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",result=\"would-hold\"} 1",
+            "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"turn\"} 0",
+            "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"waited\"} 0",
+            "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"closed\"} 0",
+            "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"client\"} 0",
+            "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"abandoned\"} 0",
+            "smg_policy_admission_held{admission=\"a\\\"b\\\\c\\nd\"} 0",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 0.5",
+            "smg_policy_admission_load_limit_workers{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 1",
+        ]
+    );
+    assert_eq!(escaped("plain-model"), "plain-model");
+}

@@ -1,12 +1,15 @@
 # The built-in stages
 
-A profile of a policy spec names its stages: some filters, some scorers and one picker. This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
+A profile of a policy spec names its stages: some filters, some scorers and one picker.
+This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
 
-The [README](../README.md#built-in-stages) has the short tables. The [policy spec's page](policy-spec.md) shows where a profile names its stages.
+[The reference tables](reference-tables.md) have the short tables.
+The [policy spec's page](policy-spec.md) shows where a profile names its stages.
 
 ## Filters
 
-A *hard* filter may drop every worker. A *soft* filter steps aside when it would drop the last ones.
+A *hard* filter may drop every worker.
+A *soft* filter steps aside when it would drop the last ones.
 
 <!-- filters: begin -->
 | Name | Kind | What it reads | What it keeps |
@@ -18,14 +21,21 @@ A *hard* filter may drop every worker. A *soft* filter steps aside when it would
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
 <!-- filters: end -->
 
-No filter takes a parameter under its bare name. `has-room` alone can be written with a rule.
+No filter takes a parameter under its bare name.
+`has-room` alone can be written with a rule.
 
 ### `not-overloaded`
 
-- No policy spec names an overload threshold. A worker's registration states the worker's thresholds.
+- No policy spec names an overload threshold.
+  A worker's registration states the worker's thresholds.
+
 - Without them a worker takes its program's default: 8 queued requests and 0.8 active KV usage, unless the program sets others.
-- A worker of the `external` runtime takes no default when it registers. A standalone controller judges it by its registration's thresholds alone.
+
+- A worker of the `external` runtime takes no default when it registers.
+  A standalone controller judges it by its registration's thresholds alone.
+
 - The binding's `overload` block switches that default on or off.
+
 - [Overload](policy-spec.md#overload) has the rules for each host.
 
 ### The host's two bits
@@ -33,11 +43,18 @@ No filter takes a parameter under its bare name. `has-room` alone can be written
 `has-capacity` and the bare `has-room` each read a bit the host sets.
 
 - The room `has-room` asks about is a free one, or the room the request holds there already.
+
 - A row the store builds reads both bits open.
+
 - For capacity, the host that asks gates it at its own commit.
-- On a pair's prefill side, a shed under `has-capacity` says a wait for room. Where the side's own run sheds, a picker's decline aside, it is named for a prefill with an open partner that stands but for its limit.
+
+- On a pair's prefill side, a shed under `has-capacity` says a wait for room.
+  Where the side's own run sheds, a picker's decline aside, it is named for a prefill with an open partner that stands but for its limit.
+
 - It is named too where the pair's default takes a prefill at its limit, under a profile that lists it as a hard filter.
+
 - Behind the pair's default and its question of saturation, where no prefill at the request's places stands but for the limit, the side's stage is read with it set aside.
+
 - The limit's place on that side changes no answer there, under filters whose word on a row does not turn on how often they are asked.
 
 ### `has-room` with a rule
@@ -59,25 +76,46 @@ profiles:
 ```
 
 - A worker has room where `used <= (1 - headroom) * capacity`.
+
 - `used` adds each named value times its coefficient, in the document's units.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
+
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.
+
 - `request.max_output_tokens` is the most tokens the request's answer may hold.
-- Under a capacity that is a number, `used` names at least one field or signal of the worker. The request's own values alone are refused there: every worker would read the same sum.
+
+- Under a capacity that is a number, `used` names at least one field or signal of the worker.
+  The request's own values alone are refused there: every worker would read the same sum.
+
 - A worker that lacks a named value has no room: one with no report under a `load.` name, or one whose report does not count its resident tokens.
+
 - Under `view.max_report_age_ms` an older report reads as none.
-- The filter stays soft. Where no worker has room, every worker stands, and the filter sheds nothing.
+
+- The filter stays soft.
+  Where no worker has room, every worker stands, and the filter sheds nothing.
+
 - A `sent.` name reads the profile's count of sends, so the profile may set `sent_ttl_ms`.
+
 - `capacity` is a number above zero, or a declared signal written `signal.<name>`.
+
 - A worker whose capacity reads zero or less has no room, and so has one whose capacity has no fresh value.
+
 - `headroom` is from 0 to under 1, and zero where the rule leaves it out.
+
 - An empty map is refused by the part it lacks.
-- A null under the name is refused with both forms named: a rule with `used` and `capacity`, or the bare name, which reads the host's bit. That holds whichever reader takes the document.
-- A profile that names the rule is asked a filter at a time. The bare name still folds into the one test of a row.
+
+- A null under the name is refused with both forms named: a rule with `used` and `capacity`, or the bare name, which reads the host's bit.
+  That holds whichever reader takes the document.
+
+- A profile that names the rule is asked a filter at a time.
+  The bare name still folds into the one test of a row.
 
 ## Scorers
 
-Every scorer takes a `weight`: a finite number above zero, 1 by default. The weights' sum and its reciprocal must be finite. A fraction's range includes its ends unless its line says otherwise.
+Every scorer takes a `weight`: a finite number above zero, 1 by default.
+The weights' sum and its reciprocal must be finite.
+A fraction's range includes its ends unless its line says otherwise.
 
 <!-- scorers: begin -->
 | Name | What it reads | What it favors |
@@ -100,9 +138,15 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 ### `least-load`
 
 - The wait is estimated from queued and running token work, the drain rate and active KV pressure.
+
 - With no reports the scorer uses the counts of requests in flight.
-- It reads its sends from the profile's tally of sends. `StageBuild::dispatch_credit` hands a registered scorer that tally, and the `sent.` terms of `least-cost` read it. So a profile records each send once.
+
+- It reads its sends from the profile's tally of sends.
+  `StageBuild::dispatch_credit` hands a registered scorer that tally, and the `sent.` terms of `least-cost` read it.
+  So a profile records each send once.
+
 - The profile's `sent_ttl_ms` ends a send for this scorer too.
+
 - A send that states no size counts at `mean_prefill_tokens`.
 
 | Parameter | Default | Bound |
@@ -116,45 +160,128 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 ### `prefix-affinity`
 
 - A hit the index names counts at any depth.
+
 - A predicted hit must exceed `threshold`.
-- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
+
+- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
+
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses `spill.uncached_credit: true`.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
-- A holder stands at `match / (1 + decay * x)`. `x` is its waiting uncached tokens above the least among the holders that report, in blocks, over the request's blocks.
+- A holder stands at `match / (1 + decay * x)`.
+  `x` is its waiting uncached tokens above the least among the holders that report, in blocks, over the request's blocks.
+
 - The holders of the highest standing lead, each within the spill rule at the price of its own match.
-- A holder with no report is not decayed and sets no floor. Where no holder reports, nobody is decayed.
+
+- A holder with no report is not decayed and sets no floor.
+  Where no holder reports, nobody is decayed.
+
 - A report of a queue's depth alone reads as no backlog, as in the classic policy: that holder sets the floor.
+
 - The workers a tree's match names stand at 1 each before the decay.
-- A backlog is read in 32 bits, from a report no older than the profile reads. The classic policy holds it in 64 and reads its monitor's last snapshot.
-- A decay weighs every holder, as the classic policy decays each one. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
+
+- A backlog is read in 32 bits, from a report no older than the profile reads.
+  The classic policy holds it in 64 and reads its monitor's last snapshot.
+
+- A decay weighs every holder, as the classic policy decays each one.
+  Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders.
+  One that more hold reads the whole pool.
 
 Under a `temperature` above zero the stage draws which match leads, among the workers that hold a part of the prefix:
 
-- A holder weighs `exp((held - deepest) / (spread * temperature))`. `held` is the depth the stage ranks the holder by. `spread` is the deepest match less the shallowest.
-- So a deepest holder weighs 1 and a shallowest `exp(-1 / temperature)`. A worker that holds nothing is never drawn.
-- The holder drawn names its match. Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
-- Holders of one match are one group, so nothing is drawn. Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+- A holder weighs `exp((held - deepest) / (spread * temperature))`.
+  `held` is the depth the stage ranks the holder by.
+  `spread` is the deepest match less the shallowest.
+
+- So a deepest holder weighs 1 and a shallowest `exp(-1 / temperature)`.
+  A worker that holds nothing is never drawn.
+
+- The holder drawn names its match.
+  Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
+
+- Holders of one match are one group, so nothing is drawn.
+  Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+
 - The draw reads the request's seed and the holder's id, so a decision replays.
-- The draw weighs every holder, as the classic policy reads each one under a temperature. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
+
+- The draw weighs every holder, as the classic policy reads each one under a temperature.
+  Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders.
+  One that more hold reads the whole pool.
+
 - Under a `decay`, `held` is the decayed match.
 
 Under an `accounting_ttl_ms` above zero a request the profile sent names its worker before the engine reports its blocks:
 
-- The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send. Each send arms the time again.
-- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
-- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
-- On a pair plan each side reads under its own profile's time.
-- A stage whose `source` is `merged` reads the time. Under another source the stage is the one with no time.
-- For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does. Past the index's own depth it takes no decay, and its worker sets no floor.
-- Such a stage is handed every holder. Its profile keeps its sample, and a request is named each worker the index or the record names. Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
-- One time names a block's whole group. A worker sent the block long before is named beside the one sent it now.
-- Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
-- The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
+- The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send.
+  Each send arms the time again.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events. The gateway's settings write the three flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
+
+- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
+
+- On a pair plan each side reads under its own profile's time.
+
+- A stage whose `source` is `merged` reads the time.
+  Under another source the stage is the one with no time.
+
+- For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does.
+  Past the index's own depth it takes no decay, and its worker sets no floor.
+
+- Such a stage is handed every holder.
+  Its profile keeps its sample, and a request is named each worker the index or the record names.
+  Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
+
+- One time names a block's whole group.
+  A worker sent the block long before is named beside the one sent it now.
+
+- Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
+
+- The record keys every block.
+  The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
+
+Under `spill.uncached_credit: true` a send to a worker that holds the request's head counts the prompt left to prefill:
+
+- The profile's tally of sends counts the send at its tokens less the tokens its decision says the worker holds.
+
+- The count is never under the mean prefill of the profile's `least-load`, or that parameter's default where the profile has none.
+  It is never over the whole prompt.
+
+- A decode's send, a send that states no size and a send whose decision states no holding count whole.
+
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost` and of `has-room`, and a stage that a host [registers](extending.md#register-a-rust-stage).
+  `resident-work` keeps a tally of its own, which counts each send whole.
+
+- Two profiles that differ in the word, or in that mean prefill, keep two tallies.
+
+- The decision states what the worker holds as a share of the request's blocks.
+  The classic policy subtracts the held tokens themselves.
+
+- The classic policy credits a remainder to a pick among the deepest holders its gate keeps, and the whole prompt to any other pick.
+  The engine credits by what the picked worker holds, whichever way it was picked.
+
+- A host that tells the engine a dispatch itself states no holding.
+  Each send counts whole there.
+
+- Beside a hash index a single request is decided inside a placement map its host lends.
+  Its pick of a worker the request's head names states the head in tokens, for the tally alone.
+  Any other pick there states nothing and counts whole.
+
+- The classic policy credits a holder of its map the boundary it holds.
+  It observes no match ratio under a hash index, and a host observes none from a map's head.
+
+- A profile with no reader of the tally keeps none.
+  The word validates there and does nothing.
+
+- A served controller files what its pick states on the lease's record, under a document that credits.
+  The dispatch it tells later counts the remainder by that statement.
+  A lease issued under a document that credits nothing counts whole.
+
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`.
+It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`.
+The gateway's settings write the four flags here.
+Beside `--cache-index hash` they leave the decay out: the classic hash decision reads none.
+The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -166,12 +293,16 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
+| `spill.uncached_credit` | `false` | `true` counts a send to a holder at the prompt left to prefill. |
 
 ### `kv-pressure`
 
 - The affinity stages that use the gate read the spread and the peak of reported active KV occupancy.
+
 - Each limit at 1 or above is off.
-- A profile has one gate: its `kv-pressure` entries write the same limits, or the document is refused. Limits that are off count as the same.
+
+- A profile has one gate: its `kv-pressure` entries write the same limits, or the document is refused.
+  Limits that are off count as the same.
 
 | Parameter | Default | Bound |
 |---|---|---|
@@ -181,11 +312,21 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 ### `warmup-slice`
 
 - The slice gives young or thin workers a share of the misses.
-- A single request warms nobody while the model's index of cache events holds no block. A pair's side still warms a young worker there. So does a profile with a plugin's stage, or with warm-up stages that rule differently.
-- Under a `tree` index a single request warms nobody either where `prefix-affinity` reads sent prefixes alone (`source: predictor`) and no other stage reads the index's holders. The slice takes no miss there and diverts no hit. A pair's side and those two profiles still warm.
+
+- A single request warms nobody while the model's index of cache events holds no block.
+  A pair's side still warms a young worker there.
+  So does a profile with a plugin's stage, or with warm-up stages that rule differently.
+
+- Under a `tree` index a single request warms nobody either where `prefix-affinity` reads sent prefixes alone (`source: predictor`) and no other stage reads the index's holders.
+  The slice takes no miss there and diverts no hit.
+  A pair's side and those two profiles still warm.
+
 - It can divert shallow hits to refill a thin cache.
+
 - It favors a warming worker on a miss only while that worker is under the profile's spill gate.
+
 - The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
+
 - Beside a `warmup-slice` those entries write the same two limits, or the document is refused.
 
 | Parameter | Default | Meaning |
@@ -200,7 +341,9 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 ### `bucket`
 
 - The scorer spills to the least booked worker when both spread thresholds are crossed.
+
 - At a phase other than prefill every worker ties.
+
 - The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
 | Parameter | Default | Bound |
@@ -211,7 +354,8 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 
 ### `consistent-hash`
 
-A load bound can pass the owner over. Both parameters are unset by default.
+A load bound can pass the owner over.
+Both parameters are unset by default.
 
 | Parameter | Default | Bound |
 |---|---|---|
@@ -222,7 +366,9 @@ A load bound can pass the owner over. Both parameters are unset by default.
 ### `resident-work`
 
 - The scorer uses the counts of requests in flight when no compared report counts resident tokens.
-- `request_tokens` is required. It is a whole number, zero included: the token cost added for each request.
+
+- `request_tokens` is required.
+  It is a whole number, zero included: the token cost added for each request.
 
 ### `least-cost`
 
@@ -232,90 +378,164 @@ A load bound can pass the owner over. Both parameters are unset by default.
 | `margin` | Zero. |
 | `unreported` | Required when a term reads a report or a signal. |
 
-**The terms.** `least-cost` adds each named value times its coefficient, in the document's units.
+**The terms.**
+`least-cost` adds each named value times its coefficient, in the document's units.
 
 - `candidate.in_flight` comes from the host.
+
 - The report gives `load.running`, `load.queued`, `load.waiting_uncached_tokens`, `load.kv_usage_permille`, `load.active_kv_permille` and `load.resident_tokens`.
+
 - `sent.requests` and `sent.tokens` come from the profile's count of sends.
+
 - A name written `signal.<name>` reads a signal the spec declares.
+
 - Resident tokens are present only when the report counts them.
+
 - Waiting tokens are missing when they read zero beside a queue: a report of a queue's depth alone carries no token count.
 
 For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for each queued request and 2.5 for each request in flight.
 
-**The sends.** `sent.requests` counts the requests the deciding host sent the worker that no report of it shows yet. `sent.tokens` counts the prompt tokens of those sends.
+**The sends.**
+`sent.requests` counts the requests the deciding host sent the worker that no report of it shows yet.
+`sent.tokens` counts the prompt tokens of those sends.
 
 - A send counts the tokens it stated, and a send of text alone its bytes over four.
+
 - A send that states no tokens and no text adds no tokens.
+
 - Both values are present for a worker with no report.
+
 - A stage that names `sent.tokens` asks its host for each request's size (`Needs::prompt_size`), as one that names `request.prompt_tokens` does.
+
 - So a host that can send a request on without reading its prompt reads the text under such a document.
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
 
-**When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
+**When a send starts counting.**
+A send counts from its dispatch, where its host says that the request went out.
+A pair's decode counts earlier, from the decision that issues its side.
 
-- A report sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the report is at least that long after it.
+- That is the pair's first decision, which names the decode beside its prefill.
+
+- Under `plans.pd-pair.decode: after-prefill` it is the decode's own decision.
+  A decode sent with no such decision counts from its dispatch.
+
+- A controller issues a side again where a late dispatch files its lease again: both sides of a pair, or its decode alone behind the prefill's end.
+  The decode counts from that issue too.
+
+- So a pair decided while an earlier pair's prefill runs reads that pair's decode as sent.
+
+- A decode that is issued and never sent counts until an event of the next list ends it.
+
+- A report sampled between that decision and the decode's dispatch ends the count early.
+  A profile's `sent_report_delay_ms` of a prefill's time or more keeps the decode counted through such a report.
+
+- A `least-load` that a host builds by hand counts every send from its dispatch, a pair's decode among them.
+
+**When a send stops counting.**
+A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
+
+- A report sampled at or after the send.
+  Where the profile sets `sent_report_delay_ms`, the report is at least that long after it.
+
 - The profile's `sent_ttl_ms`.
+
 - The worker is removed, joins again, is replaced or changes its number of ranks.
 
-A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send stops counting when the newest send of its fold does. A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
+A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones.
+A folded send stops counting when the newest send of its fold does.
+A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 These rules hold for the reports:
 
 - A standalone controller's decision is given its load monitor's newest snapshot, and a send ends at a report there too.
-- Such a controller gives none yet to a document that holds a stage that keeps reports. There no report ends a send: the other events of the list above do.
+
+- Such a controller gives none yet to a document that holds a stage that keeps reports.
+  There no report ends a send: the other events of the list above do.
+
 - A report older than `view.max_report_age_ms` still ends sends as a fresh one does.
+
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
+
 - A profile that sets `sent_ttl_ms` needs a stage that reads sends, and a `least-cost` with a `sent.` term is one.
 
-**A worker that lacks a value.** With `unreported: { over-least: { request_cost: 13 } }`, a row missing a named value costs 13 for each request in flight above the least reported cost. Where no row reports, it costs that above zero.
+**A worker that lacks a value.**
+With `unreported: { over-least: { request_cost: 13 } }`, a row missing a named value costs 13 for each request in flight above the least reported cost.
+Where no row reports, it costs that above zero.
 
 - The reported costs include their `sent.` terms.
+
 - A row priced over the least takes no `sent.` term of its own.
+
 - `unreported: missing-as-zero` sums the available named values and keeps a row's sends in its sum.
 
-**The margin.** The absolute margin and the relative share of the least cost's magnitude add together. Each row within that margin scores 1. With this scorer alone, `best` draws from those rows before the others.
+**The margin.**
+The absolute margin and the relative share of the least cost's magnitude add together.
+Each row within that margin scores 1.
+With this scorer alone, `best` draws from those rows before the others.
 
 **The bounds.**
 
 - A coefficient can be positive or negative, and must not be zero.
+
 - Every numeric setting is finite.
+
 - The weight, a coefficient's magnitude, the absolute margin and the request cost are at most `1e15`.
+
 - The relative margin is at most `1e6`.
+
 - Both parts of the margin and the request cost are zero or above.
 
 ### A request hashed by its text
 
 A host with no token ids can hash a request's text in their place.
 
-- It cuts the text into fixed windows of bytes and hashes each whole window, as many as the spec's stages read. A text shorter than one window, and not empty, is hashed whole.
+- It cuts the text into fixed windows of bytes and hashes each whole window, as many as the spec's stages read.
+  A text shorter than one window, and not empty, is hashed whole.
+
 - A window is the model's block size times four: 64 bytes at the default 16.
+
 - The request says `hash_kind: text` and states the window's size in bytes as its `block_size`.
+
 - It states no token count: its `prompt_tokens` is 0, and its `prompt_bytes` is the text's length in bytes.
+
 - Its `prompt_chars` is the length in characters, where a stage of the document reads a request's size.
 
 The stages read such a request's size in three ways:
 
 - A reader with no classic twin prices it by its bytes over four (`prompt_size()`): the request term of `has-room`, `cache_aware`, and the `sent.` terms for its send.
+
 - `least-load` and `resident-work` credit its send at their own mean prefill.
+
 - `bucket` sizes it by its characters.
 
 Over the wire these rules hold:
 
-- A frame carries the bytes over four as its one count. So a controller's stages read that number, `bucket` among them.
+- A frame carries the bytes over four as its one count.
+  So a controller's stages read that number, `bucket` among them.
+
 - A text request that carries hashes and states no window is refused.
+
 - A caller of the crate's shared link is refused it on its own side, and the stream it shares stays up.
+
 - The serial client sends it, reads the stream's refusal and opens another stream at its next ask.
 
-Under an index of the kind `tree`, `prefix-affinity` reads these hashes through the record of sent prefixes on a pair's side, under `source: merged` or `predictor`. So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
+Under an index of the kind `tree`, `prefix-affinity` reads these hashes through the record of sent prefixes on a pair's side, under `source: merged` or `predictor`.
+So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
 
-Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree. With no tree lent, or no entry named, the engine names it no holder. Under the kind `hash` no tree is asked for.
+Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree.
+A host that holds no text names it in its token tree by the hashes of its windows, as the stock controller does: that match is stated in bytes.
+With no tree lent, or no entry named, the engine names it no holder.
+Under the kind `hash` no tree is asked for.
 
 - Cache events are token blocks, so the index of cache events is never asked for a text request.
+
 - Where `prefix-affinity` reads the record of sent prefixes, it speaks for every worker of a text request's list, whatever the index holds for the worker.
+
 - Under an index of the kind `hash` the record keys no text request: [Index](policy-spec.md#index) has the rule.
-- A text request under a cache partition is hashed under the partition's whole identity, the extra key included. So it shares no window with a request of another partition.
+
+- A text request under a cache partition is hashed under the partition's whole identity, the extra key included.
+  So it shares no window with a request of another partition.
 
 ## Pickers
 
@@ -333,43 +553,82 @@ Under those two sources another single text request can be decided inside the st
 | `best-with-temperature` | The combined scores and the request's seed. | It draws a worker by score under its temperature, then each alternate among the workers left. |
 <!-- pickers: end -->
 
-- `best` takes `sample`, unset by default. Write `best: { sample: 16 }` for a sample. Valid sizes are 1 to 64.
+- `best` takes `sample`, unset by default.
+  Write `best: { sample: 16 }` for a sample.
+  Valid sizes are 1 to 64.
+
 - `power-of-two` and `power-of-two-count-first` require a scorer.
+
 - The validator refuses scorers with `manual`.
+
 - `best-with-temperature` requires `temperature`: a finite number, zero or above.
+
 - The other pickers take no parameter.
 
 ### `best-with-temperature`
 
-- A worker's weight is `exp((score - best) / (spread * temperature))`. `best` is the highest combined score among the workers compared. `spread` is the highest less the lowest.
-- So the best worker weighs 1 and the lowest `exp(-1 / temperature)`. A lower temperature favors the best worker more.
-- The pick is drawn by weight from the request's seed, so a decision replays. Each alternate is drawn the same way among the workers left.
-- At `temperature: 0` the picker is `best`: the same targets for the same seed. One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). Under this picker that veto stands for the key.
-- Where one pick decides a single request's place ([design, section 5.6](design.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate. This picker does not: at zero it still draws by the request's seed and names its alternates.
-- Where every score lies within the profile's tie band, the workers weigh alike. Elsewhere the band is not read: above zero, two workers that `best` ties are told apart by their scores.
-- Beside a `prefix-affinity` scorer the draw still covers every worker, one that holds none of the prefix among them. That scorer's own `temperature` draws among the holders alone.
+- A worker's weight is `exp((score - best) / (spread * temperature))`.
+  `best` is the highest combined score among the workers compared.
+  `spread` is the highest less the lowest.
 
-The classic `cache_aware` policy weighs by the same formula. It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew. This picker tempers the combined score over every worker the filters keep, so load is drawn too. The gateway's `--selection-temperature` is therefore written on [`prefix-affinity`](#prefix-affinity), not here.
+- So the best worker weighs 1 and the lowest `exp(-1 / temperature)`.
+  A lower temperature favors the best worker more.
+
+- The pick is drawn by weight from the request's seed, so a decision replays.
+  Each alternate is drawn the same way among the workers left.
+
+- At `temperature: 0` the picker is `best`: the same targets for the same seed.
+  One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
+  Under this picker that veto stands for the key.
+
+- Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
+  This picker does not: at zero it still draws by the request's seed and names its alternates.
+
+- Where every score lies within the profile's tie band, the workers weigh alike.
+  Elsewhere the band is not read: above zero, two workers that `best` ties are told apart by their scores.
+
+- Beside a `prefix-affinity` scorer the draw still covers every worker, one that holds none of the prefix among them.
+  That scorer's own `temperature` draws among the holders alone.
+
+The classic `cache_aware` policy weighs by the same formula.
+It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew.
+This picker tempers the combined score over every worker the filters keep, so load is drawn too.
+The gateway's `--selection-temperature` is therefore written on [`prefix-affinity`](#prefix-affinity), not here.
 
 ### `round-robin`
 
 - A single request's first attempt, held to no part of its list, takes its list's next worker where the filters keep it.
+
 - It does so at every list size where the list has a counter of its own, else from 16 workers.
+
 - Otherwise the picker advances a rotation for the set of survivors.
 
 ### `best` with a sample
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
-- A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
-- Under a `temperature` or a `decay` above zero `prefix-affinity` weighs every holder, and the host names every holder and every warming row. Where neither list is longer than the sample, both join the draw.
+
+- A scorer works on a draw when it scores each drawn row from that row alone.
+  These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`.
+  So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
+  The scores are normalized over the drawn rows.
+
+- Under a `temperature` or a `decay` above zero `prefix-affinity` weighs every holder, and the host names every holder and every warming row.
+  Where neither list is longer than the sample, both join the draw.
+
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
+
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
+
 - It runs at 16 or more rows and more than twice the sample size.
+
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.
+
 - The named lists join the draw.
+
 - Small pools, an empty draw, a missing named view, or stages that need the whole pool use the full path.
 
 Two more rules hold for scores:
 
 - `power-of-two` scores its compared set.
+
 - A normalized scorer can cast its full weight as a vote between two rows.

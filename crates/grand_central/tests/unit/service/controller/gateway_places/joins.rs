@@ -623,7 +623,12 @@ fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     let entries = 2 * JOINS * (hold + 1 + join + 1) + JOINS * size_of::<Named>();
     assert!(entries < 1 << 20, "the entries: {entries}");
     // Each join may name a generation of its own that fell: its weak hold
-    // keeps the allocation, the two counts and the value.
+    // keeps the allocation, the two counts and the value. Where the build
+    // follows a controller too, each of the value's four cells keeps two
+    // words for its list's places. The cell of the generation's hash ring
+    // is two words more: the generations then weigh the bound's 3 MiB and
+    // 64 KiB to the byte.
     let fallen = JOINS * (2 * size_of::<usize>() + size_of::<Members>());
-    assert!(fallen < 3 << 20, "the fallen generations: {fallen}");
+    let bound = (3 << 20) + (64 << 10);
+    assert!(fallen <= bound, "the fallen generations: {fallen}");
 }

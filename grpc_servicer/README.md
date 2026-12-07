@@ -170,23 +170,34 @@ refuses a `data:` item above its own per-kind input bound
 `SMG_AUDIO_MAX_INPUT_BYTES`; default 256 MiB each) with a 400
 `media_ref_too_large` before the worker sees it, and the worker refuses one
 above `--mm-max-item-bytes` with a message that names the worker as the flag's
-owner, which the router relays as a 400 `start_generation_failed`. With the
-defaults a 50 MB item clears the router and stops at the worker's 32 MiB, so
-that flag is the one to raise; the router's `--max-payload-size` (default
-512 MiB) must also hold the whole request body.
+owner, which the router relays as a 400 `media_too_large` with the worker's
+message alone. With the defaults a 50 MB item clears the router and stops at
+the worker's 32 MiB, so that flag is the one to raise; the router's
+`--max-payload-size` (default 512 MiB) must also hold the whole request body.
 
 Media URL download budgets can be set with `--mm-fetch-timeout-ms` (images
 and audio, default **10000**) and `--mm-video-fetch-timeout-ms` (video,
-default **30000**). Both take positive integer milliseconds and cover the
-fetch from connection through the last byte, not decoding or inference.
-Set them on the process that downloads the media:
+default **30000**). Both take positive integer milliseconds and cover one
+fetch attempt from connection through the last byte, not decoding or inference.
+Opt-in retries for transient HTTP fetch failures (per-attempt timeouts,
+transient transport/stream errors, and HTTP 408/429/500/502/503/504) can be
+configured with `--mm-fetch-max-retries` (non-negative integer, default **0**
+to disable retries for backwards compatibility), `--mm-fetch-initial-backoff-ms` (positive
+integer milliseconds, default **50**), and `--mm-fetch-max-backoff-ms`
+(positive integer milliseconds `>=` initial backoff, default **5000**), using
+exponential backoff with jitter. Set them on the process that downloads the
+media:
 
 - **Router preprocessing** (shared by vLLM, SGLang and TokenSpeed): the Rust
-  and Python router CLIs accept both flags, with environment fallbacks
-  `SMG_MM_FETCH_TIMEOUT_MS` and `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`.
+  and Python router CLIs accept these flags, with environment fallbacks
+  `SMG_MM_FETCH_TIMEOUT_MS`, `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`,
+  `SMG_MM_FETCH_MAX_RETRIES`, `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_MM_FETCH_MAX_BACKOFF_MS`.
 - **vLLM Rust worker**, `--servicer-impl rust --mm-processor smg`: the same
-  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS` and
-  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS` as environment fallbacks.
+  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS`,
+  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
+  `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
@@ -229,28 +240,40 @@ not add an `/v1/audio/transcriptions` endpoint. The Rust worker's `smg` mode
 still has the audio-reference limitation described below.
 
 On the router side, `--mm-processing` selects `auto` (default: forward when
-every registered worker of the model advertises `mm_processor` and the model's
-spec opts in, or every one of those workers runs the router's own pipeline,
-`mm_processor=smg`, which expands any spec's image or video anchor itself), `router` (always
+every registered worker of the model — or, on an EPD router whose encode
+workers take references (a push handoff with `supports_ec_transfer`, or the
+SGLang prepared-input handoff), every registered encode worker —
+advertises `mm_processor` and the model's spec opts in, or every one of those
+reference-target workers runs the router's own pipeline, `mm_processor=smg`,
+which expands any spec's image or video anchor itself), `router` (always
 preprocess) or `worker` (strict: 400 when a request cannot be forwarded, and
 `503 no_media_ref_capable_worker` for a model none of whose registered workers
 advertises `mm_processor`, answered before any worker is chosen, except a model
-with an encode worker among them: on the encode-prefill-decode pipeline media
-references never travel, a request that would forward them is answered its own
-400 `multimodal_not_supported`, and such a model is not named under
-`models_without_media_processing` either; a family
-without the opt-in forwards when every media-processing worker of the model
-runs `smg`, and its requests are placed on `smg` workers only, so a worker on
-the engine's own processor never receives an anchor it cannot expand; while a
-model whose workers report a vision encoder has no worker advertising
-`mm_processor`, the ready body of `/readiness` names the model under
-`models_without_media_processing`, the pod staying ready for its text requests
-and its other models, and each vision worker without a media processor is
-warned about once at registration); the outcome is counted in
+with an encode worker among them: on an EPD pool whose encode workers take no
+references (a rendezvous handoff, or no `mm_processor`), media references do not
+travel and a request that would forward them is answered its own 400
+`multimodal_not_supported`, and
+such a model is not named under `models_without_media_processing` either; a
+family without the opt-in forwards when every media-processing worker
+references reach — encode workers only on an EPD router, otherwise every
+media-processing worker of the model — runs `smg`, and its requests are placed
+on `smg` workers only, so a worker on the engine's own processor never receives
+an anchor it cannot expand; while a model whose workers report a vision encoder
+has no worker advertising `mm_processor`, the ready body of `/readiness` names
+the model under `models_without_media_processing`, the pod staying ready for
+its text requests and its other models, and each vision worker without a media
+processor is warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
-request whose per-item hints rode its references, `hint_fallback` one the
-router preprocessed for them), and the startup line
+request whose per-item hints or detail rode its references on a uniform fleet,
+`detail_steered` a detail-only request on a mixed worker-only or
+audio-carrying fleet steered to its `mm_item_detail` subset, `hint_fallback`
+one the router preprocessed for sizing hints, `detail_fallback` one the router
+preprocessed because a detail-resizing family's image or video set non-default
+`detail` on a fleet lacking uniform `mm_item_detail` / `PreparedInput` detail
+support, and `detail_dropped` a detail-only request on a worker-only or
+audio-carrying model forwarded without `detail` because neither the router nor
+any worker/compatible pair in the fleet can apply it), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -759,24 +782,41 @@ servicer; the `smg` pipeline takes image and video references and refuses an
 audio one before any work, naming the modes that take it.
 
 A reference may carry its item's per-item hints (`max_long_side_pixel`, an
-image's or each video frame's long-side cap, and a video's `fps`). The `smg`
-pipeline applies them as the router's own pipeline does and says so in
-`GetServerInfo`: `mm_item_hints` is true, and the worker label of the same
-name reads `"true"`. `inprocess`, `redis` and the Python servicer apply none,
-report `mm_item_hints` false, and refuse a hinted reference with
-`INVALID_ARGUMENT` naming the reason. Every vLLM worker carries the label: it
-reads `"false"` for those processors and for a servicer older than the hints,
-which drops them as unknown fields. Under `--mm-processing worker` the router
-forwards a hinted request's references only to a model whose
-media-processing workers all have the label `"true"`, and places it on those
-workers alone, first attempt and retries. A hinted request whose image sets
-its `detail` stays with the router, as a reference has no field for it, and
-so does one pinned to SGLang (a LoRA adapter, scoring), whose workers apply
-no hints.
-Otherwise it preprocesses the
-request itself (`hint_fallback`), or refuses one it cannot preprocess with
-`multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
-hinted request itself.
+image's or each video frame's long-side cap; a video's `fps`; and an image's or
+video's `detail`, `"low"` or `"high"`). The `smg` pipeline applies them as the
+router's own pipeline does and says so in `GetServerInfo`: `mm_item_hints` and
+`mm_item_detail` are true, and the worker labels of the same names read
+`"true"`. `inprocess`, `redis` and the Python servicer apply none, report both
+false, and refuse a hinted or detailed reference with `INVALID_ARGUMENT`
+naming the reason. Every vLLM worker carries both labels: they read `"false"`
+for those processors and for an older servicer that drops the fields as
+unknown. Under `--mm-processing worker` the router forwards sizing hints only
+to a model whose media-processing workers all report `mm_item_hints="true"`,
+and for detail-resizing families (such as MiniMax-M3) or worker-only models
+forwards non-default `detail` only when workers report `mm_item_detail="true"`
+(or an unhinted SGLang `PreparedInput` encode pool carries it via
+`ImageOption.detail`), placing those requests on capable workers alone (first
+attempt and retries). Known-spec families whose spec does not resize by
+`detail` clear the ignored `detail` and forward regardless. Requests pinned to
+SGLang (a LoRA adapter, scoring) stay with the router when the router can
+serve them. Otherwise the router preprocesses the request itself
+(`hint_fallback` when sizing hints triggered fallback, `detail_fallback` when
+`detail` alone did), or refuses sizing hints it cannot preprocess with
+`multimodal_hint_unsupported_in_worker_mode`. For a detail-only request on a
+worker-only or audio-carrying model that the router cannot preprocess either,
+the gateway preserves `detail` whenever a mixed fleet includes a capable
+worker or compatible PD pair to steer to (`detail_steered`, concentrating
+`detail` traffic onto the upgraded subset during rolling upgrades until the
+fleet is uniform), and otherwise clears `detail` and forwards
+(`detail_dropped`). Under `auto`, requests with sizing hints stay on the
+router (`plan_not_forwardable`), `detail` or not; for an unhinted `detail`
+request on a detail-resizing family, an unopted-in model still records
+`model_not_opted_in` first and a model with no workers records `auto_none`,
+while otherwise it forwards when the fleet uniformly advertises
+`mm_item_detail="true"` (or is an SGLang `PreparedInput` encode pool), records
+`detail_fallback` on a fleet that would otherwise forward it, and `auto_mixed`
+or `auto_epd` on any other (or `detail_steered` / `detail_dropped` when the
+router cannot preprocess the plan).
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's

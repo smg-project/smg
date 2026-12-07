@@ -35,7 +35,7 @@ use crate::{
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
-        resilience::ResolvedResilience,
+        resilience::{ResolvedResilience, StatusTables},
     },
     identity::error::{WorkerError, WorkerResult},
     metrics::writers::{Metrics, WorkerHandles},
@@ -689,11 +689,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         // the breaker on backpressure would amplify a load spike into
         // unavailability, and crediting a success would close a half-open
         // breaker on a request the worker refused.
-        if self
-            .resilience()
-            .capacity_status_codes
-            .contains(&status_code)
-        {
+        if self.resilience().is_capacity_status(status_code) {
             return;
         }
         self.record_circuit_breaker_outcome(!self.is_breaker_failure(status_code));
@@ -705,9 +701,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// `routers::common::attempt_ledger` asks this before charging, so a
     /// request's retries charge a worker once.
     fn is_breaker_failure(&self, status_code: u16) -> bool {
+        // Most statuses are successes, which no retryable set holds: asked
+        // first, it answers them in one read.
         let resilience = self.resilience();
-        !resilience.capacity_status_codes.contains(&status_code)
-            && resilience.retryable_status_codes.contains(&status_code)
+        resilience.is_retryable_status(status_code) && !resilience.is_capacity_status(status_code)
     }
 
     /// Get the resolved resilience config for this worker.
@@ -1099,8 +1096,25 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
     fn request_completed(&self, worker: &dyn Worker);
 }
 
+/// How registration uses the topology of a ZMQ connection. A discovered
+/// rank remembers its original registration so a removal already queued
+/// against that registration can still select it.
+#[derive(Debug, Default, Clone)]
+pub(crate) enum ZmqRankDiscovery {
+    #[default]
+    Disabled,
+    #[cfg(feature = "workflow")]
+    AwaitingHandshake,
+    #[cfg(feature = "workflow")]
+    Expanded {
+        id: crate::registry::WorkerId,
+        revision: u64,
+    },
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
     /// by the builder beside the pairing descriptor; `Worker::prepared_input`
@@ -1159,7 +1173,11 @@ pub struct BasicWorker {
     /// on first use (see [`LazyHttpClient`]).
     pub http_client: Arc<LazyHttpClient>,
     /// Resolved resilience config (retry + circuit breaker settings).
+    /// The breaker accounting reads its two status sets as they stand at the
+    /// build.
     pub resilience: ResolvedResilience,
+    /// The status sets of `resilience` as bit tables, made with them.
+    pub(crate) status_tables: StatusTables,
     /// Request-completion observer, installed by the policy registry; shared
     /// by clones so a DP-rank view reports to the same sink.
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
@@ -1172,6 +1190,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
+            zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
@@ -1191,6 +1210,7 @@ impl Clone for BasicWorker {
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
             http_client: Arc::clone(&self.http_client),
             resilience: self.resilience.clone(),
+            status_tables: self.status_tables.clone(),
         }
     }
 }
@@ -1221,9 +1241,24 @@ impl BasicWorker {
         self.circuit_breaker.load().config().clone()
     }
 
-    fn update_running_requests_metrics(&self) {
-        let load = self.load();
+    fn update_running_requests_metrics(&self, load: usize) {
         Metrics::set_worker_requests_active(&self.metric_handles, load);
+    }
+
+    /// Whether `status` is in the retryable set of the settings, asked of
+    /// its bit table.
+    fn is_retryable_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_retryable(status)
+            .unwrap_or_else(|| self.resilience.is_retryable_status(status))
+    }
+
+    /// Whether `status` is in the capacity set of the settings, asked of its
+    /// bit table.
+    fn is_capacity_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_capacity(status)
+            .unwrap_or_else(|| self.resilience.is_capacity_status(status))
     }
 
     fn shared_runtime(&self) -> Arc<WorkerRuntime> {
@@ -1424,6 +1459,22 @@ impl BasicWorker {
 }
 
 impl BasicWorker {
+    /// Rank workers still to be registered once an opted-in endpoint has
+    /// connected. A single engine keeps its original address.
+    #[cfg(feature = "workflow")]
+    pub fn discovered_zmq_ranks(&self) -> Option<usize> {
+        if matches!(self.zmq_rank_discovery, ZmqRankDiscovery::AwaitingHandshake) {
+            return self
+                .engine_connection
+                .load_full()
+                .get()
+                .filter(|connection| connection.is_alive())?
+                .routable_zmq_ranks()
+                .filter(|size| *size > 1);
+        }
+        None
+    }
+
     /// The model cards this worker answers for, read in place: the lazily
     /// discovered list when one was set, the metadata's cards otherwise. The
     /// one place that chooses, so `models` and `any_model` cannot drift
@@ -1444,6 +1495,32 @@ impl BasicWorker {
     /// veto, the circuit breaker).
     fn publish_state(&self) {
         self.publish_state_under(&self.runtime.load(), false);
+    }
+
+    /// [`Worker::record_circuit_breaker_outcome`] for a caller whose word
+    /// must move no circuit that is open or on trial: the outcome is
+    /// recorded where the circuit stands closed, and nowhere else
+    /// ([`CircuitBreaker::record_outcome_while_closed`]). Returns whether it
+    /// was recorded.
+    ///
+    /// `breaker` is the one its caller loaded from
+    /// [`Self::circuit_breaker`], and the record goes on that one: what the
+    /// caller read of it and what it records are of one breaker. A
+    /// replacement stands with a breaker of its own until it takes its
+    /// predecessor's over, and a record on the one that goes is let go with
+    /// it.
+    ///
+    /// A record that leaves the circuit open publishes the routing state,
+    /// as the worker's own record does. Any other publishes nothing, so
+    /// the steady path takes no lock.
+    pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
+        let recorded = breaker.record_outcome_while_closed(success);
+        // This call's trip, or another thread's across it: the publish
+        // returns early where the series says circuit_open already.
+        if recorded && breaker.peek_state() == CircuitState::Open {
+            self.publish_state();
+        }
+        recorded
     }
 
     /// Say to the manager's loop that the liveness veto moved
@@ -1725,26 +1802,29 @@ impl Worker for BasicWorker {
     }
 
     fn increment_load(&self) {
-        self.runtime.load().increment_load();
-        self.update_running_requests_metrics();
+        let runtime = self.runtime.load();
+        runtime.increment_load();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
-        let incremented = self.runtime.load().try_increment_load(max);
+        let runtime = self.runtime.load();
+        let incremented = runtime.try_increment_load(max);
         if incremented {
-            self.update_running_requests_metrics();
+            self.update_running_requests_metrics(runtime.load());
         }
         incremented
     }
 
     fn decrement_load(&self) {
-        if !self.runtime.load().try_decrement_load() {
+        let runtime = self.runtime.load();
+        if !runtime.try_decrement_load() {
             tracing::warn!(
                 worker_url = %self.metadata.redacted_url,
                 "Attempted to decrement load counter that is already at 0"
             );
         }
-        self.update_running_requests_metrics();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {
@@ -2011,6 +2091,20 @@ impl Worker for BasicWorker {
 
     fn republish_state(&self) {
         self.publish_state_under(&self.runtime.load(), true);
+    }
+
+    // The reading of the default method, each set asked of its table.
+    fn record_outcome(&self, status_code: u16) {
+        if self.is_capacity_status(status_code) {
+            return;
+        }
+        // Past the capacity return, a breaker failure is a retryable status.
+        self.record_circuit_breaker_outcome(!self.is_retryable_status(status_code));
+    }
+
+    // The reading of the default method, each set asked of its table.
+    fn is_breaker_failure(&self, status_code: u16) -> bool {
+        self.is_retryable_status(status_code) && !self.is_capacity_status(status_code)
     }
 
     fn resilience(&self) -> &ResolvedResilience {

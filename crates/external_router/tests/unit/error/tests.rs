@@ -134,6 +134,21 @@ fn extract_error_code_ignores_header_without_gateway_extension() {
 }
 
 #[test]
+fn attach_gateway_error_code_sets_header_and_extension_without_json_envelope() {
+    let mut response = (StatusCode::BAD_GATEWAY, "upstream request failed").into_response();
+    attach_gateway_error_code(&mut response, "upstream_unreachable");
+
+    assert_eq!(
+        response.headers().get(HEADER_X_SMG_ERROR_CODE).unwrap(),
+        "upstream_unreachable"
+    );
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "upstream_unreachable"
+    );
+}
+
+#[test]
 fn extract_error_code_survives_header_tampering() {
     let mut response = create_error(StatusCode::BAD_GATEWAY, "upstream_error", "boom");
     response

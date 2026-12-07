@@ -37,8 +37,8 @@ use crate::{
             multimodal::{
                 ensure_model_accepts_media, media_refs_pipeline_pin, MediaContext, MediaPlan,
                 MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings,
-                PlaceholderTokens, GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_HINTS_LABEL,
-                MM_PROCESSOR_LABEL,
+                PlaceholderTokens, GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_DETAIL_LABEL,
+                MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL,
             },
             regular::stages::testing::components_over,
             testing::unreadable_model_dir,
@@ -330,9 +330,31 @@ async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand
         }])
     };
     let placeholders = PlaceholderTokens::worker_only();
-    for (name, plan, hinted) in [
-        ("a hinted image", image(Some(504)), true),
-        ("an image without hints", image(None), false),
+    for (name, plan, hinted, detailed) in [
+        ("a hinted image", image(Some(504)), true, false),
+        ("an image without hints", image(None), false, false),
+        (
+            "an image with detail",
+            MediaPlan::new([MediaContentPart::ImageUrl {
+                url: "https://a/1.png".to_string().into(),
+                detail: Some(llm_multimodal::ImageDetail::Low),
+                uuid: None,
+                max_long_side_pixel: None,
+            }]),
+            false,
+            true,
+        ),
+        (
+            "an image with auto detail",
+            MediaPlan::new([MediaContentPart::ImageUrl {
+                url: "https://a/1.png".to_string().into(),
+                detail: Some(llm_multimodal::ImageDetail::Auto),
+                uuid: None,
+                max_long_side_pixel: None,
+            }]),
+            false,
+            false,
+        ),
     ] {
         let (mut ctx, tokenizer) = context_over(registry_with(vec![grpc_worker(
             "grpc://127.0.0.1:9830",
@@ -341,6 +363,7 @@ async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand
             &[
                 (MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR),
                 (MM_ITEM_HINTS_LABEL, "true"),
+                (MM_ITEM_DETAIL_LABEL, "true"),
             ],
         )]))
         .await;
@@ -361,6 +384,7 @@ async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand
         };
         assert!(rendered.multimodal_refs.is_some(), "{name}");
         assert_eq!(ctx.state.media_refs_hints, hinted, "{name}");
+        assert_eq!(ctx.state.media_refs_detail, detailed, "{name}");
     }
 }
 
@@ -525,6 +549,7 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
     fn hinted_video() -> MediaPlan {
         MediaPlan::new([MediaContentPart::VideoUrl {
             url: "data:video/mp4;base64,AAAA".to_string().into(),
+            detail: None,
             uuid: None,
             fps: Some(1.0),
             max_long_side_pixel: None,

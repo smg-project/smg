@@ -50,8 +50,7 @@ pub(crate) fn request_partition(request_type: &RequestType) -> CachePartition<'_
         RequestType::Generate(request) => request.cache_partition(),
         RequestType::Completion(request) => request.cache_partition(),
         RequestType::Messages(request) => request.cache_partition(),
-        RequestType::Responses(_)
-        | RequestType::Embedding(_)
+        RequestType::Embedding(_)
         | RequestType::Classify(_)
         | RequestType::Decisions(_)
         | RequestType::Transcription { .. } => CachePartition::default(),
@@ -76,7 +75,7 @@ pub(crate) fn refuse_unforwarded(request_type: &RequestType) -> Result<(), Respo
         RequestType::Embedding(request) => (&request.other, false),
         RequestType::Classify(request) => (&request.other, false),
         RequestType::Decisions(request) => (&request.other, false),
-        RequestType::Responses(_) | RequestType::Transcription { .. } => return Ok(()),
+        RequestType::Transcription { .. } => return Ok(()),
     };
     for field in [CACHE_SALT, EXTRA_KEY] {
         match body.get(field) {
@@ -154,6 +153,12 @@ impl CachePartitionDemand {
             carried.contains(&field) && listed.split(',').any(|name| name.trim() == field)
         };
         (!self.cache_salt || lists(CACHE_SALT)) && (!self.extra_key || lists(EXTRA_KEY))
+    }
+
+    /// Which of the four demands this one is: the place of what the
+    /// gateway's value of a membership generation keeps a demand.
+    pub(crate) fn number(self) -> usize {
+        usize::from(self.cache_salt) + 2 * usize::from(self.extra_key)
     }
 
     fn fields(self) -> &'static str {

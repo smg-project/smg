@@ -1,5 +1,5 @@
 {
-  "recorded_from": "57676485159d79c05524f5403bbb6b8551f5b2aa",
+  "recorded_from": "0b32fe727eb9b43098f64b29c3a001b03de9ac15",
   "policy": "cache_aware",
   "rows": [
     {
@@ -1017,8 +1017,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3101,
-            2899,
+            2964,
+            3036,
             0
           ]
         }
@@ -2000,8 +2000,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3013,
-            2987,
+            2993,
+            3007,
             0
           ]
         }
@@ -2583,8 +2583,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            5777,
-            223,
+            5791,
+            209,
             0,
             0
           ]
@@ -2675,9 +2675,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3016,
-            1852,
-            1132,
+            3023,
+            1831,
+            1146,
             0
           ]
         }
@@ -2767,9 +2767,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3476,
+            3402,
             0,
-            2524,
+            2598,
             0
           ]
         }
@@ -3499,8 +3499,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1642,
-            4358,
+            1659,
+            4341,
             0,
             0
           ]
@@ -4242,6 +4242,602 @@
         "sequence": [
           1,
           1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-mean-prefill",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-other-half",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                3072
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                3072
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                512
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 2,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "loads": [
+            9,
+            0,
+            0
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 3072,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          2
         ]
       }
     },

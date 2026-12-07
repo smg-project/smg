@@ -30,12 +30,14 @@
 //! A spec source that is a file takes no write, since no call writes a
 //! file: `ApplyPolicySpec` answers a dry run's verdict with nothing applied
 //! and an enforce `read_only`, and `RollbackPolicySpec` answers
-//! `read_only`. A spec store takes an enforce: the document is persisted,
-//! then applied as the next generation. It takes a rollback to a generation
-//! on file, whose document runs again as the next generation, and
-//! `GetPolicySpec` answers a generation on file by its number. One dry run
-//! runs at a time and one write, and a call past the ones that wait their
-//! turn is told to ask again.
+//! `read_only`. An audit writes no file and is served there: its composed
+//! document enters beside the file, which from then on states the audit's
+//! base and not what runs. A spec store takes an enforce: the document is
+//! persisted, then applied as the next generation. It takes a rollback to a
+//! generation on file, whose document runs again as the next generation,
+//! and `GetPolicySpec` answers a generation on file by its number. One dry
+//! run runs at a time and one write, and a call past the ones that wait
+//! their turn is told to ask again.
 
 use std::{
     future::Future,
@@ -60,22 +62,25 @@ use super::{
     config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{
-        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
-        Running,
-    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
-    generations::{
+    hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
+    lifecycle::{self, OwnFailed},
+    membership::MembershipCalls,
+    policy::generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    lifecycle,
-    membership::MembershipCalls,
     principal::{self, Layer, Principal},
-    replication::{Batches, Replication},
+    replication::{
+        election::{
+            self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+            Running,
+        },
+        standby::{Follower, Lag, Lapse},
+        Batches, Replication,
+    },
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag, Lapse},
     watch_regime::{self, Regimes, Seats},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
@@ -85,14 +90,14 @@ use crate::{
         operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
         spec::Digest,
     },
-    engine::{explain::DecisionRecord, framework::Engine},
+    engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
     service::{
         elector::Elector,
         proto::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        replication::NotLeading,
+        replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
     store::{GatewayId, Hand, MemoryStore},
@@ -116,14 +121,22 @@ const NO_TERM_LED: &str =
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
 
-/// A watch's refusal by a replica that does not lead and is not synced
-/// with a leader's log: a standby behind its leader, and a replica that
-/// follows none.
+/// A leader's refusal of an audit under a file whose replica stopped
+/// leading under the call's turn, or leads under another term by then:
+/// nothing was entered. A moment: the next call is refused by the leader's
+/// name, or served under the later term.
+const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing was entered: retry";
+
+/// The refusal of a watch and of the operators' snapshot by a replica that
+/// does not lead and is not synced with a leader's log: a standby behind
+/// its leader, and a replica that follows none.
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
 
-/// The operators' snapshot's refusal by a replica that does not lead.
-const STANDBY_SNAPSHOT: &str =
-    "this replica does not lead: a standby's snapshot is not served by this build";
+/// A standby's refusal of an operators' snapshot whose take a term's start
+/// landed under: its header would name a term the rows were not all read
+/// under. A moment: the next call reads the later term.
+const TERM_STARTED: &str =
+    "this replica's store follows a later term than this call was admitted under: retry";
 
 /// A regime stream's refusal by a replica that does not lead.
 const STANDBY_REGIME: &str =
@@ -224,9 +237,13 @@ pub(crate) struct Shared {
     /// of the drain's settle window on. An open decide stream ends at it.
     /// The drain alone says it: a listener holds this receiver.
     pub(crate) stop: watch::Receiver<bool>,
-    /// The log that store journals to and the wake of its watched writes:
-    /// what a watch of the rows reads. No method of this state returns it
-    /// or its log, owned or lent.
+    /// The log that store journals to: what a standby's applier is built
+    /// over ([`Self::follower`]). No method of this state returns it, owned
+    /// or lent.
+    log: Arc<Log>,
+    /// The feed of that log, with the wake of its watched writes: what a
+    /// watch of the rows reads. No method of this state returns it, owned
+    /// or lent.
     feed: Feed,
     /// The term this replica leads, if it leads one, told at a change alone
     /// by the run loop's one task: how an idle watch learns its replica
@@ -253,7 +270,7 @@ pub(crate) struct Shared {
     /// far behind its leader this replica is while it follows one. The
     /// standby writes that lag, through the one writer the bind made with
     /// it, and this state reads it. The lag holds the bound a standby reads
-    /// synced under ([`synced_within`](super::standby::synced_within)): the
+    /// synced under ([`synced_within`](super::replication::standby::synced_within)): the
     /// bind makes it once, where the configuration is known. A watch of the
     /// rows holds this reader too ([`Self::watch`]).
     follows: Arc<Follows>,
@@ -271,8 +288,8 @@ impl Shared {
     /// holds, and its door is built under that fence where `place`, the
     /// lease's, is one another replica can take
     /// ([`Generations::stating`]): no later step puts it there.
-    /// `deciders` is how many threads decide. The store comes with
-    /// the feed of the log it journals to, the one value one place builds
+    /// `deciders` is how many threads decide. The store comes with the
+    /// log it journals to and that log's feed, the three one place builds
     /// ([`journaled`](super::replication::journaled)), and with the holder
     /// of the replica's worker objects, whose rows stand in that store: the
     /// deciders decide over their lists. The run loop's side comes as a
@@ -294,8 +311,9 @@ impl Shared {
             watch::Receiver<Option<u64>>,
             Arc<Lag>,
         ),
-        (store, feed, objects, loads): (
+        (store, log, feed, objects, loads): (
             Arc<MemoryStore>,
+            Arc<Log>,
             Feed,
             Arc<Objects<Members>>,
             LoadReceiver,
@@ -303,12 +321,15 @@ impl Shared {
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
-        let gateways = Arc::new(Gateways::new(
+        // The sweep's clock carries the pass of the trees the worker objects
+        // were handed.
+        let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
-        ));
+        );
+        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.
@@ -324,7 +345,7 @@ impl Shared {
             address,
             elector,
             standing,
-            Arc::clone(&feed.log),
+            Arc::clone(&log),
         );
         let deciders = DecisionSlots::start(
             deciders,
@@ -363,13 +384,13 @@ impl Shared {
             // deciding threads read.
             door: Arc::new(MembershipCalls::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 Arc::clone(&objects),
             )),
             // A standby's first copy is cut from the same objects.
             replication: Replication::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 elector.fence(),
                 objects,
             )
@@ -388,6 +409,7 @@ impl Shared {
                 session::PRESENT_MAX,
                 snapshot::SNAPSHOTS_WAITING,
             )),
+            log,
             feed,
             role,
             floors: Floors::default(),
@@ -398,11 +420,11 @@ impl Shared {
     }
 
     /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
     /// says it once, ahead of the first listener.
     #[must_use]
     pub(crate) fn polling(mut self, every: Duration) -> Self {
-        self.regimes.least = watch_regime::least(every);
+        self.regimes.polled_every(every);
         self
     }
 
@@ -413,6 +435,11 @@ impl Shared {
     /// planned hand-over at a term's mark, and a `StepDown`, the planned
     /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
+    /// The feed's task is started here too, ahead of that thread
+    /// ([`Feed::start`]), on the runtime of this call: the serve's. So it
+    /// lives at the replica's first take, and looks at an unproven list
+    /// from there whether a gateway watches or none does.
+    ///
     /// # Errors
     ///
     /// The election's thread could not be started.
@@ -421,6 +448,10 @@ impl Shared {
         mut elector: Elector,
         standing: watch::Sender<ElectionObservation>,
     ) -> io::Result<Running> {
+        // No watch is waited for: the list a first take leaves unproven
+        // settles by this task's looks, and a gateway that comes back
+        // behind them is held by none.
+        self.feed.start(self.role.clone(), Arc::clone(&self.store));
         // At a take the door is its source's again, and a replica that
         // deferred its start's document applies it at its first one, behind
         // the stamp and under the fence: a take that never leads publishes
@@ -462,14 +493,16 @@ impl Shared {
         }
     }
 
-    /// A stream this standby stood on ended under `ended`. Where the
-    /// leader that left names a successor there ([`successor`]), the
-    /// election is told whether the name is this replica's own
-    /// ([`ElectionNotifier::named`]). An end that names nobody says
+    /// A stream this standby stood on ended under `ended`. `under` is the
+    /// term of the leader that the stream was dialed to: the lease's term
+    /// as this replica read that leader under it, and no frame's. Where
+    /// the leader that left names a successor there ([`successor`]), the
+    /// election is told whether the name is this replica's own, and that
+    /// term ([`ElectionNotifier::named`]). An end that names nobody says
     /// nothing, and so does every end at a replica of an earlier build.
-    pub(crate) fn stream_ended(&self, ended: &Status) {
+    pub(crate) fn stream_ended(&self, ended: &Status, under: u64) {
         if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
-            door.named(named == self.controller_id);
+            door.named(named == self.controller_id, under);
         }
     }
 
@@ -530,6 +563,14 @@ impl Shared {
         self.lead.identity()
     }
 
+    /// The list of the turns of the tickets `gateway` holds in the engine
+    /// of this state's store: what the gateway's session tells
+    /// ([`Turned`]).
+    pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
+        self.store
+            .with_snapshot(|world| world.front().turned_of(gateway))
+    }
+
     /// A stream's hand at the leases' files of this state's store, opened
     /// for `gateway`'s frames: the one place a [`LeaseHand`] is made.
     pub(crate) fn hand(&self, gateway: GatewayId) -> LeaseHand {
@@ -537,6 +578,7 @@ impl Shared {
             store: Arc::clone(&self.store),
             hand: Hand::new(gateway),
             objects: Arc::clone(&self.objects),
+            own_failed: OwnFailed::default(),
         }
     }
 
@@ -545,7 +587,7 @@ impl Shared {
     pub(crate) fn follower(&self) -> Follower {
         Follower::new(
             Arc::clone(&self.store),
-            Arc::clone(&self.feed.log),
+            Arc::clone(&self.log),
             Arc::clone(&self.objects),
         )
     }
@@ -603,7 +645,8 @@ impl Shared {
     }
 
     /// Takes the snapshot `asked` for, as this replica holds it under
-    /// `term` ([`snapshot::taken`]). The term is the one its caller read:
+    /// `term` ([`snapshot::taken`]): the term it leads, or the one its
+    /// store follows on a standby. The term is the one its caller read:
     /// the act reads no lead, before the take or behind it. One snapshot is
     /// taken at a time, off the runtime's workers, in the turn of the feed's
     /// readers ([`snapshot::in_turn`]), and its rows come by one of the
@@ -718,7 +761,9 @@ impl Shared {
 /// the hand is handed through. This type keeps the two together, and
 /// [`Shared::hand`] alone makes one. It holds the replica's worker objects
 /// too: a completion under a gateway's own id goes to no file, and is
-/// recorded on its worker's object where the frame is read.
+/// recorded on its worker's object where the frame is read. A session's
+/// hand lives as long as its session, so it keeps the session's count of
+/// such ends.
 pub(crate) struct LeaseHand {
     /// The store whose files take the hand's frames.
     store: Arc<MemoryStore>,
@@ -727,6 +772,10 @@ pub(crate) struct LeaseHand {
     /// The replica's worker objects, the ones the store's word to the
     /// engine asks ([`lifecycle::tells`]).
     objects: Arc<Objects<Members>>,
+    /// The failed ends this hand's session recorded under its gateway's
+    /// own ids, a worker ([`OwnFailed`]). A hand that reads no completion
+    /// keeps it empty.
+    own_failed: OwnFailed,
 }
 
 impl LeaseHand {
@@ -742,13 +791,19 @@ impl LeaseHand {
     }
 
     /// A `Completed` frame of the hand's gateway
-    /// ([`lifecycle::completed`]).
+    /// ([`lifecycle::completed`]). The answer names a worker once a
+    /// session: the one whose failed end under an own id is the first the
+    /// session's bound keeps from a breaker.
     ///
     /// # Errors
     ///
     /// The frame reads wrong: it is refused by its field's name.
-    pub(crate) fn completed(&self, frame: &proto::Completed) -> Result<(), Status> {
-        lifecycle::completed(&self.store, &self.hand, &self.objects, frame)
+    pub(crate) fn completed(
+        &mut self,
+        frame: &proto::Completed,
+    ) -> Result<Option<WorkerId>, Status> {
+        let said = &mut self.own_failed;
+        lifecycle::completed(&self.store, &self.hand, &self.objects, said, frame)
     }
 
     /// A `Released` frame of the hand's gateway ([`lifecycle::released`]).
@@ -758,6 +813,55 @@ impl LeaseHand {
     /// The frame reads wrong: it is refused by its field's name.
     pub(crate) fn released(&self, frame: &proto::Released) -> Result<(), Status> {
         lifecycle::released(&self.store, &self.hand, frame)
+    }
+
+    /// Gives up `ticket`, which an answer to the hand's gateway minted
+    /// and which did not leave ([`lifecycle::ticket_given_up`]).
+    pub(crate) fn unheard(&self, ticket: u64) {
+        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
+    }
+
+    /// Reads a step of the workers those pages name by their keys, where
+    /// the hand's store lists none under a page's id
+    /// ([`Pages::follow_keys`]): asked ahead of the restore's first step,
+    /// until it answers a step that was not whole.
+    pub(crate) fn follow_keys(&self, pages: &mut Pages, read: &mut KeysRead) -> bool {
+        pages.follow_keys(&self.store, read)
+    }
+
+    /// The inverse rule of the pages the hand's gateway said behind its
+    /// `Hello` ([`hello_pages::release_unlisted`]). `states_all` is that
+    /// `Hello`'s word that it and its pages state all the gateway holds.
+    /// `replaced` says whether a newer session took the place of the one
+    /// that said them.
+    pub(crate) fn release_unlisted(
+        &self,
+        pages: &Pages,
+        states_all: bool,
+        replaced: impl Fn() -> bool,
+    ) {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    }
+
+    /// The word of a `Hello` that states all the hand's gateway holds and
+    /// counts nothing ([`hello_pages::release_held`]). `replaced` says
+    /// whether a newer session took the place of the one that said it.
+    pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
+        hello_pages::release_held(&self.store, &self.hand, replaced);
+    }
+
+    /// One step of the restore of those pages' leases at `now`
+    /// ([`hello_pages::restore`]): how many of the step's sides stand.
+    pub(crate) fn restored(&self, step: &[Asserted], now: Instant) -> u32 {
+        let listed = |id, rank| self.objects.lists_rank(id, rank);
+        hello_pages::restore(&self.store, &self.hand, listed, step, now)
+    }
+
+    /// One step of the restore of those pages' pins at `now`
+    /// ([`hello_pages::restore_pins`]): how many of the step's pins stand.
+    pub(crate) fn pinned(&self, step: &[Pinned], now: Instant) -> u32 {
+        let listed = |id, rank| self.objects.lists_rank(id, rank);
+        hello_pages::restore_pins(&self.store, listed, step, now)
     }
 
     /// Gives `leased` up under `reason`, for an answer that does not leave
@@ -927,8 +1031,9 @@ fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
     }
 }
 
-/// What a watch of the rows asks of a replica that does not lead: whether
-/// it follows its leader in sync. The open of a watch asks it
+/// What a watch of the rows and the operators' snapshot ask of a replica
+/// that does not lead: whether it follows its leader in sync. The open of
+/// a watch and each read of a snapshot's standing ask it
 /// ([`Service::followed`]), and each step of a standby's open watch asks
 /// it again ([`watch_workers::Source`]): one test and one refusal.
 #[derive(Debug)]
@@ -1041,34 +1146,40 @@ impl Service {
     /// told to retry.
     /// So a call that reads this guard is not served under a term the store
     /// does not lead: a membership write, a spec write, its dry run and a
-    /// rollback, a standby's stream and its snapshot here, the operators'
-    /// snapshot through [`Service::watched`], a regime stream's open and a
-    /// watch's open on a replica that leads through [`Service::followed`].
+    /// rollback, a standby's stream and its snapshot here, a regime
+    /// stream's open, and a watch's open and the operators' snapshot on a
+    /// replica that leads through [`Service::followed`].
     /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.led(now, Code::FailedPrecondition, "this replica does not lead")
     }
 
-    /// The term the operators' snapshot is served under at `now`. A standby
-    /// serves none in this build, so a replica that does not lead refuses
-    /// it as a standby not yet synced: `UNAVAILABLE`, with the `NotLeader`
-    /// a write's refusal carries, in the same form.
-    fn watched(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::Unavailable, STANDBY_SNAPSHOT)
-    }
-
-    /// What a watch of the rows opens under at `now`: the term this replica
-    /// leads, once its store leads it. On a standby that is synced with its
+    /// What a watch of the rows opens under at `now`, and what the
+    /// operators' snapshot is asked under: the term this replica leads,
+    /// once its store leads it. On a standby that is synced with its
     /// leader's log it is none ([`Follows::at`]). A standby that is not
-    /// synced refuses the open under the code it refuses the operators'
-    /// snapshot under ([`Service::watched`]), and names the leader it knows.
-    /// An open watch under no term ends by the same refusal.
+    /// synced refuses both, `UNAVAILABLE`, and names the leader it knows:
+    /// the `NotLeader` a write's refusal carries, in the same form. An
+    /// open watch under no term ends by the same refusal.
     fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
         match self.shared.led(now) {
             Ok(term) => Ok(Some(term)),
             Err(NotLed::Elsewhere { .. }) => self.shared.follows.at(now).map(|()| None),
             Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
         }
+    }
+
+    /// What the operators' snapshot is told under at `now`: whether this
+    /// replica leads ([`Service::followed`]), and the term of its store.
+    /// That term is one definition for both: a take sets it on a replica
+    /// that leads, and a term's start or a restore raises it on a standby
+    /// ([`MemoryStore::follow_term`]). A header so names the term its rows
+    /// were read under, never one the election saw ahead of the log.
+    fn told_under(&self, now: Instant) -> Result<(bool, u64), Status> {
+        Ok(match self.followed(now)? {
+            Some(term) => (true, term),
+            None => (false, self.shared.store_term()),
+        })
     }
 
     /// The term this replica leads under at `now`, once its store leads it
@@ -1152,8 +1263,11 @@ fn explained(
 }
 
 /// The answer of a write call its source cannot take: the spec's source is
-/// a file, which no call writes. Nothing was validated; the number and the
-/// digest are the standing generation's.
+/// a file, which no call writes, and the call is an enforce or a rollback.
+/// Nothing was validated; the number and the digest are the standing
+/// generation's. An audit writes no file and is not answered here, but
+/// for the audit of a replica built with no source, which takes none
+/// ([`Generations::takes_audits`]).
 fn read_only(generations: &Generations) -> proto::ApplyResult {
     let (generation, digest) = generations.standing();
     proto::ApplyResult {
@@ -1165,11 +1279,13 @@ fn read_only(generations: &Generations) -> proto::ApplyResult {
     }
 }
 
-/// A document's verdict as a write call answers it, a dry run's or an
-/// enforce's: accepted, with the number the document runs under (a dry
-/// run's: would run under now) and its digest, or refused, with the
-/// standing number and digest and one issue by its field. `read_only` is
-/// whether the source takes no write: a file takes none.
+/// A document's verdict as a write call answers it, a dry run's, an
+/// enforce's or an audit's: accepted, with the number the document runs
+/// under (a dry run's: would run under now; an audit's: the composed
+/// document's) and its digest, or refused, with the standing number and
+/// digest and one issue by its field. `read_only` is whether the source
+/// takes no write: a file takes none, and an audit accepted under one is
+/// on no file.
 fn verdict(
     (standing, standing_digest): (u64, Option<Digest>),
     outcome: Result<(u64, Digest), SpecRejected>,
@@ -1204,8 +1320,9 @@ fn verdict(
 
 /// The status of a spec call that gave no answer of its own: a guard's by
 /// the standing generation, a full wait's as one to ask again, a generation
-/// no document is held for as not found, and a call's thread that did not
-/// end or a file that was not read as internal.
+/// no document is held for as not found, a call's thread that did not end
+/// or a file that was not read as internal, and an audit whose replica's
+/// lead ended under it as one to try again.
 fn unanswered(unanswered: Unanswered) -> Status {
     match unanswered {
         Unanswered::Manager(door @ EnforceRefused::Guarded(..)) => {
@@ -1219,6 +1336,7 @@ fn unanswered(unanswered: Unanswered) -> Status {
             "{WRITES_WAITING} applies wait their turn: ask again later"
         )),
         Unanswered::Unwritten(join) => Status::internal(format!("the apply did not end: {join}")),
+        Unanswered::Unled => Status::unavailable(LEAD_ENDED),
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
@@ -1300,28 +1418,47 @@ impl GrandCentral for Service {
     }
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
-    /// slices this build serves, redacted, under the term this replica
-    /// leads. A replica that does not lead refuses it, synced with its
-    /// leader or not. The request's own rules come behind the lead, each
-    /// field refused by its name, the spec slice of a controller with no
-    /// spec source among them, and a refused request takes no turn. One
-    /// snapshot is taken at a time, off the runtime's workers
+    /// slices this build serves, redacted, under the term of this
+    /// replica's store ([`Service::told_under`]). The leader serves each of
+    /// them. A standby that is synced with its leader's log serves three:
+    /// the worker rows and the spec's status as the log told them, and its
+    /// own cache index's summary. One that is not synced refuses the call
+    /// as it refuses a watch's open ([`Service::followed`]).
+    ///
+    /// The request's own rules come behind that, each field refused by its
+    /// name, the spec slice of a controller with no spec source among
+    /// them. Behind them a standby refuses a request that names a slice of
+    /// its leader's own state, whole and by the slices' names
+    /// ([`SnapshotQuery::refused_by_a_standby`]): `UNAVAILABLE`, with the
+    /// leader it knows. A refused request takes no turn.
+    ///
+    /// One snapshot is taken at a time, off the runtime's workers
     /// ([`snapshot::in_turn`]), and its rows come by one of the roads of
-    /// [`snapshot::read`]. The lead is read again behind that wait: the
-    /// answer is told while this replica still leads the term the call was
-    /// admitted under. A standby is restored on its `Replicate` stream,
-    /// never from this call.
+    /// [`snapshot::read`]. The standing is read again behind that wait:
+    /// the answer is told while this replica stands as the call was
+    /// admitted, leading the same term or following it. A take of the
+    /// lead or a term's start under the wait answers retry. A standby is
+    /// restored on its `Replicate` stream, never from this call.
     async fn get_snapshot(
         &self,
         request: Request<proto::SnapshotRequest>,
     ) -> Result<Response<proto::Snapshot>, Status> {
         self.admit(Call::GetSnapshot, &request)?;
-        let term = self.watched(Instant::now())?;
+        let under = self.told_under(Instant::now())?;
         let asked = snapshot::asked(request.into_inner())?;
         asked.sourced(self.shared.generations.bound())?;
+        let (leads, term) = under;
+        if !leads {
+            if let Some(why) = asked.refused_by_a_standby() {
+                let holder = self.shared.leader(Instant::now()).address;
+                return Err(not_leader(Code::Unavailable, why, holder));
+            }
+        }
         let taken = self.shared.snapshot(asked, term).await?;
-        if self.watched(Instant::now())? != term {
-            return Err(Status::unavailable(TAKE_OVER));
+        let stood @ (leads_now, _) = self.told_under(Instant::now())?;
+        if stood != under {
+            let why = if leads_now { TAKE_OVER } else { TERM_STARTED };
+            return Err(Status::unavailable(why));
         }
         Ok(Response::new(taken))
     }
@@ -1370,17 +1507,28 @@ impl GrandCentral for Service {
     /// `ApplyPolicySpec` by a controller with a spec source, its checks in
     /// one order: the scope, the lead, the mode, the source, the guard, the
     /// document. A replica that does not lead refuses by the leader's name.
-    /// A write states its mode: none is refused by its field, and audit is
-    /// not served by this build. Under a file, which no call writes, an
-    /// enforce answers `read_only` with the standing number and digest,
-    /// whatever its guard and its document. Under a spec store an enforce
-    /// whose `expected_digest` is not the standing one is refused: another
-    /// apply landed first. Any other is persisted, then applied as the next
-    /// generation, one apply at a time ([`Generations::enforce_in_turn`]),
-    /// and answers the number it runs under, or the one issue it was
-    /// refused by. A dry run is guarded alike and answers its document's
-    /// verdict with nothing applied, one dry run at a time
-    /// ([`Generations::dry_run_in_turn`]).
+    /// A write states its mode: none is refused by its field. Under a file,
+    /// which no call writes, an enforce answers `read_only` with the
+    /// standing number and digest, whatever the guard and the document.
+    /// Under a spec store an enforce whose `expected_digest` is not the
+    /// standing one is refused: another apply landed first. Any other is
+    /// persisted, then applied as the next generation, one apply at a time
+    /// ([`Generations::enforce_in_turn`]), and answers the number it runs
+    /// under, or the one issue it was refused by. An audit is guarded
+    /// alike and takes the same turn ([`Generations::audit_in_turn`]),
+    /// under either source: its document serves no request, and what is
+    /// applied is the standing document with the audited profiles beside
+    /// its bindings as shadows. A spec store persists that document first.
+    /// Under a file it is entered and written nowhere, the answer reads
+    /// `read_only` beside its verdict, and the file from then on states
+    /// the audit's base and not what runs. An audit answers the composed
+    /// document's number and digest. A replica built with no source, which
+    /// holds a spec it followed, takes none: its audit answers `read_only`
+    /// as its enforce does ([`Generations::takes_audits`]). A dry run is
+    /// guarded alike and answers its document's verdict with nothing
+    /// applied, one dry run at a time ([`Generations::dry_run_in_turn`]).
+    /// It checks a document as an enforce's: no dry run of an audit is
+    /// served.
     async fn apply_policy_spec(
         &self,
         request: Request<proto::ApplyRequest>,
@@ -1392,14 +1540,14 @@ impl GrandCentral for Service {
         self.admit(Call::ApplyPolicySpec, &request)?;
         self.leading(Instant::now())?;
         let apply = request.into_inner();
-        let enforce = match proto::ApplyMode::try_from(apply.mode) {
-            Ok(proto::ApplyMode::DryRun) => false,
-            Ok(proto::ApplyMode::Enforce) if generations.writable() => true,
-            Ok(proto::ApplyMode::Enforce) => return Ok(Response::new(read_only(generations))),
-            Ok(proto::ApplyMode::Audit) => {
-                return Err(Status::unimplemented(
-                    "ApplyPolicySpec in audit mode is not served by this build",
-                ));
+        let mode = match proto::ApplyMode::try_from(apply.mode) {
+            // A dry run writes no source: it is served under any.
+            Ok(proto::ApplyMode::DryRun) => proto::ApplyMode::DryRun,
+            // An audit is written by a spec store or entered beside a file.
+            Ok(proto::ApplyMode::Audit) if generations.takes_audits() => proto::ApplyMode::Audit,
+            Ok(proto::ApplyMode::Enforce) if generations.writable() => proto::ApplyMode::Enforce,
+            Ok(proto::ApplyMode::Enforce | proto::ApplyMode::Audit) => {
+                return Ok(Response::new(read_only(generations)));
             }
             Ok(proto::ApplyMode::Unspecified) | Err(_) => {
                 return Err(Status::invalid_argument(
@@ -1417,17 +1565,7 @@ impl GrandCentral for Service {
         };
         // The guard is the door's to read, behind the turn its pass waits.
         let (expected, document) = (apply.expected_digest, apply.document);
-        let answer = if enforce {
-            let EnforceOutcome {
-                standing,
-                ran,
-                needs,
-            } = generations
-                .enforce_in_turn(expected, document, format)
-                .await
-                .map_err(unanswered)?;
-            verdict(standing, ran, needs, false)
-        } else {
+        let answer = if mode == proto::ApplyMode::DryRun {
             let DryRun {
                 standing,
                 would_run,
@@ -1437,6 +1575,20 @@ impl GrandCentral for Service {
                 .await
                 .map_err(unanswered)?;
             verdict(standing, would_run, needs, !generations.writable())
+        } else {
+            let written = if mode == proto::ApplyMode::Audit {
+                generations.audit_in_turn(expected, document, format).await
+            } else {
+                generations
+                    .enforce_in_turn(expected, document, format)
+                    .await
+            };
+            let EnforceOutcome {
+                standing,
+                ran,
+                needs,
+            } = written.map_err(unanswered)?;
+            verdict(standing, ran, needs, !generations.writable())
         };
         Ok(Response::new(answer))
     }
@@ -1473,11 +1625,12 @@ impl GrandCentral for Service {
 
     /// `RollbackPolicySpec` by a controller with a spec source: the scope,
     /// the lead, then the source. Under a file, which no call writes, the
-    /// answer is `read_only`, with the standing number and digest. Under a
-    /// spec store the document of the generation the call names, one on
-    /// file, is persisted and applied again as the next generation, one
-    /// write at a time ([`Generations::roll_back_in_turn`]), and the call
-    /// answers as an enforce does. A call that names no generation is
+    /// answer is `read_only`, with the standing number and digest: a
+    /// rollback there ends no audit, and the file's next document does.
+    /// Under a spec store the document of the generation the call names,
+    /// one on file, is persisted and applied again as the next generation,
+    /// one write at a time ([`Generations::roll_back_in_turn`]), and the
+    /// call answers as an enforce does. A call that names no generation is
     /// refused by the field, and one that names a generation not on file is
     /// answered `NOT_FOUND`.
     async fn rollback_policy_spec(
@@ -1540,9 +1693,13 @@ impl GrandCentral for Service {
     /// refuses where the wait ends unmet: `FAILED_PRECONDITION`, by the
     /// name and by what the wait found. This replica then leads on, and
     /// nothing of it has changed. A wait that is met names the successor
-    /// to the standbys at the leave ([`Shared::hand_over_to`]). The name
-    /// is a preference: the election hands the lease to nobody, and the
-    /// named standby takes it by its own step, made first.
+    /// to the standbys at the leave ([`Shared::hand_over_to`]).
+    ///
+    /// The election hands the lease to nobody. The leave's release states
+    /// a wait of half a renew period, which a candidate that reads no name
+    /// waits out. A standby that reads the name waits none of it: the
+    /// named one steps at once, and every other one a renew period later.
+    /// A named standby that does not step leaves the lease to the others.
     ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline

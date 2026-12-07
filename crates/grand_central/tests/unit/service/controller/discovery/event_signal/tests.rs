@@ -39,10 +39,12 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::{holder, preset},
-            election::{ElectionObservation, LeasePlace},
             membership::{MembershipCalls, ReplicaMembershipWriter},
             principal::Principal,
-            replication::tests::journaled_from,
+            replication::{
+                election::{ElectionObservation, LeasePlace},
+                tests::journaled_from,
+            },
         },
         elector::{ElectionSettings, Elector},
         replication::{Event, Log},
@@ -156,11 +158,15 @@ struct Bed {
 
 impl Bed {
     fn new() -> Self {
-        let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+        let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
         MemoryStore::set_term(store.as_ref(), TERM);
         let objects = holder(&store);
-        let log = Arc::clone(&feed.log);
-        let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+        let calls = MembershipCalls::based(
+            Arc::clone(&store),
+            Arc::clone(&log),
+            0,
+            Arc::clone(&objects),
+        );
         let leads = Arc::new(AtomicBool::new(true));
         let leading = {
             let leads = Arc::clone(&leads);
@@ -272,7 +278,7 @@ impl Bed {
     }
 
     fn row(&self, url: &str) -> WorkerRow {
-        self.store.by_key(url).expect("the row stands")
+        self.objects.read_row_under(url).expect("the row stands")
     }
 
     /// Whether the row under `url` asks for its engine's cache events.
@@ -485,7 +491,7 @@ fn enter(store: &MemoryStore, name: &str, generation: u64) {
 }
 
 fn relabel(objects: &Objects<Members>, store: &MemoryStore, url: &str, value: &str) {
-    let standing = store.by_key(url).expect("the row stands");
+    let standing = objects.read_row_under(url).expect("the row stands");
     let mut facts = standing.facts;
     facts.labels.insert("tier".to_owned(), value.to_owned());
     let patched = objects.upsert(store, facts, standing.maker);

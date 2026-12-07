@@ -10,11 +10,11 @@
 
 use axum::http;
 use openai_protocol::{
-    chat::ChatCompletionRequest,
+    chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
     responses::{
-        self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseUsage,
-        ResponsesRequest,
+        self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseReasoningContent,
+        ResponseUsage, ResponsesRequest,
     },
 };
 use serde_json::{json, Value};
@@ -30,10 +30,15 @@ use crate::{
             mcp_utils::prepare_hosted_dispatch_args,
             openai_bridge::{self, ResponseFormat},
         },
-        grpc::common::responses::{
-            history::current_input_items,
-            tool_call_limit,
-            utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+        grpc::{
+            common::responses::{
+                history::current_input_items,
+                streaming::OutputItemKind,
+                tool_call_limit,
+                utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+            },
+            context::SharedComponents,
+            regular::{stages::reading, symphony},
         },
     },
 };
@@ -65,6 +70,16 @@ pub(super) struct ToolLoopState {
     /// whatever it holds (a server call made anyway stays hidden and does
     /// not run).
     pub final_turn: bool,
+    /// The thought of the turn whose calls are being recorded, kept only
+    /// where the table that reads the model names a key for the thought of a
+    /// turn with calls (`Format::thought_key_beside_calls`): the first call
+    /// recorded for the turn carries it ahead of itself as one reasoning
+    /// item, so the next request renders the thought the model called on.
+    /// The loop of every other model keeps none and carries its calls alone.
+    turn_thought: Option<String>,
+    /// That key as the loop read it, asked once, at the first turn that
+    /// holds a thought.
+    thought_key: Option<Option<&'static str>>,
 }
 
 /// Per-request parameters for chat pipeline execution.
@@ -82,6 +97,23 @@ impl ToolLoopState {
         add_model_call_usage(&mut self.usage, usage);
     }
 
+    /// Keeps `thought`, the thought of the turn the answer ends, for the
+    /// first call the loop records of it ([`Self::record_call`]), where `key`
+    /// names a key for the thought of a turn with calls. A turn without a
+    /// thought asks for no key, and a thought no recorded call took is
+    /// dropped here at the next turn. An owned thought is kept as it is; a
+    /// borrowed one is copied only where it is kept.
+    pub fn keep_turn_thought(
+        &mut self,
+        thought: Option<impl AsRef<str> + Into<String>>,
+        key: impl FnOnce() -> Option<&'static str>,
+    ) {
+        self.turn_thought = thought
+            .filter(|thought| !thought.as_ref().is_empty())
+            .filter(|_| self.thought_key.get_or_insert_with(key).is_some())
+            .map(Into::into);
+    }
+
     /// `tools` are the request's own tool definitions, read for the call's
     /// namespace; the loop's request carries them, so the state keeps no copy.
     pub fn record_call(
@@ -93,6 +125,21 @@ impl ToolLoopState {
         output_str: String,
         output_item: ResponseOutputItem,
     ) {
+        // The turn's thought, where the loop kept one, ahead of its first
+        // call: the conversion to chat messages joins the two into the one
+        // assistant turn the model wrote. The item stays in the carry, which
+        // the next request alone reads; the stored response holds the turn's
+        // reasoning through its output.
+        if let Some(thought) = self.turn_thought.take() {
+            self.calls_to_carry
+                .push(ResponseInputOutputItem::new_reasoning(
+                    OutputItemKind::Reasoning.new_id(),
+                    Vec::new(),
+                    vec![ResponseReasoningContent::ReasoningText { text: thought }],
+                    None,
+                ));
+        }
+
         // Add function_tool_call item with both arguments and output
         let id = call_id.clone();
         let (name, namespace) = resolve_function_identity(tools, &tool_name);
@@ -118,7 +165,7 @@ impl ToolLoopState {
 // ============================================================================
 
 /// Set tool_choice based on iteration (the MCP tools join the request's tools
-/// where the chat request is built: `conversions::responses_to_chat_with_mcp_tools`).
+/// where the chat request is built: `conversions::responses_to_chat_in_tool_loop`).
 /// The final turn allows the request's own tools only, the ones
 /// `is_server_tool` does not name: the prompt renders the allowed tools, so
 /// the model is offered no server tool, while the response is read against
@@ -164,6 +211,18 @@ pub(super) struct ExtractedToolCall {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
+}
+
+impl ExtractedToolCall {
+    /// A call as the answer names it; a call with no arguments reads as an
+    /// empty object.
+    fn new(call_id: String, name: String, arguments: Option<String>) -> Self {
+        Self {
+            call_id,
+            name,
+            arguments: arguments.unwrap_or_else(|| "{}".to_string()),
+        }
+    }
 }
 
 /// One iteration's extracted tool calls, traced and split into the MCP
@@ -248,7 +307,7 @@ pub(super) fn has_unfinished_mcp_call(
 
 /// Extract all tool calls from chat response (for parallel tool call support)
 pub(super) fn extract_all_tool_calls_from_chat(
-    response: &openai_protocol::chat::ChatCompletionResponse,
+    response: &ChatCompletionResponse,
 ) -> Vec<ExtractedToolCall> {
     // Check if response has choices with tool calls
     let Some(choice) = response.choices.first() else {
@@ -260,19 +319,39 @@ pub(super) fn extract_all_tool_calls_from_chat(
     if let Some(tool_calls) = &message.tool_calls {
         tool_calls
             .iter()
-            .map(|tool_call| ExtractedToolCall {
-                call_id: tool_call.id.clone(),
-                name: tool_call.function.name.clone(),
-                arguments: tool_call
-                    .function
-                    .arguments
-                    .clone()
-                    .unwrap_or_else(|| "{}".to_string()),
+            .map(|tool_call| {
+                ExtractedToolCall::new(
+                    tool_call.id.clone(),
+                    tool_call.function.name.clone(),
+                    tool_call.function.arguments.clone(),
+                )
             })
             .collect()
     } else {
         Vec::new()
     }
+}
+
+/// The tool calls of an answer nothing reads after them, moved out of it
+/// rather than copied.
+pub(super) fn take_all_tool_calls_from_chat(
+    response: ChatCompletionResponse,
+) -> Vec<ExtractedToolCall> {
+    response
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message.tool_calls)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tool_call| {
+            ExtractedToolCall::new(
+                tool_call.id,
+                tool_call.function.name,
+                tool_call.function.arguments,
+            )
+        })
+        .collect()
 }
 
 /// The model's argument payload as the object the hosted-tool merge needs,
@@ -328,6 +407,24 @@ pub(super) fn record_mcp_call(
         output_str,
         output_item,
     );
+}
+
+/// The key the table that reads `model` names for the thought of a turn with
+/// calls (`Format::thought_key_beside_calls`), by the rule that reads every
+/// turn of the loop: the parser the flag and the request's header choose,
+/// as the chat stage of each turn chooses it (a header no parser reads is
+/// refused there, before the loop asks).
+pub(super) fn thought_key_beside_calls(
+    components: &SharedComponents,
+    params: &ResponsesCallContext,
+    model: &str,
+) -> Option<&'static str> {
+    reading::thought_key_beside_calls(
+        components,
+        symphony::choice(components.parser, params.headers.as_ref()).ok(),
+        &params.model_id,
+        model,
+    )
 }
 
 pub(super) fn convert_mcp_tools_to_chat_tools(session: &McpToolSession<'_>) -> Vec<Tool> {

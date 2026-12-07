@@ -32,14 +32,18 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
         leading.found_one(&maker, URL, &|_| found_facts()),
         Ok(MembershipWriteOutcome::Registered(identity(URL, number)))
     );
-    let row = store.by_key(URL).expect("the registered row");
+    let row = leading
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the registered row");
     assert_eq!(row.facts.incarnation, number);
     let replaced = || WorkerFacts {
         role: Role::Decode,
         ..found_facts()
     };
     assert_eq!(stale.found_one(&maker, URL, &|_| replaced()), refusal);
-    assert_eq!(store.by_key(URL), Some(row.clone()));
+    assert_eq!(leading.door.objects.read_row_under(URL), Some(row.clone()));
     let new = life(TERM + 1, 1);
     assert_eq!(
         leading.found_one(&maker, URL, &|_| replaced()),
@@ -49,8 +53,10 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
         })
     );
     assert_eq!(
-        store
-            .by_key(URL)
+        leading
+            .door
+            .objects
+            .read_row_under(URL)
             .expect("the replaced row")
             .facts
             .incarnation,
@@ -116,7 +122,7 @@ fn a_life_is_numbered_by_the_term_above_the_stores_epoch() {
     // Two leaders that take the same URL first number two lives: the
     // pair read at one names no row at the other.
     let (_, earlier) = door_in(7);
-    let (store, later) = door_in(8);
+    let (_, later) = door_in(8);
     let first = row_of(
         &earlier
             .register(&operator(), under(7), &ask(spec(URL), Mode::Add))
@@ -142,7 +148,10 @@ fn a_life_is_numbered_by_the_term_above_the_stores_epoch() {
         .deregister(&operator(), under(8), &removal)
         .expect_err("another leader's registration");
     assert_eq!(refused.code(), Code::NotFound);
-    assert_eq!(store.by_key(URL).map(|row| row.id.0), Some(second.id));
+    assert_eq!(
+        later.objects.read_row_under(URL).map(|row| row.id.0),
+        Some(second.id)
+    );
 }
 
 #[test]
@@ -208,9 +217,9 @@ fn a_base_past_its_bits_is_asserted_in_a_debug_build() {
 fn a_run_draws_its_base_below_the_bound_and_apart_from_another_runs() {
     let drawn: Vec<u64> = (0..64)
         .map(|_| {
-            let (store, feed) = journaled(&LeasePlace::Process, 1);
+            let (store, log, _) = journaled(&LeasePlace::Process, 1);
             let objects = holder(&store);
-            MembershipCalls::new(store, feed.log, objects).base
+            MembershipCalls::new(store, log, objects).base
         })
         .collect();
     assert!(drawn.iter().all(|&base| base < BOUND), "{drawn:?}");
@@ -225,9 +234,9 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
     // A controller with no shared lease leads under term one at every
     // start: each run's door draws where its count starts.
     let run = || {
-        let (store, feed) = journaled(&LeasePlace::Process, 1);
+        let (store, log, _) = journaled(&LeasePlace::Process, 1);
         MemoryStore::set_term(store.as_ref(), 1);
-        let door = MembershipCalls::new(Arc::clone(&store), feed.log, holder(&store));
+        let door = MembershipCalls::new(Arc::clone(&store), log, holder(&store));
         let first = row_of(
             &door
                 .register(&operator(), under(1), &ask(spec(URL), Mode::Add))
@@ -236,7 +245,7 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
         (store, door, first)
     };
     let (_, earlier, removed) = run();
-    let (store, later, standing) = run();
+    let (_, later, standing) = run();
     assert_ne!(removed.incarnation, standing.incarnation);
     assert_ne!(removed.id, standing.id);
     // Inside one run the count keeps its order: a later life has the
@@ -257,12 +266,15 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
         .deregister(&operator(), under(1), &removal)
         .expect_err("the earlier run's registration");
     assert_eq!(refused.code(), Code::NotFound);
-    assert_eq!(store.by_key(URL).map(|row| row.id.0), Some(standing.id));
+    assert_eq!(
+        later.objects.read_row_under(URL).map(|row| row.id.0),
+        Some(standing.id)
+    );
 }
 
 #[test]
 fn a_removal_that_arrives_twice_never_takes_the_urls_next_registration() {
-    let (store, door) = door();
+    let (_, door) = door();
     let first = row_of(
         &door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
@@ -290,13 +302,16 @@ fn a_removal_that_arrives_twice_never_takes_the_urls_next_registration() {
         .deregister(&operator(), under(TERM), &removal)
         .expect_err("the retry names a registration that left");
     assert_eq!(retried.code(), Code::NotFound);
-    let stands = store.by_key(URL).expect("the second registration");
+    let stands = door
+        .objects
+        .read_row_under(URL)
+        .expect("the second registration");
     assert_eq!((stands.id.0, stands.revision), (second.id, second.revision));
 }
 
 #[test]
 fn a_patch_under_a_registration_that_left_never_writes_the_urls_next_one() {
-    let (store, door) = door();
+    let (_, door) = door();
     let first = row_of(
         &door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
@@ -325,7 +340,10 @@ fn a_patch_under_a_registration_that_left_never_writes_the_urls_next_one() {
         .patch(&operator(), under(TERM), &late)
         .expect_err("the patch names a registration that left");
     assert_eq!(refused.code(), Code::NotFound);
-    let stands = store.by_key(URL).expect("the second registration");
+    let stands = door
+        .objects
+        .read_row_under(URL)
+        .expect("the second registration");
     assert_eq!((stands.id.0, stands.revision), (second.id, second.revision));
     assert!(stands.facts.labels.is_empty());
 }

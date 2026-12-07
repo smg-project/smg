@@ -90,6 +90,31 @@ fn decide_on_a_cold_slot(
     took
 }
 
+/// What an `init` the decision's deadline ended leaves behind it, asserted
+/// in a try that is made again: the budget spent by the plugin's own count
+/// and no opening, the slot rebuilt by the close unless the host says that
+/// it ended that `init` at the frame's deadline too, and the remainder gone
+/// for the neighbour.
+fn an_ended_init_leaves_the_budget_spent(cold: &Plugin, neighbour: &Plugin, made: u32) {
+    let s = cold.stats();
+    assert_eq!(
+        (s.answered, s.budget_spent, s.breaker_opens),
+        (0, 1, 0),
+        "an init the budget's deadline ended spends the budget and opens nothing (try {made}): {s:?}"
+    );
+    assert!(
+        cold.is_warm() || the_frame_ended_the_rebuild(cold.name()),
+        "the close rebuilds the slot, unless the host says it ended that init at the frame's deadline too (try {made}): {s:?}; the host said {:?}",
+        warnings(cold.name())
+    );
+    let n = neighbour.stats();
+    assert_eq!(
+        (n.answered, n.budget_spent),
+        (0, 1),
+        "the neighbour's open finds the remainder gone behind an ended init too (try {made}): {n:?}"
+    );
+}
+
 /// An `init` its fuel does not end is ended at its bound on the wall clock.
 /// Nothing watches an `init` (a cold slot's is charged the time it took), so
 /// its deadline ends it: the arm every call takes on a host with no thread
@@ -125,26 +150,68 @@ fn an_init_its_fuel_does_not_end_is_ended_at_its_bound_on_the_wall_clock() {
 /// wall time for `init` as for a call, so the decision's budget is spent: the
 /// plugin's own constructor and the neighbour opened behind it find no
 /// remainder. The instance is kept and nothing counts on the breaker.
+///
+/// The 10 ms are that `init`'s deadline on the wall clock too. Behind its one
+/// host call the guest runs no loop and calls no function, so nothing reads
+/// the deadline there: an `init` that reaches the call is kept, however long
+/// the host takes to answer. One the runner held ahead of the call is ended
+/// at the deadline and leaves the slot to the close, which begins a second
+/// instantiation: two begun for the one the case pays, in a decision that
+/// took its budget or more on the wall clock past the steered clock's naps.
+/// Such a try says so and is made again ([`tried`]), behind what such an
+/// `init` leaves ([`an_ended_init_leaves_the_budget_spent`]). Every read is
+/// asserted in the try that stands, the last one too.
 #[test]
 fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
-    let (clock, runtime, cold) = plugin_whose_init_asks(20, |_| {});
+    tried(a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u32) -> bool {
+    const CASE: &str = "a lazy init long on the clock";
+    /// How long the steered clock takes to answer.
+    const NAP: std::time::Duration = std::time::Duration::from_millis(20);
+    let clock = Arc::new(AtomicU8::new(0));
+    let (runtime, naps) = steered_runtime_counting(&clock, NAP);
+    // A name of the case's own: the host's lines a try reads are found by it.
+    let mut asks = spec("long-init", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    asks.config.push(mode::INIT_ASKS_THE_CLOCK);
+    let cold = loaded(&runtime, asks);
     let neighbour = load(
         &runtime,
         "after-the-init",
         guest::record_guest(),
         mode::LEAST_IN_FLIGHT,
     );
-    decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, FRAME_MICROS);
+    let before = cold.stats().instantiations;
+    let took = decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, FRAME_MICROS).on_the_wall;
     let s = cold.stats();
+    let begun = s.instantiations - before;
+    let budget = std::time::Duration::from_micros(u64::from(FRAME_MICROS));
+    // Every open of the decision reads the steered clock, and so does an
+    // `init` that reaches its host call: the clock's naps are no hold of the
+    // runner's, and what the decision took past them is the witness's time.
+    let past_the_naps = took.saturating_sub(NAP * naps.load(Ordering::Relaxed));
+    if begun == 2 && past_the_naps >= budget && made < TRIES {
+        an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
+        made_again(
+            CASE,
+            &format!(
+                "two instantiations begun for the one the decision pays, and {past_the_naps:?} on the wall clock past the clock's naps, its budget of {budget:?} or more"
+            ),
+        );
+        return false;
+    }
     assert_eq!(
         (
+            begun,
             s.lazy_instantiations,
             s.answered,
             s.budget_spent,
             s.breaker_opens
         ),
-        (1, 0, 1, 0),
-        "the init's 20 ms are the 10 ms decision's budget spent: {s:?}"
+        (1, 1, 0, 1, 0),
+        "the init's 20 ms are the 10 ms decision's budget spent (try {made}, {past_the_naps:?} on the wall clock past the clock's naps): {s:?}"
     );
     assert!(cold.is_warm(), "the instance the init made is kept");
     let n = neighbour.stats();
@@ -153,6 +220,7 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
         (0, 1),
         "the neighbour's open finds the remainder gone: {n:?}"
     );
+    true
 }
 
 /// A cold slot opened under a budget an earlier open spent makes no
@@ -331,22 +399,7 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try(made: u32) -
     let begun = s.instantiations - loaded.instantiations;
     let budget = std::time::Duration::from_micros(u64::from(init_micros));
     if begun == 2 && took >= budget && made < TRIES {
-        assert_eq!(
-            (s.answered, s.budget_spent, s.breaker_opens),
-            (0, 1, 0),
-            "an init the budget's deadline ended spends the budget and opens nothing (try {made}): {s:?}"
-        );
-        assert!(
-            cold.is_warm() || the_frame_ended_the_rebuild(cold.name()),
-            "the close rebuilds the slot, unless the host says it ended that init at the frame's deadline too (try {made}): {s:?}; the host said {:?}",
-            warnings(cold.name())
-        );
-        let n = neighbour.stats();
-        assert_eq!(
-            (n.answered, n.budget_spent),
-            (0, 1),
-            "the neighbour's open finds the remainder gone behind an ended init too (try {made}): {n:?}"
-        );
+        an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
         made_again(
             CASE,
             &format!(

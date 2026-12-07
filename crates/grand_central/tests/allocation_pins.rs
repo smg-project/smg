@@ -19,12 +19,18 @@
 //! holder the map newly writes. A keeper of worker
 //! objects is pinned in a build with the `worker-host` feature: a status
 //! tell copies each id of its worker's models once, and only for a store
-//! that tells a journal. A read of a row copies no model card. A separate
+//! that tells a journal. A read of a row copies no model card. With the
+//! `in-process` feature beside it, the keeper's first ask for a model's pair
+//! classes copies the prepared-input contract of each worker whose row
+//! states no descriptor, once. A separate
 //! executable, so it can declare the counting allocator the pins need.
 //!
 //! Two pins read frees: a decision that spans a write frees nothing on its
 //! thread, and a held request frees its lease's guard, once. The allocator
-//! here counts each thread's frees for them.
+//! here counts each thread's frees for them. One pin reads bytes: what a
+//! file of leases holds of the leases it remembers behind the ends their
+//! dispatch deadlines gave. The allocator counts the bytes a thread holds
+//! for it.
 //!
 //! One pin is of the token index: its fused walk of one page allocates one
 //! list. It stands here because this target declares the counting allocator.
@@ -65,9 +71,30 @@ fn frees() -> usize {
     FREES.with(Cell::get)
 }
 
-/// The pins' counting allocator, which counts each thread's frees too. The
-/// count of frees is this executable's own. A bench registers [`Counting`]
-/// itself, and a count there would stand in every free the bench measures.
+thread_local! {
+    /// The bytes this thread asked of the allocator, and the bytes it gave
+    /// back, each by the size its call stated. Constants without a
+    /// destructor, as the count of frees.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+    static GIVEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bytes the calling thread holds of the allocator: what it asked less
+/// what it gave back, by the sizes its calls stated. A size class the
+/// allocator rounds a call up to is none of it.
+fn bytes_held() -> usize {
+    ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+/// `bytes` more stand in `count`, one of the thread's two byte counts.
+fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
+    count.with(|count| count.set(count.get().wrapping_add(bytes)));
+}
+
+/// The pins' counting allocator, which counts each thread's frees too, and
+/// the bytes it holds. Both counts are this executable's own. A bench
+/// registers [`Counting`] itself, and a count there would stand in every
+/// free the bench measures.
 struct CountingFrees(Counting);
 
 #[expect(
@@ -76,22 +103,27 @@ struct CountingFrees(Counting);
 )]
 unsafe impl GlobalAlloc for CountingFrees {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        stepped(&ASKED, layout.size());
         // SAFETY: the same layout contract as the caller's, forwarded to the allocator counted over.
         unsafe { self.0.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        stepped(&ASKED, layout.size());
         // SAFETY: the same layout contract as the caller's.
         unsafe { self.0.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         FREES.with(|frees| frees.set(frees.get() + 1));
+        stepped(&GIVEN, layout.size());
         // SAFETY: `ptr` came from `alloc` with this layout.
         unsafe { self.0.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        stepped(&ASKED, new_size);
+        stepped(&GIVEN, layout.size());
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { self.0.realloc(ptr, layout, new_size) }
     }
@@ -736,6 +768,59 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
     }
 }
 
+/// What a file holds of the leases it remembers behind the ends their
+/// dispatch deadlines gave, measured: 4,096 leases, the most a file
+/// remembers, each ended by one sweep. The bytes are the ones that sweep
+/// left held: each remembered lease, the table that finds one by its key
+/// and the order of the ends. The record a lease left on its file stays
+/// with the file's own room, and is none of them. A full file holds under
+/// 2 MiB for the leases it remembers, as the guarantees page states, and
+/// under 416 bytes a lease. Where the case was written it read 1,581,136
+/// bytes, 386 a lease: 304 of the lease itself, the rest its place in the
+/// table and in the order, and 64 bytes once for the two tables' own
+/// room. A lease's record has kept what its pick states of its first
+/// target since: 8 bytes in each of its two pick records. The case reads
+/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself.
+#[test]
+fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
+    const LEASES: u64 = 4_096;
+    const SPAN: Duration = Duration::from_secs(5);
+    let (store, ids) = store_of(8);
+    let (began, gateway) = (Instant::now(), GatewayId(7));
+    let term = MemoryStore::term(&store);
+    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
+        let filed = store.issue(LeaseRecord {
+            lease: {
+                let mut held_lease = Lease::default();
+                // An id of the host's own minting: the high bit.
+                held_lease.id = LeaseId(1 << 63 | request);
+                held_lease
+            },
+            gateway,
+            request,
+            target: worker,
+            picked: PickRecord::default(),
+            decode: None,
+            untold: false,
+            term,
+            issued_at: began,
+            dispatch_deadline: began + SPAN,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()), "the store files the lease");
+    }
+    let before = bytes_held();
+    let ended = store.expire(began + SPAN).len();
+    let held = bytes_held() - before;
+    assert_eq!(u64::try_from(ended), Ok(LEASES), "each waited out its span");
+    assert_eq!(store.live(gateway), 0, "an ended lease left the file");
+    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
+    assert!(
+        (256..416).contains(&a_lease) && held < 2 * 1024 * 1024,
+        "a full file holds {held} bytes for the leases it remembers, {a_lease} a lease"
+    );
+}
+
 #[test]
 fn a_registrations_allocations_do_not_follow_the_fleet() {
     // A membership write walks every member once. Where no veto stands,
@@ -1224,9 +1309,15 @@ mod in_process {
     /// allocates is its decision's own.
     const SENDS_KEPT: usize = 8_192;
 
+    /// What a placement that owes its send under no lease allocates: the
+    /// one room behind its encoders' pointer, which keeps the send
+    /// (`tracking::Encoders`). A lease's guard is one room too.
+    const OWED_SEND: usize = 1;
+
     /// Places `request`, holds it to its end, and says the place in `list`
-    /// of the worker it went to. The preset's load stages count sends, so
-    /// the request holds a lease, and allocates its guard.
+    /// of the worker it went to. The preset's load stages count sends, and
+    /// nothing else of the document takes a word of a lease: the request
+    /// holds none, and its placement owes its send ([`OWED_SEND`]).
     fn served(
         engine: &'static InProcess,
         request: &PlaceRequest<'_>,
@@ -1266,9 +1357,33 @@ mod in_process {
         counted
     }
 
+    /// Under the `power_of_two` preset a first attempt is decided with no
+    /// request made: it holds no lease, and its placement owes its send.
+    /// It allocates that send's room ([`OWED_SEND`]) and nothing more, and
+    /// frees the room at its end. The list's one worker has its count of
+    /// sends full ahead of the count ([`SENDS_KEPT`]).
+    #[test]
+    fn a_request_decided_with_none_made_allocates_its_owed_send_alone() {
+        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        for _ in 0..=SENDS_KEPT {
+            served(engine, &request, &list);
+        }
+        for _ in 0..256 {
+            let freed = frees();
+            let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+            let counted = (allocations, frees() - freed);
+            assert_eq!(counted, (OWED_SEND, OWED_SEND), "its owed send, once");
+        }
+    }
+
     /// Under a hash index a request decided inside the placement map its
-    /// host lends allocates its lease's guard, once, and nothing more once
-    /// its prompt has a holder. The read
+    /// host lends allocates the send its placement owes ([`OWED_SEND`]),
+    /// and nothing more once its prompt has a holder. The read
     /// names the holder, the pass's own test keeps it, the decision follows
     /// it, and the write touches it where it stands. The first requests
     /// size the thread's buffers and write the holder at both of the
@@ -1278,7 +1393,7 @@ mod in_process {
     /// ([`SENDS_KEPT`]). Each request is counted alone, but one a table's
     /// read fell into ([`each_alone`]).
     #[test]
-    fn a_request_decided_inside_a_lent_placement_map_allocates_its_guard_alone() {
+    fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());
             let (engine, host) = engine_inside(&map);
@@ -1298,20 +1413,21 @@ mod in_process {
             let counted = each_alone(&host, || {
                 assert_eq!(served(engine, &request, &list), holder);
             });
-            let guards = vec![1; counted.len()];
-            assert_eq!(counted, guards, "{n} workers: its guard and no more");
+            let owed = vec![OWED_SEND; counted.len()];
+            assert_eq!(counted, owed, "{n} workers: its owed send and no more");
             assert_eq!(map.len(), 2, "{n} workers: no key was added");
         }
     }
 
     /// A request whose deepest head's one holder left the ready workers is
-    /// decided at its next head, where another holder stands. Beside its
-    /// lease's guard it allocates what the map's write of that holder at
-    /// the deepest head keeps, the holder's address, and nothing more: the
+    /// decided at its next head, where another holder stands. Beside the
+    /// send it owes ([`OWED_SEND`]) it allocates what the map's write of
+    /// that holder at the deepest head keeps, the holder's address, and
+    /// nothing more: the
     /// store's own write of a new holder beside one keeps as much
     /// (`crates/kv_index/src/placements.rs`, `record_in`). The requests
     /// behind it find that holder at the deepest head and allocate their
-    /// guards alone. The worker that stays has its
+    /// owed sends alone. The worker that stays has its
     /// count of sends full ahead of the request ([`SENDS_KEPT`]). Three
     /// prompts pass a head so, once each. Each count is held to the
     /// write's, but one a table's read fell into ([`between_tables`]).
@@ -1321,7 +1437,7 @@ mod in_process {
     /// boundary the request reaches (`select_worker_hash`,
     /// `model_gateway/src/policies/cache_aware.rs`).
     #[test]
-    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_guard() {
+    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_owed_send() {
         let map = Arc::new(PlacementMap::default());
         let (engine, host) = engine_inside(&map);
         let list = ready_list(8);
@@ -1376,13 +1492,13 @@ mod in_process {
         });
         let counted: Vec<usize> = passed.into_iter().flatten().collect();
         assert!(!counted.is_empty(), "a table was read inside each request");
-        let own = vec![written + 1; counted.len()];
-        assert_eq!(counted, own, "the decision's own, and its guard");
+        let own = vec![written + OWED_SEND; counted.len()];
+        assert_eq!(counted, own, "the decision's own, and its owed send");
         let behind = each_alone(&host, || {
             assert_eq!(served(engine, &asked[0], &list), stays);
         });
-        let guards = vec![1; behind.len()];
-        assert_eq!(behind, guards, "a guard each behind the new holder");
+        let owed = vec![OWED_SEND; behind.len()];
+        assert_eq!(behind, owed, "an owed send each behind the new holder");
         assert_eq!(map.len(), 5, "no key was added");
     }
 
@@ -1659,5 +1775,88 @@ mod row_reads {
     fn a_row_read_copies_a_models_id_and_no_card() {
         let (built, filled) = (a_row_read(false), a_row_read(true));
         assert_eq!(filled, built, "ids alone against filled cards");
+    }
+}
+
+/// What a first ask for a model's pair classes copies of the prepared-input
+/// contracts of workers whose rows state no descriptor, through a host's
+/// call on the keeper of its worker objects.
+#[cfg(all(feature = "in-process", feature = "worker-host"))]
+mod pair_derivations {
+    use std::sync::Arc;
+
+    use smg_grand_central::{
+        document::Pairing,
+        engine::Role,
+        store::{MemoryStore, Registrant, WorkerFacts},
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+
+    use super::allocations_during;
+
+    /// The allocation calls of the first ask for the pair classes of one
+    /// prefill and one decode whose rows state no descriptor, and of the
+    /// ask behind it. Each worker's labels report the transport `transport`
+    /// and state the prepared-input contract `contract`, each where one is
+    /// given. The two workers pair.
+    fn two_asks(transport: Option<&str>, contract: Option<&str>) -> [usize; 2] {
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        for (name, role) in [("p", Role::Prefill), ("d", Role::Decode)] {
+            let key = format!("http://{name}:8000");
+            let label = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            let transport = transport.map(|name| label("disaggregation_transfer_backend", name));
+            let contract = contract.map(|contract| label("sglang_prepared_key", contract));
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role,
+                engine_kind: "sglang".to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                labels: transport.into_iter().chain(contract).collect(),
+                ..WorkerFacts::default()
+            };
+            let laid = objects.upsert(&store, facts, Registrant::Control);
+            laid.expect("a registration");
+        }
+        let registry = objects.registry();
+        let generation = registry
+            .model_generation("m")
+            .expect("the model's generation");
+        let ask = || {
+            objects
+                .pair_classes(&generation, Pairing::Lenient)
+                .pairs(0, 0)
+        };
+        [(); 2].map(|()| {
+            let (pairs, allocations) = allocations_during(ask);
+            assert!(pairs, "one contract on both sides, or none");
+            allocations
+        })
+    }
+
+    /// Over rows that state no descriptor, the first ask for the pair
+    /// classes copies the contract of each worker that states one, once,
+    /// into the descriptor the rule reads of it: one allocation a worker. A
+    /// worker whose one pairing fact is its contract takes that descriptor
+    /// too: two a worker. The ask behind it reads the classes that stand
+    /// and allocates nothing.
+    ///
+    /// A row that states a descriptor is not counted here. Where descriptor
+    /// and worker state one contract, or neither states any, nothing is
+    /// copied. Where the two differ, the descriptor is copied whole.
+    #[test]
+    fn a_first_ask_for_the_pair_classes_copies_each_contract_once() {
+        let [bare, again] = two_asks(Some("nixl"), None);
+        let [stating, later] = two_asks(Some("nixl"), Some("c1"));
+        assert_eq!(stating, bare + 2, "a contract beside a transport");
+        let [silent, quiet] = two_asks(None, None);
+        let [alone, still] = two_asks(None, Some("c1"));
+        assert_eq!(alone, silent + 4, "a contract alone");
+        let behind = [again, later, quiet, still];
+        assert_eq!(behind, [0; 4], "an ask behind the first");
     }
 }

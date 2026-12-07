@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
-    data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
+    data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{require_host, WorkflowHost},
     runtimes::{zmq_runtime, zmq_runtime_names, DEFAULT_RUNTIME},
     select::find_workers_by_url,
@@ -18,7 +18,8 @@ use crate::{
     health::resilience::resolve_resilience,
     identity::{
         basic::{
-            merge_labels, ConnectionMode, RuntimeType, Worker, CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, ZmqRankDiscovery,
+            CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
@@ -156,7 +157,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         );
         let health_endpoint = &settings.health_endpoint;
 
-        let dp_ranks = dp_rank_expansion(context.data.dp_info.as_ref());
+        let rank_aware = settings.dp_aware_for(config.worker_type);
+        let discover_zmq = rank_aware
+            && *connection_mode == ConnectionMode::Zmq
+            && config.dp_size.is_none()
+            && host.discovers_zmq_ranks();
         // The workers that stand for this address, read from the registry:
         // the plain one, and the rank workers at `{base}@{rank}`, which the
         // base address checked above does not find.
@@ -167,13 +172,41 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Err(already_exists(&config.url));
         }
 
+        // An upsert of the same endpoint keeps its discovered ranks. A fresh
+        // endpoint registers pending; its connection reveals the count later.
+        let existing_group = standing.iter().find_map(|worker| {
+            let basic = worker.as_any().downcast_ref::<BasicWorker>()?;
+            match &basic.zmq_rank_discovery {
+                group @ ZmqRankDiscovery::Expanded { .. } => Some((group, worker.dp_size()?)),
+                _ => None,
+            }
+        });
+        let width = if rank_aware {
+            existing_group
+                .filter(|_| discover_zmq)
+                .map(|(_, size)| size)
+                .or_else(|| context.data.dp_info.as_ref().map(|info| info.dp_size))
+        } else {
+            None
+        };
+        let dp_ranks = dp_rank_expansion(width);
+
         // Keep the spec's other fields. Set the resolved address, model,
         // labels, KV transfer fields and placement on each worker below.
         let mut spec = config.clone();
         spec.url.clone_from(&url);
         spec.dp_base_url = None;
         spec.dp_rank = None;
-        spec.dp_size = None;
+        spec.dp_size = match connection_mode {
+            // A grouped ZMQ link still awaits its explicit engine count.
+            ConnectionMode::Zmq => config.dp_size,
+            // The HTTP prefill token scheduler can pick a rank within a group.
+            // Its bootstrap room must agree with the engine's reported width.
+            ConnectionMode::Http if !rank_aware && config.worker_type == WorkerType::Prefill => {
+                context.data.dp_info.as_ref().map(|info| info.dp_size)
+            }
+            _ => None,
+        };
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
@@ -214,6 +247,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
                 if let Some((rank, size)) = dp {
                     builder = builder.dp_config(rank, size);
+                    if let Some((discovery, _)) = existing_group {
+                        builder = builder.zmq_rank_discovery(discovery.clone());
+                    }
+                } else if discover_zmq {
+                    builder = builder.zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
                 }
                 if let Some(ref c) = kv_connector {
                     builder = builder.kv_connector(c);
@@ -469,9 +507,12 @@ pub fn build_model_card(
 ) -> ModelCard {
     let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
 
-    // Keep the card's own aliases and attach each new alias once.
+    // Keep the card's own aliases and attach each new alias once. The map
+    // names an alias once, so it can only repeat one the card came with:
+    // those alone are searched.
+    let own = card.aliases.len();
     for (alias, canonical) in model_aliases {
-        if canonical == &card.id && alias != &card.id && !card.aliases.contains(alias) {
+        if canonical == &card.id && alias != &card.id && !card.aliases[..own].contains(alias) {
             card.aliases.push(alias.clone());
         }
     }
@@ -830,12 +871,10 @@ fn already_exists(url: &str) -> WorkflowError {
 /// advertisement (older servicers emit it as a capability signal) and a
 /// missing one both register a plain worker: there is no placement to
 /// choose, and pinning rank 0 anyway still alters engine-side scheduling.
-fn dp_rank_expansion(dp_info: Option<&DpInfo>) -> Vec<Option<(usize, usize)>> {
-    match dp_info {
-        Some(dp_info) if dp_info.dp_size > 1 => (0..dp_info.dp_size)
-            .map(|r| Some((r, dp_info.dp_size)))
-            .collect(),
-        Some(_) | None => vec![None],
+fn dp_rank_expansion(size: Option<usize>) -> Vec<Option<(usize, usize)>> {
+    match size {
+        Some(size) if size > 1 => (0..size).map(|rank| Some((rank, size))).collect(),
+        _ => vec![None],
     }
 }
 

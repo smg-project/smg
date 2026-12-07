@@ -9,25 +9,44 @@
 //! books and of a spec's update, `docs/metrics.md` the page of sampled
 //! decisions and the metrics, `docs/presets.md` the page of the presets and
 //! `docs/benchmarks.md` the page of the benchmarks and their gates, each
-//! cut out and held the same way. `REFERENCE.md` holds the rest of the
-//! detail. Sixteen things are read:
+//! cut out and held the same way. `docs/try-it.md` is the page of a first
+//! run behind a gateway: no part of the reference, and held the same way.
+//! `docs/how-a-decision-works.md` is the page of one decision's steps and
+//! its answers, held as the try-it page is.
+//! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
+//! and its start, held as the try-it page is. Each page `docs/` gains beside
+//! these is held the same way with no row of its own here: a walk of the
+//! folder finds it, the design's pages aside, and its own mark states
+//! the documents it shows running. A refused document on such a page still
+//! raises the one count of refusals here.
+//! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
-//!   text);
+//!   text). A block under the mark `<!-- a host that states tenants -->`
+//!   turns on a limit by tenant: it runs over a catalog that states each
+//!   request's tenant, as an SMG gateway's does, and the stock catalog
+//!   refuses it at the limit's `by`. A block under the mark
+//!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
+//!   catalog that states each request's priority band and holds requests,
+//!   as an SMG gateway's does with its priority scheduler off, and the
+//!   stock catalog refuses it at the admission's `enabled`;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
 //!   the validator's words: the guarantees page shows two, and the policy
 //!   spec's page two;
-//! - the three stage tables of the README and of the stages' page, each
-//!   between its `begin` and `end` marks, name the catalog's filters,
-//!   scorers and pickers: every name, no other, in the catalog's order;
+//! - the three stage tables of the stages' page and of the page of
+//!   reference tables, each between its `begin` and `end` marks, name the
+//!   catalog's filters, scorers and pickers: every name, no other, in the
+//!   catalog's order;
 //! - a `yaml` block of the presets' page under `<!-- preset: <name> -->` is
 //!   the crate's preset of that name but for its `generation` line, which
-//!   the page leaves out, and the page shows every preset. The README's
-//!   preset table names every preset too, in the crate's order;
+//!   the page leaves out, and the page shows every preset. A page the
+//!   folder gained that shows a preset under the same mark is held to the
+//!   crate's preset the same way;
 //! - the presets' page's two tables of stages name the scorers and the
-//!   picker each constructor builds, in a file of its own
+//!   picker each constructor builds, the first with a row for each preset
+//!   in the crate's order, in a file of its own
 //!   (`readme_cases/presets.rs`);
 //! - the service's page names, each in a row of its tables, every flag of
 //!   the standalone binary and every call of the controller's contract, and
@@ -48,6 +67,11 @@
 //! - the extending page's table of the engine's own refusal names lists
 //!   each name the engine keeps and no other, in a file of its own
 //!   (`readme_cases/kept_names.rs`);
+//! - the page of reference tables lists the catalog's stages in its three
+//!   stage tables, as the stages' page does. Its flag table names each
+//!   flag the standalone binary's own command line declares and no other,
+//!   and its refusal names are the ones the engine keeps, in a file of its
+//!   own (`readme_cases/reference_tables.rs`);
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
@@ -58,6 +82,9 @@
 //!   with a bench target of the file and the thresholds read there; and
 //!   its commands name such entries, in a file of its own
 //!   (`readme_cases/benchmarks.rs`);
+//! - the spec field reference writes each field name of the committed
+//!   schema in a code span, in a file of its own
+//!   (`readme_cases/spec_fields.rs`);
 //! - the README and the ten pages cut out stay inside the bounds a person
 //!   reads with ease: no sentence over 30 words, no paragraph over five
 //!   sentences or 100 words, no list item over 50 words, no table cell over
@@ -65,17 +92,28 @@
 //!   paragraph, an item, a cell or a heading. Each fenced block names its
 //!   language and is closed by a
 //!   bare fence: behind an open one the walk would read the page's prose
-//!   as code;
+//!   as code. The try-it page, the page of how a decision works, the page
+//!   of running in the gateway and each page the folder gained are held to
+//!   the same bounds;
 //! - the walk that holds those bounds refuses a short text over each of
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
 //!   way;
-//! - every link of the twelve pages to a path of the checkout resolves, and
-//!   a link that names a heading names one its page holds;
-//! - each command the README shows names what the checkout holds: this
-//!   package, features and an example of its manifest, a unit test of the
-//!   library, and flags the standalone binary's command line
-//!   declares.
+//! - each page of the crate, the reference and every page under `docs/`
+//!   too, holds one sentence a source row in its paragraphs and its list
+//!   items. A renderer joins the rows, and two changes to a paragraph meet
+//!   only in a sentence both turn;
+//! - every link of a short page or of the reference to a path of the
+//!   checkout resolves, and a link that names a heading names one its page
+//!   holds;
+//! - each command the README, the reference and the service's page show
+//!   names what the checkout holds: this package, features and an example
+//!   of its manifest, a unit test of the library, and flags the standalone
+//!   binary's command line declares.
+//!
+//! The cases of the prose's bounds stand in a file of their own
+//! (`readme_cases/prose_bounds.rs`), and the case of the links in another
+//! (`readme_cases/page_links.rs`).
 
 use std::{
     fs, mem,
@@ -91,6 +129,9 @@ use smg_grand_central::{
 #[path = "readme_cases/benchmarks.rs"]
 mod bench_targets;
 
+#[path = "readme_cases/spec_fields.rs"]
+mod spec_fields;
+
 #[path = "readme_cases/limits.rs"]
 mod limits;
 
@@ -100,6 +141,15 @@ mod kept_names;
 #[path = "readme_cases/presets.rs"]
 mod preset_tables;
 
+#[path = "readme_cases/reference_tables.rs"]
+mod reference_cases;
+
+#[path = "readme_cases/page_links.rs"]
+mod page_links;
+
+#[path = "readme_cases/prose_bounds.rs"]
+mod prose_bounds;
+
 /// The mark on the line before a document the validator refuses.
 const REFUSED: &str = "<!-- refused -->";
 
@@ -108,13 +158,13 @@ const PRESET: &str = "<!-- preset: ";
 
 /// The documents the README shows running: a walk that reads fewer has lost
 /// a fence, and a document the page gains raises the count.
-const README_DOCUMENTS: usize = 2;
+const README_DOCUMENTS: usize = 1;
 
 /// The documents the reference shows running, counted as the README's are.
 const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
-const PAGE_DOCUMENTS: usize = 7;
+const PAGE_DOCUMENTS: usize = 11;
 
 /// The documents the stages' page shows running, counted the same way.
 const STAGES_DOCUMENTS: usize = 1;
@@ -150,12 +200,88 @@ const PRESETS_DOCUMENTS: usize = 10;
 /// blocks are commands.
 const BENCHMARKS_DOCUMENTS: usize = 0;
 
-/// The commands the README shows, counted as its documents are.
-const README_COMMANDS: usize = 4;
+/// The documents the try-it page shows running: the spec a gateway prints
+/// for its round-robin flags, and that file whole behind the page's edit.
+/// The edit itself is fenced as a diff.
+const TRY_IT_DOCUMENTS: usize = 2;
+
+/// The documents the page of how a decision works shows running: none. Its
+/// fragment of a profile is fenced as text.
+const DECISION_DOCUMENTS: usize = 0;
+
+/// The documents the page of running in the gateway shows running: none.
+/// Its two commands are fenced as `sh` and its refusal as text.
+const IN_GATEWAY_DOCUMENTS: usize = 0;
+
+/// The design's pages under `docs/`. Each is held to one sentence a row, as
+/// every page there is, and to links that resolve. No other walk of this
+/// file reads a page of this list, and each name of the list is a page: the
+/// case of the links refuses a name that `docs/` does not hold.
+const DESIGN: [&str; 14] = [
+    "admission-spec.md",
+    "admission.md",
+    "design-controller.md",
+    "design-decisions.md",
+    "design-document.md",
+    "design-engine.md",
+    "design-gateway.md",
+    "design-hosts.md",
+    "design-lease-and-policies.md",
+    "design-proof.md",
+    "design-status.md",
+    "design-worker-data.md",
+    "design.md",
+    "rate-limit.md",
+];
+
+/// The design's pages, each by its name and its path under `docs/`.
+fn design() -> Vec<(&'static str, PathBuf)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    DESIGN
+        .iter()
+        .map(|name| (*name, folder.join(name)))
+        .collect()
+}
+
+/// The mark by which a page the folder gained states the documents it
+/// shows running, up to the count. A page without the mark shows none.
+const SHOWS: &str = "<!-- documents: ";
+
+/// The mark on the line before a document that turns on a limit by tenant.
+/// It runs under a host that states each request's tenant, as an SMG
+/// gateway does, and the stock catalog refuses it at the limit's `by`.
+const TENANTS: &str = "<!-- a host that states tenants -->";
+
+/// The documents the pages show under that mark: the two worked examples of
+/// the page of a rate limit by tenant.
+const TENANT_DOCUMENTS: usize = 2;
+
+/// The mark on the line before a document that turns on a hold. It runs
+/// under a host that states each request's priority band and says that it
+/// holds requests, as an SMG gateway does with its priority scheduler off,
+/// and the stock catalog refuses it at the admission's `enabled`.
+const HOLDS: &str = "<!-- a host that holds requests -->";
+
+/// The documents the pages show under that mark: the three worked examples
+/// of the page of a hold, and its written entry of `bands`.
+const HOLD_DOCUMENTS: usize = 4;
+
+/// The commands the README shows, counted as its documents are: the run of
+/// the example program.
+const README_COMMANDS: usize = 1;
+
+/// The commands the reference shows, counted the same way: the test of one
+/// decision.
+const REFERENCE_COMMANDS: usize = 1;
+
+/// The commands the service's page shows, counted the same way: the
+/// service's build and its start, the build with discovery and a start that
+/// reads a file of workers.
+const SERVICE_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and two on the policy spec's page.
-const REFUSALS: usize = 4;
+/// and four on the policy spec's page.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
@@ -176,41 +302,6 @@ const SERIES: usize = 22;
 /// least: a walk that finds fewer has lost the shape of the manifest.
 const FEATURES: usize = 9;
 
-/// The most words a sentence of a short page holds: the README and the ten
-/// pages cut out of the reference are the short pages. Nothing but a
-/// sentence's end splits one, so a chain joined by semicolons is one
-/// sentence.
-const SENTENCE_WORDS: usize = 30;
-
-/// The most sentences a paragraph of a short page holds.
-const PARAGRAPH_SENTENCES: usize = 5;
-
-/// The most words a paragraph of a short page holds.
-const PARAGRAPH_WORDS: usize = 100;
-
-/// The most words a list item of a short page holds.
-const ITEM_WORDS: usize = 50;
-
-/// The most words a table cell of a short page holds.
-const CELL_WORDS: usize = 30;
-
-/// Words that fill a sentence and say nothing: a short page holds none.
-const FILLER: [&str; 13] = [
-    "robust",
-    "seamless",
-    "seamlessly",
-    "leverage",
-    "leverages",
-    "leveraging",
-    "comprehensive",
-    "delve",
-    "utilize",
-    "utilizes",
-    "utilizing",
-    "cutting-edge",
-    "simply",
-];
-
 /// The first page: what the crate is, in a text a person reads whole.
 fn readme() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")
@@ -229,6 +320,13 @@ fn policy_spec() -> PathBuf {
 /// The stages' page: each stock filter, scorer and picker with its rules.
 fn stages() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/stages.md")
+}
+
+/// The page of reference tables: the stages, the standalone binary's own
+/// flags, the gateway's answers, the refusal names and the service's limits,
+/// each in a short table.
+fn reference_tables() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference-tables.md")
 }
 
 /// The service's page: the standalone binary's flags, its worker discovery
@@ -277,6 +375,107 @@ fn presets() -> PathBuf {
 /// gates and how a gate judges.
 fn benchmarks() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/benchmarks.md")
+}
+
+/// The try-it page: two mock workers behind one gateway, a decision read
+/// back, and one rule changed.
+fn try_it() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/try-it.md")
+}
+
+/// The page of how a decision works: one decision's steps in order, the
+/// answers a gateway gives and the terms an operator meets.
+fn how_a_decision_works() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/how-a-decision-works.md")
+}
+
+/// The page of running in the gateway: the three flags, what a start
+/// refuses and what changes for an operator's metrics.
+fn in_gateway() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/run-in-the-gateway.md")
+}
+
+/// The pages this file names, each with the name a failure gives it and
+/// the documents it shows running.
+fn named() -> Vec<(String, PathBuf, usize)> {
+    [
+        ("README", readme(), README_DOCUMENTS),
+        ("policy spec's page", policy_spec(), PAGE_DOCUMENTS),
+        ("stages' page", stages(), STAGES_DOCUMENTS),
+        ("service's page", service(), SERVICE_DOCUMENTS),
+        ("embedding page", embedding(), EMBEDDING_DOCUMENTS),
+        ("worker rows' page", worker_rows(), WORKER_ROWS_DOCUMENTS),
+        ("extending page", extending(), EXTENDING_DOCUMENTS),
+        ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
+        ("metrics page", metrics(), METRICS_DOCUMENTS),
+        ("presets' page", presets(), PRESETS_DOCUMENTS),
+        ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
+        ("try-it page", try_it(), TRY_IT_DOCUMENTS),
+        (
+            "page of how a decision works",
+            how_a_decision_works(),
+            DECISION_DOCUMENTS,
+        ),
+        (
+            "page of running in the gateway",
+            in_gateway(),
+            IN_GATEWAY_DOCUMENTS,
+        ),
+        ("reference", reference(), DOCUMENTS),
+    ]
+    .map(|(name, path, shown)| (name.to_owned(), path, shown))
+    .into()
+}
+
+/// The documents a page the folder gained says it shows running: the count
+/// its mark states, and none for a page with no mark.
+fn stated(page: &str) -> usize {
+    page.lines()
+        .find_map(|line| line.strip_prefix(SHOWS)?.strip_suffix(" -->")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The pages `docs/` gained beside the named ones and the design's, in the
+/// order of their names: a new page is read with no row of its own here.
+/// Its file's name is the name a failure gives it, and its own mark states
+/// the documents it shows running. A folder that is not readable gives no
+/// page, and the case of the gained pages refuses that. A page that is not
+/// readable states none here, and each walk that reads it says so.
+fn gained() -> Vec<(String, PathBuf, usize)> {
+    let named = named();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut gained = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|kind| kind != "md") {
+            continue;
+        }
+        if named.iter().any(|(_, held, _)| *held == path) {
+            continue;
+        }
+        if DESIGN.iter().any(|name| path.ends_with(name)) {
+            continue;
+        }
+        let shown = fs::read_to_string(&path).map_or(0, |page| stated(&page));
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        gained.push((name, path, shown));
+    }
+    gained.sort();
+    gained
+}
+
+/// The pages the walks of documents, of refusals and of links read.
+fn pages() -> Vec<(String, PathBuf, usize)> {
+    let mut pages = named();
+    pages.extend(gained());
+    pages
 }
 
 /// One fenced block of the page.
@@ -352,25 +551,14 @@ fn listed<'a>(page: &'a str, kind: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_document_of_the_page_runs_over_the_stock_catalog() {
-    for (name, path, shown) in [
-        ("README", readme(), README_DOCUMENTS),
-        ("policy spec's page", policy_spec(), PAGE_DOCUMENTS),
-        ("stages' page", stages(), STAGES_DOCUMENTS),
-        ("service's page", service(), SERVICE_DOCUMENTS),
-        ("embedding page", embedding(), EMBEDDING_DOCUMENTS),
-        ("worker rows' page", worker_rows(), WORKER_ROWS_DOCUMENTS),
-        ("extending page", extending(), EXTENDING_DOCUMENTS),
-        ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
-        ("metrics page", metrics(), METRICS_DOCUMENTS),
-        ("presets' page", presets(), PRESETS_DOCUMENTS),
-        ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
-        ("reference", reference(), DOCUMENTS),
-    ] {
+    for (name, path, shown) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
         let blocks = blocks(&page);
         let documents: Vec<&Block<'_>> = blocks
             .iter()
-            .filter(|block| block.language == "yaml" && block.before != REFUSED)
+            .filter(|block| {
+                block.language == "yaml" && ![REFUSED, TENANTS, HOLDS].contains(&block.before)
+            })
             .collect();
         let refused: Vec<String> = documents
             .iter()
@@ -386,7 +574,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         assert_eq!(
             documents.len(),
             shown,
-            "the {name} shows {shown} documents that run: a fence was lost, or a new document raises the count"
+            "the {name} shows {shown} documents that run: a fence was lost, or a new document raises the count; a page the folder gained states its count by a row `{SHOWS}N -->`"
         );
     }
     // The reading itself, on a short text: a block under a list item is a
@@ -406,25 +594,123 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ],
         "an indented block"
     );
+    // The mark's reading, on short texts: the first mark's count, and none
+    // for a page with no mark or under a mark that states no number.
+    assert_eq!(stated("# A page\n\n<!-- documents: 3 -->\n"), 3, "a mark");
+    assert_eq!(stated("# A page\n\n<!-- documents: -->\n"), 0, "no number");
+    assert_eq!(stated("# A page\n"), 0, "no mark");
+}
+
+#[test]
+fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
+    // A catalog that states each request's tenant, as an SMG gateway's does.
+    let stating = StageRegistry::builtin().stating_tenants();
+    let mut shown = 0;
+    for (name, path, _) in pages() {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        for block in blocks(&page) {
+            if block.language != "yaml" || block.before != TENANTS {
+                continue;
+            }
+            shown += 1;
+            // The stock catalog states no tenant: it refuses the limit at
+            // its `by`.
+            let words = refusal(&block.body);
+            assert!(
+                words.as_deref().is_some_and(|words| words.ends_with(
+                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
+                )),
+                "the stock catalog on a document by tenant of the {name} says {words:?}"
+            );
+            let spec: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a document by tenant parses");
+            let refused = spec
+                .validate_in(&stating, &[])
+                .err()
+                .map(|error| error.to_string());
+            // The engine over worker lists counts a limit. A build without
+            // it refuses a limit of an admission that is on, at its
+            // `rate_limits`.
+            #[cfg(feature = "in-process")]
+            assert_eq!(
+                refused, None,
+                "a document by tenant of the {name}, under a host that states each request's tenant"
+            );
+            #[cfg(not(feature = "in-process"))]
+            assert!(
+                refused.as_deref().is_some_and(|words| words
+                    .ends_with(".rate_limits: a rate limit of an admission that is on is not in this build")),
+                "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        shown, TENANT_DOCUMENTS,
+        "the pages show {TENANT_DOCUMENTS} documents by tenant: a mark was lost, or a new one raises the count"
+    );
+}
+
+#[test]
+fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
+    // A catalog that states each request's priority band and says that it
+    // holds requests, as an SMG gateway's does with its priority scheduler
+    // off. Only a build with the engine over worker lists holds a request,
+    // so only there can a catalog say that word.
+    #[cfg(feature = "in-process")]
+    let holding = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    #[cfg(not(feature = "in-process"))]
+    let holding = StageRegistry::builtin().stating_priorities();
+    let mut shown = 0;
+    for (name, path, _) in pages() {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        for block in blocks(&page) {
+            if block.language != "yaml" || block.before != HOLDS {
+                continue;
+            }
+            shown += 1;
+            // The stock catalog states no priority band: it refuses the
+            // admission at its switch.
+            let words = refusal(&block.body);
+            assert!(
+                words.as_deref().is_some_and(|words| words.ends_with(
+                    ".enabled: an admission that is on, under a host that states no priority band is not in this build"
+                )),
+                "the stock catalog on a document that holds of the {name} says {words:?}"
+            );
+            let spec: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a document that holds parses");
+            let refused = spec
+                .validate_in(&holding, &[])
+                .err()
+                .map(|error| error.to_string());
+            #[cfg(feature = "in-process")]
+            assert_eq!(
+                refused, None,
+                "a document that holds of the {name}, under a host that holds requests"
+            );
+            // A build without that engine holds no request, and refuses the
+            // admission at its `mode`.
+            #[cfg(not(feature = "in-process"))]
+            assert!(
+                refused.as_deref().is_some_and(|words| words.ends_with(
+                    ".mode: an admission in `enforce`, under a host that holds no request is not in this build"
+                )),
+                "a document that holds of the {name}, in a build without the engine over worker lists, says {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        shown, HOLD_DOCUMENTS,
+        "the pages show {HOLD_DOCUMENTS} documents that hold: a mark was lost, or a new one raises the count"
+    );
 }
 
 #[test]
 fn a_refused_document_is_refused_in_the_words_the_page_shows() {
     let mut shown = 0;
-    for (name, path) in [
-        ("README", readme()),
-        ("policy spec's page", policy_spec()),
-        ("stages' page", stages()),
-        ("service's page", service()),
-        ("embedding page", embedding()),
-        ("worker rows' page", worker_rows()),
-        ("extending page", extending()),
-        ("guarantees page", guarantees()),
-        ("metrics page", metrics()),
-        ("presets' page", presets()),
-        ("benchmarks page", benchmarks()),
-        ("reference", reference()),
-    ] {
+    for (name, path, _) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
         let blocks = blocks(&page);
         for (at, block) in blocks.iter().enumerate() {
@@ -463,9 +749,12 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
         ("scorers", catalog.scorers().collect()),
         ("pickers", catalog.pickers().collect()),
     ];
-    // The README's rows are short and the stages' page holds each stage's
-    // rules: both list the same stages.
-    for (name, path) in [("README", readme()), ("stages' page", stages())] {
+    // The stages' page holds each stage's rules and the reference tables
+    // name each stage's settings: both list the same stages.
+    for (name, path) in [
+        ("stages' page", stages()),
+        ("page of reference tables", reference_tables()),
+    ] {
         let page = fs::read_to_string(path).expect("the page is readable");
         for (kind, held) in &kinds {
             let listed = listed(&page, kind);
@@ -494,44 +783,47 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
 
 #[test]
 fn each_preset_document_is_the_crates_preset() {
-    let page = fs::read_to_string(presets()).expect("the presets' page is readable");
-    let blocks = blocks(&page);
-    let shown: Vec<(&str, &Block<'_>)> = blocks
-        .iter()
-        .filter(|block| block.language == "yaml")
-        .filter_map(|block| {
-            let name = block.before.strip_prefix(PRESET)?.strip_suffix(" -->")?;
-            Some((name, block))
-        })
-        .collect();
-    let names: Vec<&str> = shown.iter().map(|(name, _)| *name).collect();
-    assert_eq!(
-        names, PRESETS,
-        "the presets' page shows every preset of the crate once, in the crate's order"
-    );
-    for (name, block) in shown {
-        let preset = PolicySpec::preset(name).expect("a preset of the crate");
-        let mut document: PolicySpec =
-            serde_yaml::from_str(&block.body).expect("a preset's document parses");
-        // A file that writes the line raises it at every change, so the page
-        // leaves it out: the documents are the presets but for that line.
-        assert_eq!(
-            document.generation, 0,
-            "the presets' page's `{name}` document writes no generation line"
-        );
-        document.generation = preset.generation;
-        assert_eq!(
-            document, preset,
-            "the presets' page's `{name}` document is the crate's preset"
-        );
+    // The presets' page shows every preset. A page the folder gained may
+    // show one under the same mark, and that document is held the same way.
+    let mut pages = vec![(String::from("presets' page"), presets(), true)];
+    pages.extend(gained().into_iter().map(|(of, path, _)| (of, path, false)));
+    for (of, path, every) in pages {
+        let page = fs::read_to_string(path).expect("a page that shows a preset is readable");
+        let blocks = blocks(&page);
+        let shown: Vec<(&str, &Block<'_>)> = blocks
+            .iter()
+            .filter(|block| block.language == "yaml")
+            .filter_map(|block| {
+                let name = block.before.strip_prefix(PRESET)?.strip_suffix(" -->")?;
+                Some((name, block))
+            })
+            .collect();
+        if every {
+            let names: Vec<&str> = shown.iter().map(|(name, _)| *name).collect();
+            assert_eq!(
+                names, PRESETS,
+                "the presets' page shows every preset of the crate once, in the crate's order"
+            );
+        }
+        for (name, block) in shown {
+            let preset = PolicySpec::preset(name)
+                .unwrap_or_else(|_| panic!("the {of} marks `{name}`, which is no preset"));
+            let mut document: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a preset's document parses");
+            // A file that writes the line raises it at every change, so the
+            // page leaves it out: the documents are the presets but for that
+            // line.
+            assert_eq!(
+                document.generation, 0,
+                "the {of}'s `{name}` document writes no generation line"
+            );
+            document.generation = preset.generation;
+            assert_eq!(
+                document, preset,
+                "the {of}'s `{name}` document is the crate's preset"
+            );
+        }
     }
-    // The README shows no preset's document: a table names each in a row.
-    let first = fs::read_to_string(readme()).expect("the README is readable");
-    assert_eq!(
-        table(&first, "| Preset |", 1),
-        PRESETS,
-        "the README's preset table names every preset of the crate once, in the crate's order"
-    );
 }
 
 /// The field a line of the command line's declaration names, where it
@@ -541,28 +833,35 @@ fn field(line: &str) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(name)
 }
 
+/// The declaration of the standalone binary's own command line: every flag
+/// but the discovery build's.
+const COMMAND_LINE: &str = include_str!("../src/service/controller/run.rs");
+
 /// The standalone binary's flags, off the declaration of its command line
-/// and of the discovery build's flags: the field under an `arg` attribute
-/// is one flag, spelled with dashes.
+/// and of the discovery build's flags.
 fn flags() -> Vec<String> {
     [
-        include_str!("../src/service/controller/run.rs"),
+        COMMAND_LINE,
         include_str!("../src/service/controller/discovery/flags.rs"),
     ]
     .into_iter()
-    .flat_map(|declaration| {
-        let mut under_arg = false;
-        declaration.lines().map(str::trim).filter_map(move |line| {
-            if line.starts_with("#[arg(") {
-                under_arg = true;
-                return None;
-            }
-            let name = field(line).filter(|_| under_arg)?;
-            under_arg = false;
-            Some(format!("--{}", name.replace('_', "-")))
-        })
-    })
+    .flat_map(declared)
     .collect()
+}
+
+/// The flags one declaration holds: the field under an `arg` attribute is
+/// one flag, spelled with dashes.
+fn declared(declaration: &str) -> impl Iterator<Item = String> + '_ {
+    let mut under_arg = false;
+    declaration.lines().map(str::trim).filter_map(move |line| {
+        if line.starts_with("#[arg(") {
+            under_arg = true;
+            return None;
+        }
+        let name = field(line).filter(|_| under_arg)?;
+        under_arg = false;
+        Some(format!("--{}", name.replace('_', "-")))
+    })
 }
 
 /// The calls of the controller's contract: each `rpc` of its service.
@@ -825,6 +1124,73 @@ fn the_embedding_page_names_every_cargo_feature_of_the_manifest() {
     );
 }
 
+/// A build of the gateway's side holds no part of the controller. Through
+/// every feature it names, `follower` turns on neither `controller` nor a
+/// package of the server. So a gateway that follows a controller links no
+/// listener by it. `client` turns on both, as it did before `follower`
+/// stood: a host that names `client` builds what it built.
+///
+/// No gate of the crate's own files names `client`. A gateway names
+/// `follower`, and its test build names `controller` beside it. Neither
+/// names `client`, so neither builds what stands behind such a gate,
+/// though both of its parts are on.
+#[test]
+fn the_follower_feature_turns_on_no_part_of_the_controller() {
+    let entries = feature_entries();
+    let listed = |name: &str| {
+        entries
+            .iter()
+            .find(|(feature, _)| *feature == name)
+            .map_or(&[][..], |(_, words)| words.as_slice())
+    };
+    // Every word `follower` turns on, through the features it names.
+    let mut waiting = vec!["follower"];
+    let mut on: Vec<&str> = Vec::new();
+    while let Some(feature) = waiting.pop() {
+        for &word in listed(feature) {
+            if !on.contains(&word) {
+                on.push(word);
+                waiting.push(word);
+            }
+        }
+    }
+    assert!(
+        on.contains(&"protocol") && on.contains(&"dep:tonic"),
+        "the walk under `follower` lost the shape of the manifest: {on:?}"
+    );
+    assert!(
+        !on.contains(&"controller"),
+        "`follower` turns `controller` on: {on:?}"
+    );
+    assert_eq!(
+        listed("client"),
+        ["follower", "controller"],
+        "`client` no longer turns on `follower` and `controller` alone"
+    );
+    // Three packages of the server: the admin endpoints' framework, the
+    // command line and the gRPC health service. `controller` names each,
+    // and nothing under `follower` does.
+    for package in ["dep:axum", "dep:clap", "dep:tonic-health"] {
+        assert!(
+            listed("controller").contains(&package),
+            "`controller` no longer names {package}: this case reads another package of the server"
+        );
+        assert!(
+            !on.contains(&package),
+            "a feature under `follower` names {package}, a package of the server: {on:?}"
+        );
+    }
+    // The gate's text is joined here, so this file holds no such gate.
+    let gate = ["feature = \"", "client\""].concat();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for folder in ["src", "tests", "benches"] {
+        assert!(
+            !held_under(&root.join(folder), &gate),
+            "a gate under {folder}/ names `client`, which no build of the gateway names"
+        );
+    }
+}
+
 /// A count as a page writes it: its thousands parted by commas.
 fn grouped(count: usize) -> String {
     let digits = count.to_string();
@@ -878,9 +1244,9 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             table.join("\n")
         ));
     }
-    // The weights a row is charged by the store's measure: each sentence
-    // whole, at its line's end. A number, a unit or a condition that moves
-    // fails it.
+    // The weights a row is charged by the store's measure: each text whole,
+    // at the end of a list item, which is read with the lines that continue
+    // it. A number, a unit or a condition that moves fails it.
     let weights = [
         format!(
             "Its numbers weigh {} bytes, and each text it counts weighs its bytes and {} more.",
@@ -898,11 +1264,20 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             grouped(WorkerFacts::PRIORITY),
             grouped(WorkerFacts::DRAIN_WINDOW)
         ),
+        format!(
+            "- A row that states the HTTP version its worker answered weighs {} bytes more.",
+            grouped(WorkerFacts::HTTP_VERSION)
+        ),
     ];
+    let items: Vec<String> = prose(&page)
+        .into_iter()
+        .filter(|read| read.item)
+        .map(|read| format!("- {}", read.text))
+        .collect();
     lost.extend(
         weights
             .into_iter()
-            .filter(|said| !page.lines().any(|line| line.ends_with(said.as_str()))),
+            .filter(|said| !items.iter().any(|item| item.ends_with(said.as_str()))),
     );
     assert!(
         lost.is_empty(),
@@ -1096,6 +1471,12 @@ fn fence(line: &str) -> Option<&str> {
     line.trim().strip_prefix("```").map(str::trim)
 }
 
+/// Whether a trimmed line outside a fenced block is no prose: an empty
+/// line, a heading, a table's row or a mark.
+fn no_prose(line: &str) -> bool {
+    line.is_empty() || line.starts_with('#') || line.starts_with('|') || line.starts_with("<!--")
+}
+
 /// The page's prose: its paragraphs and its list items, in its order. A
 /// fenced block, a table's row, a heading and a mark are no prose. A list
 /// item is read by itself, with the lines that continue it.
@@ -1109,13 +1490,7 @@ fn prose(page: &str) -> Vec<Prose> {
         if fence {
             fenced = !fenced;
         }
-        let no_prose = fenced
-            || line.is_empty()
-            || fence
-            || line.starts_with('#')
-            || line.starts_with('|')
-            || line.starts_with("<!--");
-        if no_prose {
+        if fenced || fence || no_prose(line) {
             read.extend(open.take());
         } else if let Some(text) = item(line) {
             read.extend(open.replace(Prose {
@@ -1138,70 +1513,9 @@ fn prose(page: &str) -> Vec<Prose> {
     read
 }
 
-/// A text as its reader counts it: a code span is one word, a link reads
-/// as its text alone, and the marks of emphasis are dropped.
-fn plain(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        match c {
-            '`' => {
-                rest.by_ref().find(|c| *c == '`');
-                plain.push_str(" CODE ");
-            }
-            ']' if rest.peek() == Some(&'(') => {
-                rest.by_ref().find(|c| *c == ')');
-            }
-            '[' | ']' | '*' | '_' => {}
-            c => plain.push(c),
-        }
-    }
-    plain
-}
-
 /// Whether `word` counts as a word: it holds a letter or a digit.
 fn counts(word: &str) -> bool {
     word.contains(|c: char| c.is_ascii_alphanumeric())
-}
-
-/// The words of each sentence of a plain text. A sentence ends at a full
-/// stop, a question mark or an exclamation mark, where a capital or a digit
-/// starts the next word. Nothing else ends one. A lone word is a label and
-/// no sentence: the bold word that opens a list item is one.
-fn sentences(plain: &str) -> Vec<usize> {
-    let mut sentences = Vec::new();
-    let (mut tokens, mut words) = (0, 0);
-    let mut rest = plain.split_whitespace().peekable();
-    while let Some(token) = rest.next() {
-        tokens += 1;
-        words += usize::from(counts(token));
-        let ends = token
-            .trim_end_matches(['"', '\'', ')'])
-            .ends_with(['.', '!', '?']);
-        let begins = rest.peek().is_none_or(|next| {
-            next.trim_start_matches(['"', '\'', '('])
-                .starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
-        });
-        if rest.peek().is_none() || (ends && begins) {
-            if tokens > 1 {
-                sentences.push(words);
-            }
-            (tokens, words) = (0, 0);
-        }
-    }
-    sentences
-}
-
-/// The filler words a plain text holds, each as a whole word.
-fn fillers(plain: &str) -> Vec<&'static str> {
-    let lowered = plain.to_ascii_lowercase();
-    let held: Vec<&str> = lowered
-        .split(|c: char| !c.is_ascii_alphabetic() && c != '-')
-        .collect();
-    FILLER
-        .into_iter()
-        .filter(|filler| held.contains(filler))
-        .collect()
 }
 
 /// One row of a table as its cells, the bars at its two ends apart. A bar
@@ -1226,239 +1540,6 @@ fn cells_between(inner: &str) -> Vec<String> {
     cells
 }
 
-/// Whether `row` is the row of dashes under a table's heading row.
-fn rule_row(row: &str) -> bool {
-    row.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '))
-}
-
-/// The faults of a page's fences, each with its line. The fence that opens a
-/// block names its language and the one that closes it is bare. So a lost
-/// fence shows where a count of the fence lines would not: two lost fences
-/// leave an even count. Behind a block left open the walks of the prose and
-/// of the tables read nothing, to the page's end.
-fn fence_faults(page: &str) -> Vec<String> {
-    let mut faults = Vec::new();
-    let mut fenced = false;
-    for (at, line) in page.lines().enumerate() {
-        let Some(language) = fence(line) else {
-            continue;
-        };
-        let line = at + 1;
-        match (fenced, language.is_empty()) {
-            // The fence that closed the block above is lost, and this line
-            // opens the next block.
-            (true, false) => faults.push(format!(
-                "line {line}: a fenced block opens inside another: the fence that closes the one above is lost"
-            )),
-            (false, true) => {
-                faults.push(format!("line {line}: a fenced block names no language"));
-                fenced = true;
-            }
-            (false, false) => fenced = true,
-            (true, true) => fenced = false,
-        }
-    }
-    if fenced {
-        faults.push("a fenced block is left open: the prose behind it is read as code".to_owned());
-    }
-    faults
-}
-
-/// What a page holds over the bounds of a short page, each with its line:
-/// its sentences, its paragraphs and its list items, the cells of its
-/// tables, the filler words of each and of its headings, and the faults of
-/// its fences.
-fn over_bounds(page: &str) -> Vec<String> {
-    let mut over = fence_faults(page);
-    for Prose { line, item, text } in prose(page) {
-        let plain = plain(&text);
-        let sentences = sentences(&plain);
-        let words = plain.split_whitespace().filter(|word| counts(word)).count();
-        for long in sentences.iter().filter(|words| **words > SENTENCE_WORDS) {
-            over.push(format!(
-                "line {line}: a sentence of {long} words (at most {SENTENCE_WORDS})"
-            ));
-        }
-        if item && words > ITEM_WORDS {
-            over.push(format!(
-                "line {line}: a list item of {words} words (at most {ITEM_WORDS})"
-            ));
-        }
-        if !item && (words > PARAGRAPH_WORDS || sentences.len() > PARAGRAPH_SENTENCES) {
-            over.push(format!(
-                "line {line}: a paragraph of {words} words in {} sentences (at most {PARAGRAPH_WORDS} and {PARAGRAPH_SENTENCES})",
-                sentences.len()
-            ));
-        }
-        for filler in fillers(&plain) {
-            over.push(format!("line {line}: the filler word `{filler}`"));
-        }
-    }
-    let mut fenced = false;
-    for (at, row) in page.lines().enumerate() {
-        let line = at + 1;
-        if fence(row).is_some() {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        let row = row.trim();
-        if row.starts_with('#') {
-            let plain = plain(row);
-            let words = plain.split_whitespace().filter(|word| counts(word)).count();
-            if words > SENTENCE_WORDS {
-                over.push(format!(
-                    "line {line}: a heading of {words} words (at most {SENTENCE_WORDS})"
-                ));
-            }
-            for filler in fillers(&plain) {
-                over.push(format!(
-                    "line {line}: the filler word `{filler}` in a heading"
-                ));
-            }
-        } else if row.starts_with('|') && !rule_row(row) {
-            for cell in row_cells(row) {
-                let plain = plain(&cell);
-                let words = plain.split_whitespace().filter(|word| counts(word)).count();
-                if words > CELL_WORDS {
-                    over.push(format!(
-                        "line {line}: a table cell of {words} words (at most {CELL_WORDS})"
-                    ));
-                }
-                for filler in fillers(&plain) {
-                    over.push(format!(
-                        "line {line}: the filler word `{filler}` in a table cell"
-                    ));
-                }
-            }
-        }
-    }
-    over
-}
-
-#[test]
-fn the_readmes_prose_stays_inside_the_bounds_a_person_reads_with_ease() {
-    let page = fs::read_to_string(readme()).expect("the README is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the README is the page a person reads first, and it is over its bounds:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_policy_spec_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(policy_spec()).expect("the policy spec's page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the policy spec's page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_stages_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(stages()).expect("the stages' page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the stages' page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_service_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(service()).expect("the service's page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the service's page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_embedding_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(embedding()).expect("the embedding page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the embedding page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_worker_rows_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(worker_rows()).expect("the worker rows' page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the worker rows' page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_extending_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(extending()).expect("the extending page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the extending page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_guarantees_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(guarantees()).expect("the guarantees page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the guarantees page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_metrics_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(metrics()).expect("the metrics page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the metrics page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_presets_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(presets()).expect("the presets' page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the presets' page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
-#[test]
-fn the_benchmarks_pages_prose_stays_inside_the_same_bounds() {
-    let page = fs::read_to_string(benchmarks()).expect("the benchmarks page is readable");
-    let over = over_bounds(&page);
-    assert!(
-        over.is_empty(),
-        "the benchmarks page is held to the README's bounds, and it is over them:\n{}",
-        over.join("\n")
-    );
-}
-
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1467,258 +1548,6 @@ fn sentence(words: usize) -> String {
     }
     sentence.push('.');
     sentence
-}
-
-/// `count` sentences of `words` words each, a space between two.
-fn sentences_of(count: usize, words: usize) -> String {
-    vec![sentence(words); count].join(" ")
-}
-
-/// The walk has inputs of its own that must fail: a text over each bound is
-/// refused in one line, and a text that stands at a bound is passed. A bound
-/// that moved, or a walk that reads past a kind of text, turns this red
-/// whatever the pages hold.
-#[test]
-fn the_bounds_refuse_a_text_over_each_of_them() {
-    let chain = format!(
-        "{}; {}; {}.",
-        sentence(11).trim_end_matches('.'),
-        sentence(10).trim_end_matches('.').to_lowercase(),
-        sentence(10).trim_end_matches('.').to_lowercase()
-    );
-    let texts: [(&str, String, Option<&str>); 16] = [
-        ("a sentence at the bound", sentence(30), None),
-        (
-            "a sentence over the bound",
-            sentence(31),
-            Some("a sentence of 31 words"),
-        ),
-        (
-            "a chain joined by semicolons",
-            chain,
-            Some("a sentence of 31 words"),
-        ),
-        ("five sentences", sentences_of(5, 2), None),
-        ("six sentences", sentences_of(6, 2), Some("in 6 sentences")),
-        ("a paragraph at the bound", sentences_of(4, 25), None),
-        (
-            "a paragraph over the bound",
-            sentences_of(4, 26),
-            Some("a paragraph of 104 words"),
-        ),
-        (
-            "a list item over the bound",
-            format!("- {}", sentences_of(3, 17)),
-            Some("a list item of 51 words"),
-        ),
-        (
-            "a filler word",
-            "This page simply works.".to_owned(),
-            Some("the filler word `simply`"),
-        ),
-        (
-            "a table cell at the bound",
-            format!("| A name | {} |", sentence(30)),
-            None,
-        ),
-        (
-            "a table cell over the bound",
-            format!("| A name | {} |", sentence(31)),
-            Some("a table cell of 31 words"),
-        ),
-        (
-            "a heading over the bound",
-            format!("## {}", sentence(31).trim_end_matches('.')),
-            Some("a heading of 31 words"),
-        ),
-        (
-            "a filler word in a heading",
-            "## A seamless heading".to_owned(),
-            Some("the filler word `seamless` in a heading"),
-        ),
-        (
-            "a fenced block left open",
-            format!("```sh\ncargo build\n\n{}", sentence(31)),
-            Some("a fenced block is left open"),
-        ),
-        (
-            "a block opened inside another",
-            "```sh\ncargo build\n\n```sh\ncargo test\n```".to_owned(),
-            Some("line 4: a fenced block opens inside another"),
-        ),
-        (
-            "a block that names no language",
-            "```\ncargo build\n```".to_owned(),
-            Some("line 1: a fenced block names no language"),
-        ),
-    ];
-    for (what, text, said) in texts {
-        let over = over_bounds(&text);
-        match said {
-            None => assert!(
-                over.is_empty(),
-                "{what}: the walk refuses a text inside the bounds: {over:?}"
-            ),
-            Some(said) => assert!(
-                over.len() == 1 && over.iter().all(|line| line.contains(said)),
-                "{what}: the walk says {over:?}, and one line that holds {said:?} is due"
-            ),
-        }
-    }
-    // Two lost fences leave an even count of fence lines. The second block's
-    // fence still shows the loss of the first one's, and the page's end the
-    // loss of its own.
-    let two_lost = over_bounds("```sh\ncargo build\n\n```sh\ncargo test\n");
-    assert!(
-        two_lost.len() == 2
-            && two_lost[0].contains("line 4: a fenced block opens inside another")
-            && two_lost[1].contains("a fenced block is left open"),
-        "two lost fences: the walk says {two_lost:?}"
-    );
-    assert_eq!(
-        row_cells("| `on\\|off` | a bar of its own |"),
-        ["`on\\|off`", "a bar of its own"],
-        "a bar behind a backslash is the cell's own"
-    );
-}
-
-/// The anchors of a page's headings, as the forge makes them: the heading
-/// in lower case, its marks dropped, a dash for each space, and a number
-/// behind a name that stands again.
-fn anchors(page: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let mut anchors: Vec<String> = Vec::new();
-    let mut fenced = false;
-    for line in page.lines() {
-        if fence(line).is_some() {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced || !line.starts_with('#') {
-            continue;
-        }
-        let name: String = line
-            .trim_start_matches('#')
-            .trim()
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-            .map(|c| if c == ' ' { '-' } else { c })
-            .collect();
-        let again = names.iter().filter(|held| **held == name).count();
-        anchors.push(if again == 0 {
-            name.clone()
-        } else {
-            format!("{name}-{again}")
-        });
-        names.push(name);
-    }
-    anchors
-}
-
-/// The targets of a page's links, each with its line: what stands between
-/// `](` and the next `)`, outside the fenced blocks and the code spans.
-fn links(page: &str) -> Vec<(usize, String)> {
-    let mut links = Vec::new();
-    let mut fenced = false;
-    for (at, line) in page.lines().enumerate() {
-        if fence(line).is_some() {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        // A code span is no text: every second part of a line cut at its
-        // backticks.
-        let text = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
-        links.extend(
-            text.split("](")
-                .skip(1)
-                .filter_map(|rest| rest.split(')').next())
-                .map(|target| (at + 1, target.to_owned())),
-        );
-    }
-    links
-}
-
-/// The links of the page at `path` that lead nowhere, each with its line: a
-/// path the checkout does not hold, or a heading its page does not hold. A
-/// link to another site is not followed.
-fn dead_links(path: &Path) -> Vec<String> {
-    let Ok(page) = fs::read_to_string(path) else {
-        return vec![format!("{}: the page is not readable", path.display())];
-    };
-    let mut dead = Vec::new();
-    for (line, target) in links(&page) {
-        if target.contains("://") || target.starts_with("mailto:") {
-            continue;
-        }
-        let (file, heading) = match target.split_once('#') {
-            Some((file, heading)) => (file, Some(heading)),
-            None => (target.as_str(), None),
-        };
-        let to = match path.parent() {
-            Some(folder) if !file.is_empty() => folder.join(file),
-            _ => path.to_path_buf(),
-        };
-        if !to.exists() {
-            dead.push(format!(
-                "line {line}: {target}: the checkout holds no such path"
-            ));
-            continue;
-        }
-        let Some(heading) = heading else { continue };
-        if to.extension().is_none_or(|extension| extension != "md") {
-            continue;
-        }
-        let held = fs::read_to_string(&to)
-            .map(|page| anchors(&page))
-            .unwrap_or_default();
-        if !held.iter().any(|anchor| anchor == heading) {
-            dead.push(format!(
-                "line {line}: {target}: the page holds no such heading"
-            ));
-        }
-    }
-    dead
-}
-
-#[test]
-fn every_link_of_a_page_resolves_heading_and_all() {
-    for (name, path) in [
-        ("README", readme()),
-        ("policy spec's page", policy_spec()),
-        ("stages' page", stages()),
-        ("service's page", service()),
-        ("embedding page", embedding()),
-        ("worker rows' page", worker_rows()),
-        ("extending page", extending()),
-        ("guarantees page", guarantees()),
-        ("metrics page", metrics()),
-        ("presets' page", presets()),
-        ("benchmarks page", benchmarks()),
-        ("reference", reference()),
-    ] {
-        let dead = dead_links(&path);
-        assert!(
-            dead.is_empty(),
-            "the {name} holds links that lead nowhere:\n{}",
-            dead.join("\n")
-        );
-    }
-    // The reading itself, on short texts: a heading's anchor and a link's
-    // target are what the forge makes of them.
-    assert_eq!(
-        anchors("# One\n## Two words\n```\n# no heading\n```\n## Two words\n### 9.3 The `options` **[partly]**"),
-        ["one", "two-words", "two-words-1", "93-the-options-partly"],
-        "a heading's anchor"
-    );
-    assert_eq!(
-        links("See [one](a.md#b) and `[code](c.md)`.\n```\n[fenced](d.md)\n```\n[two](#e)"),
-        [(1, "a.md#b".to_owned()), (5, "#e".to_owned())],
-        "a link's target"
-    );
 }
 
 /// The commands a page shows: the lines of its `sh` blocks, a line that ends
@@ -1834,23 +1663,31 @@ fn command_faults(command: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_command_of_the_readme_names_what_the_checkout_holds() {
-    let page = fs::read_to_string(readme()).expect("the README is readable");
-    let commands = commands(&page);
-    assert_eq!(
-        commands.len(),
-        README_COMMANDS,
-        "the README shows {README_COMMANDS} commands: a fence was lost, or a new command raises the count"
-    );
-    let faults: Vec<String> = commands
-        .iter()
-        .flat_map(|command| command_faults(command))
-        .collect();
-    assert!(
-        faults.is_empty(),
-        "the README shows commands that name what the checkout does not hold:\n{}",
-        faults.join("\n")
-    );
+fn the_commands_of_three_pages_name_what_the_checkout_holds() {
+    // The README shows the example's run. The reference keeps the test of
+    // one decision, and the service's page the service's build and start.
+    for (name, path, shown) in [
+        ("README", readme(), README_COMMANDS),
+        ("reference", reference(), REFERENCE_COMMANDS),
+        ("service's page", service(), SERVICE_COMMANDS),
+    ] {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        let commands = commands(&page);
+        assert_eq!(
+            commands.len(),
+            shown,
+            "the {name} shows {shown} commands: a fence was lost, or a new command raises the count"
+        );
+        let faults: Vec<String> = commands
+            .iter()
+            .flat_map(|command| command_faults(command))
+            .collect();
+        assert!(
+            faults.is_empty(),
+            "the {name} shows commands that name what the checkout does not hold:\n{}",
+            faults.join("\n")
+        );
+    }
     // The reading itself, on short commands: each names one thing that is
     // gone, and is refused for it in one line.
     for (command, said) in [

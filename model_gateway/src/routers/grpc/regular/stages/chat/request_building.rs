@@ -74,6 +74,9 @@ fn reasoning_decision(
 /// table's tag for a worker's grammar start when `tool_constraints` is one
 /// the table shapes by the start, the `auto` tag or a JSON answer's
 /// (`regular::symphony::constraint::WorkerConstraint::table_tag`).
+/// `engine_stop_ids` are the ids of the stop tokens the table that reads the
+/// response sends the engine (`helpers::table_stop_ids`), laid on the built
+/// request ahead of its finalize step.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_chat_backed_plan(
     ctx: &mut RequestContext,
@@ -87,6 +90,7 @@ pub(crate) async fn build_chat_backed_plan(
     format_set_aside: FormatSetAside,
     table_tag: Option<Arc<dyn TagForStart>>,
     first_token_tag: bool,
+    engine_stop_ids: Vec<u32>,
     id_prefix: &'static str,
     settings: PlanSettings,
 ) -> Result<(ExecutionPlan, AttemptStamp, bool), Response> {
@@ -124,7 +128,15 @@ pub(crate) async fn build_chat_backed_plan(
             settings,
         },
         |client, request_id, processed_text, token_ids, options| {
-            client.build_chat_request(request_id, chat_request, processed_text, token_ids, options)
+            let mut request = client.build_chat_request(
+                request_id,
+                chat_request,
+                processed_text,
+                token_ids,
+                options,
+            )?;
+            request.extend_stop_token_ids(&engine_stop_ids);
+            Ok(request)
         },
     )?;
     Ok((plan, stamp, require_reasoning))
@@ -185,6 +197,7 @@ impl ChatRequestBuildingStage {
             whole_turn,
             first_token,
             assignment,
+            marked_by_the_model,
         } = reading::decide(
             ctx,
             symphony::Asks::Chat(&chat_request),
@@ -215,6 +228,21 @@ impl ChatRequestBuildingStage {
         );
         let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
+        // The stop tokens the table that reads the response sends the engine:
+        // none for a table that names none, none under `ignore_eos`; the ids
+        // of the format's own encoding stand in only for a model that itself
+        // marks the table.
+        let engine_stop_ids = assignment
+            .as_ref()
+            .map(|assignment| {
+                helpers::table_stop_ids(
+                    ctx,
+                    assignment.format.engine_stops(),
+                    marked_by_the_model,
+                    chat_request.ignore_eos,
+                )
+            })
+            .unwrap_or_default();
         let (plan, stamp, reasoning_in_prefill) = build_chat_backed_plan(
             ctx,
             &chat_request,
@@ -227,6 +255,7 @@ impl ChatRequestBuildingStage {
             format_set_aside,
             table_tag,
             first_token,
+            engine_stop_ids,
             "chatcmpl-",
             self.settings,
         )

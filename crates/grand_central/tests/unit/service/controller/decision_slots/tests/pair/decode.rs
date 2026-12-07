@@ -499,6 +499,356 @@ async fn a_served_decode_calls_record_names_its_pairs_binding() {
     assert_eq!(record.expect("the sampled call").binding, Some(1));
 }
 
+/// Two pairs under two pair bindings that a fact of the request tells
+/// apart, over the catalog a controller validates a document over: the
+/// four records they keep. `asks` writes the first binding's match, and
+/// `states` makes a frame of the pair that states the fact (`true`) or of
+/// the pair that does not. The two bindings name one decode profile and a
+/// prefill profile each. Each record must name the binding its frame's
+/// facts resolve to: the first pair runs under the first binding's prefill
+/// profile and the second under the second's, and each one's decode call
+/// under the one decode profile. The second pair's two records name the
+/// second binding, which is no first taker of its model.
+async fn each_pairs_two_records_name_its_binding(
+    asks: impl FnOnce(&mut PolicySpec),
+    states: impl Fn(proto::DecideRequest, bool) -> proto::DecideRequest,
+) {
+    use crate::service::controller::Controller;
+
+    // A profile's position is its name's place among the document's names.
+    let [long, side, decodes] = [0_u16, 1, 2];
+    let (mut bed, told, _) = later_bed();
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let matched = later_spec_in(catalog, 2, &told, |document| {
+        let short = document.profiles["side"].clone();
+        document.profiles.insert("long".into(), short);
+        let mut ahead = document.bindings[0].clone();
+        ahead.profiles.insert("prefill".into(), "long".into());
+        document.bindings.insert(0, ahead);
+        asks(document);
+        document.explain.sample = 1;
+    });
+    bed.store.apply(matched).expect("a later generation");
+    let mut kept = Vec::new();
+    for (n, stating) in [(1_u8, true), (3, false)] {
+        let first = bed.ask(states(pair_frame(n, true), stating)).await;
+        let (_, sides) = pair_of(&first);
+        let id = sides.first().expect("the prefill's lease").0;
+        let (at, prefill) = (bed.script.taken, sent(Side::Prefill));
+        assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+        let later = phased(call(n + 1, id), proto::Phase::Decode);
+        let again = bed.ask(states(later, stating)).await;
+        assert_eq!(sides_of(&again), [(id, proto::Side::Decode, 0)]);
+        for (frame, answer) in [(n, &first), (n + 1, &again)] {
+            let record = bed.deciders.explain(answer.term, GATEWAY, &[frame]);
+            let record = record.expect("every decision is kept");
+            let under = record.decision.trace().made_under();
+            kept.push((frame, record.binding, under));
+        }
+    }
+    let records = [
+        (1, Some(0), Some(long)),
+        (2, Some(0), Some(decodes)),
+        (3, Some(1), Some(side)),
+        (4, Some(1), Some(decodes)),
+    ];
+    assert_eq!(kept, records);
+}
+
+/// A pair's two records name one binding beside a match on a fact of the
+/// request: the binding its request resolved to by the facts its frames
+/// state. Two pair bindings are told apart here by a prompt's size
+/// ([`each_pairs_two_records_name_its_binding`]): a long prompt's pair
+/// keeps its two records under the first, a short prompt's under the
+/// second.
+#[tokio::test]
+async fn a_matched_pairs_two_records_name_the_binding_its_request_resolved_to() {
+    use crate::document::spec::Bounds;
+
+    let asks = |document: &mut PolicySpec| {
+        document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+            min: Some(1_024),
+            max: None,
+        });
+    };
+    let sized = |mut frame: proto::DecideRequest, long: bool| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = if long { 2_048 } else { 16 };
+        frame
+    };
+    each_pairs_two_records_name_its_binding(asks, sized).await;
+}
+
+/// So it is where the two bindings are told apart by the request's
+/// caller. The service states a pair's tenant as it states a single
+/// request's, of the pair's first frame and of its decode call. The pair
+/// whose frames name the tenant keeps its two records under the binding
+/// that asks it, and a pair that names none under the binding behind it.
+#[tokio::test]
+async fn a_pairs_two_records_name_the_binding_its_frames_tenant_resolved_to() {
+    use proto::identity::Form;
+
+    let asks = |document: &mut PolicySpec| {
+        document.bindings[0].matcher.tenant = Some("acme".into());
+    };
+    let called = |mut frame: proto::DecideRequest, named: bool| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        let form = named.then(|| Form::Plain("acme".to_owned()));
+        facts.tenant = Some(proto::Identity { form });
+        frame
+    };
+    each_pairs_two_records_name_its_binding(asks, called).await;
+}
+
+/// A fact of the request chooses a pair's decode profile at a controller's
+/// two calls, over the catalog a controller validates a document over. Two
+/// pair bindings are told apart by a prompt's size and name no canary:
+/// each names a prefill profile and a decode profile of its own. A pair's
+/// first frame finds its binding by its size. Its decode call states the
+/// size again and runs the decode profile of the binding its frame finds,
+/// and both records name that binding. A call that states another size
+/// than its pair's first frame finds the other binding and runs that
+/// one's decode profile, as in a host's own process.
+#[tokio::test]
+async fn a_matched_pairs_decode_call_runs_the_decode_profile_of_the_binding_its_frame_finds() {
+    use crate::{document::spec::Bounds, service::controller::Controller};
+
+    // A profile's position is its name's place among the document's names.
+    let [long, long_told, side, own_told] = [0_u16, 1, 2, 3];
+    let (mut bed, told, _) = later_bed();
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let matched = later_spec_in(catalog, 2, &told, |document| {
+        let prefill = document.profiles["side"].clone();
+        let decode = document.profiles["told"].clone();
+        document.profiles.insert("long".into(), prefill);
+        document.profiles.insert("long-told".into(), decode);
+        let mut ahead = document.bindings[0].clone();
+        ahead.profiles.insert("prefill".into(), "long".into());
+        ahead.profiles.insert("decode".into(), "long-told".into());
+        ahead.matcher.prompt_tokens = Some(Bounds {
+            min: Some(1_024),
+            max: None,
+        });
+        document.bindings.insert(0, ahead);
+        document.explain.sample = 1;
+    });
+    bed.store.apply(matched).expect("a later generation");
+    let sized = |mut frame: proto::DecideRequest, long: bool| {
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = if long { 2_048 } else { 16 };
+        frame
+    };
+    let mut kept = Vec::new();
+    // A pair's first frame, and whether it and its decode call state a
+    // long prompt.
+    for (n, first_long, call_long) in [(1_u8, true, true), (3, false, false), (5, true, false)] {
+        let first = bed.ask(sized(pair_frame(n, true), first_long)).await;
+        let (_, sides) = pair_of(&first);
+        let id = sides.first().expect("the prefill's lease").0;
+        let (at, prefill) = (bed.script.taken, sent(Side::Prefill));
+        assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+        let later = phased(call(n + 1, id), proto::Phase::Decode);
+        let again = bed.ask(sized(later, call_long)).await;
+        assert_eq!(sides_of(&again), [(id, proto::Side::Decode, 0)]);
+        for (frame, answer) in [(n, &first), (n + 1, &again)] {
+            let record = bed.deciders.explain(answer.term, GATEWAY, &[frame]);
+            let record = record.expect("every decision is kept");
+            let under = record.decision.trace().made_under();
+            kept.push((frame, record.binding, under));
+        }
+    }
+    let records = [
+        (1, Some(0), Some(long)),
+        (2, Some(0), Some(long_told)),
+        (3, Some(1), Some(side)),
+        (4, Some(1), Some(own_told)),
+        (5, Some(0), Some(long)),
+        (6, Some(1), Some(own_told)),
+    ];
+    assert_eq!(kept, records);
+}
+
+/// A matched pair's canary at a controller's two calls, over the catalog
+/// a controller validates a document over. Two pair bindings are told
+/// apart by a prompt's size, and each names a canary of half its pairs:
+/// a prefill profile of its own, and the one decode profile the two name
+/// for a canary's pairs. A pair's first frame finds its binding by its
+/// size and asks that binding's canary by its seed. Its decode call states
+/// another seed, follows what the pair's first decision said and asks the
+/// canary nothing: a pair the canary took runs the canary's decode
+/// profile, and a pair it left the bindings' own. Both of a pair's records
+/// name the binding its frames' facts resolve to.
+#[tokio::test]
+async fn a_matched_pairs_canary_decides_both_calls_under_the_binding_its_frames_found() {
+    use crate::{document::spec::Bounds, service::controller::Controller};
+
+    // A profile's position is its name's place among the document's names.
+    let [long, next_long, next_side, next_told, side, own_told] = [0_u16, 1, 2, 3, 4, 5];
+    let (mut bed, told, _) = later_bed();
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let matched = later_spec_in(catalog, 2, &told, |document| {
+        let plain = document.profiles["side"].clone();
+        for name in ["long", "next-long", "next-side", "next-told"] {
+            document.profiles.insert(name.into(), plain.clone());
+        }
+        let mut ahead = document.bindings[0].clone();
+        ahead.profiles.insert("prefill".into(), "long".into());
+        ahead.matcher.prompt_tokens = Some(Bounds {
+            min: Some(1_024),
+            max: None,
+        });
+        document.bindings.insert(0, ahead);
+        for (at, prefill) in [(0, "next-long"), (1, "next-side")] {
+            let canary = serde_json::json!({
+                "percent": 50,
+                "profiles": { "prefill": prefill, "decode": "next-told" }
+            });
+            let canary = serde_json::from_value(canary).expect("a canary of this build");
+            document.bindings[at].canary = Some(canary);
+        }
+        document.explain.sample = 1;
+    });
+    bed.store.apply(matched).expect("a later generation");
+    // How many pairs each binding's canary took, of the sixteen it decided.
+    let mut took = [0_u32; 2];
+    for pair in 0..32_u8 {
+        let (n, short) = (2 * pair + 1, pair % 2 == 1);
+        let sized = |mut frame: proto::DecideRequest| {
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = if short { 16 } else { 2_048 };
+            frame
+        };
+        // The pair's first frame states the seed `n`, and its decode for
+        // later.
+        let mut first = phased(frame(n, u64::from(n)), proto::Phase::Prefill);
+        first.decode_later = true;
+        let first = bed.ask(sized(first)).await;
+        let (_, sides) = pair_of(&first);
+        let id = sides.first().expect("the prefill's lease").0;
+        let (at, prefill) = (bed.script.taken, sent(Side::Prefill));
+        assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+        // The call's frame states another seed than the pair's first.
+        let mut later = phased(frame(n + 1, u64::from(n) + 1_000), proto::Phase::Decode);
+        later.decode_of = Some(id);
+        let again = bed.ask(sized(later)).await;
+        assert_eq!(sides_of(&again), [(id, proto::Side::Decode, 0)]);
+        let mut under = [None; 2];
+        for (call, (frame, answer)) in [(n, &first), (n + 1, &again)].into_iter().enumerate() {
+            let record = bed.deciders.explain(answer.term, GATEWAY, &[frame]);
+            let record = record.expect("every decision is kept");
+            assert_eq!(record.binding, Some(u32::from(short)), "frame {frame}");
+            under[call] = record.decision.trace().made_under();
+        }
+        let (own, canary) = if short {
+            (side, next_side)
+        } else {
+            (long, next_long)
+        };
+        let taken = under[0] == Some(canary);
+        let both = if taken {
+            [canary, next_told]
+        } else {
+            [own, own_told]
+        };
+        assert_eq!(under, both.map(Some), "pair {pair}");
+        took[usize::from(short)] += u32::from(taken);
+    }
+    // Each canary took some of its pairs and left some, so a call that
+    // stated another seed followed its pair on both sides of the draw.
+    for canary in took {
+        assert!((1..16).contains(&canary), "{took:?} of 16 pairs each");
+    }
+}
+
+/// An encode request beside a match on a fact of the request, over the
+/// catalog a controller validates a document over. Two `epd` bindings are
+/// told apart by a prompt's size and name a prefill profile each. A frame
+/// that carries its items finds its binding by the facts it states, as its
+/// pair's one request: a long prompt's pair is picked under the first
+/// binding's prefill profile, and a short prompt's under the second's. The
+/// request's later decode states the size again and runs the one decode
+/// profile. Both of a request's records name the binding its frames'
+/// facts resolve to.
+#[tokio::test]
+async fn a_served_encode_request_finds_its_binding_by_the_facts_its_frames_state() {
+    use super::super::encode::{frame_of, member_of, ENCODED, PUSHING};
+    use crate::service::controller::Controller;
+
+    // A profile's position is its name's place among the document's names.
+    let [decodes, long_prefills, prefills] = [0_u16, 2, 3];
+    let mut document: PolicySpec = serde_json::from_str(
+        r#"{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {
+                "decodes": { "filter": ["healthy"], "pick": "random" },
+                "encoders": { "filter": ["healthy"], "pick": "random" },
+                "long-prefills": { "filter": ["healthy"], "pick": "random" },
+                "prefills": { "filter": ["healthy"], "pick": "random" }
+              },
+              "bindings": [
+                { "match": { "prompt_tokens": { "min": 1024 } }, "plan": "epd",
+                  "profiles": { "encode": "encoders", "prefill": "long-prefills", "decode": "decodes" } },
+                { "plan": "epd",
+                  "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
+              ]
+            }"#,
+    )
+    .expect("a document of this build");
+    document.explain.sample = 1;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let digest = document.digest().expect("the document digests");
+    let matched = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("a controller takes the epd plan beside a match");
+    let mut bed = bed(Some(matched), true, (1, 8), []);
+    for (name, role) in [
+        ("ep0", Role::Prefill),
+        ("ed0", Role::Decode),
+        ("ee0", Role::Encode),
+    ] {
+        member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    }
+    let mut kept = Vec::new();
+    for (n, tokens) in [(1_u8, 2_048_u32), (3, 16)] {
+        let sized = |mut frame: proto::DecideRequest| {
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            frame
+        };
+        // The request's frame carries one item, and states its decode for
+        // later.
+        let mut first = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        first.decode_later = true;
+        let first = bed.ask(sized(first)).await;
+        let (_, sides) = pair_of(&first);
+        let id = sides.first().expect("the prefill's lease").0;
+        let placed = first.encode.as_ref().expect("where the item goes");
+        assert_eq!(placed.encoders.len(), 1, "request {n}");
+        let (at, prefill) = (bed.script.taken, sent(Side::Prefill));
+        assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+        // The call's frame is the request's own, less its items: a decode
+        // call states none.
+        let mut later = frame_of(ENCODED, n + 1, 1, WireModes::NONE, None);
+        later.encode = None;
+        later.decode_of = Some(id);
+        let again = bed.ask(sized(phased(later, proto::Phase::Decode))).await;
+        assert_eq!(sides_of(&again), [(id, proto::Side::Decode, 0)]);
+        for (frame, answer) in [(n, &first), (n + 1, &again)] {
+            let record = bed.deciders.explain(answer.term, GATEWAY, &[frame]);
+            let record = record.expect("every decision is kept");
+            let under = record.decision.trace().made_under();
+            kept.push((frame, record.binding, under));
+        }
+    }
+    let records = [
+        (1, Some(0), Some(long_prefills)),
+        (2, Some(0), Some(decodes)),
+        (3, Some(1), Some(prefills)),
+        (4, Some(1), Some(decodes)),
+    ];
+    assert_eq!(kept, records);
+}
+
 /// Each refusal of the call leaves as a `Busy` of its own reason,
 /// never as a decision, and moves nothing: no lease under the id, a
 /// pair filed whole, a prefill not yet sent, and a side a call issued.
@@ -510,7 +860,10 @@ async fn each_refusal_of_the_call_is_a_busy_of_its_own_reason_and_moves_nothing(
     let whole = lease(&bed.ask(pair_frame(2, false)).await);
     let store = Arc::clone(&bed.store);
     let decodes = ["d0", "d1"].map(|name| {
-        let row = store.by_key(&format!("http://{name}:8000"));
+        let row = bed
+            .reads
+            .objects
+            .read_row_under(&format!("http://{name}:8000"));
         row.expect("a decode of the fleet").id
     });
     let file = |bed: &Bed| {
@@ -799,7 +1152,7 @@ async fn taken_back_by_hand(store: &MemoryStore, lease: LeaseId) {
 fn issued_by_hand(bed: &Bed, frame: proto::DecideRequest) -> DecodeIssue {
     let request = checked(frame);
     let now = bed.script.taken;
-    let taken = DecisionCall::at(&request, GATEWAY, now, now).expect("budget is left");
+    let taken = DecisionCall::at(&request, GATEWAY, 1, now, now).expect("budget is left");
     let (mut frames, part, mut caught) = (Default::default(), Part::default(), false);
     let lease = request.decode_of().expect("a decode call's frame");
     let Reads { store, objects, .. } = &bed.reads;

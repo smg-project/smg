@@ -259,7 +259,7 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
 /// decisions does: it makes each of them.
 #[test]
 fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
-    let on_file = kept_catalog().without_lifecycle();
+    let on_file = kept_catalog();
     for profile in [
         r#"{"score":["kept"],"pick":"best"}"#,
         r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
@@ -705,4 +705,190 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
             panic!("{name}: {unknown:?}");
         }
     }
+}
+
+/// The words the catalog of a host of the placing calls says
+/// ([`StageRegistry::asking_by_placing_calls`]): its sum, word by word, and
+/// no other. A word added to this list turns a feature on at that landing
+/// in every host that says the sum, an SMG gateway among them. So the
+/// change that adds one carries a case through the gateway too.
+///
+/// The validator takes over the sum what it takes over the sum's words,
+/// and the sum opens no other refusal.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    // The sum's words, each by its own call.
+    let words = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions()
+        .reading_holders_by_profile()
+        .stating_deciding_places()
+        .estimating_uncached_tokens();
+    // A catalog prints every word it holds, so a word that joins the sum
+    // or leaves it shows here.
+    assert_eq!(format!("{sum:?}"), format!("{words:?}"));
+    assert_ne!(
+        format!("{sum:?}"),
+        format!("{:?}", StageRegistry::builtin())
+    );
+
+    let document = |bindings: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"random"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        serde_json::from_str(&text).expect("a well-formed document")
+    };
+    // A sessions rule beside a match on a fact of the request, where the
+    // model's other binding states none: the sum's word opens it, and the
+    // stock table refuses it by the later binding's rule, with the place
+    // of the binding that states one.
+    let ruled = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
+        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
+    ));
+    assert!(ruled.validate_in(&sum, &[]).is_ok());
+    assert!(ruled.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        ruled.validate().err(),
+        Some(SpecError::NotAlikeInBuild {
+            path: "bindings[1].sessions".to_owned(),
+            what: "a sessions key chosen by a fact of the request",
+            other: 0,
+        })
+    );
+    // A canary on a pair's binding: the sum's word opens it, and the stock
+    // table refuses it by the canary's path.
+    let pair: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""p":{"filter":["healthy"],"pick":"random"},"#,
+        r#""q":{"filter":["healthy"],"pick":"random"}},"#,
+        r#""bindings":[{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"#,
+        r#""canary":{"profiles":{"decode":"q"},"percent":5}}]}"#
+    ))
+    .expect("a well-formed document");
+    assert!(pair.validate_in(&sum, &[]).is_ok());
+    assert!(pair.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        pair.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".to_owned(),
+            what: "a canary under the pd-pair plan",
+        })
+    );
+    // Two profiles that read who holds a prompt by rows of their own for
+    // one model's requests: the sum's word opens them. A catalog that says
+    // the sum's other words alone keeps the refusal of the later binding,
+    // as the stock table does, by the field that names its profile.
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut rows = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held"},"#,
+        r#"{"profile":"apart"}"#
+    ));
+    rows.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let others = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions()
+        .stating_deciding_places()
+        .estimating_uncached_tokens();
+    let second = || {
+        SpecError::NotInBuild {
+        path: "bindings[1].profile".to_owned(),
+        what: "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request",
+    }
+    };
+    assert!(rows.validate_in(&sum, &[]).is_ok());
+    assert!(rows.validate_in(&words, &[]).is_ok());
+    assert_eq!(rows.validate_in(&others, &[]).err(), Some(second()));
+    assert_eq!(rows.validate().err(), Some(second()));
+    // A canary profile with a hash ring place of its own, under a host
+    // that lends its ring: the sum's word opens it. A lender that says no
+    // such word refuses it by the canary's path. The stock table lends no
+    // ring, and takes it by no word.
+    let ringed: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""p":{"filter":["healthy"],"pick":"random"},"#,
+        r#""r":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":256}}]}},"#,
+        r#""bindings":[{"profile":"p","canary":{"profile":"r","percent":5}}]}"#
+    ))
+    .expect("a well-formed document");
+    let lender = || StageRegistry::builtin().lending_rings();
+    let by_calls = lender().asking_by_placing_calls();
+    let stated = lender().stating_deciding_places();
+    assert!(ringed.validate_in(&by_calls, &[]).is_ok());
+    assert!(ringed.validate_in(&stated, &[]).is_ok());
+    assert_eq!(
+        ringed.validate_in(&lender(), &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary.profile".to_owned(),
+            what: "a canary profile that reads a hash ring by a place of its own",
+        })
+    );
+    assert!(ringed.validate().is_ok());
+    // Two profiles that read a hash ring by two rules for one model's
+    // requests, in a document that matches by a fact of the request, under
+    // a host that lends its ring: the same word opens them, since each
+    // request is stated the places of the profile that decides it. A
+    // lender that says no such word refuses the later profile by its own
+    // path. The stock table lends no ring, and takes them by no word.
+    let two_rules: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""near":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":256}}]},"#,
+        r#""wide":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":512}}]}},"#,
+        r#""bindings":[{"match":{"model":"m","prompt_tokens":{"min":1024}},"profile":"wide"},"#,
+        r#"{"profile":"near"}]}"#
+    ))
+    .expect("a well-formed document");
+    assert!(two_rules.validate_in(&by_calls, &[]).is_ok());
+    assert!(two_rules.validate_in(&stated, &[]).is_ok());
+    assert_eq!(
+        two_rules.validate_in(&lender(), &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "profiles.wide".to_owned(),
+            what: "a second profile that reads a hash ring by a rule of its own for one model's requests in a document that matches by a fact of the request",
+        })
+    );
+    assert!(two_rules.validate().is_ok());
+    // A binding that matches by a request's estimated uncached tokens: the
+    // sum's word opens it. A catalog that says the sum's other words alone
+    // refuses the field by its path, as the stock table does.
+    let estimated = document(concat!(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"p"},"#,
+        r#"{"profile":"p"}"#
+    ));
+    let unestimated = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions()
+        .reading_holders_by_profile()
+        .stating_deciding_places();
+    let lacking = || SpecError::NotInBuild {
+        path: "bindings[0].match.uncached_tokens".to_owned(),
+        what: "the uncached-tokens matcher",
+    };
+    assert!(estimated.validate_in(&sum, &[]).is_ok());
+    assert!(estimated.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        estimated.validate_in(&unestimated, &[]).err(),
+        Some(lacking())
+    );
+    assert_eq!(estimated.validate().err(), Some(lacking()));
+    // A match by a tenant asks a word of what a host states. The sum does
+    // not say it, and refuses the field as the stock table does.
+    let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
+    let refused = || SpecError::NotInBuild {
+        path: "bindings[0].match.tenant".to_owned(),
+        what: "the tenant matcher",
+    };
+    assert_eq!(tenant.validate_in(&sum, &[]).err(), Some(refused()));
+    assert_eq!(tenant.validate().err(), Some(refused()));
 }

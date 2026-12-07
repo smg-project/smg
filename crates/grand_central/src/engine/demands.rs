@@ -2,50 +2,28 @@
 //!
 //! A hard demand is the request's ([`Demands`]) and its fact is the row's
 //! ([`DemandFacts`]). The door keeps the demands before any stage runs, in
-//! the pass that keeps its gateway's wires: a row that fails one is no
+//! the pass that keeps its gateway's wires. A row that fails one is no
 //! candidate, and no stage, no rule and no plugin is shown it. No document
 //! writes a filter for a demand, so none can leave one out. A route's own
-//! rule is its caller's and stands outside the door: the call that places
+//! rule is its caller's and stands outside the door. The call that places
 //! a request in a host's own process may ask it of a worker that fails a
 //! demand (`PlaceRequest::admits`).
 //!
 //! A worker's facts are stated by its registration. Whether it takes images
 //! is the bit its row carries
-//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)), the one
-//! fact a pairing plan reads too. The rest
+//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)). The rest
 //! ([`WorkerFacts::demand_facts`](crate::store::WorkerFacts::demand_facts))
-//! stand in a column beside its pool's rows, one entry a row, which a pool
-//! keeps where a worker of it states one: the candidate row carries none of
-//! them. The crate compares what the two sides state and derives nothing: it
-//! names no label and no runtime.
+//! stand in a column beside its pool's rows. The crate compares what the
+//! two sides state and derives nothing: it names no label and no runtime.
 //!
 //! A request that demands nothing reads no column and pays one test.
 //!
-//! A request's context window is two bounds: what its input takes, and
-//! what its completion may ([`Demands::input_window`],
-//! [`Demands::output_window`]). Each is held against a worker's window
-//! alone ([`DemandFacts::window`]), and the two are not added. A worker
-//! that states no window holds a request of any size.
-//!
-//! A retry whose constraint was decided for its first worker says how that
-//! worker decides one, as a number ([`Demands::decoding`]), and only a
-//! worker that states the same number takes it
-//! ([`DemandFacts::decoding`]). The numbers are the registering host's:
-//! the crate holds no rule for them.
-//!
 //! A pool the demands leave nobody is shed with no endpoint, under the
-//! stage of one demand ([`UnmetDemand::stage`]). A row is judged by the demand
-//! it fails first, in the order a host answers for them ([`UnmetDemand`]), and
-//! the pool is shed under the last of those: where a host cuts a pool one
-//! demand after another, that is the demand that took its last worker.
-//!
-//! An encode request's encoders are the one list no judge cuts ahead of its
-//! decision. The encode pass tests an encoder for a request once, by its
-//! media, its wire and its role, and names what a fleet lacks by lifting
-//! one of them at a time. A demand enters that test a part at a time: the
-//! runtime with the wire, the references and their pipeline with the
-//! items', vision with the request's pixels. So the name follows the
-//! pass's order whether a request states a fact as a demand or as its own.
+//! stage of one demand ([`UnmetDemand::stage`]). A row is judged by the
+//! demand it fails first, in the order a host answers for them
+//! ([`UnmetDemand`]), and the pool is shed under the last of those. Where
+//! a host cuts a pool one demand after another, that is the demand that
+//! took its last worker.
 //!
 //! No code of this file names another module of the engine:
 //! [`Demands::held_by`] is written beside `Role` in `engine/view.rs`, and
@@ -80,7 +58,12 @@ pub struct Demands {
     /// The runtime the request stays on: a retry states the number its
     /// first attempt's worker registered ([`DemandFacts::runtime`]), and
     /// only a worker that registered the same number takes it. `0` demands
-    /// none.
+    /// none. A host under a controller states its own number here too. Its
+    /// ask goes out under the one number the controller reads those
+    /// workers' rows by, in every list it reads for the request, a pair's
+    /// two lists among them. A host's numbers are below 16,777,216:
+    /// the numbers from there up are a controller's
+    /// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)).
     pub runtime: u32,
     /// Whether the request needs vision: its media holds pixels, and only a
     /// worker that takes images
@@ -105,6 +88,12 @@ pub struct Demands {
     /// a worker that states the same number takes it. A prefill worker is
     /// not held to it ([`Self::held_by`]). `0` demands none.
     pub decoding: u8,
+    /// Whether the request is a realtime session's set-up: only a worker
+    /// that takes such a session ([`DemandFacts::realtime`]) takes it,
+    /// whatever its role ([`Self::held_by`]). An encode pass's test of an
+    /// encoder reads none of it. Nor does a controller built before the
+    /// demand: a host that asks one checks the worker it is answered.
+    pub realtime: bool,
 }
 
 impl Demands {
@@ -120,10 +109,11 @@ impl Demands {
             input_window,
             output_window,
             decoding,
+            realtime,
         } = self;
-        // One compare for the numbers, one for the bit and the byte.
+        // One compare for the numbers, one for the two bits and the byte.
         (runtime | input_window | output_window) == 0
-            && (vision as u8 | decoding) == 0
+            && (vision as u8 | decoding | realtime as u8) == 0
             && matches!(references, References::None)
     }
 
@@ -150,6 +140,9 @@ impl Demands {
         }
         if self.decoding != 0 && self.decoding != facts.decoding {
             return Some(UnmetDemand::Decoding);
+        }
+        if self.realtime && !facts.realtime {
+            return Some(UnmetDemand::Realtime);
         }
         None
     }
@@ -224,9 +217,11 @@ impl Demands {
 
 /// What a worker states for the hard demands of a request beside its row,
 /// by its registration: one entry a row, in a column beside the rows. The
-/// default states nothing: it meets no demand for a runtime, for media by
-/// reference or for a way to decide a constraint, and it holds a request of
-/// any size.
+/// default states nothing: it meets no demand for media by reference or
+/// for a way to decide a constraint, and it holds a request of any size.
+/// It meets no demand for a runtime in a host's own process, and at a
+/// controller it meets one by the controller's number of its row
+/// ([`Self::runtime`]).
 /// Whether the worker takes
 /// images is no entry of the column: its row carries that bit
 /// ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)). Further
@@ -239,7 +234,12 @@ pub struct DemandFacts {
     /// numbers are one runtime, and the crate reads no more of it. A host
     /// may give one number to each runtime and transport it dials: a
     /// retry's demand ([`Demands::runtime`]) then holds the request to
-    /// both. `0` states none, and meets no demand for one.
+    /// both. `0` states none, and meets no demand for one in a host's own
+    /// process. A controller reads a row that states none by its own number
+    /// of the row's runtime over its transport
+    /// ([`WorkerFacts::wire_number`](crate::store::WorkerFacts::wire_number)).
+    /// Those numbers are 16,777,216 and above, so a host numbers its
+    /// runtimes under that.
     pub runtime: u32,
     /// Whether the worker processes media by reference.
     pub references: bool,
@@ -256,15 +256,17 @@ pub struct DemandFacts {
     /// and the crate reads no more of it. `0` states none, and meets no
     /// demand for one.
     pub decoding: u8,
+    /// Whether the worker takes a realtime session. No block of a
+    /// registration states it: a host states it of the worker's object,
+    /// where it states a row's fixed facts. `false` meets no demand for
+    /// one ([`Demands::realtime`]).
+    pub realtime: bool,
 }
 
-/// The demand a worker fails first. The order is the order a host answers
-/// for them: a pool is cut to its request's runtime, then to the workers
-/// that take images, then to those that process media by reference, then
-/// to the pipeline the request names, then to the windows that hold the
-/// request, then to the workers that decide its constraint as it was
-/// decided. Further demands add their cases: a host's match keeps an arm
-/// for the rest.
+/// The demand a worker fails first. The order of the cases is the order a
+/// host answers for them: a pool is cut to one demand after another, to
+/// its request's runtime first. Further demands add their cases: a host's
+/// match keeps an arm for the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnmetDemand {
@@ -282,6 +284,8 @@ pub enum UnmetDemand {
     /// The worker decides a constraint another way than the request's was
     /// decided, or states no way.
     Decoding,
+    /// The worker takes no realtime session.
+    Realtime,
 }
 
 #[cfg(test)]

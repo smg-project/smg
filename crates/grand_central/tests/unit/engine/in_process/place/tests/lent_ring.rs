@@ -350,37 +350,11 @@ fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
     }
 }
 
-/// A pair's request is hashed at its making under such a document, on a
-/// lent ring that places its heads: the making leaves the blocks out for a
-/// request over one list alone. A pair's sides read the list in their
-/// columns.
-#[test]
-fn a_pair_a_lent_ring_places_is_hashed_at_its_making() {
-    let list = pool(2);
-    let ring = Lent(vec![list[1].url().to_owned(), list[0].url().to_owned()]);
-    let document = PolicySpec::pair_presets("prefix_hash", "prefix_hash");
-    let engine = hosted(engine_of(&document.expect("the pair presets")));
-    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
-    let members = PublishedList::new(Arc::clone(&list));
-    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
-    let ids: Vec<u32> = (500..800).collect();
-    let request = PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids),
-            ..Prompt::NONE
-        },
-        ring: Some(&ring),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair_of(&members, &classes)))
-    };
-    let (hashed, _, places) = stated_of(engine, &request);
-    assert!(places > 0, "the ring places the pair's heads");
-    assert!(hashed > 0, "a pair is hashed at its making");
-}
-
 /// What a call's request states under `engine`: how many blocks it is made
 /// with, its size (its three lengths and its count of blocks), and how
-/// many places it states on a lent ring.
-fn stated_of(
+/// many places it states on a lent ring. A pair's cases read it too
+/// (`pair::no_block`), and an encode request's.
+pub(super) fn stated_of(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
 ) -> (usize, (u32, u32, u32, u32), usize) {
@@ -614,6 +588,38 @@ fn a_prompt_that_reaches_nine_boundaries_is_tried_at_the_ninth() {
         .ring_positions
         .to_vec();
     assert_eq!(places, [160, 144, 128, 112, 96, 80, 64, 48, 32, 16]);
+}
+
+/// The list of such a prompt's places stands on the heap, and it is made
+/// there once: at the size of the most heads its rule can cut, a head a
+/// boundary. A list that left at the size of the eight places it held
+/// would grow by doubling, and hold room for 32 at twenty heads. A prompt
+/// that reaches fewer of the rule's boundaries is given the rule's size
+/// too: the list is sized at its ninth head, which does not say how many
+/// follow. A prompt of eight heads and fewer has no list on the heap.
+#[test]
+fn a_list_of_many_heads_is_made_once_at_its_rules_size() {
+    let boundaries: Vec<u32> = (1..=20).map(|at| 16 * at).collect();
+    let rule = HeadRule::new(64, &boundaries);
+    let ring = ByDepth {
+        shallowest: String::new(),
+        deeper: String::new(),
+    };
+    let ids: Vec<u32> = (0..320).collect();
+    let deepest_first: Vec<u64> = (1..=20).rev().map(|at| 16 * at).collect();
+    let of = |reached: usize| {
+        let prompt = (Some(&ids[..16 * reached]), None);
+        Places::of_heads::<false>(&ring, rule, prompt, None)
+    };
+    let whole = of(20);
+    assert_eq!(whole.as_slice(), deepest_first);
+    assert_eq!(whole.spilled.capacity(), 20, "one list, of the rule's size");
+    let twelve = of(12);
+    assert_eq!(twelve.as_slice(), &deepest_first[8..]);
+    assert_eq!(twelve.spilled.capacity(), 20, "sized by its rule");
+    let eight = of(8);
+    assert_eq!(eight.as_slice(), &deepest_first[12..]);
+    assert_eq!(eight.spilled.capacity(), 0, "no list on the heap");
 }
 
 /// A scorer that scores every worker alike, and counts how often it is

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::DecisionGuard;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::engine::decision_engine::{DecisionRefused, DecodeRefused};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -30,7 +30,7 @@ const MODEL: &str = "model-a";
 
 /// How long a case waits for an answer it expects back. The cases of the
 /// client's link alone read it, so it stands under their feature.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a stage heard of a lease.
@@ -180,6 +180,7 @@ fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -569,7 +570,7 @@ fn a_single_handle_ends_under_a_decode_outcome_and_says_nothing_else_of_a_decode
     assert_eq!(*host.heard.lock(), told, "the drop says nothing more");
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod linked {
     use std::pin::pin;
 
@@ -734,6 +735,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -774,6 +776,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -840,6 +843,7 @@ mod linked {
                         tokens_in: 0,
                         tokens_out: 0,
                         duration_micros: if release { 7_000 } else { 0 },
+                        tokens_cached: 0,
                     }),
                 ],
             )
@@ -874,6 +878,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -964,6 +969,7 @@ mod linked {
             tokens_in: 12,
             tokens_out: 34,
             duration_micros: 5_000,
+            tokens_cached: 0,
         })
     }
 
@@ -1376,7 +1382,7 @@ mod linked {
     /// time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_states_a_demand_is_refused_before_anything_is_sent() {
-        use crate::service::controller::PROTOCOL_VERSION;
+        use crate::service::protocol::PROTOCOL_VERSION;
 
         for protocol in [0, 1, PROTOCOL_VERSION + 1] {
             let mut peer = Peer::speaking(1, protocol);
@@ -1444,6 +1450,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 512,
                 decoding: 3,
+                realtime: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1474,6 +1481,7 @@ mod linked {
                     input_window: 4_096,
                     output_window: 512,
                     decoding: 3,
+                    realtime: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1538,6 +1546,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 0,
                 decoding: 0,
+                realtime: false,
             })
         );
     }

@@ -251,10 +251,25 @@ impl GossipService {
         })
     }
 
+    /// Takes a peer's table into this node's: a member it does not hold
+    /// joins, a member it holds is replaced by a later version. The entry
+    /// under this node's own name keeps the status and address this node
+    /// wrote: where a peer holds a later version of it, this node raises its
+    /// own version one past that one, so its entry and its next write (the
+    /// leave) win over the peer's.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
         for node in incoming_nodes {
+            if node.name == self.self_name {
+                if let Some(own) = state.get_mut(&node.name) {
+                    if node.version > own.version {
+                        own.version = node.version.saturating_add(1);
+                        updated = true;
+                    }
+                }
+                continue;
+            }
             match state.get_mut(&node.name) {
                 None => {
                     log::info!(
@@ -321,6 +336,18 @@ impl Gossip for GossipService {
             }
             Some(gossip::gossip_message::Payload::PingReq(PingReq { node: Some(node) })) => {
                 log::debug!("PingReq to node {} addr:{}", node.name, node.address);
+                // A relayed probe goes to a member this node holds, at the
+                // address it holds that member at, and to no other address.
+                let held = self
+                    .state
+                    .read()
+                    .get(&node.name)
+                    .is_some_and(|member| member.address == node.address);
+                if !held {
+                    return Err(Status::not_found(
+                        "PingReq names no member this node holds at that address",
+                    ));
+                }
                 // The probe sent on the asker's behalf carries no table: the
                 // asker's is not this node's to send, and the target's own
                 // answer is what the asker is waiting for.

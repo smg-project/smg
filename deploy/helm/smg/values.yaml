@@ -45,6 +45,24 @@ router:
   #    Central).
   grandCentralAddress: ""
 
+  # -- The root that proves the controller's certificate, from an existing
+  #    Secret: existingSecret names the Secret, and secretKey its key that
+  #    holds the root as a PEM file. With no Secret (the default) the router
+  #    dials its controller in clear. With one the chart mounts that key
+  #    read-only at /etc/smg/grand-central-ca/ca.crt and passes
+  #    --grand-central-ca-cert-path: the gateway dials under TLS, trusts
+  #    that root alone and holds the certificate to the host of
+  #    grandCentralAddress. A root with no address is refused at render, as
+  #    the gateway refuses it at its start. This release's own controller
+  #    serves TLS only where grandCentral.extraArgs hands it --tls-cert:
+  #    the root is for a controller that does.
+  grandCentralCaCert:
+    existingSecret: ""
+    secretKey: ca.crt
+
+  # -- Expected engine count per registered endpoint when the worker spec omits dp_size.
+  engineCount: null
+
   # -- Disaggregated serving: the roles the gateway's --pd-disaggregation and
   #    --epd-disaggregation take. mode "" (the default) is a regular fleet, "pd"
   #    prefill and decode workers, "epd" encode, prefill and decode workers. The
@@ -58,9 +76,17 @@ router:
   #    mode is refused at render.
   disaggregation:
     mode: ""
+    # Expected engines per registered endpoint of each role; unset inherits router.engineCount.
+    prefillEngineCount: null
+    decodeEngineCount: null
+    encodeEngineCount: null
     prefillPolicy: ""
     decodePolicy: ""
     encodePolicy: ""
+    # Set false to route to each endpoint of a role as one worker. Unset uses the gateway default.
+    prefillDpAware: null
+    decodeDpAware: null
+    encodeDpAware: null
     prefill: []          # - url: http://prefill-0:8000
                          #   bootstrapPort: 8998    # optional
     decode: []           # - url: http://decode-0:8000
@@ -283,6 +309,30 @@ router:
     #         pathType: Prefix
     tls: []
 
+  # -- Opt-in Kubernetes Gateway API resources (off by default).
+  #    Provisions a GatewayClass (when createGatewayClass is true) and
+  #    least-privilege RBAC: a namespace-qualified ClusterRole/ClusterRoleBinding
+  #    scoped strictly to GatewayClass plus a single-namespace Role/RoleBinding
+  #    in the Gateway's namespace. Preparatory/RBAC-only: controller and runtime
+  #    flags land in follow-up PRs of #8616. Requires a dedicated ServiceAccount
+  #    (binding to the namespace's "default" ServiceAccount is refused at render).
+  gatewayApi:
+    enabled: false
+    gatewayClassName: "smg"
+    createGatewayClass: true
+    gatewayName: ""
+    gatewayNamespace: ""       # defaults to release namespace
+    leaseName: ""              # defaults to <release-namespace>.<fullname>-gateway-api
+    # Secret reads are NOT granted by default. Prefer secretResourceNames to
+    # restrict access to specific Secrets. Set allowAllSecrets: true only if
+    # the controller must watch arbitrary Secrets in gatewayNamespace.
+    allowAllSecrets: false
+    # When non-empty, grants Secret read access scoped via resourceNames.
+    # Kubernetes RBAC contract: when resourceNames is set, the controller must
+    # get or watch each Secret by name (fieldSelector=metadata.name=<name>);
+    # namespace-wide list/watch returns 403.
+    secretResourceNames: []
+
   # -- Observability: Prometheus metrics
   metrics:
     port: 29000
@@ -403,10 +453,11 @@ router:
   reasoningParser: ""
   toolCallParser: ""
   # -- Which parser reads a chat completion's reasoning and tool calls: "symphony"
-  #    (one table per model family) or "legacy" (the older per-model parsers). Empty
-  #    renders no --parser, so the image's own default applies (Symphony from the
-  #    release after 1.13.0 on, the older parsers on 1.13.0). A set value needs an
-  #    image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
+  #    (one table per model family) or "legacy" (the older per-model parsers; a
+  #    model whose cards mark a table is read by that table under either choice).
+  #    Empty renders no --parser, so the image's own default applies (Symphony from
+  #    the release after 1.13.0 on, the older parsers on 1.13.0). A set value needs
+  #    an image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
   parser: ""
 
 # =============================================================================
@@ -821,8 +872,7 @@ grafana:
 #     p99 above five seconds for ten minutes means queues are building in
 #     front of the engines (set it to the SLO once there is one). The family
 #     holds the gRPC router's streamed answers alone: the HTTP router records
-#     none, a collected answer records no first token (nor does a streamed
-#     Responses answer on the Harmony pipeline), so a deployment on the HTTP
+#     none and a collected answer records no first token, so a deployment on the HTTP
 #     router or whose clients do not stream has an empty alert.
 #   noHealthyWorkerFor 1m: nothing can be served; one minute rides out the
 #     overlap of a rolling restart. The alert also fires when the gateway has

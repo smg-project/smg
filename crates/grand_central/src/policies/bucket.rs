@@ -68,6 +68,12 @@
 //! ([`Scorer::orders_at`]), so a single request's place under the preset is
 //! one draw of its picker, and the issue of its lease is booked as any
 //! other.
+//!
+//! Of a row the scorer reads the id and the place alone: its loads are its
+//! own book's tokens, and no count that a worker object holds. So the
+//! engine writes a decision's rows with no read of a worker object under
+//! the preset, where every worker of its lists is available
+//! ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
 
 use std::{
     cmp::Ordering,
@@ -138,14 +144,14 @@ const fn sized_by(tokens: u32, chars: u32) -> u32 {
 
 /// The absolute part of the balance rule, in booked tokens, when the
 /// document names none.
-pub const DEFAULT_ABS_THRESHOLD: u32 = 64;
+pub(crate) const DEFAULT_ABS_THRESHOLD: u32 = 64;
 
 /// The relative part of the balance rule when the document names none.
-pub const DEFAULT_REL_THRESHOLD: f32 = 1.5;
+pub(crate) const DEFAULT_REL_THRESHOLD: f32 = 1.5;
 
 /// The bookings' window and the cut's cadence, in seconds, when the document
 /// names none.
-pub const DEFAULT_ADJUST_INTERVAL_S: u32 = 5;
+pub(crate) const DEFAULT_ADJUST_INTERVAL_S: u32 = 5;
 
 /// The bucket scorer: the owner of the request's size first and every other
 /// survivor at zero, or the least booked survivor first when the balance

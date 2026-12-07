@@ -1552,36 +1552,6 @@ fn spec_for(url: &str, router_config: &RouterConfig) -> WorkerSpec {
     spec
 }
 
-/// A grouped-ZMQ fleet stamps `dp_size` only on the `ipc://` workers:
-/// `dp_size` on an HTTP/gRPC worker means rank-aware DP routing, a
-/// different topology entirely.
-#[test]
-fn engine_count_only_reaches_zmq_workers_in_a_mixed_fleet() {
-    let config = RouterConfig {
-        zmq_engine_count: Some(4),
-        ..RouterConfig::default()
-    };
-
-    assert_eq!(spec_for("ipc:///tmp/smg/engine", &config).dp_size, Some(4));
-    assert_eq!(spec_for("grpc://127.0.0.1:30000", &config).dp_size, None);
-    assert_eq!(spec_for("http://127.0.0.1:8000", &config).dp_size, None);
-}
-
-/// One engine is an ungrouped worker, not a group of one: the ZMQ client
-/// awaits a single engine by default, and `Some(1)` must not turn the
-/// worker into a dp-aware one.
-#[test]
-fn a_single_engine_leaves_dp_size_unset() {
-    let mut config = RouterConfig {
-        zmq_engine_count: Some(1),
-        ..RouterConfig::default()
-    };
-    assert_eq!(spec_for("ipc:///tmp/smg/engine", &config).dp_size, None);
-
-    config.zmq_engine_count = None;
-    assert_eq!(spec_for("ipc:///tmp/smg/engine", &config).dp_size, None);
-}
-
 /// `--backend` pins the ZMQ wire protocol (the handshake can't be probed);
 /// without it the spec keeps its default so `detect_backend` can probe.
 #[test]
@@ -2931,6 +2901,12 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
         // second 44 to second 64, across the end of the wait.
         let mut spec = WorkerSpec::new(url.as_str());
         spec.health.timeout_secs = Some(30);
+        // The connect is bound as long as the probe. The paused clock can
+        // leap past a loopback handshake the kernel has yet to finish, and
+        // the default connect bound of ten seconds then ends a probe at
+        // half its step's bound: two such probes put the pause between
+        // probes on the DELETE's cancel, and the run ends before the wait.
+        spec.http_pool.connect_timeout_secs = Some(30);
         let job = Job::AddWorker {
             asker,
             config: Box::new(spec),

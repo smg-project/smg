@@ -8,7 +8,19 @@
 //! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
 //! `pair_round_robin_three_sided` places the same pair under a document of
-//! three sides, whose encode side places nothing of a pair.
+//! three sides, whose encode side places nothing of a pair. A cell named
+//! `pair_..._by_size` places its pair behind a binding that asks a prompt's
+//! size, which no turn meets: each pair's binding is found by its request,
+//! at its first decision and at a decode decided again.
+//! The cell `pair_round_robin_past_least_load` gives that binding a prefill
+//! profile that reads each worker's load: the two bindings differ in
+//! whether their rows stand, and each pair rests by its own binding's word.
+//! `pair_round_robin_beside_least_load` places the same two profiles under
+//! no match: the binding of that prefill profile names another model.
+//! `pair_round_robin_beside_a_decode_ring` places the pair of
+//! `pair_round_robin_by_size` beside another model's binding whose decode
+//! side reads the hash ring: by the one call each turn lends its ring, and
+//! is stated no place on it.
 //!
 //! `pair_sessions` places a pair of a session that comes back, under the
 //! rule a gateway's routing settings write for the sticky override
@@ -39,7 +51,8 @@
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
-//! and one decision more says the wait. `--entry place_ruled` and
+//! and one decision more says the wait under pickers that keep no order.
+//! `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
 //! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
@@ -80,6 +93,7 @@
 
 use std::{
     cell::OnceCell,
+    collections::BTreeMap,
     hint::black_box,
     ops::Deref,
     sync::{
@@ -91,13 +105,14 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
+    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
         PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, Request, RequestMaker,
         ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
+    policies::consistent_hashing::LentRing,
     store::GatewayId,
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
 };
@@ -110,8 +125,9 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    conversations, encode, handed, measure, mix, place, plain, preset, published, reports, ruled,
-    signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
+    conversations, encode, end_tokens, handed, labelled, lend, measure, mix, place, plain, preset,
+    published, reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM,
+    MODEL, RING,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -128,6 +144,12 @@ const NUMBER: [(&str, &str); 1] = [("x-smg-target-worker", "0")];
 /// thresholds beside open decodes, so the prefill side's run sheds. A turn
 /// counts where the pair's trace names the lifted overload veto.
 pub(super) const DEFAULT: &str = "pair_default";
+
+/// The cell whose pairs lend a ring by the one call, as a host that keeps
+/// rings lends its own under a document that reads one. No other pair's
+/// cell lends one: its turn is compiled without the lending
+/// ([`Decodes::called`]).
+const BESIDE_A_RING: &str = "pair_round_robin_beside_a_decode_ring";
 
 /// Whether this run's pairs name their worker: what the result line's word
 /// says.
@@ -416,6 +438,13 @@ struct Decodes {
     /// Whether the run's rule takes the prefills behind the first alone
     /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
+    /// The ring a request by the one call lends, in the one cell that
+    /// lends one ([`BESIDE_A_RING`]): the run's ring, made of the
+    /// prefills. No turn of that cell walks it.
+    ring: Option<&'static dyn LentRing>,
 }
 
 /// One turn's pair request as its host states it: the request of
@@ -485,12 +514,22 @@ impl Decodes {
     ///
     /// Under `HANDED` the placement that owes them is moved instead, into
     /// its two sides, and let go on another thread ([`handed::over`]).
-    /// Every other run's turn is compiled without it.
-    fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
+    /// Under `LENT` the request lends the cell's ring ([`Self::ring`]).
+    /// Every other run's turn is compiled without either.
+    fn called<const HANDED: bool, const LENT: bool>(
+        &self,
+        host: &Host,
+        rule: bool,
+        named: bool,
+    ) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
+        if LENT {
+            request.ring = self.ring;
+        }
         request.admits = ruled::admits(rule);
+        request.admits_kept = self.kept;
         request.demands = self.demands;
         if named {
             request.headers = &NUMBER;
@@ -611,7 +650,7 @@ impl Decodes {
             held.dispatched_decode(now);
             let end = |side, served| {
                 let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-                end.tokens_in = 1_024;
+                end.tokens_in = end_tokens();
                 end
             };
             held.completed(&end(Side::Prefill, target.id), now);
@@ -653,7 +692,7 @@ impl Decodes {
             held.dispatched_decode(now);
             let end = |side, served| {
                 let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-                end.tokens_in = 1_024;
+                end.tokens_in = end_tokens();
                 end
             };
             held.completed(&end(Side::Prefill, target.id), now);
@@ -763,6 +802,21 @@ pub(super) fn returned() -> String {
     format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
+/// Names a copy of each side's profile of `document`'s one binding as that
+/// side's shadow: a pair's cell's, and an encode request's, whose pair is
+/// shadowed so at its first decision. The encode side takes none.
+pub(super) fn shadow_each_side(document: &mut PolicySpec) {
+    let sides = document.bindings[0].profiles.clone();
+    let mut shadows = BTreeMap::new();
+    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+        let twin = format!("{side}-twin");
+        let profile = document.profiles[&live].clone();
+        document.profiles.insert(twin.clone(), profile);
+        shadows.insert(side, twin);
+    }
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+}
+
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
 /// says whether it did. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
@@ -778,17 +832,31 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("pair_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision.
-    assert!(run.shadow == Shadowed::No, "a pair's cell runs no shadow");
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
+    let elsewhere = run.labels_at.is_some();
+    assert!(!elsewhere, "a pair's cell lists a label at its own binding");
+    // Under `--labels N` the first worker of each `N` of a side carries
+    // the label the pair's binding lists.
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
-        (0..run.workers)
-            .map(|at| typed(url(at), worker_type))
-            .collect()
+        let made = |at: usize| match run.labels {
+            every if every != 0 && at.is_multiple_of(every) => {
+                labelled::typed(url(at), worker_type)
+            }
+            _ => typed(url(at), worker_type),
+        };
+        (0..run.workers).map(made).collect()
     };
     let prefills = side("prefill", WorkerType::Prefill);
     let decodes = side("decode", WorkerType::Decode);
+    // The one cell whose pairs lend a ring: the run's ring is made of its
+    // prefills, here alone for a pair's cell.
+    let ring = (name == BESIDE_A_RING).then(|| -> &'static dyn LentRing {
+        lend(&prefills);
+        RING.get().expect("the run's ring")
+    });
     // The rule of `place_alone` takes every prefill behind the first: the
     // cell puts those over their thresholds beside the open first one.
     let alone = run.entry == ruled::ALONE;
@@ -818,6 +886,26 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     let mut document = document();
+    if run.labels != 0 {
+        labelled::held(&mut document, 0);
+    }
+    if run.shadow == Shadowed::Twin {
+        shadow_each_side(&mut document);
+    }
+    if run.canary != 0 {
+        // A copy of each side's profile, as the binding's canary by side,
+        // for `--canary N` in a hundred of the cell's pairs.
+        let mut twins = Vec::new();
+        for (side, live) in document.bindings[0].profiles.clone() {
+            let twin = format!("twin-{side}");
+            let profile = document.profiles[&live].clone();
+            document.profiles.insert(twin.clone(), profile);
+            twins.push(format!(r#""{side}":"{twin}""#));
+        }
+        let (sides, percent) = (twins.join(","), run.canary);
+        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
+    }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {
             worker.set_overloaded(true);
@@ -831,7 +919,16 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = validated(&document);
+    assert!(
+        !super::admitted::states_tenants(run),
+        "--limit tenant takes a single request's cell: a pair's request states no tenant here"
+    );
+    assert!(
+        !super::admitted::refuses(run),
+        "--limit-mode refused takes a single request's cell: a pair's turn counts no limit's shed"
+    );
+    super::admitted::named(run, &mut document);
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.
@@ -880,6 +977,8 @@ pub(super) fn runs(run: &Run) -> bool {
             Duration::from_secs(ends + 1)
         }),
         alone,
+        kept: ruled::kept(run),
+        ring,
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
@@ -936,14 +1035,27 @@ pub(super) fn runs(run: &Run) -> bool {
         let named = run.entry == NAMED;
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
+        if decode_side.ring.is_some() {
+            // The ring's cell asks the one call and keeps its sides: a run
+            // that hands them to another thread would be measured without
+            // the handing.
+            assert!(
+                !handed::stated(run),
+                "the cell beside a decode ring takes no handed entry"
+            );
+            measure(run, &host, upkeep, publish, converted, |_| {
+                decode_side.called::<false, true>(&host, rule, named)
+            });
+            return true;
+        }
         if handed::stated(run) {
             measure(run, &host, upkeep, publish, converted, |_| {
-                decode_side.called::<true>(&host, rule, named)
+                decode_side.called::<true, false>(&host, rule, named)
             });
             return true;
         }
         measure(run, &host, upkeep, publish, converted, |_| {
-            decode_side.called::<false>(&host, rule, named)
+            decode_side.called::<false, false>(&host, rule, named)
         });
         return true;
     }

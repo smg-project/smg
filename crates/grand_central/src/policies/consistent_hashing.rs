@@ -869,8 +869,8 @@ impl ConsistentHash {
     /// the ring's order, the first at `1.0` and each next one a step below,
     /// at most [`MAX_TARGETS`] of them, and the first of them is the
     /// place's owner: the worker the bound tests is the one that leads the
-    /// ranking. A worker the ring names is the survivor that carries its
-    /// address's id ([`survivor_at`]).
+    /// ranking. A worker the ring names is the survivor that carries the
+    /// id its walk answers ([`survivor_at`]).
     ///
     /// A ring that reaches no survivor holds no worker yet, or is of
     /// another membership than the rows. Under the plain ring a place's
@@ -968,7 +968,7 @@ impl ConsistentHash {
 /// ([`ConsistentHash::lent`]).
 type Lent<'a> = (&'a dyn LentRing, u64, &'a [u64]);
 
-/// The survivor a lent ring names by its address's `id`
+/// The survivor a lent ring's walk names by `id`
 /// ([`LentRing::walk_ids`]), by its place among `kept`: the last of them
 /// whose row carries the id, `None` where none does.
 fn survivor_at(id: WorkerId, candidates: &[Candidate], kept: &[u32]) -> Option<usize> {
@@ -1188,12 +1188,27 @@ impl Scorer for ConsistentHash {
         }
     }
 
+    /// The walk of [`Scorer::own_by_place_most`] for every target: the
+    /// first [`MAX_TARGETS`] rows kept.
+    fn own_by_place(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        self.own_by_place_most(facts, rows, MAX_TARGETS, place_of, keep)
+    }
+
     /// The walk of the ring the request's caller lent
     /// ([`RequestFacts::ring`]), for a host that reads a row when the walk
     /// asks about it. Each worker the ring names is found by its address's
-    /// id, asked of `keep` once, and the first [`MAX_TARGETS`] kept are
-    /// handed out in the ring's order: the rows the pass over the whole
-    /// pool ranks on that ring, in its order.
+    /// id, asked of `keep` once, and the first `most` kept are handed out
+    /// in the ring's order: the first rows the pass over the whole pool
+    /// ranks on that ring, in its order. `most` is one to [`MAX_TARGETS`],
+    /// and is read as the nearer of the two where it is neither. The walk
+    /// ends at the row that makes its kept rows `most`: a caller that reads
+    /// one row has the ring asked for one worker where that worker is kept.
     ///
     /// The walk is the plain ring's, from the first place the request
     /// states. The bounded-load rule reads every survivor's count, and the
@@ -1204,22 +1219,24 @@ impl Scorer for ConsistentHash {
     /// must: under those two forms, where no ring is lent or no place is
     /// stated, and where a row of the pool is left not asked once
     /// [`DRAW_BOUND`] rows were refused, which says nothing of the rows
-    /// behind them, or once the ring ended short of [`MAX_TARGETS`] kept.
-    /// The walk named no place for that row, and the pass over the whole
-    /// pool says what stands behind the ring's workers. A walk that asked
-    /// about every row of the pool decides by the rows it kept, whatever
-    /// it refused. Eleven rows are asked about at most: three kept and
-    /// seven refused ahead of the one that ends the walk.
-    fn own_by_place(
+    /// behind them, or once the ring ended short of `most` kept. The walk
+    /// named no place for that row, and the pass over the whole pool says
+    /// what stands behind the ring's workers. A walk that asked about
+    /// every row of the pool decides by the rows it kept, whatever it
+    /// refused. Eleven rows are asked about at most: three kept and seven
+    /// refused ahead of the one that ends the walk.
+    fn own_by_place_most(
         &self,
         facts: &RequestFacts<'_>,
         rows: usize,
+        most: usize,
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
         if self.bounded.is_some() || self.prefix.is_some() {
             return 0;
         }
+        let most = most.clamp(1, MAX_TARGETS);
         let Some((ring, position, _)) = Self::lent(facts) else {
             return 0;
         };
@@ -1247,7 +1264,7 @@ impl Scorer for ConsistentHash {
                 refused += 1;
             }
             // Every row was asked: the ring names no other.
-            decided = kept == MAX_TARGETS || asked == rows;
+            decided = kept == most || asked == rows;
             ended = decided || refused == DRAW_BOUND;
             ended
         });

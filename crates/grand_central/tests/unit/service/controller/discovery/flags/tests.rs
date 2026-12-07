@@ -378,6 +378,9 @@ fn flags_without_their_providers_are_refused() -> Result<(), Box<dyn Error>> {
     for args in [
         ["--discovery-file", "workers.json"],
         ["--discovery-check-interval-secs", "2"],
+        ["--worker-startup-timeout-secs", "600"],
+        ["--worker-startup-delay", "20"],
+        ["--worker-startup-check-interval", "5"],
         ["--slurm-job-name", "worker"],
         ["--slurm-encode-job-name", "worker"],
         ["--slurm-prefill-job-name", "worker"],
@@ -569,6 +572,195 @@ fn the_defaults_are_the_gateways() -> Result<(), Box<dyn Error>> {
     assert_eq!(config.kv_engine_id_annotation, "smg.ai/kv-engine-id");
     assert_eq!(config.pairing_protocol_label, "smg.ai/pairing-protocol");
     assert_eq!(config.check_interval_secs, 30);
+    Ok(())
+}
+
+/// The three flags of a gateway's worker startup timing parse here under
+/// the gateway's names, and each reaches the settings of a selected
+/// provider. A start that states none of them waits as a gateway that
+/// states none: for 1800 seconds, with no delay, a check every 30 seconds.
+/// A timeout or a check interval of zero is refused under its flag, as a
+/// gateway's validator refuses each. A delay of zero is the default.
+#[test]
+fn the_startup_timing_flags_are_the_gateways_and_reach_the_settings() -> Result<(), Box<dyn Error>>
+{
+    const FILE: [&str; 4] = [
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        "workers.json",
+    ];
+    let configured = |more: &[&str]| -> Result<DiscoverySettings, Box<dyn Error>> {
+        let flags = parse(&[&FILE[..], more].concat())?;
+        Ok(flags.configured(|_| None)?.expect("a selected provider"))
+    };
+    let defaults = StartTiming {
+        timeout_secs: 1800,
+        delay_secs: 0,
+        check_interval_secs: 30,
+    };
+    let stock = configured(&[])?;
+    assert_eq!(stock.timing(), defaults);
+    assert_eq!(StartTiming::default(), defaults);
+
+    let seven = [
+        (
+            "--worker-startup-timeout-secs",
+            StartTiming {
+                timeout_secs: 7,
+                ..defaults
+            },
+        ),
+        (
+            "--worker-startup-delay",
+            StartTiming {
+                delay_secs: 7,
+                ..defaults
+            },
+        ),
+        (
+            "--worker-startup-check-interval",
+            StartTiming {
+                check_interval_secs: 7,
+                ..defaults
+            },
+        ),
+    ];
+    for (flag, stated) in seven {
+        let settings = configured(&[flag, "7"])?;
+        assert_eq!(settings.timing(), stated, "{flag}");
+        assert_ne!(settings, stock, "{flag}: the settings differ by it");
+        assert!(parse(&[flag, "soon"]).is_err(), "{flag} takes a number");
+    }
+    let all = configured(&[
+        "--worker-startup-timeout-secs",
+        "600",
+        "--worker-startup-delay",
+        "20",
+        "--worker-startup-check-interval",
+        "5",
+    ])?;
+    let stated = StartTiming {
+        timeout_secs: 600,
+        delay_secs: 20,
+        check_interval_secs: 5,
+    };
+    assert_eq!(all.timing(), stated);
+
+    for flag in [
+        "--worker-startup-timeout-secs",
+        "--worker-startup-check-interval",
+    ] {
+        let refused = parse(&[&FILE[..], &[flag, "0"]].concat())?
+            .configured(|_| None)
+            .expect_err("a zero is refused");
+        assert!(
+            matches!(
+                &refused,
+                ConfigError::DiscoveryFlag { flag: named, reason }
+                    if *named == flag && reason == "must be positive"
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(configured(&["--worker-startup-delay", "0"])?, stock);
+    Ok(())
+}
+
+/// A startup delay or a check interval over one year is refused under its
+/// flag, in words that name the bound. The bound itself is taken, by each
+/// flag. The workflow engine adds each of the two to an instant, and that
+/// sum panics where it overflows: so the most a number holds is refused
+/// too. A gateway takes such a value under the same flag, and the
+/// controller differs there.
+///
+/// The timeout keeps its range: no sum of the engine's own takes it, and a
+/// job's wait stops at the most a wait holds. Of two flags a start states
+/// wrongly, the first in the flags' order is refused.
+#[test]
+fn a_startup_delay_or_check_interval_over_one_year_is_refused() -> Result<(), Box<dyn Error>> {
+    const FILE: [&str; 4] = [
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        "workers.json",
+    ];
+    const YEAR: u64 = 31_536_000;
+    const DELAY: &str = "--worker-startup-delay";
+    const INTERVAL: &str = "--worker-startup-check-interval";
+    assert_eq!(MAX_START_PAUSE_SECS, YEAR);
+    let timing = |more: &[&str]| -> Result<Result<StartTiming, ConfigError>, Box<dyn Error>> {
+        let flags = parse(&[&FILE[..], more].concat())?;
+        let found = flags.configured(|_| None);
+        Ok(found.map(|found| found.expect("a selected provider").timing()))
+    };
+    let stock = StartTiming::default();
+    let (year, over, most) = (
+        YEAR.to_string(),
+        (YEAR + 1).to_string(),
+        u64::MAX.to_string(),
+    );
+    let at_the_bound = [
+        (
+            DELAY,
+            StartTiming {
+                delay_secs: YEAR,
+                ..stock
+            },
+        ),
+        (
+            INTERVAL,
+            StartTiming {
+                check_interval_secs: YEAR,
+                ..stock
+            },
+        ),
+    ];
+    for (flag, stated) in at_the_bound {
+        let taken = timing(&[flag, &year])?.expect("the bound itself is taken");
+        assert_eq!(taken, stated, "{flag}");
+        for beyond in [&over, &most] {
+            let refused = timing(&[flag, beyond])?.expect_err("a value over one year");
+            assert!(
+                matches!(
+                    &refused,
+                    ConfigError::DiscoveryFlag { flag: named, reason }
+                        if *named == flag && reason == "must be at most 31536000 (one year)"
+                ),
+                "{flag} {beyond}: {refused:?}"
+            );
+        }
+    }
+    // The refusal as an operator reads it.
+    let said = timing(&[DELAY, &over])?.expect_err("a value over one year");
+    assert_eq!(
+        said.to_string(),
+        "--worker-startup-delay: must be at most 31536000 (one year)"
+    );
+
+    // The timeout keeps its range.
+    let longest = StartTiming {
+        timeout_secs: u64::MAX,
+        ..stock
+    };
+    let taken = timing(&["--worker-startup-timeout-secs", &most])?.expect("any timeout is taken");
+    assert_eq!(taken, longest);
+
+    // Two flags stated wrongly: the first in the flags' order is refused.
+    for (more, first) in [
+        ([DELAY, over.as_str(), INTERVAL, "0"], DELAY),
+        ([INTERVAL, over.as_str(), DELAY, over.as_str()], DELAY),
+        (
+            ["--worker-startup-timeout-secs", "0", DELAY, over.as_str()],
+            "--worker-startup-timeout-secs",
+        ),
+    ] {
+        let refused = timing(&more)?.expect_err("two flags stated wrongly");
+        assert!(
+            matches!(&refused, ConfigError::DiscoveryFlag { flag, .. } if *flag == first),
+            "{more:?}: {refused:?}"
+        );
+    }
     Ok(())
 }
 

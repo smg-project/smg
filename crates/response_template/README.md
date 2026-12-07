@@ -187,6 +187,10 @@ the stream.
   The stream's stop closes a call, as transformers closes a region at the end
   of the text whatever its close: the parameters that ended are the call's
   arguments, also when a close came without its trailer.
+- A call that is one plain JSON object naming it (`"function": "{content}"`)
+  is read with the name at `name` and the arguments at `arguments`, written as
+  the model wrote them: a string member is not typed by the tool's schema, as
+  transformers types it.
 - The tag pattern lowers into the tag, from its first literal through its
   value, which must be one way through the pattern, and the ways the value ends
   after it, in the order the pattern tries them: each is the text the match
@@ -200,7 +204,8 @@ the stream.
   `_sub_parse`, `_coerce`, `_schema_types` and `_coerce_tool_calls`, the code
   `parse_response` runs.
 
-Calls whose arguments are JSON, or key-value lines, are not lowered yet
+Calls named by their open or the template with JSON arguments, an envelope
+kept as text where it is not JSON, and key-value lines are not lowered yet
 (`Construct::JsonArguments`, `JsonEnvelope`, `KeyValueLines`). Everything the
 compile does not lower is refused by name: `Refusals` lists every construct the
 template uses, each with a stable `Construct` code, and the compile goes on
@@ -209,8 +214,11 @@ for the public templates of `tests/fixtures/compiled/`, and
 `tests/to_symphony.tsv` for every template of `tests/fixtures/hf/` that loads.
 
 Where a compiled table's message differs from transformers', by design, each
-difference has a code; `tests/to_symphony_differs.tsv` lists every recorded
-session that shows one, and the test checks each listed code by undoing it:
+difference has a code, save two in a call that is one JSON object (a string
+member is not typed by the schema, and a name or arguments written twice are
+read at the first, where transformers keeps the last);
+`tests/to_symphony_differs.tsv` lists every recorded session that shows a
+coded difference, and the test checks each listed code by undoing it:
 
 - X1: a field that does not repeat, written more than once, keeps every stay
   in order, each trimmed, where transformers keeps the last. A stream cannot

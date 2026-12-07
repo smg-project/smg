@@ -364,24 +364,97 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
-/// The stage and its preset are built by a host that holds its decisions
-/// and by one whose leases are on file, the standalone controller: each
-/// makes the calls the stage needs.
+/// The stage and its preset are built by the stock catalog, the one a
+/// host that holds its decisions and one whose leases are on file, the
+/// standalone controller, both validate by: each makes the calls the stage
+/// needs.
 #[test]
 fn every_host_builds_the_stage_and_the_preset() {
-    let held = StageRegistry::builtin();
-    let on_file = StageRegistry::builtin().without_lifecycle();
+    let stock = StageRegistry::builtin();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
     for spec in [&named, &preset] {
-        for catalog in [&held, &on_file] {
-            let engine = spec
-                .validate_in(catalog, &[])
-                .expect("every host makes the calls");
-            assert!(engine.needs_lifecycle());
-        }
+        let engine = spec
+            .validate_in(&stock, &[])
+            .expect("every host makes the calls");
+        assert!(engine.needs_lifecycle());
     }
+}
+
+/// The engine writes a decision's rows with no read of a worker object
+/// under this scorer, by its name
+/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)), and
+/// such rows state no count. The scorer reads none: over rows that state
+/// their requests in flight, a load report and a session's requests it
+/// scores each row as it scores a row that states none, through a spill
+/// and a cut, and at a phase it orders nothing at.
+#[test]
+fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
+    let bare = pool(3);
+    let counted: Vec<Candidate> = bare
+        .iter()
+        .map(|row| Candidate {
+            in_flight: 7 + row.position,
+            load: Some(view::LoadRow {
+                running: 5,
+                queued: 3 + row.position,
+                waiting_uncached_tokens: 900,
+                ..view::LoadRow::default()
+            }),
+            load_sampled_at_micros: SECOND,
+            session_hit: row.position == 1,
+            session_in_flight: 2,
+            ..*row
+        })
+        .collect();
+    // A balance rule that spills only toward a worker with no booking.
+    let scorers = [scorer(64, 1_000.0, 5), scorer(64, 1_000.0, 5)];
+    let pools = [&bare, &counted];
+    // What each scorer says of one request over its pool, with the
+    // request's tokens booked on the worker it leads with.
+    let said = |phase: Phase, tokens: u32, at: u64| {
+        [0, 1].map(|side| {
+            let (scorer, pool) = (&scorers[side], pools[side]);
+            let facts = RequestFacts {
+                phase,
+                ..prefill("m", tokens, at)
+            };
+            let mut out = vec![0.5; pool.len()];
+            let band = scorer.score(&facts, pool, &all(pool), &mut out);
+            let led = out.iter().position(|&score| score > 0.5);
+            if let Some(led) = led {
+                book(scorer, pool, led as u32, tokens, at);
+            }
+            (out, band, led)
+        })
+    };
+    let mut leaders = Vec::new();
+    let asked = [
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (100, 11 * SECOND),
+        (3_000, 12 * SECOND),
+        (400, 15 * SECOND),
+        (100, 15 * SECOND),
+        (3_000, 15 * SECOND),
+    ];
+    for (tokens, at) in asked {
+        let [bare, counted] = said(Phase::Prefill, tokens, at);
+        assert_eq!(bare, counted, "{tokens} tokens at {at}");
+        leaders.push(bare.2);
+    }
+    // The owner of 400 tokens in an even split of three, two spills to
+    // the idle workers, two sizes led by their owners, and the ranges cut
+    // at fifteen seconds: 400 tokens are another worker's.
+    let leaders: Vec<usize> = leaders.into_iter().flatten().collect();
+    assert_eq!(leaders, [0, 1, 2, 0, 2, 1, 0, 2], "a spill and a cut");
+    let cut = [(0, 0, 100), (1, 101, 400), (2, 401, u32::MAX)];
+    assert_eq!(scorers.each_ref().map(ranges), [cut.to_vec(), cut.to_vec()]);
+    let [bare, counted] = said(Phase::Decode, 400, 16 * SECOND);
+    assert_eq!(bare, counted, "a phase the scorer orders nothing at");
+    assert_eq!(bare.2, None);
 }

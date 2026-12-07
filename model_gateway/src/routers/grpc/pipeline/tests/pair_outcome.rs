@@ -30,7 +30,10 @@ const NEVER: Duration = Duration::from_secs(3600);
 const LATE: Duration = Duration::from_millis(150);
 
 /// Both sides of a pair ended well.
-const BOTH_GOOD: [&str; 2] = ["completed Decode Ok 200", "completed Prefill Ok 200"];
+const BOTH_GOOD: [&str; 2] = [
+    "completed Decode Ok 200 in 2 out 1",
+    "completed Prefill Ok 200",
+];
 /// A decode that was sent and dropped untold, and one that was never sent.
 const DECODE_DROPPED: &str = "completed Decode Cancelled";
 const DECODE_NEVER_SENT: &str = "released Decode Abandoned";
@@ -49,6 +52,7 @@ fn vllm_frame(frame: ts::GenerateResponse) -> vllm_proto::GenerateResponse {
             token_ids: chunk.token_ids,
             prompt_tokens: chunk.prompt_tokens,
             completion_tokens: chunk.completion_tokens,
+            cached_tokens: chunk.cached_tokens,
             ..Default::default()
         }),
         Own::Complete(complete) => Other::Complete(vllm_proto::GenerateComplete {
@@ -56,6 +60,7 @@ fn vllm_frame(frame: ts::GenerateResponse) -> vllm_proto::GenerateResponse {
             finish_reason: complete.finish_reason,
             prompt_tokens: complete.prompt_tokens,
             completion_tokens: complete.completion_tokens,
+            cached_tokens: complete.cached_tokens,
             ..Default::default()
         }),
     });
@@ -364,18 +369,24 @@ fn silent() -> GatedScheduler {
 #[tokio::test]
 async fn the_engine_hears_both_ends_of_a_pair() {
     let bodies = [
-        ("one sample", serde_json::json!({"prompt": "Hello world"})),
+        (
+            "one sample",
+            serde_json::json!({"prompt": "Hello world"}),
+            "completed Decode Ok 200 in 2 out 1",
+        ),
         (
             "three samples",
             serde_json::json!({"prompt": "Hello world", "n": 3}),
+            "completed Decode Ok 200 in 2 out 3",
         ),
         (
             "two prompts",
             serde_json::json!({"prompt": ["Hello world", "Hello again"]}),
+            "completed Decode Ok 200 in 3 out 2",
         ),
     ];
     for shape in SHAPES {
-        for (what, body) in &bodies {
+        for (what, body, decode) in &bodies {
             // A request of several samples fans out where both sides go
             // out at once. The other wire's engine samples them itself.
             if shape == Shape::Sequential && *what == "three samples" {
@@ -392,7 +403,66 @@ async fn the_engine_hears_both_ends_of_a_pair() {
                 assert_eq!(response.status(), http::StatusCode::OK, "{row}");
                 read(response).await;
 
-                assert_eq!(ends_at(&heard, 2).await, BOTH_GOOD, "{row}");
+                assert_eq!(ends_at(&heard, 2).await, [*decode, BOTH_GOOD[1]], "{row}");
+            }
+        }
+    }
+}
+
+/// A pair states its prefill's cached part on its decode's end, in both
+/// shapes, read whole and streamed. The decode's engine counts the prefix
+/// it was handed as cached, and none of its count is stated. Several
+/// samples state the part once, and a batch of prompts states each
+/// prompt's. A prefill that states none leaves none stated.
+#[tokio::test]
+async fn the_engine_hears_a_pairs_cached_part_from_its_prefill() {
+    let stating = |cached| GatedScheduler {
+        cached,
+        ..Default::default()
+    };
+    let bodies = [
+        (
+            "one sample",
+            serde_json::json!({"prompt": "Hello world"}),
+            "completed Decode Ok 200 in 2 out 1",
+            1,
+        ),
+        (
+            "three samples",
+            serde_json::json!({"prompt": "Hello world", "n": 3}),
+            "completed Decode Ok 200 in 2 out 3",
+            1,
+        ),
+        (
+            "two prompts",
+            serde_json::json!({"prompt": ["Hello world", "Hello again"]}),
+            "completed Decode Ok 200 in 3 out 2",
+            2,
+        ),
+    ];
+    for shape in SHAPES {
+        for (what, body, plain, part) in &bodies {
+            if shape == Shape::Sequential && *what == "three samples" {
+                continue;
+            }
+            for (prefill, stream) in [(1, false), (1, true), (0, false), (0, true)] {
+                let row = format!("{shape:?}, {what}, prefill {prefill}, stream {stream}");
+                // The decode's engine states two: the prefix it was handed.
+                let (pipeline, components, heard, _workers) =
+                    hearing(shape, stating(prefill), stating(2)).await;
+                let mut body = body.clone();
+                body["stream"] = stream.into();
+
+                let response = complete(&pipeline, &components, request_of(body), None).await;
+                assert_eq!(response.status(), http::StatusCode::OK, "{row}");
+                read(response).await;
+
+                let decode = match prefill {
+                    0 => (*plain).to_owned(),
+                    _ => format!("{plain} cached {part}"),
+                };
+                let ends = ends_at(&heard, 2).await;
+                assert_eq!(ends, [decode.as_str(), BOTH_GOOD[1]], "{row}");
             }
         }
     }
@@ -835,7 +905,7 @@ async fn a_pairs_retry_is_a_pair_of_its_own() {
         ends_at(&heard, 4).await,
         [
             DECODE_DROPPED,
-            "completed Decode Ok 200",
+            "completed Decode Ok 200 in 2 out 1",
             "completed Prefill Ok 200",
             "completed Prefill ServerError 503",
         ]

@@ -2,9 +2,9 @@
 //! the end of the request.
 //!
 //! A host asks its door for a decision ([`DecisionGuard::decide`]) or, with the
-//! `client` feature, awaits one over a link (`DecisionGuard::asked`). It keeps
-//! the handle while it commits a target, sends the request and reads its end.
-//! Each report goes through the door ([`DecisionEngine::say`]) or onto
+//! `follower` feature, awaits one over a link (`DecisionGuard::asked`). It
+//! keeps the handle while it commits a target, sends the request and reads its
+//! end. Each report goes through the door ([`DecisionEngine::say`]) or onto
 //! the link's session. The thread that says it is never held for a decision.
 //! Whoever applies a report tells the engine that issued the lease.
 //!
@@ -64,8 +64,9 @@
 //! states the field in its frame over a session of protocol 2 or later
 //! (`DecisionGuard::asked`), as the placing call's own frame does
 //! (`InProcess::place_asked`): the controller issues the prefill alone, and
-//! the decode is booked at its send. Over a session of protocol 1 the frame
-//! states none, and the controller issues both sides at the first ask.
+//! the decode is booked at its send. Over a session welcomed on a version
+//! the hello did not offer the frame states none, and the controller issues
+//! both sides at the first ask.
 //! A decode is asked again over a link by a call that waits: the placing
 //! call's two halves (`Placement::decode_asked`, then `decode_placed`), and
 //! the handle's own for a host that asked it by itself
@@ -81,6 +82,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::Session;
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -95,15 +98,16 @@ use crate::{
         Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass,
     },
 };
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::{
     engine::{
         demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::Phase,
+        GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
         proto,
     },
 };
@@ -136,12 +140,12 @@ enum Arm<D> {
     /// pointer, with what a decode call over it keeps: a host embeds the
     /// handle in each request's context, and a handle of its door is the
     /// size it has in a build with no link.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     Link(Box<Linked<D>>),
 }
 
 /// A handle's link, and what a decode call over it keeps.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
     /// The engine of the host that placed the request by the link's answer
@@ -165,7 +169,18 @@ enum Owed {
     /// worker.
     Nothing,
     /// A chosen decode with no booking. Its original pick can still dispatch.
-    Later { lease: LeaseId, decided: Instant },
+    Later {
+        lease: LeaseId,
+        decided: Instant,
+        /// The leading blocks of the request's prompt that a prefill of
+        /// the pair held, as the call that placed the pair counted them
+        /// for the request's estimated uncached tokens
+        /// ([`DecisionGuard::keep_held_blocks`]): the decode call that
+        /// decides this side states them. `0` where no call stated one.
+        /// The variant had the room: a handle is no larger for it.
+        #[cfg(feature = "in-process")]
+        held_blocks: u16,
+    },
     /// A dispatch, or a release in its place: the lease stands as issued
     /// since `decided`, the decision's instant.
     Dispatch {
@@ -193,7 +208,7 @@ impl Owed {
     /// stage dates a dispatch by the two together. Any other state stands.
     fn sent_later(self) -> Self {
         match self {
-            Self::Later { lease, decided } => Self::Dispatch {
+            Self::Later { lease, decided, .. } => Self::Dispatch {
                 lease,
                 side: Side::Decode,
                 decided,
@@ -203,8 +218,10 @@ impl Owed {
     }
 }
 
-/// A span in whole microseconds, saturating.
-fn micros(span: Duration) -> u32 {
+/// A span in whole microseconds, saturating: how a dispatch states the
+/// time since its decision, under a lease and for a send a placement owes
+/// under none.
+pub(super) fn micros(span: Duration) -> u32 {
     u32::try_from(span.as_micros()).unwrap_or(u32::MAX)
 }
 
@@ -224,8 +241,9 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// chosen. A decode that owes a dispatch or an end was then picked by
     /// a decode call, and was issued with its prefill otherwise.
     later: bool,
-    /// Whether a stage of the document the decision was made under takes
-    /// an end, as the call that placed the request stated it
+    /// Whether the document the decision was made under takes an end, for a
+    /// stage, a rate limit of tokens or a load limit's count of sends, as
+    /// the call that placed the request stated it
     /// ([`Self::set_takes_end`]). `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
@@ -329,6 +347,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Owed::Later {
                     lease,
                     decided: now,
+                    #[cfg(feature = "in-process")]
+                    held_blocks: 0,
                 }
             } else {
                 Owed::Dispatch {
@@ -521,7 +541,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             // The engine's own call is no link's: a handle over a link is
             // refused here by name, past the names its own turn refuses
             // it by.
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             (Arm::Link(_), _) => return refused(DecodeRefused::NotChosen),
             (_, None) => return refused(DecodeRefused::NoLease),
         };
@@ -552,8 +572,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// and the first it admits is taken ([`Self::take_decode`]): the
     /// answer is then `None`. Otherwise the answer is the decision the
     /// call made, and the handle stands as it stood before the call, on
-    /// the first decision's target with its decode chosen and booked
-    /// nowhere, so its host may ask again. That decision is the door's own
+    /// the first decision's target with its decode chosen and booked by
+    /// no stage, so its host may ask again. That decision is the door's own
     /// shed or queue, or a pick none of whose targets `sendable` admits:
     /// the side such a pick issued is released by name
     /// ([`ReleaseReason::CommitFailed`]).
@@ -569,6 +589,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// caller: a walk leaves no lease behind, and its host may still send
     /// the first decision's decode or ask again.
     ///
+    /// `stands_again` is told the handle as it stands again, behind the
+    /// release and its restore, on both of those roads: a door that keeps
+    /// a word of a decode that stands chosen puts it back there, as the
+    /// engine of a gateway's own process books the pair's part on its
+    /// admission's load limits again. A call that takes its decode, and one its
+    /// door sheds or queues, tell it nothing.
+    ///
     /// # Errors
     ///
     /// As [`Self::decide_decode`].
@@ -582,6 +609,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             &HeldDecision<'_>,
         ) -> Result<DecideOutcome, DecisionRefused>,
         mut sendable: impl FnMut(&Target) -> bool,
+        stands_again: impl FnOnce(&HeldDecision<'_>),
     ) -> Result<Option<Decision>, DecisionRefused> {
         let (decision, lease) = (self.decided.decision, self.decided.lease);
         let before = (self.decided.decode_session, self.stated, self.index);
@@ -603,6 +631,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (self.decided.decision, self.decided.lease) = (decision, lease);
         (self.decided.decode_session, self.stated, self.index) = before;
         (self.target, self.decode) = (target, chosen);
+        // The handle stands as before the call, and its door hears so,
+        // behind the release and on both roads.
+        if let Some(held) = self.held() {
+            stands_again(&held);
+        }
         match walked {
             Ok(_) => Ok(Some(unsent)),
             Err(panic) => resume_unwind(panic),
@@ -626,7 +659,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         // A side a decode call over a link took out is nobody's to ask.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if self.out() {
             return false;
         }
@@ -659,8 +692,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.later && !self.owes()
     }
 
-    /// States whether a stage of the document the decision was made under
-    /// takes an end. The call that places a request states it of the
+    /// States whether the document the decision was made under takes an
+    /// end: a stage of it does, a rate limit of tokens, or a count of sends
+    /// under a load limit. The call that places a request states it of the
     /// document it decided under, and the split of the placement reads it
     /// ([`Self::takes_end`]).
     #[cfg(feature = "in-process")]
@@ -668,8 +702,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.takes_end = takes;
     }
 
-    /// Whether a stage of the document the decision was made under takes
-    /// an end ([`Self::set_takes_end`]). A document put in force since the
+    /// Whether the document the decision was made under takes an end
+    /// ([`Self::set_takes_end`]). A document put in force since the
     /// decision changes nothing here: a word of the handle's lease goes to
     /// the stages that stood at its issue.
     #[cfg(feature = "in-process")]
@@ -678,11 +712,38 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.takes_end
     }
 
+    /// Keeps the count the call that placed a pair took for its request's
+    /// estimated uncached tokens: the leading blocks of the prompt that a
+    /// prefill held then. The pair's decode decided again states that
+    /// count ([`Self::held_blocks`]) by a call of its own, which takes no
+    /// estimate: the request's own first send has moved the record since.
+    /// The count stands with the decode side while that side stands chosen
+    /// ([`Self::decode_chosen`]), and a handle of any other state keeps
+    /// none: no decode of it is decided again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+        if let Owed::Later { held_blocks, .. } = &mut self.decode {
+            *held_blocks = blocks;
+        }
+    }
+
+    /// The count kept of the call that placed the pair
+    /// ([`Self::keep_held_blocks`]): `0` where that call took no estimate,
+    /// and for a handle whose decode side does not stand chosen.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn held_blocks(&self) -> u16 {
+        match self.decode {
+            Owed::Later { held_blocks, .. } => held_blocks,
+            _ => 0,
+        }
+    }
+
     /// The engine of this process the handle decides by. `None` for a
     /// handle over a link.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
-        not(feature = "client"),
+        not(feature = "follower"),
         expect(
             clippy::unnecessary_wraps,
             reason = "a handle over a link alone has no engine"
@@ -692,7 +753,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     pub(crate) fn door(&self) -> Option<&D> {
         match &self.arm {
             Arm::Engine { door, .. } => Some(door),
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             Arm::Link(_) => None,
         }
     }
@@ -703,6 +764,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// The pair's session under the decode phase, as the decision the
+    /// handle holds states it ([`HeldDecode::session`]): the first
+    /// decision's, and a decode call's own once one took a decode. A
+    /// placement reads it on both sides of its decode call: where the two
+    /// differ, the call read another key than the pair's first decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn decode_session(&self) -> Session {
+        self.decided.decode_session
     }
 
     /// Takes the target at `index` of the pick, best first: the one the
@@ -760,7 +832,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// names it.
     #[inline(always)]
     #[cfg_attr(
-        not(feature = "client"),
+        not(feature = "follower"),
         expect(unused_variables, reason = "the link's frame alone names the side")
     )]
     fn say(&self, lease: LeaseId, side: Side, said: Said, now: Instant) {
@@ -773,7 +845,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     door.say(*gateway, &held, said, now);
                 }
             }
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             Arm::Link(linked) => {
                 // With no session standing the report waits in the link's line.
                 linked.link.queue_frame(wire::frame(lease, side, said));
@@ -784,11 +856,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// The host sent the request to the target it took, at `now`: the
     /// lease is dispatched on that target, and no dispatch deadline ends
     /// it from here. A dispatch said after that deadline already ended
-    /// the lease meets no lease: the request runs unbooked, and its host
+    /// the lease is counted where its controller's file still remembers
+    /// the lease: for 120 seconds behind that end, and for the last 4,096
+    /// such ends of the file. The file then holds the lease again, and
+    /// the request is booked until its end. Past either bound the
+    /// dispatch meets no lease: the request runs unbooked, and its host
     /// is told nothing. Said once: a second call says nothing.
     /// For a pair this says the prefill's dispatch. A decode side issued
     /// with that prefill stands on a controller's file from here while the
     /// prefill runs, and has the deadline's span from the prefill's end.
+    ///
+    /// An encode request placed by its controller's answer, where the
+    /// placement names an encoder, has the encode side's dispatch said by
+    /// that call (`Asked::place`, under the feature `follower`). A
+    /// controller that hears it inside the lease's deadline keeps the
+    /// pair's lease from there until this word, however long the encode
+    /// runs. The deadline runs as for any lease where the placement names
+    /// no encoder, and where that word reaches the controller behind it.
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
@@ -803,7 +887,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // word, as a chosen side's send ends its standing chosen: a
         // prefill's end behind this send is said when it comes, and a
         // second half that comes behind it finds the decode sent.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if self.out() {
             self.set_out(false);
             self.decode = Owed::Nothing;
@@ -812,6 +896,33 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if let Some(pair) = self.target.pair {
             self.decode = self.dispatch(self.decode.sent_later(), pair.decode_id, now);
         }
+    }
+
+    /// The request's items went out to their encoders at `now`, ahead of
+    /// its pair's send: the encode side's dispatch, said over the link of
+    /// a pair's lease whose prefill still owes its own. A controller's
+    /// file keeps the pair's sides from here while the prefill waits: no
+    /// dispatch deadline ends them, however long the encode runs. The
+    /// handle owes what it owed: the prefill's dispatch, or the release
+    /// its drop says.
+    ///
+    /// Nothing is said of a single's lease, which is dispatched under any
+    /// side, nor behind the prefill's dispatch, nor by a handle of a
+    /// decision made in its host's own process: no deadline runs there.
+    #[cfg(feature = "follower")]
+    pub(crate) fn encode_out(&self, now: Instant) {
+        let (Arm::Link(_), Owed::Dispatch { lease, decided, .. }) = (&self.arm, self.owed) else {
+            return;
+        };
+        if self.target.pair.is_none() {
+            return;
+        }
+        let dispatch = Dispatch {
+            target_index: self.index,
+            side: Side::Encode,
+            since_decision_micros: micros(now.saturating_duration_since(decided)),
+        };
+        self.say(lease, Side::Encode, Said::Dispatched(dispatch, now), now);
     }
 
     /// Says a dispatch and keeps the worker it named for a cancelled end.
@@ -982,7 +1093,35 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 }
 
-#[cfg(feature = "client")]
+/// An ask kept behind the wait its asker gave it
+/// ([`DecisionGuard::answered_keeping`]): the link's record of it, the
+/// instant its frame left, and what that frame asked. Dropped unwaited, it
+/// lets the ask go: the link gives a later answer back.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct KeptAsk {
+    end: Kept,
+    left: Instant,
+    asks: wire::Asks,
+}
+
+#[cfg(feature = "follower")]
+impl KeptAsk {
+    /// The instant the kept ask's frame left.
+    pub(crate) const fn left(&self) -> Instant {
+        self.left
+    }
+
+    /// Holds the kept ask to `left` from this call, where the time its
+    /// frame states ends later: the ticket that keeps the ask has no
+    /// longer, and the link takes no answer for it behind that
+    /// ([`Kept::held_to`]).
+    pub(crate) fn held_to(&mut self, left: Duration) {
+        self.end.held_to(left);
+    }
+}
+
+#[cfg(feature = "follower")]
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// One decision of the controller behind `link` for `request`, asked at
     /// `now` and held. The one call of a handle that waits.
@@ -1000,9 +1139,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// offered. The controller then issues the prefill's lease alone. The
     /// handle's decode stands chosen ([`Self::decode_chosen`]), its send
     /// books it ([`Self::dispatched_decode`]), and a decode never sent
-    /// leaves with its prefill under no word. Over a session of protocol 1
-    /// the frame states none, and a controller that predates the word reads
-    /// none: either issues both sides, and the handle holds them as issued.
+    /// leaves with its prefill under no word. Over a session welcomed on a
+    /// version the hello did not offer the frame states none, and a
+    /// controller that predates the word reads none: either issues both
+    /// sides, and the handle holds them as issued.
     /// [`Self::decode_chosen`] tells the two answers apart, and not which
     /// of the two causes brought the second. The link tests no word of a
     /// later decode under the lock its frame is queued under, since the
@@ -1039,19 +1179,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// takes a session whose welcome chose protocol 2, or a later version
     /// the link's hello offered.
     ///
-    /// A request that states a demand over a session on protocol 1 is
-    /// answered [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`]
-    /// before anything is sent, and its host decides it itself. Its
-    /// controller may read no demand, and would then pick among workers
-    /// the demand rules out. So is one over a version the hello did not
-    /// offer.
+    /// A request that states a demand over a session welcomed on a version
+    /// the hello did not offer is answered [`DecisionUnavailable::Unsent`]
+    /// with [`Error::OutOfRange`] before anything is sent, and its host
+    /// decides it itself. Its controller may read no demand, and would then
+    /// pick among workers the demand rules out.
     ///
     /// A shed keeps the stage of the demand that left nobody
-    /// (`Shed::emptied_by`), as the door in process names it, and three
-    /// names of the engine's own: of a request no binding takes
-    /// (`binding`), of a request whose named worker cannot take it
-    /// (`target-worker`), and of an encode request whose later decode is
-    /// declined (`decode-later`). Any other stage of a controller's shed
+    /// (`Shed::emptied_by`), as the door in process names it. It keeps
+    /// six names of the engine's own too. Two are of a request no binding
+    /// takes (`binding`) and of one whose named worker cannot take it
+    /// (`target-worker`). Two are of an encode request whose later decode
+    /// is declined (`decode-later`) and of a request shed at an
+    /// admission's cap (`admission`). The last two are of a request that
+    /// names a profile its binding cannot take (`profile-override`) and of
+    /// one that a limit of its admission refuses (`admission-limit`).
+    ///
+    /// Any other stage of a controller's shed
     /// reads `controller`. So do the encode pass's own stages, which name the
     /// shed of an encode request whose demand no encoder meets. `wires`
     /// and `vision` also name the controller's own shed of a gateway's
@@ -1060,6 +1204,16 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A request's places and its stalled and held rows are positions of
     /// its host's own list. They cross with no request, with a demand or
     /// without one (`Constraints::places`).
+    ///
+    /// Where the request stands on the ring its host lent does cross
+    /// ([`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions)),
+    /// its first 64 places. The frame's list is a routing value's own
+    /// place by the wire contract's recipe, and the controller walks its
+    /// own lay of that ring from the first. A host that makes its request
+    /// itself states there no place of another recipe, a head's or its own
+    /// ring's: it asks its document first
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+    /// as the one call does. The ring itself crosses in no frame.
     ///
     /// Where the link's session changes under an ask, the link refuses the
     /// frame itself, by the frame's field `demands`.
@@ -1147,9 +1301,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// encoder names its worker and its rank
     /// ([`EncodePlaced::encoders`]).
     ///
-    /// A ring lent for the items ([`EncodeItems::ring`]) does not cross:
-    /// a frame states none, as it states none of the request's own, and
-    /// the controller places each key by the ring its own stage keeps.
+    /// A ring lent for the items ([`EncodeItems::ring`]) does not cross.
+    /// The controller places a key that carries its text on its own lay
+    /// of that ring, by the wire contract's recipe, where its encode
+    /// profile places a value by its own text. It places every other key
+    /// by the ring its own stage keeps.
     ///
     /// A request that states a later decode states it as [`Self::asked`]
     /// does. Its controller declines it under `decode-later` where its
@@ -1259,7 +1415,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             asked.decode_of = Some(lease.0);
             DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
         };
-        let taken = self.decode_answered(answer, Instant::now(), |_| true)?;
+        let taken = self.decode_answered(answer, Instant::now(), &mut None, |_| true)?;
         Ok(taken.then_some(self.target))
     }
 
@@ -1298,11 +1454,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[cold]
     #[inline(never)]
     fn demands_sendable(link: &Link) -> Result<(), DecisionUnavailable> {
-        // A controller on protocol 1 reads no demand, and a welcome on a
-        // version the hello did not offer says nothing of it. One on
+        // A controller older than protocol 2 reads no demand, and a welcome
+        // on a version the hello did not offer says nothing of it. One on
         // protocol 2 holds a demand on every frame, or ends the stream by
         // the field's name where its build reads none on that frame. So no
-        // demand is dropped on the way.
+        // demand is dropped on the way, but one: a build older than the
+        // realtime demand reads none of it, and its asker checks the
+        // worker it is answered (`Demands::realtime`).
         if !reads_demands(link.welcome().protocol) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
                 "constraints.demands",
@@ -1328,7 +1486,66 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             wire::Asks::Whole
         };
-        let (told, encode) = link.ask_cut(asked, left_out, budget).await?;
+        let told = link.ask_cut(asked, left_out, budget).await?;
+        Self::told(link, told, now, asks, beside)
+    }
+
+    /// [`Self::answered`] for a frame whose answer its asker may take
+    /// behind the first of `waits`: the frame states the second, and its
+    /// ask stays out that long ([`Link::ask_keeping`]). With no answer
+    /// inside the first, the ask is written to `kept` beside the cause
+    /// ([`KeptAsk`]): its holder waits on it again
+    /// ([`Self::answered_kept`]), or drops it, which lets the ask go.
+    pub(crate) async fn answered_keeping(
+        link: &Link,
+        (asked, left_out): (proto::DecideRequest, usize),
+        now: Instant,
+        waits: (Duration, Duration),
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+        kept: &mut Option<Box<KeptAsk>>,
+    ) -> Result<Self, DecisionUnavailable> {
+        // The frame's later decode, as [`Self::answered`] reads it.
+        let asks = if asked.decode_later {
+            wire::Asks::Later
+        } else {
+            wire::Asks::Whole
+        };
+        let mut end = None;
+        let told = link.ask_keeping(asked, left_out, waits, &mut end).await;
+        // The frame left at `now`: its answer is read by that instant.
+        let left = now;
+        *kept = end.map(|end| Box::new(KeptAsk { end, left, asks }));
+        Self::told(link, told?, now, asks, beside)
+    }
+
+    /// The answer of a kept ask, waited for to the end of the time its
+    /// frame states, or of the wait its holder held it to
+    /// ([`KeptAsk::held_to`]), and held. It is read as that frame's, by
+    /// the instant the frame left ([`Self::answered_keeping`]). No frame
+    /// is sent.
+    pub(crate) async fn answered_kept(
+        link: &Link,
+        kept: KeptAsk,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
+        let KeptAsk { end, left, asks } = kept;
+        let told = end.wait().await?;
+        Self::told(link, told, left, asks, beside)
+    }
+
+    /// The answer `told` over `link` to a frame that left at `now` and
+    /// asked `asks`, held. `beside` reads what the answer carries beside
+    /// its decision. An answer that it, or the handle, cannot read has its
+    /// leases released as late. Each road of an ask reads its answer by
+    /// this body in its own: an answered ask pays no call for a kept one.
+    #[inline(always)]
+    fn told(
+        link: &Link,
+        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        now: Instant,
+        asks: wire::Asks,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
         let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
             beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
         });
@@ -1464,6 +1681,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// released by the same name, the side stands given up, and the panic
     /// goes on to the caller.
     ///
+    /// **Why, for the host.** Where a pick is given back in the call's
+    /// turn, why is written to `gave_up`, the slot its caller lends:
+    /// [`GivenUp::PastDeadline`] past the deadline, and
+    /// [`GivenUp::NoTargetHeld`] where none of its targets is admitted.
+    /// It is written at those two give-backs and at no other place. A
+    /// call out of turn writes none, though what its answer issued is
+    /// given back, and neither does an answer kept or an answer lost.
+    ///
     /// # Errors
     ///
     /// The name the call is refused by where it is out of turn now. What
@@ -1473,6 +1698,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &mut self,
         answer: DecodeAnswer,
         now: Instant,
+        gave_up: &mut Option<GivenUp>,
         mut sendable: impl FnMut(&Target) -> bool,
     ) -> Result<bool, DecodeRefused> {
         self.set_out(false);
@@ -1481,7 +1707,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             held.say(lease, Side::Decode, released, now);
         };
         let turn = self.decode_turn();
-        let (Ok(()), Owed::Later { lease, decided }) = (turn, self.decode) else {
+        let (Ok(()), Owed::Later { lease, decided, .. }) = (turn, self.decode) else {
             if let DecodeAnswer::Picked(issued) = &answer {
                 if let Some(leased) = issued.lease {
                     give_back(self, leased.lease.id, ReleaseReason::CommitFailed);
@@ -1504,6 +1730,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // none. The side stands given up, and its release says why.
         if leased.due <= now {
             give_back(self, lease, ReleaseReason::Abandoned);
+            *gave_up = Some(GivenUp::PastDeadline);
             return Ok(false);
         }
         let prefill = self.target.id;
@@ -1517,6 +1744,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let taken = first.and_then(|index| Some((u8::try_from(index).ok()?, *targets.get(index)?)));
         let Some((index, target)) = taken else {
             give_back(self, lease, ReleaseReason::CommitFailed);
+            *gave_up = Some(GivenUp::NoTargetHeld);
             return match walked {
                 Ok(_) => Ok(false),
                 Err(panic) => resume_unwind(panic),
@@ -1542,7 +1770,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
 /// A decode call's answer over a link, as the call's second half reads it
 /// ([`DecisionGuard::decode_answered`]).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
     /// No issue stands: the frame did not leave, the controller refused
     /// the call, or its decision picked nobody and is kept here.
@@ -1554,7 +1782,7 @@ pub(crate) enum DecodeAnswer {
     Picked(DecideOutcome),
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl DecodeAnswer {
     /// Sends a decode call's frame `asked` over `link` and waits for its
     /// answer, `wait` at most: the decode side of `lease`, read at `now`.

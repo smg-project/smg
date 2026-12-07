@@ -140,6 +140,7 @@ fn retry_reshapes_the_forced_call_for_its_own_workers_engine() {
                 Some(unshaped.clone()),
                 Some(PARSER),
                 false,
+                false,
                 &request,
                 None,
             ),
@@ -207,6 +208,7 @@ fn a_table_tag_built_for_the_first_token_keeps_its_start_on_a_retry() {
                 Some(("structural_tag".to_string(), tag.to_string())),
                 Some(PARSER),
                 true,
+                false,
                 &request,
                 None,
             ),
@@ -246,6 +248,7 @@ fn a_request_without_the_forced_calls_tag_is_left_as_built() {
         Some(schema_constraint),
         Some(PARSER),
         false,
+        false,
         &request,
         None
     )
@@ -253,9 +256,15 @@ fn a_request_without_the_forced_calls_tag_is_left_as_built() {
     // The forced call's tag that the backend dropped for the request's
     // response_format: the request carries the schema, not the tag.
     let unshaped = forced_call_on_a_thinking_prompt(&factory, PARSER);
-    assert!(
-        ToolConstraintStamp::capture(Some(unshaped), Some(PARSER), false, &request, None).is_none()
-    );
+    assert!(ToolConstraintStamp::capture(
+        Some(unshaped),
+        Some(PARSER),
+        false,
+        false,
+        &request,
+        None
+    )
+    .is_none());
 
     request.set_structural_tag("{}".to_string());
     assert_eq!(request.structural_tag(), None);
@@ -416,10 +425,17 @@ fn retry_derives_the_json_answers_tag_for_its_own_workers_start_or_its_schema() 
             sampling_mask: None,
             sampling_baseline: None,
             inject_pd_metadata: false,
-            tool_constraint: ToolConstraintStamp::capture_table(Arc::clone(&answer), &request),
+            tool_constraint: ToolConstraintStamp::capture_table(
+                Arc::clone(&answer),
+                false,
+                &request,
+            ),
         };
         assert!(
-            matches!(stamp.tool_constraint, Some(ToolConstraintStamp::Table(_))),
+            matches!(
+                stamp.tool_constraint,
+                Some(ToolConstraintStamp::Table { .. })
+            ),
             "{backend}, built with {carried}: the answer's derivation goes with the plan"
         );
         let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
@@ -450,9 +466,73 @@ fn retry_derives_the_json_answers_tag_for_its_own_workers_start_or_its_schema() 
     for (backend, request) in requests_with_schema(ANSWER_SCHEMA) {
         let auto: Arc<dyn TagForStart> = Arc::new(TableTag);
         assert!(
-            ToolConstraintStamp::capture_table(auto, &request).is_none(),
+            ToolConstraintStamp::capture_table(auto, false, &request).is_none(),
             "{backend}: the auto tag's derivation is not captured over the schema"
         );
+    }
+}
+
+/// A JSON answer's tag on a prompt that opened the answer, as a test derives
+/// it: no tag on any start, the request's own schema in its place, and the
+/// first token whatever the worker's start.
+#[derive(Debug)]
+struct OpenedAnswerTag(Value);
+
+impl TagForStart for OpenedAnswerTag {
+    fn tag_for(
+        &self,
+        _start: GrammarStart,
+        _vocabulary: utils::TagVocabulary,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn schema(&self) -> Option<&Value> {
+        Some(&self.0)
+    }
+
+    fn starts_at_once(&self) -> bool {
+        true
+    }
+}
+
+/// A retry says the first token for a tag that starts at once whatever the
+/// worker's start, also where the worker takes the request's own schema
+/// and none of the table's tag; a tag that leaves it to the start says it
+/// only with a tag derived for a worker that starts there. On the backend
+/// whose request has the switch.
+#[test]
+fn a_retry_says_the_first_token_for_a_tag_that_starts_at_once() {
+    let factory = ToolParserFactory::new();
+    let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
+    let first_token = worker(&[("constrained_decoding_start", "first_token")]);
+    let schema = || serde_json::from_str(ANSWER_SCHEMA).unwrap();
+    let at_once: Arc<dyn TagForStart> = Arc::new(OpenedAnswerTag(schema()));
+    let by_start: Arc<dyn TagForStart> = Arc::new(AnswerTag(schema()));
+    for (tag, starts_at_once) in [(&at_once, true), (&by_start, false)] {
+        for (backend, request) in requests_with_schema(ANSWER_SCHEMA) {
+            let stamp = AttemptStamp {
+                id: IdStamp::Exact,
+                sampling_mask: None,
+                sampling_baseline: None,
+                inject_pd_metadata: false,
+                tool_constraint: ToolConstraintStamp::capture_table(
+                    Arc::clone(tag),
+                    false,
+                    &request,
+                ),
+            };
+            let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
+            for (retry, starts_there) in [(&after_reasoning, false), (&first_token, true)] {
+                restamp_plan_for_attempt(&mut plan, &stamp, retry, &factory).unwrap();
+                assert_eq!(
+                    plan_request(&plan).grammar_from_first_token(),
+                    backend == "vllm" && (starts_at_once || starts_there),
+                    "{backend}: a tag that starts at once ({starts_at_once}) on a worker that \
+                     starts at the first token ({starts_there})"
+                );
+            }
+        }
     }
 }
 
@@ -480,10 +560,13 @@ fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
             sampling_mask: None,
             sampling_baseline: None,
             inject_pd_metadata: false,
-            tool_constraint: ToolConstraintStamp::capture_table(Arc::clone(&tag), &request),
+            tool_constraint: ToolConstraintStamp::capture_table(Arc::clone(&tag), false, &request),
         };
         assert!(
-            matches!(stamp.tool_constraint, Some(ToolConstraintStamp::Table(_))),
+            matches!(
+                stamp.tool_constraint,
+                Some(ToolConstraintStamp::Table { .. })
+            ),
             "{backend}: the built request carries the table's tag"
         );
         let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
@@ -531,7 +614,7 @@ fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
         }),
         ..Default::default()
     }));
-    assert!(ToolConstraintStamp::capture_table(tag, &outranked).is_none());
+    assert!(ToolConstraintStamp::capture_table(tag, false, &outranked).is_none());
 }
 
 /// The body's own structural tag, kept by a builder that lets the
@@ -555,6 +638,7 @@ fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
             Some(unshaped.clone()),
             Some(PARSER),
             false,
+            false,
             &request,
             Some(&own),
         );
@@ -568,6 +652,7 @@ fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
             Some(unshaped.clone()),
             Some(PARSER),
             false,
+            false,
             &request,
             Some(&own),
         );
@@ -575,5 +660,123 @@ fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
             stamp.is_some(),
             "{backend}: the request carries the forced call's tag"
         );
+    }
+}
+
+/// On SGLang, `set_grammar_from_first_token` clears `require_reasoning` when a
+/// first-token grammar takes over and restores it to the request's baseline
+/// `require_reasoning` otherwise.
+#[test]
+fn sglang_set_grammar_from_first_token_gates_require_reasoning() {
+    let mut request = ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+        require_reasoning: true,
+        ..Default::default()
+    }));
+    let sglang_require_reasoning = |req: &ProtoGenerateRequest| match req {
+        ProtoGenerateRequest::Sglang(inner) => inner.require_reasoning,
+        _ => panic!("expected SGLang request"),
+    };
+
+    request.set_grammar_from_first_token(true, true);
+    assert!(!sglang_require_reasoning(&request));
+
+    request.set_grammar_from_first_token(false, true);
+    assert!(sglang_require_reasoning(&request));
+
+    request.set_grammar_from_first_token(true, false);
+    assert!(!sglang_require_reasoning(&request));
+
+    request.set_grammar_from_first_token(false, false);
+    assert!(!sglang_require_reasoning(&request));
+}
+
+/// On SGLang retries across workers with different grammar starts, both
+/// `ToolConstraintStamp::Registry` and `ToolConstraintStamp::Table` clear
+/// `require_reasoning` for a `first_token` worker and restore the request's
+/// baseline `require_reasoning` when retrying back onto an `after_reasoning`
+/// worker.
+#[test]
+fn sglang_retry_clears_and_restores_require_reasoning_across_grammar_starts() {
+    let factory = ToolParserFactory::new();
+    let unshaped = forced_call_on_a_thinking_prompt(&factory, PARSER);
+    let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
+    let first_token = worker(&[("constrained_decoding_start", "first_token")]);
+    let (_, built_tag) = utils::tool_constraints_for_worker(
+        &factory,
+        Some(PARSER),
+        Some(unshaped.clone()),
+        Some(&after_reasoning),
+    )
+    .unwrap()
+    .0
+    .unwrap();
+
+    let sglang_req = |tag: &str, require_reasoning: bool| {
+        ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+            require_reasoning,
+            sampling_params: Some(sglang_proto::SamplingParams {
+                constraint: Some(sglang_proto::sampling_params::Constraint::StructuralTag(
+                    tag.to_string(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+    let sglang_require_reasoning = |plan: &ExecutionPlan| match plan_request(plan) {
+        ProtoGenerateRequest::Sglang(req) => req.require_reasoning,
+        _ => panic!("expected SGLang request"),
+    };
+
+    for baseline_reasoning in [true, false] {
+        // Registry stamp: after_reasoning -> first_token -> after_reasoning
+        let request = sglang_req(&built_tag, baseline_reasoning);
+        let stamp = AttemptStamp {
+            id: IdStamp::Exact,
+            sampling_mask: None,
+            sampling_baseline: None,
+            inject_pd_metadata: false,
+            tool_constraint: ToolConstraintStamp::capture(
+                Some(unshaped.clone()),
+                Some(PARSER),
+                false,
+                baseline_reasoning,
+                &request,
+                None,
+            ),
+        };
+        let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
+
+        restamp_plan_for_attempt(&mut plan, &stamp, &first_token, &factory).unwrap();
+        assert!(!sglang_require_reasoning(&plan));
+        assert_eq!(shape_of(&plan_tag(&plan)), THOUGHT_THEN_CALLS);
+
+        restamp_plan_for_attempt(&mut plan, &stamp, &after_reasoning, &factory).unwrap();
+        assert_eq!(sglang_require_reasoning(&plan), baseline_reasoning);
+        assert_eq!(shape_of(&plan_tag(&plan)), BARE_CALLS);
+
+        // Table stamp: after_reasoning -> first_token -> after_reasoning
+        let table_tag: Arc<dyn TagForStart> = Arc::new(TableTag);
+        let request = sglang_req(BARE_TABLE_TAG, baseline_reasoning);
+        let stamp = AttemptStamp {
+            id: IdStamp::Exact,
+            sampling_mask: None,
+            sampling_baseline: None,
+            inject_pd_metadata: false,
+            tool_constraint: ToolConstraintStamp::capture_table(
+                table_tag,
+                baseline_reasoning,
+                &request,
+            ),
+        };
+        let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
+
+        restamp_plan_for_attempt(&mut plan, &stamp, &first_token, &factory).unwrap();
+        assert!(!sglang_require_reasoning(&plan));
+        assert_eq!(plan_tag(&plan), THOUGHT_TABLE_TAG);
+
+        restamp_plan_for_attempt(&mut plan, &stamp, &after_reasoning, &factory).unwrap();
+        assert_eq!(sglang_require_reasoning(&plan), baseline_reasoning);
+        assert_eq!(plan_tag(&plan), BARE_TABLE_TAG);
     }
 }

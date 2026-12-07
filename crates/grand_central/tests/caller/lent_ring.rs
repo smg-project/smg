@@ -67,8 +67,9 @@ fn served_under(program: &Program, key: &str) -> Answer {
 /// `impl LentRing for HashRing` (`model_gateway/src/policies/hash_ring.rs`).
 /// The ring is read for each request whose phases the document places by a
 /// ring: `ModelRing` (`model_gateway/src/routers/common/placement.rs`). So a
-/// key keeps the worker that policy sends it to. Its case there is
-/// `the_engine_places_a_keyed_request_where_the_classic_ring_does`.
+/// key keeps the worker that policy sends it to. Its case is
+/// `the_engine_places_a_keyed_request_where_the_classic_ring_does`
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_routing_key_goes_to_the_worker_the_programs_ring_puts_it_on() {
     let fleet = workers(4);
@@ -151,7 +152,7 @@ fn a_worker_that_leaves_hands_its_keys_to_the_next_on_the_ring() {
 /// ring with it. Its cases are
 /// `a_retry_under_consistent_hashing_falls_through_to_the_next_ring_node` and
 /// `the_engine_places_a_keyed_request_where_the_classic_ring_does`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_retry_walks_on_from_the_worker_it_tried() {
     let fleet = workers(4);
@@ -217,8 +218,9 @@ fn the_rings_two_walks_name_the_same_workers() {
 /// The gateway reads the model's one ring once for a pair and hands it to both
 /// sides' policies: the `hash_ring` of `pair_pass`
 /// (`model_gateway/src/routers/common/placement.rs`). It lends the engine that
-/// ring: its case there is
-/// `the_engine_places_a_pair_of_two_ring_words_where_its_classic_policies_do`.
+/// ring: its case is
+/// `the_engine_places_a_pair_of_two_ring_words_where_its_classic_policies_do`
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_pairs_two_sides_are_walked_on_the_one_ring() {
     let fleet = pair::fleet(3, 3);

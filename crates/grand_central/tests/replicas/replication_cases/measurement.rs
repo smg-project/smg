@@ -137,11 +137,12 @@ async fn operators_snapshot_numbers(workers: u32) {
             let mut micros = Vec::new();
             let mut told = (0, false, 0);
             for _ in 0..11 {
-                let request = stated(proto::SnapshotRequest {
-                    slices: vec![proto::snapshot_request::Slice::Workers.into()],
-                    limit,
-                    models: models.clone(),
-                    ..proto::SnapshotRequest::default()
+                let request = stated({
+                    let mut built = proto::SnapshotRequest::default();
+                    built.slices = vec![proto::snapshot_request::Slice::Workers.into()];
+                    built.limit = limit;
+                    built.models.clone_from(&models);
+                    built
                 });
                 let began = Instant::now();
                 let answer = operator
@@ -179,10 +180,11 @@ async fn operators_snapshot_numbers(workers: u32) {
             .expect("a page");
         let mut micros = Vec::new();
         for _ in 0..11 {
-            let request = stated(proto::SnapshotRequest {
-                slices: vec![proto::snapshot_request::Slice::Workers.into()],
-                limit: 1,
-                ..proto::SnapshotRequest::default()
+            let request = stated({
+                let mut built = proto::SnapshotRequest::default();
+                built.slices = vec![proto::snapshot_request::Slice::Workers.into()];
+                built.limit = 1;
+                built
             });
             let began = Instant::now();
             let answer = operator

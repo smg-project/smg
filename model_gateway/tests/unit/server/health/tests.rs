@@ -1328,10 +1328,12 @@ async fn probe_listener_accepts_ipv6_with_or_without_brackets() {
     }
     let state = ProbeState::new(InFlightRequestTracker::new());
     for host in ["::1", "[::1]"] {
-        let addr = start_probe_listener(host, 0, state.clone()).unwrap();
+        let addr =
+            start_probe_listener(host, 0, state.clone(), ConnectionTimeouts::disabled()).unwrap();
         assert!(addr.ip().is_ipv6(), "host {host} bound {addr}");
     }
-    let err = start_probe_listener("probe-host", 0, state).unwrap_err();
+    let err =
+        start_probe_listener("probe-host", 0, state, ConnectionTimeouts::disabled()).unwrap_err();
     assert!(err.contains("invalid bind host 'probe-host'"), "got: {err}");
 }
 
@@ -1343,7 +1345,13 @@ async fn probe_listener_serves_on_dedicated_runtime() {
     let router_config = regular_config();
 
     // Port 0: bind an ephemeral port so parallel test runs never clash.
-    let addr = start_probe_listener("127.0.0.1", 0, state.clone()).unwrap();
+    let addr = start_probe_listener(
+        "127.0.0.1",
+        0,
+        state.clone(),
+        ConnectionTimeouts::disabled(),
+    )
+    .unwrap();
     let base = format!("http://{addr}");
 
     let client = http_client();
@@ -1668,7 +1676,7 @@ mod under_a_controller {
             let mut document = supplied(pairing, shed);
             document.generation = engine.spec().generation() + 1;
             let spec = router_config
-                .hosted_policy(&document, RouterConfig::stock_stages())
+                .hosted_policy(&document, &router_config.stage_table(None))
                 .expect("the pushed spec is checked");
             let put = policies.put_pushed(engine, workers, document, spec);
             assert!(put.is_ok(), "the engine takes its next number");

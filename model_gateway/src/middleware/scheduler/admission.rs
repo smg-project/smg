@@ -34,10 +34,9 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// Monotonic source of registry keys for admitted requests. Each admission
-/// gets a unique key, so the inflight registry can never be clobbered by a
-/// duplicate client-supplied `x-request-id` (the collision hazard flagged
-/// in earlier review). The client request id is still used for logging.
+/// Monotonic source of a unique id for each admission; a client-supplied
+/// `x-request-id` may repeat. The client request id is still used for
+/// logging.
 static NEXT_ADMISSION_ID: AtomicU64 = AtomicU64::new(0);
 
 fn next_registry_id() -> RequestId {
@@ -217,3 +216,7 @@ fn carry_permit(response: &mut Response, permit: SchedulerPermit) {
 #[cfg(test)]
 #[path = "../../../tests/unit/middleware/scheduler/admission/permit_tests.rs"]
 mod permit_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/middleware/scheduler/admission/priority_tests.rs"]
+mod priority_tests;

@@ -3,7 +3,8 @@
 //! ([`InProcess::place_asked`]), and the request is placed on the host's
 //! own worker object ([`Asked::place`]). Where the controller gives no
 //! answer, the host's engine decides the request itself
-//! ([`InProcess::place`]).
+//! ([`InProcess::place`]), or the host holds it on a ticket and asks
+//! again.
 //!
 //! The call stands in two halves around its one wait. A [`PlaceRequest`]
 //! is not [`Send`], and a host's handler is: its caller states the request
@@ -35,19 +36,50 @@
 //!
 //! **What the host decides itself.** A request the controller gave no
 //! answer for, whatever the cause, one whose answer is held past its
-//! lease's dispatch deadline, and one none of whose targets holds. A
+//! lease's dispatch deadline, and one none of whose targets holds. Two
+//! requests with no answer wait on a ticket instead, where a later ask
+//! can mend the cause: one that states a ticket its controller issued,
+//! and a first ask of a band the host's own document holds. That ticket
+//! of the host's own keeps the first ask while it is out. Its frame states
+//! the longest wait of the request's band, which is the admission's but
+//! for a band that an entry of its `bands` names, and the request's next
+//! ask sends no frame:
+//! it waits for the first frame's answer. Where no ask is out, the next
+//! ask sends a new frame. A
 //! controller's shed and its queue are the request's answer, but for an
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of
 //! a missing answer ahead of the second half ([`Asked::unavailable`]), and
-//! a refusal ahead of a wait of its own ([`Asked::refused`]). The
+//! a refusal ahead of a wait of its own ([`Asked::refused`]). Why an
+//! answer that picked was given up is said beside the second half's
+//! answer ([`Asked::place_saying`]). The
 //! placement its own engine makes tells the controller each side's end,
 //! best effort: a completion under an id of the host's own, with no
 //! dispatch ahead of it.
+//!
+//! **One placing path.** A host that holds an answer for one request and
+//! none for the next places both by one call ([`InProcess::place_by`]): by
+//! the answer as this second half places it, and by its own engine's call
+//! where it holds none.
+//!
+//! **A request that names its profile.** Its host hands the name beside
+//! the request ([`InProcess::place_asked_overriding`]). The frame states it
+//! over a session that reads one, and the controller decides the frame
+//! under the document its engine holds for the name. The frame states the
+//! request's places on its host's ring by that document's word
+//! ([`named_places`]). The answer keeps the
+//! name for its second half: where the host's own engine decides the
+//! request, it decides it by that name
+//! ([`InProcess::place_overriding`]). A pair's placement keeps the name by
+//! its number, and its decode call states the name again.
 
 use std::{
     fmt,
     future::Future,
+    iter,
+    num::NonZeroU16,
+    pin::Pin,
+    ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -55,33 +87,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::{identity::basic::Worker, registry::Generation};
+use smg_worker::{
+    health::circuit_breaker::CircuitState,
+    identity::basic::{BasicWorker, Worker},
+    registry::Generation,
+};
 
-use super::{picked, ready, sendable, target, Made, PlaceRequest, Unplaced};
+use super::{admitted, picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
-        decision::{Decision, Pick, Target},
+        decision::{Decision, Pick, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            encode::EncodeLists, lists::LentList, pair::PairLists, InProcess, WorkerLists,
+            document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
+            pair::PairLists, tickets, InProcess, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
+        Role,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Link},
-        controller::MAX_REQUEST_ID,
+        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         proto,
+        protocol::{
+            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+            TAKES_TICKETS,
+        },
     },
-    store::EncodeHandoff,
+    store::{EncodeHandoff, GatewayId},
     tracking::{
-        decision_guard::DecodeAnswer,
+        decision_guard::{DecodeAnswer, KeptAsk},
         lease::{LeaseId, ReleaseReason, Said, Side},
         DecisionGuard, Encoders, Placement,
     },
-    worker_host::Objects,
+    worker_host::{HeldRows, Objects},
 };
 
 /// The number the next ask of a request that states no id goes under.
@@ -93,7 +134,9 @@ static MINTED: AtomicU64 = AtomicU64::new(0);
 /// Its holder places the request by it between two awaits
 /// ([`Self::place`]), which takes the value whole: an answer is neither
 /// copied nor cloned. One dropped unplaced gives the answer's lease up, as
-/// a guard dropped with a report owed does ([`DecisionGuard`]).
+/// a guard dropped with a report owed does ([`DecisionGuard`]). A queue
+/// bears no lease: one dropped unplaced gives the queue's ticket up by
+/// name, where no request of the host waits on that ticket already.
 ///
 /// The value stands in one of four states, and [`Self::place`] is the one
 /// mapping of all four. Two readers say what a host may need of them
@@ -117,9 +160,94 @@ pub struct Asked<'k, G> {
     /// The controller's answer, held ([`Held`]). Else why there is none,
     /// where the controller was asked or was to be
     /// ([`Self::unavailable`]), and no cause for a request the call asks
-    /// no controller of. The cause stands in the answer's place: the
-    /// value is one word larger for it, and nothing is allocated.
-    answer: Result<Held, Option<DecisionUnavailable>>,
+    /// no controller of. The cause stands in the answer's place, and
+    /// nothing is allocated for it. Beside it stands the end of a held
+    /// band's first ask, where no answer came inside the host's wait and
+    /// the ask is out still ([`KeptAsk`]): the second half hands it to the
+    /// request's ticket of the host's own ([`InProcess::asked_own`]).
+    /// Dropped unplaced, it lets the ask go. An answered request holds
+    /// none.
+    answer: Answered,
+    /// The profile the request names, as its host handed it
+    /// ([`InProcess::place_asked_overriding`]): empty for a request that
+    /// names none, which allocates nothing. The second half decides by it
+    /// where the host's own engine decides, and numbers it for a placement
+    /// the answer made.
+    named: Box<[u8]>,
+    /// Whether the host's wait lets the call ask at all. Under a wait of
+    /// zero nothing is asked, so a request that states a ticket has no
+    /// ask to make again ([`asks_again`]).
+    asks: bool,
+    /// The ticket of the answer's queue, until the second half takes it
+    /// ([`Unfiled`]): none for any other answer.
+    unfiled: Option<Unfiled>,
+}
+
+/// How the first half asks ([`InProcess::place_asked_overriding`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "held by its call's future alone; a boxed frame would allocate at each ask"
+)]
+enum Ask<'k> {
+    /// By its frame, with the instant the frame was made: every ask but
+    /// a kept one's.
+    Frame((proto::DecideRequest, usize), Instant),
+    /// By a road of its own ([`Apart`]): a held band's first ask, which
+    /// its request's ticket may keep ([`keeping`]), and the ask that
+    /// waits on a kept one ([`waiting`]).
+    Apart(Apart<'k>),
+}
+
+/// The road of a kept ask, apart from its call's future: boxed in the
+/// first half, and polled by one call. The future of any other ask holds
+/// none of its code, and nothing beside the ask it held before a ticket
+/// kept one. Only a request of a held band allocates for it.
+type Apart<'k> = Pin<Box<dyn Future<Output = Answered> + Send + 'k>>;
+
+/// The ticket of a queue that an asker read and has not placed yet
+/// ([`Asked::place`]). A queue bears no lease, so its ticket would keep
+/// its place in the controller's order with no request on it. Dropped
+/// before the second half took the queue, it gives the ticket up by name,
+/// as abandoned, and the link lets the ticket go ([`Link::lets_go`]): a
+/// turn that crosses the word takes no place among the turns it keeps. A
+/// ticket that a request of the host waits on already is said no word of
+/// ([`Link::waited_on`]): that request's own hold ends it.
+struct Unfiled {
+    link: Link,
+    ticket: u64,
+}
+
+impl Unfiled {
+    /// The ticket of `decision`, where it is a queue under a number a
+    /// controller mints: never 0, and never under the bit of a host's own
+    /// ids. The link is cloned for such an answer alone.
+    fn of(link: &Link, decision: &Decision) -> Option<Self> {
+        match decision {
+            Decision::Queue(queue) if queue.ticket != 0 && queue.ticket & LeaseId::OWN == 0 => {
+                Some(Self {
+                    link: link.clone(),
+                    ticket: queue.ticket,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The second half took the queue: the file says the ticket's word from
+    /// here, as kept or as given up, so this guard says none at its drop.
+    fn taken(&mut self) {
+        self.ticket = 0;
+    }
+}
+
+impl Drop for Unfiled {
+    fn drop(&mut self) {
+        if self.ticket != 0 && !self.link.waited_on(self.ticket) {
+            self.link.lets_go(self.ticket);
+            let gone = wire::ticket_released(self.ticket, ReleaseReason::Abandoned);
+            self.link.queue_frame(gone);
+        }
+    }
 }
 
 /// A controller's answer as [`Asked`] holds it: the decision, and where
@@ -130,6 +258,10 @@ type Held = (
     Box<DecisionGuard<&'static InProcess>>,
     Option<proto::EncodePlaced>,
 );
+
+/// What an ask answers its call ([`Asked`]): the controller's answer,
+/// held, else why there is none, with the end of a kept ask beside it.
+type Answered = Result<Held, (Option<DecisionUnavailable>, Option<Box<KeptAsk>>)>;
 
 impl<G> fmt::Debug for Asked<'_, G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -166,7 +298,29 @@ impl InProcess {
     ///
     /// The future this call answers holds the frame and nothing of
     /// `request`: it is [`Send`] where the request is not. It sends the
-    /// frame over `link` and waits for the answer, `wait` at most.
+    /// frame over `link` and waits for the answer, `wait` at most. One
+    /// request waits longer: a request that states a ticket on this
+    /// engine's file of its controller's tickets waits as long as that
+    /// ticket has left, where `wait` is shorter and not zero, and its
+    /// frame states that wait. An answer that comes behind an ask's wait
+    /// is not taken, and a turn's pick would be lost with it. A pick
+    /// that comes more than its lease's dispatch deadline behind its ask
+    /// is not placed all the same ([`Asked::place`]).
+    ///
+    /// One ask is kept behind `wait`: the first ask of a request whose
+    /// band the host's own document holds under `enforce`. With no
+    /// answer its host places no such request, so its frame states the
+    /// band's longest wait under its admission, where that is longer than
+    /// `wait`. The call still waits `wait` at most. With no answer by
+    /// then the ask stays out, and the request's ticket of the host's own
+    /// keeps it ([`Asked::place`]). The request's next ask states that
+    /// ticket: it sends no frame, and waits for the first frame's answer
+    /// as long as the ticket has left, and no longer than the time the
+    /// frame states. The two are one wait, but for a spec that changed
+    /// the admission's wait in between. So an answer behind `wait` is
+    /// placed, and its controller's limits charge the request once. A
+    /// request that leaves lets the kept ask go, and the link gives a
+    /// later answer back.
     ///
     /// A single request, a pair's and an encode request's are asked. A
     /// pair is asked at its prefill. Where its request asks its decode
@@ -190,6 +344,17 @@ impl InProcess {
     /// zero, or one whose hard demand the session's protocol does not
     /// state: nothing of such a request is sent.
     ///
+    /// A request held to one runtime
+    /// ([`Demands::runtime`](crate::engine::Demands::runtime)) is asked
+    /// under the one number the controller reads the held workers' rows
+    /// by, in every list it reads for the request: a single request's
+    /// list, a pair's two, an encode request's encoders too where its
+    /// items state a key, and the decode list at a pair's decode call.
+    /// Where those lists state facts and no one number names the held
+    /// workers of them all, the request is not asked. An answer is placed
+    /// only on workers the host states the request's runtime of, on every
+    /// side.
+    ///
     /// While no session stands on the link, nothing of the request is made
     /// here either, and the future answers at once: a host whose
     /// controller is away makes each request once, in its own engine's
@@ -203,6 +368,8 @@ impl InProcess {
     /// Why a request has no answer is kept in the value the future
     /// answers, as the link said it ([`Asked::unavailable`]): the ask's
     /// own cause, or the one that kept its frame from leaving. A request
+    /// that states a ticket its controller issued keeps the ticket where
+    /// it has no answer, and asks again ([`Asked::place`]). A request
     /// the call does not ask by its own rule states none, whatever the
     /// link's state. So an encode request with items whose frame cannot
     /// leave is read for one thing more, under a document that names a
@@ -222,35 +389,131 @@ impl InProcess {
         request: &PlaceRequest<'_>,
         wait: Duration,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
+        self.place_asked_overriding(link, objects, request, &[], wait)
+    }
+
+    /// [`Self::place_asked`] for a request that names the profile to decide
+    /// it: the asked road's form of [`Self::place_overriding`]. `profile`
+    /// is that name, as the document writes a profile's. A host reads it
+    /// where its client states it and hands it here. An empty name names
+    /// none: [`Self::place_asked`] is this call with an empty name.
+    ///
+    /// A host that calls this says so on the catalog its documents are
+    /// validated over
+    /// ([`StageRegistry::naming_profiles`](crate::stages::StageRegistry::naming_profiles)).
+    ///
+    /// - The frame states the name (`DecideRequest.named_profile`) over a
+    ///   session of protocol 3 or later. The controller decides the frame
+    ///   under the document its engine holds for the name, where the
+    ///   binding that takes the frame says `override: allowed`. Under any
+    ///   other binding it ignores the name. A name that binding cannot
+    ///   take is the request's decline under
+    ///   [`PROFILE_OVERRIDE`](crate::engine::PROFILE_OVERRIDE), as in
+    ///   process.
+    /// - Over a session of an older protocol the frame states no name. A
+    ///   controller of that protocol takes no document that says the
+    ///   word, and decides each request by its binding's own profile.
+    /// - A name longer than a frame carries, 256 bytes, is not asked: the
+    ///   host's engine decides the request by the name.
+    /// - The answer keeps the name ([`Asked`]). Where the host's own
+    ///   engine decides the request ([`Asked::place`]), it decides it by
+    ///   [`Self::place_overriding`] under that name.
+    /// - A pair's placement the answer made keeps the name by its number
+    ///   in the process, where a binding of the host's document in force
+    ///   at the second half lets the request name it. The pair's decode
+    ///   call ([`Placement::decode_asked`]) states the name again, as the
+    ///   document in force at that call writes the name of that number.
+    ///   The call states none where that document writes no such name, or
+    ///   where the placement kept no number.
+    ///
+    /// The name is copied once, into the value the future answers. A
+    /// request that names none copies and allocates nothing.
+    pub fn place_asked_overriding<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        profile: &[u8],
+        wait: Duration,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         // The handle counts its lease's span from the instant the ask
         // leaves: read here, for a request that is asked and for no other.
-        let ask = frame(self, link, objects, request, wait, None);
-        let ask = ask.map(|frame| (frame, Instant::now()));
+        let names = Names::Stated(profile);
+        // An ask that states its controller's ticket waits as long as the
+        // ticket has left: an answer behind a shorter wait is not taken.
+        // A wait of zero asks nothing, whatever the request states. A
+        // kept ask goes by a road of its own, apart from this future.
+        let mut apart = None;
+        let waits = match request.ticket {
+            Some(ticket) if !wait.is_zero() => {
+                let left = self.asked_left(ticket.id);
+                // A ticket of the host's own may keep its request's first
+                // ask: the ask then waits on that end, to the wait the
+                // ticket held it to at its mint, and makes no frame.
+                let kept = self.asked_first(ticket.id);
+                apart = kept.map(|kept| Ok(waiting(link, kept)));
+                left.map_or(wait, |left| left.max(wait))
+            }
+            // The first ask of a band the host's own document holds is
+            // kept behind the host's wait, where its admission holds a
+            // request for longer. A host whose document holds no band so
+            // reads one word.
+            None if !wait.is_zero() && self.holds_own() => {
+                apart = keeping(self, link, objects, request, wait, names);
+                wait
+            }
+            _ => wait,
+        };
+        let ask = match apart {
+            Some(apart) => apart.map(Ask::Apart),
+            None => {
+                let ask = frame(self, link, objects, request, waits, None, names);
+                ask.map(|frame| Ask::Frame(frame, Instant::now()))
+            }
+        };
+        let named = Box::<[u8]>::from(profile);
+        // Whether the host's wait lets the call ask at all, read here: the
+        // future keeps the one wait it asks with, and this word.
+        let asks = !wait.is_zero();
         async move {
             let answer = match ask {
-                Ok((frame, now)) => {
+                Ok(Ask::Frame(frame, now)) => {
                     // Where an encode request's items go is kept as told:
                     // it is read against the items stated again.
                     let mut beside = None;
-                    let held = DecisionGuard::answered(link, frame, now, wait, |told, _| {
+                    let held = DecisionGuard::answered(link, frame, now, waits, |told, _| {
                         beside = told.cloned();
                         Ok(())
                     });
-                    // Why there is no answer changes nothing of the
-                    // placing: the host's engine decides the request. The
-                    // cause is kept as the link said it, for its holder.
+                    // Why there is no answer changes the placing of a
+                    // request that states a ticket, and of no other: the
+                    // host's engine decides any other. The cause is kept
+                    // as the link said it, for its holder too.
                     match held.await {
                         Ok(held) => Ok((Box::new(held), beside)),
-                        Err(cause) => Err(Some(cause)),
+                        Err(cause) => Err((Some(cause), None)),
                     }
                 }
-                Err(unasked) => Err(unasked),
+                // A kept ask's road stands apart: one call from here.
+                Ok(Ask::Apart(apart)) => apart.await,
+                Err(unasked) => Err((unasked, None)),
+            };
+            // A queue's ticket is read off the answer where it lies, in
+            // its box and behind the wait: the answer moves once, as an
+            // answer with no ticket to read does, and the future keeps
+            // nothing for the ticket across its wait.
+            let unfiled = match &answer {
+                Ok((held, _)) => Unfiled::of(link, held.decision()),
+                Err(_) => None,
             };
             Asked {
                 engine: self,
                 objects,
                 link,
                 answer,
+                named,
+                asks,
+                unfiled,
             }
         }
     }
@@ -262,6 +525,134 @@ impl InProcess {
     pub(crate) fn own_id(&self) -> LeaseId {
         LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
+}
+
+/// The road of a held band's first ask, apart from its call's future
+/// ([`Ask::Apart`]). `None` for a request this host's own document does
+/// not hold so, and where the band's admission holds a request of the
+/// band no longer than `wait`: such a request asks by its frame, as every
+/// other.
+///
+/// The frame is made as any first ask's, and states the band's longest
+/// wait under its admission. A frame that cannot leave is the call's own
+/// refusal, as on the other road. The road waits `wait` for the answer.
+/// With none by then it answers the cause, and beside it the ask's end,
+/// kept ([`KeptAsk`]).
+#[cold]
+#[inline(never)]
+fn keeping<'k, G: Generation>(
+    engine: &'static InProcess,
+    link: &'k Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    wait: Duration,
+    names: Names<'_>,
+) -> Option<Result<Apart<'k>, Option<DecisionUnavailable>>> {
+    let keep = engine.asked_first_wait(request);
+    let keep = keep.filter(|keep| *keep > wait)?;
+    let asked = frame(engine, link, objects, request, keep, None, names);
+    Some(asked.map(|frame| -> Apart<'k> {
+        let now = Instant::now();
+        Box::pin(async move {
+            let (mut beside, mut kept) = (None, None);
+            let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
+                beside = told.cloned();
+                Ok(())
+            };
+            let waits = (wait, keep);
+            let held = DecisionGuard::answered_keeping(link, frame, now, waits, read, &mut kept);
+            match held.await {
+                Ok(held) => Ok((Box::new(held), beside)),
+                Err(cause) => Err((Some(cause), kept)),
+            }
+        })
+    }))
+}
+
+/// The road of an ask that waits on `kept`, its request's first ask,
+/// apart from its call's future ([`Ask::Apart`]). It makes no frame: the
+/// answer of the first one is waited for to the end of the wait its
+/// ticket held it to at its mint, and read as that frame's.
+#[cold]
+#[inline(never)]
+fn waiting(link: &Link, kept: Box<KeptAsk>) -> Apart<'_> {
+    Box::pin(async move {
+        let mut beside = None;
+        let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
+            beside = told.cloned();
+            Ok(())
+        };
+        match DecisionGuard::answered_kept(link, *kept, read).await {
+            Ok(held) => Ok((Box::new(held), beside)),
+            Err(cause) => Err((Some(cause), None)),
+        }
+    })
+}
+
+/// The host's own engine's answer for `request`, which names the profile
+/// `named`: [`InProcess::place`] for a request that names none, behind one
+/// test, and [`InProcess::place_overriding`] under the name.
+#[inline(always)]
+fn own<'a>(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+) -> Result<Placement<'a>, Unplaced> {
+    if named.is_empty() {
+        engine.place(request)
+    } else {
+        engine.place_overriding(request, named)
+    }
+}
+
+/// The pause before a request that keeps its ticket asks again, where its
+/// ask had no answer and no time was named ([`asks_again`]). It is long
+/// against an answer's budget: the wait a host gives an ask is no pace,
+/// and a controller that decides nothing for a time is asked once in
+/// this pause by each request it holds. It is short against a turn's
+/// deadline: a turn whose ask met such a refusal is asked for four times
+/// more before its controller ends it.
+const ASK_PAUSE: Duration = Duration::from_secs(1);
+
+/// When a request that keeps its ticket asks again, where its ask had no
+/// answer for `cause`. `asks` says whether its host's wait lets it ask.
+/// `None` for a cause no later ask mends: a frame that cannot leave, a
+/// request the call asks of no controller, and a wait of zero, under
+/// which nothing is sent, whether a session stands or none. `Some(None)`
+/// where no session stood for a host whose wait lets it ask: the next
+/// session's start is the word. Else the pause behind which the host
+/// asks: a refusal's retry time where it names one, and [`ASK_PAUSE`]
+/// where it names none or where nothing was sent. An answer that is late
+/// came behind all the wait the ticket had left
+/// ([`InProcess::place_asked`]): that ticket's wait ends it, whatever the
+/// pause.
+fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Option<Duration>> {
+    match cause? {
+        // The link names no session ahead of the wait's own test: a host
+        // whose wait is zero asks at no later session either.
+        DecisionUnavailable::Ended => asks.then_some(None),
+        DecisionUnavailable::Busy(busy) if busy.retry_after_micros > 0 => {
+            Some(Some(Duration::from_micros(busy.retry_after_micros.into())))
+        }
+        DecisionUnavailable::Busy(_)
+        | DecisionUnavailable::NoCredit
+        | DecisionUnavailable::Late
+        | DecisionUnavailable::InFlight => asks.then_some(Some(ASK_PAUSE)),
+        DecisionUnavailable::Unsent(_) => None,
+    }
+}
+
+/// The profile a frame's request names, as the frame's maker is handed it
+/// ([`frame`]).
+#[derive(Clone, Copy)]
+enum Names<'n> {
+    /// The name's own text, as a first ask's host hands it: empty for a
+    /// request that names none.
+    Stated(&'n [u8]),
+    /// The number a pair's placement kept the name by, where it kept one:
+    /// a decode call's. Its frame states the name the document in force
+    /// writes under that number.
+    Kept(Option<NonZeroU16>),
 }
 
 /// What the host's own engine answers a request its controller was to
@@ -281,15 +672,17 @@ impl InProcess {
 /// read: no id is drawn for it and nothing is made. The engine's answer
 /// is made where it is returned: a placement is moved nowhere for its
 /// tell. It stands out of line: an answered request and one with no
-/// session hold none of it.
+/// session hold none of it. A request that names its profile is decided by
+/// `named`, that name ([`own`]).
 #[inline(never)]
 fn decided_itself<'a, G: Generation>(
     engine: &'static InProcess,
     link: &Link,
     objects: &Objects<G>,
     request: &PlaceRequest<'a>,
+    named: &[u8],
 ) -> Result<Placement<'a>, Unplaced> {
-    let mut answer = engine.place(request);
+    let mut answer = own(engine, request, named);
     let Ok(placement) = &mut answer else {
         return answer;
     };
@@ -313,6 +706,87 @@ fn decided_itself<'a, G: Generation>(
     answer
 }
 
+/// What the host's own engine answers a request whose stated ticket
+/// followed one the host minted itself ([`InProcess::asked_decided`]):
+/// [`decided_itself`] where `tells`, else that engine's call alone
+/// ([`own`]), for an ask that found no session. The request states
+/// `minted` in the place of its ticket, a number of that mint. The engine
+/// judges and books the request as it stands, and counts no second answer
+/// of it: the mint counted it `held`. Out of line and cold: no other
+/// request holds any of it.
+#[cold]
+#[inline(never)]
+fn decided_counted<'a, G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+    minted: Ticket,
+    tells: bool,
+) -> Result<Placement<'a>, Unplaced> {
+    let request = PlaceRequest {
+        ticket: Some(minted),
+        ..*request
+    };
+    if tells {
+        decided_itself(engine, link, objects, &request, named)
+    } else {
+        own(engine, &request, named)
+    }
+}
+
+/// What the host's own engine answers a request whose controller's answer
+/// is given up ([`decided_itself`]). `counted` is the ticket that the
+/// request states to that engine where its own followed one the host
+/// minted itself ([`decided_counted`]).
+///
+/// `picks` says that the answer given up is a pick: one held past its
+/// lease's dispatch deadline, or one none of whose targets the host
+/// holds. Its controller judged that request, passed it and charged it.
+/// So the engine takes it as an ask made again that states no ticket
+/// ([`PlaceRequest::asked_again`]): it charges no limit a second time,
+/// judges and counts the request against no admission, and holds it
+/// nowhere. It keeps no word of a charge for the request either
+/// ([`PlaceRequest::passed`]): no limit of tokens takes anything of it at
+/// its end. A ticket the request stated ended with the answer
+/// ([`InProcess::asked_decided`]), and the engine is handed none.
+///
+/// One ticket did not end there: a ticket of the engine's own file, which
+/// its request states at its turn ([`tickets::engines`]). No word of the
+/// file of a controller's tickets names it, and the engine's hold takes it
+/// at that turn. Such a request is asked of the engine as it stands,
+/// behind a pick too: that engine charged and judged it when it issued the
+/// ticket.
+///
+/// No controller passed a shed or a queue that is given up: the engine is
+/// asked of such a request as it stands.
+#[inline(always)]
+fn decided_behind<'a, G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'a>,
+    named: &[u8],
+    counted: Option<Ticket>,
+    picks: bool,
+) -> Result<Placement<'a>, Unplaced> {
+    let engines = |stated: Ticket| tickets::engines(stated.id);
+    if picks && !request.ticket.is_some_and(engines) {
+        let judged = PlaceRequest {
+            ticket: None,
+            asked_again: true,
+            passed: true,
+            ..*request
+        };
+        return decided_itself(engine, link, objects, &judged, named);
+    }
+    match counted {
+        Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
+        None => decided_itself(engine, link, objects, request, named),
+    }
+}
+
 /// The frame `request` is asked by over `link`, with the block hashes left
 /// out of it ([`wire::request`]). A request that is not asked has none
 /// ([`InProcess::place_asked`]): the error is why, where a controller was
@@ -320,6 +794,20 @@ fn decided_itself<'a, G: Generation>(
 /// no controller of such a request. The request is made once, under the
 /// document in force, with every block its document reads hashed here: a
 /// controller reads no tree its asker lends.
+///
+/// The frame states the profile the request names, as `profile` says it
+/// (`DecideRequest.named_profile`), over a session that reads one
+/// ([`reads_names`]). A request whose name is longer than a frame carries
+/// is not asked, by the call's own rule: its host's engine decides it by
+/// that name.
+///
+/// The frame states the size of the request's body as the request does
+/// ([`PlaceRequest::body_tokens`]), over a session of any protocol: a
+/// limit of tokens charges it where the controller counts the request.
+///
+/// In line at each caller: the call that asks takes the frame where it is
+/// made, beside the kept road's own.
+#[inline(always)]
 fn frame<G: Generation>(
     engine: &'static InProcess,
     link: &Link,
@@ -327,6 +815,7 @@ fn frame<G: Generation>(
     request: &PlaceRequest<'_>,
     wait: Duration,
     decode_of: Option<LeaseId>,
+    profile: Names<'_>,
 ) -> Result<(proto::DecideRequest, usize), Option<DecisionUnavailable>> {
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
@@ -341,8 +830,8 @@ fn frame<G: Generation>(
     // engine's own call's to decline, and so are items beside a table of
     // another length than its list. A decode call is a pair's: it states
     // no item, whatever its request. Its word is older than protocol 2, and
-    // a controller of protocol 1 may predate it: the call is asked over a
-    // session of protocol 2 or a later one. The link holds that for the
+    // a controller older than that version may predate it: the call is asked
+    // over a session of protocol 2 or a later one. The link holds that for the
     // session that takes the frame, under its lock (`Link::ask`): the read
     // here spares the making of a frame that would not leave.
     let declined = match (decode_of, &request.lists) {
@@ -350,8 +839,10 @@ fn frame<G: Generation>(
         (None, WorkerLists::Encode(three)) => !columns_fit(three, request.encode.as_ref()),
         (None, _) => request.encode.is_some(),
     };
+    // A name past the field's range crosses in no frame.
+    let long = matches!(profile, Names::Stated(name) if name.len() > MAX_NAMED_PROFILE);
     // The call's own rule states no cause, whatever the link's state.
-    if declined {
+    if declined || long {
         return Err(None);
     }
     // A wait past the field's range is the longest the field states.
@@ -385,6 +876,29 @@ fn frame<G: Generation>(
         };
         return Err((!by_rule).then_some(cause));
     }
+    // A request held to one runtime is asked by the number its controller
+    // reads the held workers' rows by: one number for every list the
+    // controller reads for the call. Those are a single request's list, a
+    // pair's two, an encode request's three where its items state a key,
+    // and the decode list alone at a decode call. Where it reads them by
+    // no one number the call asks nobody: a controller would hold the
+    // request to some of those workers, or to none.
+    let read_by = match request.demands.runtime {
+        0 => HeldRows::AsStated,
+        held => {
+            // A controller reads no encoder for items that state no key.
+            let keyed = items.is_some_and(|items| !items.keys.is_empty());
+            let read = match (decode_of, keyed) {
+                (Some(_), _) => [None, lists[1], None],
+                (None, true) => lists,
+                (None, false) => [lists[0], lists[1], None],
+            };
+            read_by_all(objects, read.into_iter().flatten(), held)
+        }
+    };
+    if read_by == HeldRows::NoNumber {
+        return Err(None);
+    }
     let digest: [u8; 8];
     let document = engine.in_force();
     let spec = &engine.under(&document).document.spec;
@@ -397,8 +911,56 @@ fn frame<G: Generation>(
         budget_micros,
         ..Made::new(engine, request, &[])
     };
+    // A second maker of the request, made for a request that names its
+    // profile alone: the places of another document's word are its own.
+    let again;
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
+    // A decode call states the name its pair's placement kept, as the
+    // document in force writes the name of that number: a lease keeps none.
+    let name = match profile {
+        Names::Stated(name) => name,
+        Names::Kept(number) => {
+            let kept = number.and_then(|number| document.name_of(number));
+            kept.map_or(&[][..], str::as_bytes)
+        }
+    };
+    // The link holds the same for the session that takes the frame, under
+    // its lock: the read here spares the copy of a name that would not
+    // leave. A request whose name does not cross is decided as one that
+    // names none, and is stated its places as such a request is.
+    //
+    // The link reads the name alone again. A session that falls back to a
+    // protocol older than names between this read and the send has the
+    // name taken out of its frame, and the list stays as the named
+    // document's word cut it: its controller reads that one frame's list
+    // by its own word.
+    let names_profile = !name.is_empty() && reads_names(link.welcome().protocol);
+    // A frame states the one list of places that the word of the document
+    // deciding the request reads: its routing value's own place, or its
+    // heads' places, the deepest head's first. A controller walks its lay
+    // of the ring from them. A pair whose sides read the ring by two words
+    // is stated two lists, and those cross in no frame: a controller
+    // places such a pair by its own ring. One lookup of the binding
+    // answers both words. It is asked by the request, as its making asked
+    // it: under a document of two rules for one model the request's own
+    // binding answers, and the controller asks its frame the same.
+    //
+    // A request that names a profile is decided under that profile's
+    // document, whose word may be another than this document's: its list
+    // is that document's ([`named_places`]).
+    let places = &mut stated.facts.ring_positions;
+    if names_profile {
+        again = Made::new(engine, request, &[]);
+        *places = named_places(engine, &document, request, name, &again, places);
+    } else if !places.is_empty() {
+        let engine = spec.engine();
+        let (model, phase) = (request.model, request.phase());
+        let profiles = engine.ring_profiles_of(model, phase, || made.matched(spec));
+        if !engine.key_place_of(profiles) && engine.head_rule_of(profiles).is_none() {
+            *places = &[];
+        }
+    }
     let id = if stated.id.is_empty() {
         made.explain_id()
     } else {
@@ -419,14 +981,129 @@ fn frame<G: Generation>(
         Some(items) => wire::encode_request(&stated, items),
         None => wire::request(&stated, named),
     };
+    if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
+        demands.runtime = number;
+    }
     match decode_of {
         // A decode call names its lease, and states no later decode.
         Some(lease) => asked.decode_of = Some(lease.0),
         // A pair asks its decode later where the link's frames state the
         // word: the rule is the link's, and a handle's own ask goes by it.
-        None => asked.decode_later = link.states_later(stated.constraints.decode_later),
+        None => {
+            asked.decode_later = link.states_later(stated.constraints.decode_later);
+            asked.ticket = request
+                .ticket
+                .and_then(|ticket| stated_ticket(link, ticket));
+            // The host's word that it keeps a request on a ticket: its
+            // controller issues one to an ask that says so alone.
+            asked.holds_requests = spec.engine().host_holds();
+        }
     }
+    if names_profile {
+        asked.named_profile = name.to_vec();
+    }
+    // Zero states none, and writes no byte.
+    asked.body_tokens = request.body_tokens;
     Ok((asked, left_out))
+}
+
+/// The places that the frame of a request naming the profile `name`
+/// states: the one list that the word of the document deciding it reads.
+/// `made` are the places its making under `document`, the one in force,
+/// stated, and `again` is a second maker of the request, for the places of
+/// another document's word. A request that is lent no ring states none.
+///
+/// Where the word of `document` for the request is a routing value's own
+/// place, the frame states `made` as it did: that place alone. A
+/// controller reads such a frame by the value's word, whichever build it
+/// is of. The word is asked by the request, as its making asked it
+/// ([`Engine::ring_profiles_of`](crate::engine::Engine::ring_profiles_of)):
+/// under a document of two rules for one model the request's own binding
+/// answers, and the controller asks its frame the same.
+///
+/// Under any other word the frame states the list of the document that
+/// decides the request ([`InProcess::named_under`]). That is the one held
+/// for the name, where the request's binding takes it: the value's own
+/// place or the heads' places by that document's word, made by `again`.
+/// It is `document` itself for a name that counts for nothing and for the
+/// name of the binding's own profile: the heads' places in `made`, as a
+/// request that names no profile is stated them. A name the binding
+/// cannot take states no place: its controller declines the frame.
+///
+/// Out of line and cold: a request that names no profile runs none of it.
+#[cold]
+#[inline(never)]
+fn named_places<'m>(
+    engine: &'static InProcess,
+    document: &'m InForce,
+    request: &PlaceRequest<'_>,
+    name: &[u8],
+    again: &'m Made<'_, '_>,
+    made: &'m [u64],
+) -> &'m [u64] {
+    // A request that is lent no ring has no place under any document's
+    // word: neither document is asked. `again` is made of the request,
+    // and states another document's places by the ring it is lent.
+    let Some(ring) = again.request.ring else {
+        return &[];
+    };
+    let base = document.spec.engine();
+    let (model, phase) = (request.model, request.phase());
+    let profiles = base.ring_profiles_of(model, phase, || again.matched(&document.spec));
+    if base.key_place_of(profiles) {
+        return made;
+    }
+    // No frame carries an estimate: the count beside the name is none here.
+    match engine
+        .named_under(document, request, name)
+        .map(|(named, _)| named)
+    {
+        Ok(None | Some((None, _))) if base.head_rule_of(profiles).is_some() => made,
+        Ok(Some((Some(deciding), _))) => {
+            // A pair whose sides read the ring by two words has no one
+            // list, as under the document in force.
+            let (_, _, places, apart) = again.stated(&deciding.spec, ring);
+            if apart.is_some() {
+                &[]
+            } else {
+                places
+            }
+        }
+        _ => &[],
+    }
+}
+
+/// What a host's controller reads the workers a request is held to by
+/// over every list of `lists`, each by its own read
+/// ([`Objects::read_by`]): the one number all of them answer, or that
+/// none of them states a fact. One field of a frame carries the demand for
+/// every list. So lists that answer two numbers are read by none, and
+/// neither is a list that answers none, or one that states facts beside
+/// one that states nothing.
+fn read_by_all<'l, G: Generation>(
+    objects: &Objects<G>,
+    lists: impl Iterator<Item = LentList<'l>>,
+    held: u32,
+) -> HeldRows {
+    let mut all = None;
+    for list in lists {
+        let read = objects.read_by(list, held);
+        if read == HeldRows::NoNumber || all.is_some_and(|all| all != read) {
+            return HeldRows::NoNumber;
+        }
+        all = Some(read);
+    }
+    all.unwrap_or(HeldRows::AsStated)
+}
+
+/// The number a frame states for `ticket`, which its request hands back:
+/// a ticket a controller issued, over a session whose welcome chose a
+/// protocol that takes tickets. A ticket of the host's own engine crosses
+/// no wire. A controller of an older protocol reads no such field, and
+/// issued no ticket.
+fn stated_ticket(link: &Link, ticket: Ticket) -> Option<u64> {
+    let asked = ticket.id != 0 && ticket.id & LeaseId::OWN == 0;
+    (asked && link.welcome().protocol >= TAKES_TICKETS).then_some(ticket.id)
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as
@@ -437,6 +1114,10 @@ fn frame<G: Generation>(
 /// record. A tried worker that left the lists, or whose record the holder
 /// does not know, is stated by nothing: the controller holds no such row
 /// either. Nothing is read for a first attempt.
+///
+/// In line at each caller, as the frame's maker is: a first attempt pays
+/// the test of its empty list, and no call.
+#[inline(always)]
 fn tried_rows<'l, G: Generation>(
     objects: &Objects<G>,
     lists: impl Iterator<Item = LentList<'l>>,
@@ -466,28 +1147,305 @@ fn tried_rows<'l, G: Generation>(
 /// worker, and of a pair's decode.
 type Taken = (usize, Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 
+/// Whether `request` can be sent to `worker`, the host's own object of the
+/// record `row` that an answer names: the worker is ready and the route's
+/// own rule admits it, as [`sendable`] reads it, on one read of its state.
+/// The rule is asked of a worker that is ready, and of no other. A worker
+/// its own circuit breaker refuses can have the host's veto said of it
+/// ([`stands_ready`]): `found` is where the answer's target was found.
+fn sends<G: Generation>(
+    found: Found<'_, G>,
+    request: &PlaceRequest<'_>,
+    row: WorkerId,
+    worker: &dyn Worker,
+) -> bool {
+    stands_ready(found, row, worker) && admitted(request, worker)
+}
+
+/// Where an answer's target was found: the holder of the host's worker
+/// objects, the link the answer came over, and the list of the request
+/// that the target's worker stands in. What the saying of the host's veto
+/// reads ([`says_refused`]): three words that its caller holds already,
+/// so a target that holds reads nothing for it.
+struct Found<'a, G> {
+    objects: &'a Objects<G>,
+    link: &'a Link,
+    list: &'a Arc<[Arc<dyn Worker>]>,
+}
+
+impl<G> Clone for Found<'_, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<G> Copy for Found<'_, G> {}
+
+/// Whether `worker` is ready, on one read of its state: the host's own
+/// object of the record `row` that an answer names. A worker that is
+/// ready by its status and refused by its own circuit breaker is what a
+/// host alone knows of it at the instant of a send. Where the host turned
+/// the saying on ([`Link::say_breaker_vetoes`]), its veto of that worker
+/// is said over the link where another worker stands ([`says_refused`]).
+/// The test stands in the arm that passes the target over: a target that
+/// holds pays nothing for it. A worker refused for its status says
+/// nothing.
+fn stands_ready<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn Worker) -> bool {
+    let state = worker.routing_state();
+    let ready = ready_by(state);
+    if !ready && state.healthy && found.link.says_breaker_vetoes() {
+        says_refused(found, row, worker);
+    }
+    ready
+}
+
+/// Says the host's veto of the breaker's kind on the record `row` over the
+/// link, for what is left of the open window of `worker`'s breaker
+/// ([`open_window_left`]). The controller then answers the host that
+/// worker no more until the veto ends: by its length, with its session,
+/// or sooner by the lift of the host's follower
+/// ([`Link::say_breaker_vetoes`]). One frame says it a window in one
+/// session ([`Link::veto_window`]). A worker that states no window says
+/// nothing.
+///
+/// The veto is said only where another worker stands ([`stands_beside`]).
+/// A controller sheds a request all of whose workers its host vetoed, and
+/// the shed is the request's answer. So a worker the veto would leave
+/// alone says nothing: the controller answers it on, each such target is
+/// passed over, and the answer's next target or the host's engine takes
+/// the request, as with no veto. The link is handed the workers found,
+/// and tests them again under the lock that writes the veto
+/// ([`Link::veto_window`]): two sayings at one instant cannot each lean
+/// on the other's worker.
+///
+/// One session is read once ([`Link::standing_session`]). Its welcome
+/// names the gateway the other workers are counted for, and the link says
+/// the veto only while that session stands. So an answer placed while the
+/// link is dialed again says nothing: not under the welcome of a session
+/// that was let go, and not into the queue of one whose welcome has not
+/// come. With no session standing nothing is counted.
+///
+/// Cold and out of line: only a target passed over comes here.
+#[cold]
+#[inline(never)]
+fn says_refused<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn Worker) {
+    let Some(left) = open_window_left(worker) else {
+        return;
+    };
+    let Some((session, gateway)) = found.link.standing_session() else {
+        return;
+    };
+    if let Some(beside) = stands_beside(found, row, worker, gateway) {
+        found.link.veto_window(row, left, &beside, session);
+    }
+}
+
+/// The workers the host's veto of `worker` would leave it, by their
+/// records: one of every list the worker stands in. `None` where one of
+/// those lists holds no other worker that stands. One list is the one
+/// its target was found in: the request's own, for the worker's place. A
+/// worker that names more than one model stands in more: each such
+/// model's workers of its role, as the holder's registry lists them, are
+/// read too. The models are the ones its object serves now and the ones
+/// its registration listed.
+///
+/// Another worker stands where the controller can still answer it to this
+/// host. That is the family of what makes a gateway's view of a list its
+/// own: the worker's status is ready, the holder knows its row, this host
+/// dials it, it states every wire `worker` states, and the link holds no
+/// veto of any kind on its record ([`Link::vetoed`]). Who dials a worker
+/// and the wires it states are read by the controller's own rule of a
+/// gateway's view of a worker, asked of what the two rows state
+/// ([`Reach::stands_in_for`](crate::worker_host::reach::Reach::stands_in_for)).
+/// This host is `gateway`: the gateway that the welcome of the link's
+/// standing session names, as the caller read it beside that session
+/// ([`Link::standing_session`]). Where that welcome echoes no subject the
+/// host is no gateway the rule can name: no row that names a gateway
+/// stands, and a worker every gateway reaches still does.
+/// Every list is read by this one test. Where the holder no longer knows
+/// `row`, no worker stands. The lists are read as they stand at this
+/// call, and no worker's breaker is moved by the read.
+///
+/// A request's own words are none of that family: a subset hint, the
+/// labels of its binding, a demand. Each holds one request, and this
+/// engine and the controller's read it of the request itself, over the
+/// list left to it. So a request that no worker beside `worker` can take
+/// is shed by either while the breaker refuses `worker`, veto or none.
+/// The veto ends by its length, with its session, or by the lift of the
+/// host's follower: where the breaker lets a trial through sooner, such
+/// a request is shed until that end.
+fn stands_beside<G: Generation>(
+    found: Found<'_, G>,
+    row: WorkerId,
+    worker: &dyn Worker,
+    gateway: Option<GatewayId>,
+) -> Option<Vec<WorkerId>> {
+    let Found {
+        objects,
+        link,
+        list,
+    } = found;
+    let refused = objects.reach_of(row)?;
+    // A link whose welcome echoes no subject names no gateway: `0` is no
+    // gateway of a controller's, so no row that names one stands beside.
+    let gateway = gateway.unwrap_or(GatewayId::LOCAL);
+    let this = |held: &Arc<dyn Worker>| ptr::addr_eq(Arc::as_ptr(held), ptr::from_ref(worker));
+    // The record of a worker that stands.
+    let stands = |other: &Arc<dyn Worker>| {
+        let ready = !this(other) && other.is_healthy();
+        let (record, reach) = ready.then(|| objects.reach_standing(other)).flatten()?;
+        let stands = reach.stands_in_for(refused, gateway) && !link.vetoed(record);
+        stands.then_some(record)
+    };
+    let mut beside = vec![list.iter().find_map(stands)?];
+    // A worker of one model stands in its request's list alone.
+    let primary = worker.model_id();
+    let mut others: Vec<String> = Vec::new();
+    let mut named = |id: &str| {
+        if id != primary && !others.iter().any(|known| known == id) {
+            others.push(id.to_owned());
+        }
+    };
+    worker.any_model(&mut |card| {
+        named(&card.id);
+        false
+    });
+    for card in worker.metadata().spec.models.all() {
+        named(&card.id);
+    }
+    if others.is_empty() {
+        return Some(beside);
+    }
+    let (registry, role) = (objects.registry(), worker.worker_type());
+    for model in iter::once(primary).chain(others.iter().map(String::as_str)) {
+        let listed = registry.get_by_model(model);
+        if listed.iter().any(this) {
+            let of_role = |other: &&Arc<dyn Worker>| other.worker_type() == role;
+            beside.push(listed.iter().filter(of_role).find_map(stands)?);
+        }
+    }
+    Some(beside)
+}
+
+/// What is left of the open window of `worker`'s circuit breaker: the time
+/// until that breaker lets a request through again. `None` for a breaker
+/// that is not open, for one whose window has passed, and for a worker
+/// whose object is not the worker crate's own ([`BasicWorker`]): another
+/// kind of object states no window. The read moves nothing: a breaker past
+/// its window reads open here with nothing left, and the next routing read
+/// moves it.
+fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
+    let object = worker.as_any().downcast_ref::<BasicWorker>()?;
+    let breaker = object.circuit_breaker.load();
+    if !matches!(breaker.peek_state(), CircuitState::Open) {
+        return None;
+    }
+    let window = breaker.config().timeout_duration;
+    let left = window.checked_sub(breaker.time_since_last_state_change())?;
+    (!left.is_zero()).then_some(left)
+}
+
+/// The host's own object of the record `row` that an answer names, and
+/// its place in `list`. `None` for a record the holder was not told, and
+/// for one whose object `list` does not hold.
+///
+/// The object is read off the holder's own entry, by one lookup of the
+/// record's id ([`Objects::object_of`]): the holder writes its registry,
+/// so the object its entry holds is the one the registry lists. The
+/// registry is asked only where `list` does not hold that object, by the
+/// id the entry names: a list lent in the instant of a lay still holds the
+/// object the lay replaces, and the registry names that one until the
+/// lay's write of it.
+fn object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let own = objects.object_of(row)?;
+    if let Some(at) = place(&own) {
+        return Some((own, at));
+    }
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    let at = place(&listed)?;
+    Some((listed, at))
+}
+
 /// The first target of `pick` that `request` can be sent to, best first,
 /// with the host's own object of its worker: the object `objects` holds
-/// for the target's record, where it stands in `list`, is ready, and is
-/// admitted by the route's own rule ([`sendable`]). The rule is asked of a
-/// worker of the list that is ready, and of no other. A target whose
+/// for the target's record ([`object_in`]), where it stands in `list`, is
+/// ready, is admitted by the route's own rule ([`sends`]), and is on the
+/// runtime the request is held to ([`on_held_runtime`]). The rule is asked
+/// of a worker of the list that is ready, and of no other. A target whose
 /// record the holder was not told, or whose object the list does not hold,
 /// is passed over, and so is one that names a pair: the request is single.
 fn holds<G: Generation>(
     objects: &Objects<G>,
+    link: &Link,
     request: &PlaceRequest<'_>,
     list: LentList<'_>,
     pick: &Pick,
 ) -> Option<Taken> {
-    let registry = objects.registry();
+    let found = Found {
+        objects,
+        link,
+        list: list.workers,
+    };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         if target.pair.is_some() {
             return None;
         }
-        let object = registry.get(&objects.object(target.id)?)?;
-        let listed = list.workers.iter().any(|held| Arc::ptr_eq(held, &object));
-        (listed && sendable(request, object.as_ref())).then_some((index, object, None))
+        let (object, place) = object_in(objects, list, target.id)?;
+        let sent = sends(found, request, target.id, object.as_ref())
+            && on_held_runtime(request, Role::Single, place);
+        sent.then_some((index, object, None))
     })
+}
+
+/// Whether the worker at `place` of the list `request` states for `role`
+/// is one the request is held to: every worker, for a request held to no
+/// runtime. A request held to one is held by what its host states of its
+/// workers ([`states_runtime`]). A request held to no runtime pays this
+/// one test for the hold, on every side.
+fn on_held_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
+    request.demands.runtime == 0 || states_runtime(request, role, place)
+}
+
+/// Whether the host states the runtime `request` is held to of the worker
+/// at `place` of the list the request states for `role`
+/// ([`LentList::facts`]): the worker states the request's own number.
+/// Where the list carries no facts the host states nothing of its
+/// workers: its ask went out as stated ([`Objects::read_by`]), and every
+/// worker passes. A list whose facts name nobody the request is held to
+/// passes no worker: a request over one is asked of nobody, and an answer
+/// placed over another list than it was asked over is held to that list's
+/// facts. A request that states no list for the role holds nobody.
+///
+/// The function stands out of line and reads the list off the request: a
+/// call that handed it a list's fields would read them for every request,
+/// held or not.
+#[cold]
+#[inline(never)]
+fn states_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
+    let list = match (role, &request.lists) {
+        (Role::Single, WorkerLists::Single(list)) => list,
+        (
+            Role::Prefill,
+            WorkerLists::Pair(pair) | WorkerLists::Encode(EncodeLists { pair, .. }),
+        ) => &pair.prefill,
+        (Role::Decode, WorkerLists::Pair(pair) | WorkerLists::Encode(EncodeLists { pair, .. })) => {
+            &pair.decode
+        }
+        (Role::Encode, WorkerLists::Encode(three)) => &three.encoders,
+        _ => return false,
+    };
+    let Some(facts) = list.facts else {
+        return true;
+    };
+    let held = request.demands.runtime;
+    facts
+        .get(place)
+        .is_some_and(|facts| facts.demands.runtime == held)
 }
 
 /// [`holds`] for a pair over `lists`: the first target of `pick` both of
@@ -498,27 +1456,32 @@ fn holds<G: Generation>(
 /// admitted by the route's own rule, which is asked of both workers of
 /// such a target and of no other. A target that names no decode is passed
 /// over: the request is a pair's. The target is answered with its
-/// prefill's place in the prefill list.
+/// prefill's place in the prefill list. Each side is read as a single
+/// request's worker is ([`sends`]), and is on the runtime the request is
+/// held to, each in its own list ([`on_held_runtime`]).
 fn pair_holds<G: Generation>(
     objects: &Objects<G>,
+    link: &Link,
     request: &PlaceRequest<'_>,
     lists: &PairLists<'_>,
     pick: &Pick,
 ) -> Option<(Taken, usize)> {
-    let registry = objects.registry();
-    let side = |row: WorkerId, list: LentList<'_>| {
-        let object = registry.get(&objects.object(row)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = list.workers.iter().position(stands)?;
-        Some((object, place))
+    let found = |list| Found {
+        objects,
+        link,
+        list,
     };
+    let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
     pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = side(target.id, lists.prefill)?;
-        let (decode, decode_at) = side(target.pair?.decode_id, lists.decode)?;
-        let sends = opens(lists, at, decode_at, false)
-            && sendable(request, prefill.as_ref())
-            && sendable(request, decode.as_ref());
-        sends.then_some(((index, prefill, Some(decode)), at))
+        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
+        let decode_row = target.pair?.decode_id;
+        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
+        let both = opens(lists, at, decode_at, false)
+            && sends(prefills, request, target.id, prefill.as_ref())
+            && sends(decodes, request, decode_row, decode.as_ref())
+            && on_held_runtime(request, Role::Prefill, at)
+            && on_held_runtime(request, Role::Decode, decode_at);
+        both.then_some(((index, prefill, Some(decode)), at))
     })
 }
 
@@ -529,14 +1492,15 @@ fn pair_holds<G: Generation>(
 /// answer's decision and where it puts the items.
 fn encode_holds<G: Generation>(
     objects: &Objects<G>,
+    link: &Link,
     request: &PlaceRequest<'_>,
     lists: &EncodeLists<'_>,
     told: (&Decision, Option<&proto::EncodePlaced>),
     pick: &Pick,
 ) -> Option<(Taken, Encoders)> {
-    let (taken, prefill) = pair_holds(objects, request, &lists.pair, pick)?;
+    let (taken, prefill) = pair_holds(objects, link, request, &lists.pair, pick)?;
     let encoders = match request.encode {
-        Some(items) => encoders_hold(objects, lists, told, &items, prefill)?,
+        Some(items) => encoders_hold(objects, link, request, lists, told, &items, prefill)?,
         None => Encoders::default(),
     };
     Some((taken, encoders))
@@ -615,9 +1579,15 @@ fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool
 /// encoders than keys. What the host states beside its encoders crosses
 /// in no frame.
 /// The route's own rule is asked of no encoder. The host's tables are one
-/// entry a row here, for items that state a key ([`columns_fit`]).
+/// entry a row here, for items that state a key ([`columns_fit`]). An
+/// encoder its own circuit breaker refuses has the host's veto said of it,
+/// as a target's worker has ([`stands_ready`]). Each encoder is on the
+/// runtime `request` is held to, as the encoder list states it
+/// ([`on_held_runtime`]).
 fn encoders_hold<G: Generation>(
     objects: &Objects<G>,
+    link: &Link,
+    request: &PlaceRequest<'_>,
     lists: &EncodeLists<'_>,
     (decision, told): (&Decision, Option<&proto::EncodePlaced>),
     items: &EncodeItems<'_>,
@@ -625,7 +1595,6 @@ fn encoders_hold<G: Generation>(
 ) -> Option<Encoders> {
     let mut placed = EncodePlaced::new();
     wire::placed(told, decision, items, &mut placed).ok()?;
-    let registry = objects.registry();
     // The class the prefill names: no encoder hands to one of class 0.
     let class = lists.prefill_classes.get(prefill).copied();
     let class = class.filter(|&class| class != 0);
@@ -646,13 +1615,18 @@ fn encoders_hold<G: Generation>(
     };
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
-        let object = registry.get(&objects.object(encoder.id)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = lists.encoders.workers.iter().position(stands)?;
+        let list = lists.encoders;
+        let (object, place) = object_in(objects, list, encoder.id)?;
+        let found = Found {
+            objects,
+            link,
+            list: list.workers,
+        };
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
-            && ready(object.as_ref());
+            && stands_ready(found, encoder.id, object.as_ref())
+            && on_held_runtime(request, Role::Encode, place);
         if !open {
             return None;
         }
@@ -673,7 +1647,11 @@ impl<G: Generation> Asked<'_, G> {
     /// ([`InProcess::place_asked`]), whatever the link's state. It is read
     /// ahead of [`Self::place`], which takes the value whole: the host's
     /// engine decides such a request itself, whatever the cause, and a
-    /// host that counts or logs the cause reads it here.
+    /// host that counts or logs the cause reads it here. Two requests
+    /// are not decided so where a later ask can mend the cause, and
+    /// [`Self::place`] keeps each on a ticket: one that states a ticket
+    /// its controller issued, and a first ask of a band the host's own
+    /// document holds.
     ///
     /// The record is the link's own, and it may grow
     /// ([`DecisionUnavailable`]). This call answers:
@@ -695,13 +1673,15 @@ impl<G: Generation> Asked<'_, G> {
     ///
     /// An answer none of whose targets holds is an answer too, and so is
     /// one held past its lease's dispatch deadline: neither states a cause
-    /// here, and [`Self::place`] gives each up.
+    /// here. [`Self::place`] gives each up, and [`Self::place_saying`] says
+    /// which beside its answer.
     ///
     /// The cause stands in the answer's place: keeping it allocates
     /// nothing, and an answered request holds none.
     #[must_use]
     pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
-        self.answer.as_ref().err().and_then(Option::as_ref)
+        let (cause, _) = self.answer.as_ref().err()?;
+        cause.as_ref()
     }
 
     /// Whether the controller's answer is its own refusal of the request:
@@ -712,7 +1692,8 @@ impl<G: Generation> Asked<'_, G> {
     /// For a host that waits between the two halves, as one that queues a
     /// request at an admission of its own. It reads this first and, where
     /// it says `true`, places at once: [`Self::place`] answers the refusal,
-    /// as [`Unplaced::Shed`] or [`Unplaced::Queued`], and reads no worker
+    /// as [`Unplaced::Shed`], [`Unplaced::Queued`] or a queue's ticket
+    /// ([`Unplaced::Held`]), and reads no worker
     /// of the request's lists for it. So a request its controller refused
     /// takes no place in that wait. One request is answered otherwise
     /// there: an encode request stated again beside a table of another
@@ -757,18 +1738,82 @@ impl<G: Generation> Asked<'_, G> {
     /// the host's document in force at this call, and
     /// [`Placement::overlap`] states nothing.
     ///
+    /// A target passed over for the host's own circuit breaker can say the
+    /// host's veto of its worker: one that is ready by its status and
+    /// refused by the breaker of the host's own object. Where the host
+    /// turned that saying on ([`Link::say_breaker_vetoes`]), the veto goes
+    /// over the link for what is left of the breaker's open window, one
+    /// frame a window, and the controller answers the host that worker no
+    /// more until then. It goes only where another worker stands: a worker
+    /// the veto would leave alone in one of its lists says nothing, and
+    /// the controller answers it on. A pair's side, a decode call's decode
+    /// and an encoder say theirs alike. A link that was not told says
+    /// nothing.
+    ///
     /// The host's engine decides the request itself ([`InProcess::place`]),
     /// under its own document over the same lists, in three cases and no
     /// other: the controller gave no answer, the answer's lease is past
     /// its dispatch deadline at this call, or none of the answer's targets
-    /// holds. In the second and the third the answer's lease is given up
-    /// first: as abandoned where its deadline passed, which is the
-    /// controller's own word for a lease whose dispatch nobody named in
-    /// time, and as a commit that failed where no target holds. No target
+    /// holds. One request is not decided so in the first: a request that
+    /// states a ticket its controller issued keeps it
+    /// ([`Unplaced::Held`], with the wait the ticket has left), and its
+    /// host waits on it and asks again ([`InProcess::turn`]). That wait
+    /// ends as a turn does where a session stands on the link, behind
+    /// the retry time a `Busy` answer named, or a second on where no
+    /// time was named: nothing was sent, or the refusal named none.
+    /// An ask whose answer is late waited as long as its ticket had left:
+    /// the ticket's own wait ends it. Its engine decides such a request
+    /// where a later ask would not leave either, and behind its close:
+    /// the ticket is then given up by name. A queue that is given up for
+    /// an encode request's tables gives its ticket up by name too, and
+    /// the ticket that the request stated ends with it.
+    /// In the second and the third the answer's lease
+    /// is given up first: as abandoned where its deadline passed, which
+    /// is the controller's own word for a lease whose dispatch nobody
+    /// named in time, and as a commit that failed where no target holds.
+    /// [`Self::place_saying`] is this call with a word for those two
+    /// beside its answer ([`GivenUp`]). The engine takes a pick given up
+    /// so as one its controller judged ([`PlaceRequest::asked_again`]):
+    /// it charges no limit a second time, and holds the request under no
+    /// admission. No target
     /// holds for an encode request stated again with items beside facts or
     /// classes of another length than their list, whatever the answer
     /// says: a shed and a queue are given up for it too, and the engine
     /// declines it.
+    ///
+    /// One request with no answer is not decided here. Only a controller
+    /// places a request of a band its admission holds, and a host that
+    /// holds requests knows such a band by its own document: the
+    /// admission that every binding of the request's model names, under
+    /// `enforce`, for the request's band. A first ask of such a band that
+    /// gets no answer is answered a ticket of the host's own
+    /// ([`Unplaced::Held`]), whatever the admission's load limits read. No
+    /// controller tells that ticket's turn: the request asks again as
+    /// one that kept its ticket, and no word of the ticket crosses the
+    /// wire. Its wait ends at its band's longest wait, with the
+    /// admission's retry hint, or at the host's close
+    /// ([`InProcess::turn`]). The ticket keeps the request's first ask
+    /// where that ask is out still: its turn then comes at once, and the
+    /// ask that states it waits for the first frame's answer, with no
+    /// second frame ([`InProcess::place_asked`]). The admission's cap
+    /// bounds those tickets in
+    /// one host, and the cap of an entry of its `bands` those of the
+    /// entry's bands: a request over either is shed under the admission's
+    /// name. The host's engine counts such a request and its ticket in
+    /// the admission's series ([`InProcess::render_series`]), and its
+    /// controller counts the request once a frame: again where a new
+    /// frame leaves, behind an ask that ended with nothing decided. A
+    /// request the call asks no controller of by its own rule is
+    /// decided here as before. So is one that no later ask would mend,
+    /// and one asked again behind a send that failed.
+    ///
+    /// No controller judged a request that got no answer, so the host's
+    /// own engine charges and judges it where it decides it. It holds
+    /// that request under no load limit that reads a load report or a
+    /// signal: a host under a controller hears none, and such a load
+    /// limit would hold the request to its longest wait. Under load
+    /// limits that count sends alone the engine judges it by this host's
+    /// own count.
     ///
     /// The deadline is the one the client keeps
     /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
@@ -803,28 +1848,153 @@ impl<G: Generation> Asked<'_, G> {
     /// row, and that call reads no other. A controller records a tell on
     /// the circuit breaker of the worker it names.
     ///
+    /// An encode request placed by its answer, where the placement names
+    /// an encoder, says the controller the encode side's dispatch at this
+    /// call: the request's items go out from here, ahead of its pair's
+    /// send. The controller's file keeps the pair's lease from that word
+    /// while its prefill waits for its dispatch, so an encode of any
+    /// length ends no side of it. Its host says nothing for that: the
+    /// placement's sides say the pair's words as before, and a placement
+    /// let go unsent says its release. A frame that reaches the controller
+    /// behind the lease's deadline holds nothing: the pair's own dispatch
+    /// is then counted as any dispatch said late
+    /// ([`DecisionGuard::dispatched`](crate::tracking::DecisionGuard::dispatched)).
+    ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
     ///
     /// # Errors
     ///
     /// [`Unplaced`]: the controller's shed, under its reason, or its queue,
-    /// which are the request's answer; or what [`InProcess::place`] answers
-    /// where the host's engine decided.
+    /// which are the request's answer; the ticket a request keeps where
+    /// its ask had no answer; the host's own ticket, or its shed, for a
+    /// held band's first ask that got no answer; or what
+    /// [`InProcess::place`] answers where the host's engine decided.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        self.placed(request, &mut None)
+    }
+
+    /// [`Self::place`], and beside its answer why the call gave the
+    /// controller's answer up: for a host that counts or logs it.
+    ///
+    /// The word is of an answer that picked and that this call did not
+    /// place. It is [`GivenUp::PastDeadline`] where the answer's lease was
+    /// past its dispatch deadline at the call, and
+    /// [`GivenUp::NoTargetHeld`] where none of its targets held. The host's
+    /// own engine decided the request in both, and the first answer is its
+    /// placement, or its refusal.
+    ///
+    /// `None` for an answer placed. `None` too where the controller's shed
+    /// or its queue is the request's answer, where the controller gave no
+    /// answer, which [`Self::unavailable`] reads ahead of the call, and
+    /// for a request the call does not ask. One request is given up
+    /// whatever its answer says: an encode request stated again beside a
+    /// table of another length than its list. A pick says
+    /// [`GivenUp::NoTargetHeld`] there. A shed and a queue say no word:
+    /// the engine's own decline is that request's answer.
+    ///
+    /// The word is written where an answer is given up and nowhere else.
+    /// Nothing is kept in a placement, and a request placed by its answer
+    /// reads nothing more for it.
+    pub fn place_saying<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.placed(request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    /// The second half's one body ([`Self::place`]). Where it gives an
+    /// answer that picked up, it writes why to `gave_up`, and it writes
+    /// there at no other place.
+    fn placed<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+        gave_up: &mut Option<GivenUp>,
+    ) -> Result<Placement<'a>, Unplaced> {
         let Self {
             engine,
             objects,
             link,
             answer,
+            named,
+            asks,
+            mut unfiled,
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
-            // The link said no session stood for the ask: nothing is told
-            // of the request, and its link is read no second time.
-            Err(Some(DecisionUnavailable::Ended)) => return engine.place(request),
-            Err(_) => return decided_itself(engine, link, objects, request),
+            Err((cause, first)) => {
+                // No controller judged a request that falls to the host's
+                // own engine below, and the request says so to that engine
+                // ([`PlaceRequest::unjudged`]). One that states a ticket of
+                // that engine's own file says no such word: the engine
+                // takes it at that ticket's turn, with the turn's booking
+                // ([`tickets::engines`]).
+                let engines = |stated: Ticket| tickets::engines(stated.id);
+                let request = &PlaceRequest {
+                    unjudged: !request.ticket.is_some_and(engines),
+                    ..*request
+                };
+                let again = asks_again(cause.as_ref(), asks);
+                if let Some(stated) = request.ticket {
+                    // Its controller may still hold the ticket the request
+                    // states: the request keeps it, and asks again.
+                    let kept = again.and_then(|pause| engine.asked_kept(stated.id, pause));
+                    if let Some(kept) = kept {
+                        return Err(Unplaced::Held(kept));
+                    }
+                    // A ticket that no later ask would mend is given up
+                    // by name, and so is one behind the close. One of the
+                    // host's own is counted as a turn: its request goes
+                    // on to the host's engine. So does the request of a
+                    // controller's ticket that followed one, under a
+                    // number of that mint.
+                    if let Some(minted) = engine.asked_decided(stated) {
+                        let tells = !matches!(cause, Some(DecisionUnavailable::Ended));
+                        return decided_counted(
+                            engine, link, objects, request, &named, minted, tells,
+                        );
+                    }
+                } else if let Some(pause) = again.filter(|_| engine.holds_own()) {
+                    // Only a controller places a request of a band this
+                    // host's own document holds: with no answer the
+                    // request waits on a ticket of the host's own, and
+                    // asks again as one that kept its ticket. A host
+                    // whose document holds no band so reads one word.
+                    // The ticket keeps the request's first ask, where
+                    // that ask is out still.
+                    if let Some(held) = engine.asked_own(link, request, pause, first) {
+                        return Err(held);
+                    }
+                }
+                return match cause {
+                    // The link said no session stood for the ask: nothing
+                    // is told of the request, and its link is read no
+                    // second time.
+                    Some(DecisionUnavailable::Ended) => own(engine, request, &named),
+                    _ => decided_itself(engine, link, objects, request, &named),
+                };
+            }
         };
+        // An answer that is no queue ended the ticket the request states,
+        // and the host gives it up by name. Its controller reads a stated
+        // ticket at its hold alone. An answer made ahead of that step, or
+        // on a road that runs none, left the ticket on that file, and the
+        // word ends it there. A ticket on file no more is no error to it.
+        // One of the host's own is counted as a turn: the answer took its
+        // place. A controller's ticket that followed one gives way to a
+        // number of that mint, which the request states to the host's own
+        // engine where a shed or a queue is given up. A pick given up
+        // states that engine none of them ([`decided_behind`]). A ticket
+        // of the engine's own file is none of this file's: no word here
+        // ends it, and its request states it to that engine still.
+        let mut counted = None;
+        if let Some(stated) = request.ticket {
+            if !matches!(held.decision(), Decision::Queue(_)) {
+                counted = engine.asked_decided(stated);
+            }
+        }
         // An answer held past its lease's dispatch deadline is not placed:
         // its controller ends such a lease, and a dispatch said from here
         // would meet none. The clock is read under a lease alone, once,
@@ -832,24 +2002,51 @@ impl<G: Generation> Asked<'_, G> {
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
-            return decided_itself(engine, link, objects, request);
+            *gave_up = Some(GivenUp::PastDeadline);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         }
         let no_item = |taken| (taken, Encoders::default());
-        let taken = match (picked(held.decision()), &request.lists) {
+        let pick = picked(held.decision());
+        // A refusal given up below says no word: the engine's own decline
+        // is that request's answer.
+        let picks = pick.is_ok();
+        let taken = match (pick, &request.lists) {
             // The host's own engine declines such a request, whatever the
             // answer says: a pick, a shed and a queue are each given up.
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
-            (Err(unplaced), _) => return Err(unplaced),
+            (Err(unplaced), _) => {
+                return Err(match held.decision() {
+                    // The controller holds the request: a host that holds
+                    // requests keeps it on the ticket. The file takes the
+                    // queue's ticket from here: it files it, or gives it
+                    // up.
+                    Decision::Queue(queue) => {
+                        if let Some(guard) = &mut unfiled {
+                            guard.taken();
+                        }
+                        engine.asked_held(link, request, queue)
+                    }
+                    // A limit's shed names the amount with no room, for a
+                    // host that lent the request a cell for it. A shed of
+                    // a controller older than the wire's field names none,
+                    // and the cell then reads none.
+                    refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
+                        super::single::names_amount(request, refused);
+                        unplaced
+                    }
+                    _ => unplaced,
+                });
+            }
             (Ok(pick), WorkerLists::Single(list)) => {
-                holds(objects, request, *list, pick).map(no_item)
+                holds(objects, link, request, *list, pick).map(no_item)
             }
             (Ok(pick), WorkerLists::Pair(lists)) => {
-                let pair = pair_holds(objects, request, lists, pick);
+                let pair = pair_holds(objects, link, request, lists, pick);
                 pair.map(|(taken, _)| no_item(taken))
             }
             (Ok(pick), WorkerLists::Encode(lists)) => {
                 let told = (held.decision(), beside.as_ref());
-                encode_holds(objects, request, lists, told, pick)
+                encode_holds(objects, link, request, lists, told, pick)
             }
             (Ok(_), WorkerLists::None) => None,
         };
@@ -858,17 +2055,53 @@ impl<G: Generation> Asked<'_, G> {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
             }
-            return decided_itself(engine, link, objects, request);
+            // A queue is given up here where the host's own engine declines
+            // its request. Its ticket is given up by name, and the ticket
+            // the request stated ends with it: nobody waits on either. The
+            // file says that word, so the queue's own guard says none.
+            if let Decision::Queue(queue) = held.decision() {
+                if let Some(guard) = &mut unfiled {
+                    guard.taken();
+                }
+                engine.asked_declined(link, request.ticket, queue);
+            }
+            *gave_up = picks.then_some(GivenUp::NoTargetHeld);
+            return decided_behind(engine, link, objects, request, &named, counted, picks);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
-            return decided_itself(engine, link, objects, request);
+            // The pick held no target at the place its own read found a
+            // line above: no target of it was taken.
+            *gave_up = Some(GivenUp::NoTargetHeld);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         };
         placement.encoders = encoders;
+        // The items of an encode request go out from here, ahead of its
+        // pair's send: the controller hears it, and keeps the pair's lease
+        // while the encode runs. A request that names no encoder says
+        // nothing, and the clock was read under the lease above.
+        let sends_items = !placement.encoders.workers().is_empty();
+        if let Some((_, now)) = read.filter(|_| sends_items) {
+            placement.encode_out(now);
+        }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
         let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
+        if !named.is_empty() && placement.decode.is_some() {
+            // A pair's name by its number, as the document in force here
+            // numbers it under the request's binding: the pair's decode
+            // call states it again. The binding's own profile is kept by
+            // its number too: the controller's document may write another
+            // profile on that binding, and a call that states no name is
+            // decided by that one. A name that document cannot number is
+            // kept nowhere, and the call then states none. No later call
+            // of a single request reads its name.
+            let binding = engine.naming_binding(&document, request).ok();
+            let binding = binding.and_then(|(binding, _)| binding);
+            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+            placement.named = binding.and_then(numbered);
+        }
         Ok(placement)
     }
 }
@@ -940,12 +2173,15 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
     /// is the engine's own call. One a controller's answer made has its
     /// turn read ([`DecisionGuard::decode_call`]), and its frame written
     /// as its first ask's was, under the lease the call names and with no
-    /// item.
+    /// item. `named` is the number the placement kept the profile its
+    /// request names by, where it kept one: the frame states that name
+    /// again.
     pub(crate) fn of(
         held: Option<&mut DecisionGuard<&'static InProcess>>,
         objects: &'k Objects<G>,
         request: &PlaceRequest<'_>,
         wait: Duration,
+        named: Option<NonZeroU16>,
     ) -> Self {
         let Some(held) = held.filter(|held| held.door().is_none()) else {
             return Self::refused(objects, None);
@@ -956,7 +2192,8 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         };
         // Why a decode call's frame is not written is read by nobody: the
         // first decision's decode stands.
-        let ask = frame(engine, &link, objects, request, wait, Some(lease)).ok();
+        let names = Names::Kept(named);
+        let ask = frame(engine, &link, objects, request, wait, Some(lease), names).ok();
         Self {
             objects,
             over: Some((link, lease)),
@@ -982,35 +2219,55 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
 /// can be sent to it behind `prefill`, the prefill that was sent: the
 /// object stands in the decode list of `lists`, the host's own word pairs
 /// it with that prefill's place ([`opens`]), and it is ready and admitted
-/// by the route's own rule ([`sendable`]).
+/// by the route's own rule ([`sendable`]), and on the runtime the request
+/// is held to ([`on_held_runtime`]). `link` is the link the call went
+/// over: a decode its own circuit breaker refuses has the host's veto said
+/// of it there, as a first ask's target has ([`sends`]).
 fn decode_holds<G: Generation>(
     objects: &Objects<G>,
+    link: Option<&Link>,
     request: &PlaceRequest<'_>,
     lists: &PairLists<'_>,
     prefill: &Arc<dyn Worker>,
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
-    let decode = objects.object(target.pair?.decode_id)?;
-    let decode = objects.registry().get(&decode)?;
-    let place = |list: LentList<'_>, worker: &Arc<dyn Worker>| {
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, worker);
-        list.workers.iter().position(stands)
+    let row = target.pair?.decode_id;
+    let (decode, at) = object_in(objects, lists.decode, row)?;
+    let list = lists.prefill;
+    let prefill = list.cell.place_of(list.workers, prefill)?;
+    let found = |link| Found {
+        objects,
+        link,
+        list: lists.decode.workers,
     };
-    let (prefill, at) = (
-        place(lists.prefill, prefill)?,
-        place(lists.decode, &decode)?,
-    );
-    (opens(lists, prefill, at, true) && sendable(request, decode.as_ref())).then_some(decode)
+    let sent = || match link {
+        Some(link) => sends(found(link), request, row, decode.as_ref()),
+        None => sendable(request, decode.as_ref()),
+    };
+    let held = || on_held_runtime(request, Role::Decode, at);
+    (opens(lists, prefill, at, true) && sent() && held()).then_some(decode)
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {
     /// The second half of a pair's decode call, on `placement`
     /// ([`Placement::decode_placed`]): the decode the request now goes to.
-    pub(crate) fn placed(
+    /// `gave_up` is handed on to the guard's read of the answer
+    /// ([`DecisionGuard::decode_answered`]), which writes why it gave a
+    /// pick back in the call's turn. Nothing is written to it here.
+    ///
+    /// Beside the decode stands the routing key the host's own engine read
+    /// where it took the decode and the pair's first decision read
+    /// another ([`Placement::decode_again_keyed`]). A controller's answer
+    /// names none: its leases count the request. `counted` is handed on to
+    /// the host's own engine where it takes the decode
+    /// ([`Placement::decode_taken`]).
+    pub(crate) fn placed<'k>(
         mut self,
         placement: &mut Placement<'_>,
-        request: &PlaceRequest<'_>,
-    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        request: &PlaceRequest<'k>,
+        gave_up: &mut Option<GivenUp>,
+        counted: Option<u64>,
+    ) -> Result<(Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
             return match self.refused {
@@ -1020,9 +2277,10 @@ impl<G: Generation> DecodeAsked<'_, G> {
                     // that tells its controller each side's end tells this
                     // decode's under the row of the very object taken: the
                     // row is read for such a placement and for no other.
-                    let decode = Arc::clone(placement.decode_taken(request)?);
+                    let (decode, key) = placement.decode_taken(request, counted)?;
+                    let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));
-                    Ok(decode)
+                    Ok((decode, key))
                 }
             };
         };
@@ -1047,13 +2305,15 @@ impl<G: Generation> DecodeAsked<'_, G> {
             DecodeAnswer::Kept(Some(decision)) => picked(decision).err(),
             _ => None,
         };
+        let link = self.over.as_ref().map(|(link, _)| link);
         let mut taken = None;
-        let placed = held.decode_answered(answer, Instant::now(), |target| {
-            taken = lists.and_then(|lists| decode_holds(objects, request, lists, worker, target));
+        let placed = held.decode_answered(answer, Instant::now(), gave_up, |target| {
+            let holds = |lists| decode_holds(objects, link, request, lists, worker, target);
+            taken = lists.and_then(holds);
             taken.is_some()
         });
         match (placed.map_err(refused)?, taken) {
-            (true, Some(taken)) => Ok(Arc::clone(decode.insert(taken))),
+            (true, Some(taken)) => Ok((Arc::clone(decode.insert(taken)), None)),
             _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
         }
     }

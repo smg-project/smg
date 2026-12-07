@@ -58,11 +58,15 @@ use crate::{
         decision::{SUBSET_HINT, WIRES},
         view::{WireModes, WorkerId},
     },
+    service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
-        GatewayId, Reachability,
+        GatewayId,
     },
-    worker_host::{reach::ListReach, Members},
+    worker_host::{
+        reach::{ListReach, Take},
+        Members,
+    },
 };
 
 /// What a frame says of its gateway: who asks, the wires it states, and
@@ -144,20 +148,16 @@ impl GatewayPlaces {
         let mut narrowed = false;
         if asking.subset == Some(0) || !reach.whole(asking.wires) {
             let mut dialed = 0_usize;
+            // The one rule of a gateway's view of a worker: a gateway
+            // reads it too, of the workers its own veto would leave it.
             for (place, worker) in (0_u32..).zip(reach.workers()) {
-                let dials = match worker.from {
-                    Reachability::Any => true,
-                    Reachability::Gateway(only) => only == asking.gateway,
-                };
-                if !dials {
-                    continue;
-                }
-                dialed += 1;
-                if asking
-                    .wires
-                    .is_none_or(|wires| worker.wires.intersects(wires))
-                {
-                    self.places.push(place);
+                match worker.taken_by(asking.gateway, asking.wires) {
+                    Take::Unreached => {}
+                    Take::Unshared => dialed += 1,
+                    Take::Place => {
+                        dialed += 1;
+                        self.places.push(place);
+                    }
                 }
             }
             if dialed == 0 {
@@ -295,12 +295,12 @@ const JOINS: usize = 4_096;
 /// The most vetoes one thread's table holds, in the runs it holds and in
 /// its joins: the runs of 4,096 gateways that hold 64 vetoes each, or of
 /// 64 gateways at their ceiling
-/// ([`VETOES_MAX`](super::gateways::VETOES_MAX)).
+/// ([`VETOES_MAX`]).
 const VETOES: usize = 1 << 18;
 
 /// A gateway's run and a join that keeps every veto of it fit the bound
 /// alone: no join is past it for good.
-const _: () = assert!(2 * super::gateways::VETOES_MAX <= VETOES);
+const _: () = assert!(2 * VETOES_MAX <= VETOES);
 
 /// What names a join in a thread's table: its gateway, and the address of
 /// its list's ids ([`Listed::ids`]).
@@ -344,11 +344,11 @@ type Named = (GatewayId, usize);
 /// pays the join and a few entries written: nothing here walks the table.
 /// What a thread's table holds at the bound, in bytes: its entries, under
 /// 1 MiB; its vetoes at 40 bytes each, 10 MiB; and the value of each
-/// generation it names that fell since, under 1 KiB each and 3 MiB in
-/// all. A run costs the table no byte while the store publishes it, and a
-/// generation none while it stands. A run the store let go stays for as
-/// long as a join made under it: until that join's list is asked under a
-/// later run, or the join is let go.
+/// generation it names that fell since, under 1 KiB each and 3 MiB and
+/// 64 KiB in all. A run costs the table no byte while the store publishes
+/// it, and a generation none while it stands. A run the store let go stays
+/// for as long as a join made under it: until that join's list is asked
+/// under a later run, or the join is let go.
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,

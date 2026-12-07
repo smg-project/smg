@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::test_support::{http_client, RefusedAddress};
+use crate::test_support::{answering, http_client, RefusedAddress};
 
 const TXN: [u8; 12] = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
@@ -203,4 +203,82 @@ async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     let text = error.to_string();
     assert!(!text.contains("s3cret"), "{text}");
     assert!(!text.contains(&refused.addr().to_string()), "{text}");
+}
+
+/// A peer with one host candidate on `port` of the loopback address.
+fn a_loopback_peer(port: u16) -> Rtc {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut peer = RtcConfig::new().build(Instant::now());
+    peer.add_local_candidate(Candidate::host(addr, Protocol::Udp).expect("a candidate"));
+    peer
+}
+
+/// An audio offer of a loopback peer on `port`.
+fn an_audio_offer(port: u16) -> SdpOffer {
+    let mut offerer = a_loopback_peer(port);
+    let mut api = offerer.sdp_api();
+    api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, _pending) = api.apply().expect("an offer");
+    offer
+}
+
+/// `sdp` with each `sha-256` fingerprint line renamed `sha-1`.
+fn sha1_alone(sdp: &str) -> String {
+    let renamed = sdp.replace("a=fingerprint:sha-256 ", "a=fingerprint:sha-1 ");
+    assert!(renamed.contains("a=fingerprint:sha-1 "), "{renamed}");
+    renamed
+}
+
+/// An upstream answer that names no sha-256 fingerprint fails the send:
+/// the certificate of the far peer is checked by that digest alone.
+#[tokio::test]
+async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
+    let offer = an_audio_offer(50000);
+    let offer_text = offer.to_sdp_string();
+    let answer = a_loopback_peer(50001)
+        .sdp_api()
+        .accept_offer(offer)
+        .expect("an answer");
+    let answer_text = sha1_alone(&answer.to_sdp_string());
+    let upstream = answering(201, Box::leak(answer_text.into_boxed_str()), false).await;
+    let url = format!("http://{upstream}/v1/realtime/calls");
+
+    let Err(BridgeSetupError::Other(error)) =
+        send_sdp_to_upstream(&http_client(), &url, "Bearer k", &offer_text, None, "m").await
+    else {
+        panic!("an answer that names sha-1 alone is taken");
+    };
+    assert_eq!(
+        error.to_string(),
+        "upstream SDP answer names no sha-256 fingerprint"
+    );
+}
+
+/// A client offer that names no sha-256 fingerprint fails the setup ahead
+/// of any socket or upstream request: the bridge filters both legs itself.
+#[tokio::test]
+async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
+    let offer = sha1_alone(&an_audio_offer(50000).to_sdp_string());
+    let refused = RefusedAddress::reserve();
+    let url = format!("http://{}/v1/realtime/calls", refused.addr());
+
+    let Err(BridgeSetupError::Other(error)) = WebRtcBridge::setup(
+        &offer,
+        &url,
+        "Bearer k",
+        None,
+        "call".to_string(),
+        &http_client(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None,
+        "m",
+    )
+    .await
+    else {
+        panic!("a client offer that names sha-1 alone is taken");
+    };
+    assert_eq!(
+        error.to_string(),
+        "client SDP offer names no sha-256 fingerprint"
+    );
 }

@@ -78,7 +78,7 @@ pub use structured_outputs::{
 pub use tokenspeed::{
     qwen35_lineage, tensor_dtype_width, to_tokenspeed_response, translate_encode_request,
     wire_tensor_tokenspeed, EncodeRendezvous, GridTensors, MropeLayout, OmniLayout, PositionFacts,
-    PositionRule, RuleFamily, TokenSpeedGenerateStream,
+    PositionRule, RuleFamily, TokenSpeedCacheSession, TokenSpeedGenerateStream,
 };
 pub use trtllm::{to_trtllm_response, TrtllmGenerateStream};
 pub use vllm::{structured_outputs_backend_from_config, ProcessedMedia, VllmGenerateStream};

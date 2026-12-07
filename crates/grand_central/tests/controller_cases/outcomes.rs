@@ -37,16 +37,15 @@ async fn decided(
     answers: &mut Streaming<DecideAnswer>,
     n: u32,
 ) -> Result<(WorkerId, u64), String> {
-    let request = DecideRequest {
-        request_id: n.to_be_bytes().to_vec(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            prompt_tokens: 64,
-            budget_micros: 1_470_000,
-            ..RequestFacts::default()
-        }),
-        ..DecideRequest::default()
-    };
+    let mut request = DecideRequest::default();
+    request.request_id = n.to_be_bytes().to_vec();
+    request.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.prompt_tokens = 64;
+        request_facts.budget_micros = 1_470_000;
+        request_facts
+    });
     requests
         .send(request)
         .await
@@ -83,28 +82,25 @@ async fn reported(
     (served, lease): (WorkerId, u64),
     (status, class): (u32, Class),
 ) -> Result<(), String> {
-    let dispatched = Dispatched {
-        lease_id: lease,
-        side: Side::Single.into(),
-        since_decision_micros: 83,
-        ..Dispatched::default()
-    };
-    let completed = Completed {
-        lease_id: lease,
-        side: Side::Single.into(),
-        served: served.0,
-        status,
-        class: class.into(),
-        duration_micros: 5_000,
-        ..Completed::default()
-    };
+    let mut dispatched = Dispatched::default();
+    dispatched.lease_id = lease;
+    dispatched.side = Side::Single.into();
+    dispatched.since_decision_micros = 83;
+    let mut completed = Completed::default();
+    completed.lease_id = lease;
+    completed.side = Side::Single.into();
+    completed.served = served.0;
+    completed.status = status;
+    completed.class = class.into();
+    completed.duration_micros = 5_000;
     for frame in [
         gateway_frame::Frame::Dispatched(dispatched),
         gateway_frame::Frame::Completed(completed),
     ] {
-        let frame = GatewayFrame {
-            frame: Some(frame),
-            ..GatewayFrame::default()
+        let frame = {
+            let mut gateway_frame = GatewayFrame::default();
+            gateway_frame.frame = Some(frame);
+            gateway_frame
         };
         frames
             .send(frame)
@@ -175,15 +171,14 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .await
             .expect("a session")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
-            ..Hello::default()
-        };
-        let hello = GatewayFrame {
-            frame: Some(gateway_frame::Frame::Hello(hello)),
-            ..GatewayFrame::default()
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
+        let hello = {
+            let mut built = GatewayFrame::default();
+            built.frame = Some(gateway_frame::Frame::Hello(hello));
+            built
         };
         frames.send(hello).await.expect("the Hello");
         let welcome = session.message().await.expect("a frame");

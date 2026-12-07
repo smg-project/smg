@@ -1,0 +1,969 @@
+//! What the handles of one link share, and the session the link runs on it.
+//!
+//! [`Shared`] stands behind a [`Link`] and its clones: the lock of the
+//! link's state, the turn of a dial, the document its controller pushed
+//! last, and the keys of the workers a page can name. Its calls seat a
+//! session, start it and end it, make its hello, send the host's reports
+//! and vetoes, queue its asks, and read the session's two streams. An
+//! asker holds a record of its ask that is out on a session ([`Pending`]).
+//!
+//! The state behind the lock and its records stay beside the handle, and
+//! these calls read them there.
+//!
+//! [`Link`]: super::Link
+
+use std::{
+    collections::VecDeque,
+    mem,
+    ops::Deref,
+    pin::pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use parking_lot::{Mutex, MutexGuard};
+use prost::{length_delimiter_len, Message as _};
+use rustc_hash::FxHashMap;
+use tokio::{
+    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
+    task::JoinHandle,
+    time::{timeout_at, Instant},
+};
+use tokio_stream::{
+    iter,
+    wrappers::{ReceiverStream, UnboundedReceiverStream},
+    Stream, StreamExt,
+};
+use tonic::Status;
+
+use super::{
+    records::{ended, Held, Id, Keys, Pins, Unanswered},
+    states_demand, DecisionUnavailable, Open, State, Waiting, DECIDE_ENDED, ENTRY_MAX, LINE,
+    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TURNS, WINDOW_GRAIN,
+};
+use crate::{
+    engine::view::WorkerId,
+    service::{
+        client::{
+            fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
+        },
+        proto::{
+            busy, controller_frame, decide_answer, decision, gateway_frame, gateway_veto, released,
+            ControllerFrame, DecideAnswer, DecideRequest, Decision, GatewayFrame, GatewayVeto,
+            HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion, Welcome,
+        },
+        protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
+    },
+};
+
+#[derive(Debug)]
+pub(super) struct Shared {
+    pub(super) state: Mutex<State>,
+    // Held over a session's open: one dial at a time.
+    pub(super) dialing: AsyncMutex<()>,
+    // The document the controller pushed last, for the link's holder.
+    pub(super) spec: watch::Sender<Option<Arc<SpecPush>>>,
+    // Whether the host turned the saying of its breaker vetoes on
+    // (`Link::say_breaker_vetoes`). It is never turned off.
+    pub(super) says_breaker: AtomicBool,
+    // The key of each worker a page can name, as the link's keeper told it
+    // (`Link::key_row`). A lock of its own: a hello reads it and the
+    // keeper writes it, and no request's road takes it.
+    pub(super) keys: Mutex<Keys>,
+}
+
+/// A session's place until its start. Dropped ahead of that, by an open
+/// that failed or by a caller that left, it lets the session go.
+#[derive(Debug)]
+pub(super) struct SessionPlace<'a> {
+    shared: &'a Shared,
+    pub(super) session: u64,
+}
+
+impl Drop for SessionPlace<'_> {
+    fn drop(&mut self) {
+        self.shared.unseat(self.session);
+    }
+}
+
+/// A length in the microseconds a veto's field holds, and the field's most
+/// where it is longer.
+fn micros(length: Duration) -> u32 {
+    u32::try_from(length.as_micros()).unwrap_or(u32::MAX)
+}
+
+/// A report as its session says it after a wait in the line. A completion
+/// that waited past the grace period goes as an expired release: its lease
+/// ends, and the controller reads no outcome as one of the instant it
+/// arrives. Every other report goes as it was made.
+fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
+    match frame {
+        gateway_frame::Frame::Completed(completed) if late => {
+            gateway_frame::Frame::Released(Released {
+                what: Some(released::What::LeaseId(completed.lease_id)),
+                reason: released::Reason::Expired.into(),
+                side: completed.side,
+            })
+        }
+        frame => frame,
+    }
+}
+
+impl Shared {
+    /// A link's state ahead of its first session.
+    pub(super) fn new() -> Arc<Self> {
+        // No session is seated: who waits for one's end returns at once.
+        let (_, stopped) = watch::channel(());
+        Arc::new(Self {
+            state: Mutex::new(State {
+                floor: 0,
+                open: None,
+                seated: None,
+                ended: None,
+                cut: 0,
+                session: 0,
+                welcome: Arc::default(),
+                stopped,
+                line: VecDeque::new(),
+                dropped: 0,
+                generation: 0,
+                vetoes: FxHashMap::default(),
+                unanswered: Unanswered::default(),
+                leases: FxHashMap::default(),
+                decodes: FxHashMap::default(),
+                pins: Pins::default(),
+                paged: false,
+                unpaged: false,
+                tickets: FxHashMap::default(),
+                turned: Vec::new(),
+                gone: VecDeque::new(),
+            }),
+            dialing: AsyncMutex::new(()),
+            spec: watch::Sender::new(None),
+            says_breaker: AtomicBool::new(false),
+            keys: Mutex::default(),
+        })
+    }
+
+    /// Seats the link's next session and lets go the one before it. Answers
+    /// the session's seat, and the floor its hello states: the link's
+    /// floor never falls. The session stands once its welcome comes
+    /// ([`Self::start`]).
+    ///
+    /// On a link that says its breaker's vetoes itself
+    /// ([`Link::say_breaker_vetoes`]), the vetoes of the breaker's kind
+    /// leave the table here. Each was counted by the welcome of a session
+    /// that is let go, and the next welcome can name another gateway. So
+    /// the next hello lists none of them, and the controller lifts each
+    /// for the gateway it welcomes that session as.
+    ///
+    /// [`Link::say_breaker_vetoes`]: super::Link::say_breaker_vetoes
+    pub(super) fn seat(
+        &self,
+        stub: Stub,
+        floor: u64,
+        reports: mpsc::Sender<gateway_frame::Frame>,
+        requests: mpsc::UnboundedSender<DecideRequest>,
+    ) -> (SessionPlace<'_>, u64) {
+        let (stop, stopped) = watch::channel(());
+        let mut state = self.state.lock();
+        let before = (state.close(Error::Redialed), state.seated.take());
+        if self.says_breaker.load(Ordering::Relaxed) {
+            let breaker = gateway_veto::Kind::Breaker;
+            state.vetoes.retain(|(_, kind), _| *kind != breaker);
+        }
+        state.floor = state.floor.max(floor);
+        state.session += 1;
+        state.stopped = stopped;
+        state.seated = Some(Open {
+            stub,
+            reports,
+            requests,
+            credit: 0,
+            pending: FxHashMap::default(),
+            _stop: stop,
+        });
+        let (session, floor) = (state.session, state.floor);
+        drop(state);
+        drop(before);
+        let seat = SessionPlace {
+            shared: self,
+            session,
+        };
+        (seat, floor)
+    }
+
+    /// Lets go the session `session` where it has not started. The line
+    /// stands as it was.
+    fn unseat(&self, session: u64) {
+        let mut state = self.state.lock();
+        let seated = if state.session == session {
+            state.seated.take()
+        } else {
+            None
+        };
+        drop(state);
+        drop(seated);
+    }
+
+    /// The frames of the session `session`: `first`, its hello with the
+    /// pages behind it, then what its queue takes, numbered on from them.
+    /// So no frame of the queue stands between two pages.
+    pub(super) fn session_frames(
+        self: &Arc<Self>,
+        session: u64,
+        first: Vec<GatewayFrame>,
+        queued: mpsc::Receiver<gateway_frame::Frame>,
+    ) -> impl Stream<Item = GatewayFrame> + use<> {
+        let shared = Arc::downgrade(self);
+        let mut seq = first.last().map_or(0, |last| last.seq);
+        iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
+            let shared = shared.upgrade()?;
+            let state = shared.state.lock();
+            state.holds(session).then_some(())?;
+            seq += 1;
+            Some(numbered(seq, state.floor, frame))
+        }))
+    }
+
+    pub(super) fn decide_requests(
+        self: &Arc<Self>,
+        session: u64,
+        queued: mpsc::UnboundedReceiver<DecideRequest>,
+    ) -> impl Stream<Item = DecideRequest> + use<> {
+        let shared = Arc::downgrade(self);
+        UnboundedReceiverStream::new(queued).map_while(move |request| {
+            let held = shared.upgrade()?.state.lock().holds(session);
+            held.then_some(request)
+        })
+    }
+
+    /// The welcome of the session `session` came: the session stands from
+    /// here with its credit, and its two readers start. The reports that
+    /// waited are queued first, in their order. A queue whose stream is
+    /// gone takes none of them: they keep their place for the session
+    /// after. Each ticket the link holds a waiter for is asked again
+    /// ([`State::asks_again`]). None where the session was let go
+    /// meanwhile.
+    pub(super) fn start(
+        self: &Arc<Self>,
+        session: u64,
+        welcome: Welcome,
+        term: u64,
+        controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
+        decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
+    ) -> Option<[JoinHandle<()>; 2]> {
+        let (stopped, line) = {
+            let mut state = self.state.lock();
+            if state.session != session {
+                return None;
+            }
+            let mut open = state.seated.take()?;
+            // The grace period the waiting reports' leases lived under.
+            let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
+            let mut line = mem::take(&mut state.line);
+            while let Some((made, frame)) = line.pop_front() {
+                let late = made.elapsed() >= grace;
+                let lease = ended(&frame);
+                // The line is no longer than half the session's queue, so
+                // only a queue whose stream is gone refuses. What it
+                // refuses waits for the next session with the rest, as a
+                // report made on this one does.
+                if let Err(refused) = open.reports.try_send(waited(frame, late)) {
+                    line.push_front((made, refused.into_inner()));
+                    state.line = mem::take(&mut line);
+                    break;
+                }
+                state.left(lease);
+            }
+            if term >= state.floor {
+                state.floor = term;
+                open.credit = welcome.decide_window;
+            }
+            state.unpaged = false;
+            state.welcome = Arc::new(welcome);
+            state.open = Some(open);
+            state.ended = None;
+            state.asks_again();
+            (state.stopped.clone(), line)
+        };
+        // The line's buffer is freed outside the lock.
+        drop(line);
+        Some([
+            self.reader(
+                session,
+                stopped.clone(),
+                controller,
+                Self::read_session,
+                SESSION_ENDED,
+            ),
+            self.reader(session, stopped, decisions, Self::read_decide, DECIDE_ENDED),
+        ])
+    }
+
+    pub(super) fn stands(&self) -> bool {
+        self.state.lock().open.is_some()
+    }
+
+    /// Takes the queues and waiters of the session `session` together,
+    /// then drops them outside the lock. Neither stream can send new
+    /// frames past this point. The end that takes them writes why: a later
+    /// end finds none, and its cause is dropped. So is the end of a
+    /// session that is not the one seated last.
+    pub(super) fn end(mut state: MutexGuard<'_, State>, session: u64, why: Error) {
+        let open = if state.session == session {
+            state.close(why)
+        } else {
+            None
+        };
+        drop(state);
+        drop(open);
+    }
+
+    /// The hello of the link's next session, and the pages behind it. The
+    /// hello states the generation the holder took last, and lists the
+    /// vetoes that stand with the time each has left. A veto whose end
+    /// passed leaves the table here.
+    ///
+    /// Where the session's controller reads pages ([`State::listed`]) the
+    /// hello counts the sides the link holds, a pair's lease as two, and
+    /// the pages list them:
+    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded. The
+    /// table is copied under the lock, and the frames are made outside it.
+    /// A side is listed dispatched where its `Dispatched` was reported, on
+    /// the worker that report named, and waiting on the first target of
+    /// its pick otherwise. A pair's decode that no call issued is listed
+    /// chosen, on the decode its first decision named.
+    ///
+    /// The hello counts the link's pins too ([`Pins`]), and pages of their
+    /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
+    /// last page of all says so.
+    ///
+    /// The hello says whether it and its pages state all the link holds
+    /// (`Hello.resume`, the last word of [`State::listed`]). Behind one
+    /// that says so and counts nothing, its controller releases each
+    /// dispatched side it still holds of the gateway, those of an earlier
+    /// process under the gateway's name among them.
+    ///
+    /// Each side and each pin states the key of its worker, where the
+    /// link's keys hold it ([`Keys`]): read under the keys' own lock,
+    /// behind the state's.
+    pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
+        let now = Instant::now();
+        let (generation, vetoes, (held, mut pins, states_all)) = {
+            let mut state = self.state.lock();
+            state.vetoes.retain(|_, end| *end > now);
+            let vetoes = state
+                .vetoes
+                .iter()
+                .map(|(&(worker, kind), end)| VetoAssertion {
+                    worker_id: worker.0,
+                    kind: kind.into(),
+                    remaining_micros: micros(end.duration_since(now)),
+                })
+                .collect();
+            (state.generation, vetoes, state.listed(offered, now))
+        };
+        let mut first = hello(gateway_id, floor, generation, vetoes);
+        if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
+            said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+            said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+            said.resume = states_all;
+        }
+        let mut pages = Vec::new();
+        let (mut page, mut size) = (HelloPage::default(), 0);
+        let keys = self.keys.lock();
+        for (at, lease) in held.iter().enumerate() {
+            let mut said = lease.asserted(now);
+            said.worker_key = keys.of(said.worker_id);
+            let body = said.encoded_len();
+            // An entry of the page's list, with its tag and its length.
+            size += 1 + length_delimiter_len(body) + body;
+            page.leases.push(said);
+            // The page leaves where one entry more could pass a bound.
+            let whole = page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME;
+            if whole || at + 1 == held.len() {
+                pages.push(mem::take(&mut page));
+                size = 0;
+            }
+        }
+        for pin in &mut pins {
+            pin.worker_key = keys.of(pin.worker_id);
+        }
+        drop(keys);
+        for listed in pins.chunks(PAGE_PINS) {
+            pages.push(HelloPage {
+                pins: listed.to_vec(),
+                ..HelloPage::default()
+            });
+        }
+        if let Some(last) = pages.last_mut() {
+            last.last = true;
+        }
+        let mut seq = first.seq;
+        let mut frames = vec![first];
+        for page in pages {
+            seq += 1;
+            frames.push(numbered(seq, floor, gateway_frame::Frame::HelloPage(page)));
+        }
+        frames
+    }
+
+    /// A veto's write: the table first, then a frame ([`Link::veto`]).
+    /// `window` is the crate's own saying of a breaker's open window, said
+    /// once a window ([`Link::veto_window`]), with the workers it is said
+    /// beside and the session they were found under. Nothing is written
+    /// where that session no longer stands, or where the table holds that
+    /// veto to the same end or a later one, or a veto of any kind on one
+    /// of those workers.
+    ///
+    /// [`Link::veto`]: super::Link::veto
+    /// [`Link::veto_window`]: super::Link::veto_window
+    pub(super) fn veto(
+        &self,
+        worker: WorkerId,
+        kind: gateway_veto::Kind,
+        standing: Duration,
+        window: Option<(&[WorkerId], u64)>,
+    ) -> Result<(), VetoRefused> {
+        if kind == gateway_veto::Kind::Unspecified {
+            return Err(VetoRefused::NoKind);
+        }
+        // Zero alone lifts: a shorter length than the field counts is said
+        // as the least it counts.
+        let for_micros = if standing.is_zero() {
+            0
+        } else {
+            micros(standing).max(1)
+        };
+        let key = (worker, kind);
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        // A window's veto was counted by one session's welcome, and that
+        // session takes it or none does. A session stands under the number
+        // seated last, and this lock seats and starts each.
+        if window.is_some_and(|(_, session)| state.open.is_none() || state.session != session) {
+            return Ok(());
+        }
+        // The table first, a queue second. A hello built behind this lists
+        // the veto, and a session seated ahead of it takes the frame: the
+        // controller is told by one of them, or by both.
+        if for_micros == 0 {
+            state.vetoes.remove(&key);
+        } else {
+            let end = now + Duration::from_micros(for_micros.into());
+            // One frame a window: the table holds this window's veto, to
+            // an end inside the grain of this one, or a later veto.
+            let stands = |held: &Instant| *held + WINDOW_GRAIN >= end;
+            if window.is_some() && state.vetoes.get(&key).is_some_and(stands) {
+                return Ok(());
+            }
+            // A window's veto is said beside workers that bear no veto of
+            // any kind: read here, under the lock of the write.
+            let vetoed = |row: &WorkerId| state.vetoed(*row, now);
+            if window.is_some_and(|(beside, _)| beside.iter().any(vetoed)) {
+                return Ok(());
+            }
+            if state.vetoes.len() >= VETOES_MAX && !state.vetoes.contains_key(&key) {
+                state.vetoes.retain(|_, end| *end > now);
+                if state.vetoes.len() >= VETOES_MAX {
+                    return Err(VetoRefused::Full);
+                }
+            }
+            state.vetoes.insert(key, end);
+        }
+        let frame = gateway_frame::Frame::Veto(GatewayVeto {
+            worker_id: worker.0,
+            kind: kind.into(),
+            for_micros,
+            clear: for_micros == 0,
+        });
+        // The seated session's queue leaves behind its hello, so a veto
+        // said ahead of the welcome is lost by neither. That queue keeps
+        // the line's room free: the session's start sends the reports that
+        // waited first, and counts on that room. A veto waits for no
+        // session: the next hello lists what stands.
+        let (queue, spare) = match (state.open.as_ref(), state.seated.as_ref()) {
+            (Some(open), _) => (&open.reports, 0),
+            (None, Some(seated)) => (&seated.reports, LINE),
+            (None, None) => return Ok(()),
+        };
+        let sent = if queue.capacity() > spare {
+            queue.try_send(frame)
+        } else {
+            Err(mpsc::error::TrySendError::Full(frame))
+        };
+        if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
+            return Ok(());
+        }
+        // A queue with no room to spare ends the session, as a full one
+        // does under a report. One whose welcome has not come is let go.
+        let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        drop(state);
+        drop(gone);
+        Ok(())
+    }
+
+    /// Why the session `session` did not start: the link's next dial took
+    /// its place, or a veto said ahead of its welcome met a queue with no
+    /// room to spare and let it go.
+    pub(super) fn unstarted(&self, session: u64) -> Error {
+        if self.state.lock().session == session {
+            Error::FrameQueueFull
+        } else {
+            Error::Redialed
+        }
+    }
+
+    pub(super) fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
+        let mut state = self.state.lock();
+        if taken.is_ok() {
+            state.generation = generation;
+        }
+        let frame = gateway_frame::Frame::SpecAck(SpecAck {
+            generation,
+            accepted: taken.is_ok(),
+            error: taken.err().unwrap_or_default(),
+        });
+        // An answer waits for no session: the next hello states what the
+        // holder runs.
+        let Some(open) = state.open.as_ref() else {
+            return;
+        };
+        // A full queue ends the session, as it does under a report.
+        if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send(frame) {
+            let full = state.close(Error::FrameQueueFull);
+            drop(state);
+            drop(full);
+        }
+    }
+
+    /// Queues `frame`, and keeps the table of the sides a hello lists by
+    /// it. A dispatch marks its side with the target it names, in a queue
+    /// or in the line: the request was sent, whenever the controller hears
+    /// of it. Where the side's lease states a session key, that target is
+    /// the key's pin from here on ([`Pins::sent`]). An end takes its side
+    /// out of the table where a session's queue takes the report: one that
+    /// waits in the line stays listed, so the next session's controller
+    /// holds the side when its end comes.
+    pub(super) fn report(&self, frame: gateway_frame::Frame) {
+        let mut state = self.state.lock();
+        if let gateway_frame::Frame::Dispatched(sent) = &frame {
+            let held = match sent.side() {
+                Side::Decode => {
+                    let decode = state.decodes.get_mut(&sent.lease_id);
+                    decode.map(|decode| &mut decode.side)
+                }
+                // An encode's dispatch is of no side the table holds.
+                Side::Encode => None,
+                _ => state.leases.get_mut(&sent.lease_id),
+            };
+            let named = held.and_then(|held| held.dispatched(sent.target_index));
+            if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
+                state.pins.sent(key, target, Instant::now());
+            }
+        }
+        let lease = ended(&frame);
+        let Some(open) = state.open.as_ref() else {
+            state.wait(frame);
+            return;
+        };
+        match open.reports.try_send(frame) {
+            Ok(()) => state.left(lease),
+            // The session took no report for as long as its queue covers:
+            // it ends, and this report waits for the next one.
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                let full = state.close(Error::FrameQueueFull);
+                state.wait(frame);
+                drop(state);
+                drop(full);
+            }
+            // The session's stream is gone, and its reader has yet to say
+            // so.
+            Err(mpsc::error::TrySendError::Closed(frame)) => state.wait(frame),
+        }
+    }
+
+    /// [`Link::tell`], under the one lock every report is queued under.
+    ///
+    /// [`Link::tell`]: super::Link::tell
+    pub(super) fn tell(&self, frame: gateway_frame::Frame) {
+        let state = self.state.lock();
+        let Some(open) = state.open.as_ref() else {
+            return;
+        };
+        // The reports keep half of the queue: a tell takes none of it.
+        let queue = &open.reports;
+        if queue.capacity() > queue.max_capacity() / 2 {
+            // A queue whose stream is gone takes nothing.
+            let _ = queue.try_send(frame);
+        }
+    }
+
+    /// [`Self::queued`] for an ask that waits inside its call: its record
+    /// borrows this state. In line: the call is the registration's alone.
+    #[inline(always)]
+    pub(super) fn begin(
+        &self,
+        request: DecideRequest,
+        deadline: Option<Instant>,
+        cut: usize,
+    ) -> Result<Pending<&Self>, DecisionUnavailable> {
+        let (session, id, answer) = self.queued(request, deadline, cut)?;
+        Ok(Pending {
+            shared: self,
+            session,
+            id,
+            deadline,
+            answer,
+        })
+    }
+
+    /// Registers the ask of `request` under `deadline` and queues its
+    /// frame. It answers the session the ask went out on, its id and the
+    /// end its answer comes to. An asker's record keeps the three under
+    /// its own hold of this state ([`Pending`]): a borrow for an ask that
+    /// waits inside its call, and a count of the state for one that
+    /// outlives the call ([`Kept`]). So one body registers an ask under
+    /// either hold.
+    ///
+    /// [`Kept`]: super::Kept
+    pub(super) fn queued(
+        &self,
+        mut request: DecideRequest,
+        deadline: Option<Instant>,
+        mut cut: usize,
+    ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let protocol = state.welcome.protocol;
+        let open = state.open.as_mut().ok_or(DecisionUnavailable::Ended)?;
+        // A controller on a protocol that reads no demand would decide the
+        // request among the workers its demand rules out: it is sent none.
+        // Neither is one whose welcome chose a version the hello did not
+        // offer. Read under the lock the ask is queued under, so the welcome
+        // is the one of the session that takes the frame.
+        if !reads_demands(protocol) && states_demand(&request) {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
+        }
+        // Such a controller may predate a decode call's word, and would
+        // decide the frame that names a lease as a new pair's.
+        if !reads_demands(protocol) && request.decode_of.is_some() {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
+        }
+        // A controller on a protocol that reads no named profile holds no
+        // document that lets a request name one: it decides the request by
+        // its binding's profile, as it would with the field unread. The
+        // name leaves the frame, which only shrinks under its fitted size.
+        if !reads_names(protocol) {
+            request.named_profile.clear();
+        }
+        if open.pending.contains_key(request.request_id.as_slice()) {
+            return Err(DecisionUnavailable::InFlight);
+        }
+        if open.credit == 0 {
+            return Err(DecisionUnavailable::NoCredit);
+        }
+        let id = Id::of(request.request_id.as_slice());
+        // The word of an ask sent again leaves with the frame queued under
+        // its id, once. An ask refused above, or by a queue that is gone,
+        // keeps the id for the next one.
+        let again = state.unanswered.holds(&id);
+        if again && !request.again {
+            request.again = true;
+            // The frame was fitted without the word. Its two bytes can take
+            // a frame at the call's size over it, and a frame over the size
+            // ends the stream: the frame is fitted again with them.
+            cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
+        }
+        let back = request.decode_of.filter(|_| request.again);
+        if open.requests.send(request).is_err() {
+            return Err(DecisionUnavailable::Ended);
+        }
+        if again {
+            state.unanswered.said(id.as_slice());
+        }
+        // The word beside a decode call takes that side's last issue back.
+        if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
+            decode.taken_back();
+        }
+        open.credit -= 1;
+        // A reader takes this same lock before it can deliver an answer.
+        let (sender, answer) = oneshot::channel();
+        open.pending.insert(
+            id.clone(),
+            Waiting {
+                deadline,
+                answer: Some(sender),
+                answered: false,
+            },
+        );
+        // The cut of an ask is counted once the ask is queued.
+        state.cut += cut;
+        Ok((state.session, id, answer))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "dropping the link closes its streams and wakes both readers"
+    )]
+    fn reader<T>(
+        self: &Arc<Self>,
+        session: u64,
+        mut stopped: watch::Receiver<()>,
+        frames: impl Stream<Item = Result<T, Status>> + Send + 'static,
+        read: fn(&Self, u64, T),
+        clean_end: &'static str,
+    ) -> JoinHandle<()>
+    where
+        T: Send + 'static,
+    {
+        // The readers hold the link only while handling a frame. Dropping
+        // the last handle drops the queues and wakes both readers.
+        let shared = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut frames = pin!(frames);
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => break,
+                    next = frames.next() => next,
+                };
+                let Some(shared) = shared.upgrade() else {
+                    break;
+                };
+                let status = match next {
+                    Some(Ok(frame)) => {
+                        read(&shared, session, frame);
+                        continue;
+                    }
+                    Some(Err(status)) => status,
+                    None => Status::ok(clean_end),
+                };
+                Self::end(shared.state.lock(), session, status.into());
+                break;
+            }
+        })
+    }
+
+    pub(super) fn read_session(&self, session: u64, frame: ControllerFrame) {
+        let mut state = self.state.lock();
+        // A frame its reader held across its session's end.
+        if state.session != session {
+            return;
+        }
+        let (term, floor) = (frame.term, state.floor);
+        if state.observe(term).is_none() {
+            Self::end(state, session, Error::BelowFloor { term, floor });
+            return;
+        }
+        match frame.frame {
+            Some(controller_frame::Frame::NotLeader(told)) => {
+                Self::end(state, session, Error::NotLeader(told.leader_address));
+            }
+            // The holder reads the last push: a later one replaces it. The
+            // one it replaced is freed outside the lock.
+            Some(controller_frame::Frame::Spec(push)) => {
+                let before = self.spec.send_replace(Some(Arc::new(push)));
+                drop(state);
+                drop(before);
+            }
+            // The turns of tickets this host holds. A turn the link has no
+            // room to keep ends the session, as a full report queue does.
+            // The next session is told every turn that stands again, so
+            // the turns kept here go with this one.
+            Some(controller_frame::Frame::Turns(turns)) => {
+                let now = Instant::now();
+                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                    state.turned.clear();
+                    Self::end(state, session, Error::FrameQueueFull);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+        let mut state = self.state.lock();
+        // A frame its reader held across its session's end. The next
+        // session's credit and asks are none of its.
+        if state.session != session {
+            return;
+        }
+        let (term, floor) = (frame.term, state.floor);
+        let Some(open) = state.observe(term) else {
+            Self::end(state, session, Error::BelowFloor { term, floor });
+            return;
+        };
+        let answer = match frame.answer {
+            Some(decide_answer::Answer::Credit(credit)) => {
+                open.credit = open.credit.saturating_add(credit.window);
+                return;
+            }
+            Some(decide_answer::Answer::Decision(decision)) => {
+                Answer::Decision(decision, frame.encode)
+            }
+            Some(decide_answer::Answer::Busy(busy)) if busy.reason() != busy::Reason::NotLeader => {
+                Answer::Busy(busy)
+            }
+            Some(decide_answer::Answer::Busy(_)) => {
+                Self::end(state, session, Error::NotLeader(String::new()));
+                return;
+            }
+            None => {
+                let nothing = "an answer of the decide stream carries nothing";
+                Self::end(state, session, Error::NoDecision(nothing.to_owned()));
+                return;
+            }
+        };
+        let id = frame.request_id.as_slice();
+        // A lease its asker takes is held from here, for the next hello's
+        // pages: read ahead of the hand-over, entered behind it. An asker
+        // that leaves with no handle gives the lease back by a report,
+        // which takes the entry out.
+        let held = match &answer {
+            Answer::Decision(decision, _) => {
+                let asked = open.pending.get_key_value(id);
+                asked.and_then(|(request, _)| Held::of(decision, request))
+            }
+            Answer::Busy(_) => None,
+        };
+        let waiting = open.pending.get_mut(id);
+        // An asker that left ahead of this answer kept its id for it.
+        let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
+        let undelivered = match waiting.and_then(Waiting::take) {
+            Some(sender) => sender.send(answer).err(),
+            None => Some(answer),
+        };
+        if left {
+            open.pending.remove(id);
+        }
+        if let (Some((lease, own, decode)), None) = (held, &undelivered) {
+            state.enter(lease, own, decode);
+        }
+        drop(state);
+        if let Some(Answer::Decision(decision, _)) = undelivered {
+            self.release(decision);
+        }
+    }
+
+    pub(super) fn release(&self, decision: Decision) {
+        let mut leases = decision.leases.iter().peekable();
+        while let Some(lease) = leases.next() {
+            // A pair's two sides come under one id. One frame that names no
+            // side gives back both bookings, whatever label each came
+            // under.
+            let pair = leases.next_if(|next| next.id == lease.id).is_some();
+            let side = if pair {
+                Side::Unspecified
+            } else {
+                lease.side()
+            };
+            let frame = gateway_frame::Frame::Released(Released {
+                what: Some(released::What::LeaseId(lease.id)),
+                reason: released::Reason::LateDecision.into(),
+                // An unknown side gives back the whole lease.
+                side: side.into(),
+            });
+            self.report(frame);
+        }
+        // A queue bears no lease: its ticket is given up by name where no
+        // request of this host waits on it ([`Link::waited_on`]). A ticket
+        // on file here is its request's still, which asks again with it.
+        // The link lets the ticket go, as where its host gives one up: a
+        // turn that crosses the word takes no place among the turns kept.
+        if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {
+            let ticket = queue.ticket;
+            if ticket != 0 && !self.waited_on(ticket) {
+                self.lets_go(ticket);
+                self.report(gateway_frame::Frame::Released(Released {
+                    what: Some(released::What::Ticket(ticket)),
+                    reason: released::Reason::LateDecision.into(),
+                    side: Side::Unspecified.into(),
+                }));
+            }
+        }
+    }
+
+    pub(super) fn waited_on(&self, id: u64) -> bool {
+        self.state.lock().tickets.contains_key(&id)
+    }
+
+    /// [`Link::lets_go`], for the link's own reader too: it gives up the
+    /// ticket of a late queue ([`Self::release`]).
+    ///
+    /// [`Link::lets_go`]: super::Link::lets_go
+    pub(super) fn lets_go(&self, id: u64) {
+        let mut state = self.state.lock();
+        state.tickets.remove(&id);
+        state.turned.retain(|(told, _)| *told != id);
+        state.gone.push_front(id);
+        state.gone.truncate(TURNS);
+    }
+}
+
+/// An asker's record of one ask that is out. `S` is its hold of the
+/// link's state: a borrow for an ask that waits inside its call, and a
+/// count of the state for one that outlives the call ([`Kept`]).
+///
+/// [`Kept`]: super::Kept
+#[derive(Debug)]
+pub(super) struct Pending<S: Deref<Target = Shared>> {
+    pub(super) shared: S,
+    // The session the ask went out on.
+    pub(super) session: u64,
+    pub(super) id: Id,
+    // The deadline the ask was registered under, or the earlier one the
+    // asker of a kept ask held its wait to.
+    pub(super) deadline: Option<Instant>,
+    pub(super) answer: oneshot::Receiver<Answer>,
+}
+
+impl<S: Deref<Target = Shared>> Pending<S> {
+    /// Waits for the ask's answer, to the deadline it was registered
+    /// under. No answer by then is [`DecisionUnavailable::Late`]. A
+    /// session's end that the wait sees first is
+    /// [`DecisionUnavailable::Ended`].
+    ///
+    /// The wait takes the record by value. So the asker leaves at every
+    /// end of the wait: with its answer, at its deadline, at its session's
+    /// end, or where its caller drops the wait. An id it leaves ahead of
+    /// its answer stays taken until that answer arrives.
+    pub(super) async fn wait(mut self) -> Result<Answer, DecisionUnavailable> {
+        let answer = match self.deadline {
+            Some(at) => timeout_at(at, &mut self.answer)
+                .await
+                .map_err(|_| DecisionUnavailable::Late)?,
+            None => (&mut self.answer).await,
+        };
+        answer.map_err(|_| DecisionUnavailable::Ended)
+    }
+}
+
+impl<S: Deref<Target = Shared>> Drop for Pending<S> {
+    fn drop(&mut self) {
+        self.answer.close();
+        let mut state = self.shared.state.lock();
+        // A later session's table holds nothing of this ask.
+        let own = state.session == self.session;
+        if let Some(open) = state.open.as_mut().filter(|_| own) {
+            match open.pending.get_mut(self.id.as_slice()) {
+                // The asker leaves ahead of its answer. The id stays taken
+                // until that answer arrives: an ask under it in between
+                // would take an answer made for this one.
+                Some(waiting) if !waiting.answered => waiting.answer = None,
+                _ => {
+                    open.pending.remove(self.id.as_slice());
+                }
+            }
+        }
+        drop(state);
+        // A send that won the race with close may still be in the channel.
+        if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
+            self.shared.release(decision);
+        }
+    }
+}

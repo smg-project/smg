@@ -15,6 +15,8 @@
 //! streamed success is not parsed and keeps its estimate, as do a buffered
 //! success whose usage cannot be read and every failure.
 
+use std::{borrow::Cow, fmt};
+
 use axum::{
     body::{to_bytes, Body},
     response::Response,
@@ -39,9 +41,13 @@ use openai_protocol::{
     },
     systemone::SystemOneRequest,
 };
-use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde::{
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserializer,
+};
+use serde_json::Value;
 
+use super::usage::{body_usage, generate_counts, Count, GenerateCounts, UsageCounts};
 #[cfg(test)]
 use crate::routers::common::request_lease::test_probe::DropProbeRequest;
 use crate::{
@@ -340,12 +346,162 @@ fn json_words(value: &Value) -> usize {
 /// between spaces and JSON punctuation, so a cut-off compact object still
 /// counts its keys and values.
 fn argument_words(arguments: &str) -> usize {
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(value) => json_words(&value),
-        Err(_) => arguments
+    json_text_words(arguments).unwrap_or_else(|_| {
+        arguments
             .split(|c: char| c.is_whitespace() || "{}[]:,\"".contains(c))
             .filter(|word| !word.is_empty())
-            .count(),
+            .count()
+    })
+}
+
+/// The [`json_words`] of a JSON text, counted as the parser reads it: no
+/// value is built, and a string or key with no escape in it is lent by the
+/// text.
+fn json_text_words(text: &str) -> serde_json::Result<usize> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let words = JsonWords {
+        keys: &mut Vec::new(),
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(words)
+}
+
+/// The key `serde_json` (its `raw_value` feature) reads an object by as the
+/// JSON text of its one value: a `Value` parses
+/// `{"$serde_json::private::RawValue": "[1, 2]"}` as `[1, 2]`.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// The words of the value the parser reads next. `keys` holds the keys of
+/// the objects the parser is inside, each with the words of its value, the
+/// innermost object's last.
+struct JsonWords<'a, 'de> {
+    keys: &'a mut Vec<(Cow<'de, str>, usize)>,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+        Ok(word_count(text))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<usize, A::Error> {
+        let mut words = 0;
+        while let Some(item) = items.next_element_seed(JsonWords {
+            keys: &mut *self.keys,
+        })? {
+            words += item;
+        }
+        Ok(words)
+    }
+
+    /// A key the object repeats counts once, with its last value, as a
+    /// parsed map keeps it.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let start = self.keys.len();
+        while let Some(key) = map.next_key_seed(Key)? {
+            if self.keys.len() == start && key == RAW_VALUE_TOKEN {
+                return map.next_value_seed(RawText);
+            }
+            let words = map.next_value_seed(JsonWords {
+                keys: &mut *self.keys,
+            })?;
+            self.keys.push((key, words));
+        }
+        let fields = &mut self.keys[start..];
+        // A stable sort: of a repeated key, the last value stays last.
+        fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let words = fields
+            .chunk_by(|(a, _), (b, _)| a == b)
+            .filter_map(<[_]>::last)
+            .map(|(key, words)| word_count(key) + words)
+            .sum();
+        self.keys.truncate(start);
+        Ok(words)
+    }
+}
+
+/// An object's key, lent by the text where it holds no escape.
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(key))
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(key.to_owned()))
+    }
+}
+
+/// The value of an object keyed by [`RAW_VALUE_TOKEN`]: a string whose JSON
+/// text counts as the object.
+struct RawText;
+
+impl<'de> DeserializeSeed<'de> for RawText {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for RawText {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON text")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+        json_text_words(text).map_err(E::custom)
     }
 }
 
@@ -374,7 +530,7 @@ pub(crate) struct TenantReservation {
 pub(crate) struct TenantEstimate<'a> {
     manager: &'a RateLimitManager,
     tenant_meta: &'a TenantRequestMeta,
-    estimated_input_tokens: u32,
+    pub(crate) estimated_input_tokens: u32,
     samples_per_prompt: u32,
 }
 
@@ -511,38 +667,26 @@ fn hold_in_body(response: Response, attachment: ReservationAttachment) -> Respon
 /// reports none of these whole. Which of the input the engine served from
 /// its cache is not recorded; which of the output it counted as reasoning
 /// is recorded on `/v1/interactions` only.
-fn usage_from_body(route: &str, samples_per_prompt: u32, body: &[u8]) -> Option<UsageSettlement> {
+pub(crate) fn usage_from_body(
+    route: &str,
+    samples_per_prompt: u32,
+    body: &[u8],
+) -> Option<UsageSettlement> {
     if route == "/generate" {
-        let value: Value = serde_json::from_slice(body).ok()?;
-        return generate_usage(&value, samples_per_prompt);
+        return generate_usage(generate_counts(body)?, samples_per_prompt);
     }
-    // The answer's `usage` object alone is read into a value; the rest of
+    // The counts of the answer's `usage` object alone are read; the rest of
     // the document (the choices, the text) is scanned past, not built.
-    #[derive(Deserialize)]
-    struct UsageOnly<'a> {
-        #[serde(borrow)]
-        usage: Option<&'a RawValue>,
-    }
-    let usage: Value = serde_json::from_str(
-        serde_json::from_slice::<UsageOnly<'_>>(body)
-            .ok()?
-            .usage?
-            .get(),
-    )
-    .ok()?;
-    let usage = &usage;
+    let usage = &body_usage(body)?;
     let (input, output) = match route {
         "/v1/embeddings" | "/v1/classify" => (
-            as_u32(usage.get("prompt_tokens")?)?,
-            count_or_zero(usage, "completion_tokens")?,
+            usage.prompt_tokens.as_u32()?,
+            count_or_zero(usage.completion_tokens)?,
         ),
-        "/v1/messages" => (
-            messages_input_tokens(usage)?,
-            as_u32(usage.get("output_tokens")?)?,
-        ),
+        "/v1/messages" => (messages_input_tokens(usage)?, usage.output_tokens.as_u32()?),
         "/v1/interactions" => return interactions_usage(usage),
-        _ => token_pair(usage, "prompt_tokens", "completion_tokens")
-            .or_else(|| token_pair(usage, "input_tokens", "output_tokens"))?,
+        _ => token_pair(usage.prompt_tokens, usage.completion_tokens)
+            .or_else(|| token_pair(usage.input_tokens, usage.output_tokens))?,
     };
     Some(UsageSettlement {
         actual_input_tokens: input,
@@ -559,26 +703,14 @@ fn usage_from_body(route: &str, samples_per_prompt: u32, body: &[u8]) -> Option<
 /// `samples_per_prompt` entries repeats its count, so the prompts' sum is
 /// the entries' sum over that. `None` for an answer whose entries do not
 /// come `samples_per_prompt` to a prompt.
-fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlement> {
-    let items = match value {
-        Value::Array(items) if !items.is_empty() => items.as_slice(),
-        Value::Array(_) => return None,
-        item => std::slice::from_ref(item),
-    };
+fn generate_usage(counts: GenerateCounts, samples_per_prompt: u32) -> Option<UsageSettlement> {
     let samples = u64::from(samples_per_prompt.max(1));
-    if !(items.len() as u64).is_multiple_of(samples) {
+    if !counts.entries.is_multiple_of(samples) {
         return None;
     }
-    let (mut prompts, mut completions) = (0u64, 0u64);
-    for item in items {
-        let (prompt, completion) =
-            token_pair(item.get("meta_info")?, "prompt_tokens", "completion_tokens")?;
-        prompts += u64::from(prompt);
-        completions += u64::from(completion);
-    }
     Some(UsageSettlement {
-        actual_input_tokens: u32::try_from(prompts.div_ceil(samples)).ok()?,
-        completion_tokens: u32::try_from(completions).ok()?,
+        actual_input_tokens: u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?,
+        completion_tokens: u32::try_from(counts.completion_tokens).ok()?,
         ..UsageSettlement::default()
     })
 }
@@ -594,12 +726,14 @@ fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlem
 /// as an answer that is all thought leaves `total_output_tokens` out; one
 /// that is not a `u32`, or a `total_input_tokens` left out, makes the usage
 /// unreadable.
-fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
-    let thought = count_or_zero(usage, "total_thought_tokens")?;
+fn interactions_usage(usage: &UsageCounts) -> Option<UsageSettlement> {
+    let thought = count_or_zero(usage.total_thought_tokens)?;
     Some(UsageSettlement {
-        actual_input_tokens: as_u32(usage.get("total_input_tokens")?)?
-            .checked_add(count_or_zero(usage, "total_tool_use_tokens")?)?,
-        completion_tokens: count_or_zero(usage, "total_output_tokens")?.checked_add(thought)?,
+        actual_input_tokens: usage
+            .total_input_tokens
+            .as_u32()?
+            .checked_add(count_or_zero(usage.total_tool_use_tokens)?)?,
+        completion_tokens: count_or_zero(usage.total_output_tokens)?.checked_add(thought)?,
         reasoning_tokens: thought,
         ..UsageSettlement::default()
     })
@@ -611,29 +745,23 @@ fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
 /// `cache_creation_input_tokens` written to it. SGLang's Messages adapter
 /// reports its cached prefix the same way, out of `input_tokens`. Unlike
 /// Responses, whose `input_tokens` include their cached tokens.
-fn messages_input_tokens(usage: &Value) -> Option<u32> {
-    as_u32(usage.get("input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_read_input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_creation_input_tokens")?)
+fn messages_input_tokens(usage: &UsageCounts) -> Option<u32> {
+    usage
+        .input_tokens
+        .as_u32()?
+        .checked_add(count_or_zero(usage.cache_read_input_tokens)?)?
+        .checked_add(count_or_zero(usage.cache_creation_input_tokens)?)
 }
 
-/// The two counts `object` reports under `input` and `output`, when both
-/// are there as `u32`s.
-fn token_pair(object: &Value, input: &str, output: &str) -> Option<(u32, u32)> {
-    Some((as_u32(object.get(input)?)?, as_u32(object.get(output)?)?))
+/// The two counts `input` and `output`, when both are there as `u32`s.
+fn token_pair(input: Count, output: Count) -> Option<(u32, u32)> {
+    Some((input.as_u32()?, output.as_u32()?))
 }
 
-/// The count `object` reports under `key`, zero when it reports none (absent
-/// or null); `None` for one that is not a `u32`.
-fn count_or_zero(object: &Value, key: &str) -> Option<u32> {
-    match object.get(key) {
-        None | Some(Value::Null) => Some(0),
-        Some(count) => as_u32(count),
-    }
-}
-
-fn as_u32(count: &Value) -> Option<u32> {
-    count.as_u64().and_then(|n| u32::try_from(n).ok())
+/// `count`, zero when the usage reports none (absent or null); `None` for
+/// one that is not a `u32`.
+fn count_or_zero(count: Count) -> Option<u32> {
+    u32::try_from(count.optional()?.unwrap_or(0)).ok()
 }
 
 #[cfg(test)]

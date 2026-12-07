@@ -559,15 +559,19 @@ struct Router {
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
     debug_headers: bool,
+    decode_dp_aware: bool,
+    decode_engine_count: Option<usize>,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -584,14 +588,18 @@ struct Router {
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
+    encode_dp_aware: bool,
+    encode_engine_count: Option<usize>,
     encode_policy: Option<PolicyType>,
     encode_selector: HashMap<String, String>,
     encode_urls: Option<Vec<(String, Option<u16>)>>,
+    engine_count: Option<usize>,
     engine_metrics: bool,
     epd_disaggregation: bool,
     eviction_interval_secs: u64,
     grand_central: String,
     grand_central_address: Option<String>,
+    grand_central_ca_cert_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -640,6 +648,9 @@ struct Router {
     mesh_tls_key: Option<String>,
     mm_allow_private_media_hosts: bool,
     mm_allowed_media_domains: Option<Vec<String>>,
+    mm_fetch_initial_backoff_ms: Option<u64>,
+    mm_fetch_max_backoff_ms: Option<u64>,
+    mm_fetch_max_retries: Option<u32>,
     mm_fetch_timeout_ms: Option<u64>,
     mm_per_request_image_limit: Option<usize>,
     mm_pixel_cache_mb: Option<usize>,
@@ -666,6 +677,8 @@ struct Router {
     policy_spec: Option<String>,
     postgres_config: Option<PyPostgresConfig>,
     power_of_two_load_metric: String,
+    prefill_dp_aware: bool,
+    prefill_engine_count: Option<usize>,
     prefill_expected_workers: Option<usize>,
     prefill_max_inflight_requests_per_worker: i32,
     prefill_min_ready_percent: Option<u8>,
@@ -738,6 +751,7 @@ struct Router {
     tokenizer_cache_l1_max_memory: usize,
     tokenizer_path: Option<String>,
     tool_call_parser: Option<String>,
+    trust_remote_code: bool,
     trust_tenant_header: bool,
     upstream_http2: bool,
     upstream_pool_idle_timeout_secs: u64,
@@ -759,7 +773,6 @@ struct Router {
     worker_warmup_share: f32,
     worker_warmup_thin_ratio: f32,
     worker_wedge_secs: u64,
-    /// DP engines per startup ZMQ worker (grouped worker; None/1 = ungrouped).
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
@@ -1437,6 +1450,11 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
+            .engine_count(self.engine_count)
+            .prefill_engine_count(self.prefill_engine_count)
+            .decode_engine_count(self.decode_engine_count)
+            .encode_engine_count(self.encode_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1464,6 +1482,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1548,6 +1567,7 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
             .maybe_postgres(postgres_config)
@@ -1557,10 +1577,14 @@ impl Router {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
@@ -1585,6 +1609,9 @@ impl Router {
             .mm_turbojpeg(mm_turbojpeg)
             .mm_video_fetch_timeout_ms(self.mm_video_fetch_timeout_ms)
             .mm_fetch_timeout_ms(self.mm_fetch_timeout_ms)
+            .mm_fetch_max_retries(self.mm_fetch_max_retries)
+            .mm_fetch_initial_backoff_ms(self.mm_fetch_initial_backoff_ms)
+            .mm_fetch_max_backoff_ms(self.mm_fetch_max_backoff_ms)
             .rdma_listen_ip(self.rdma_listen_ip.clone())
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
@@ -1663,15 +1690,19 @@ impl Router {
         control_plane_auth = None,
         cors_allowed_origins = vec![],
         debug_headers = false,
+        decode_dp_aware = true,
+        decode_engine_count = None,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1684,14 +1715,18 @@ impl Router {
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
+        encode_dp_aware = true,
+        encode_engine_count = None,
         encode_policy = None,
         encode_selector = HashMap::new(),
         encode_urls = None,
+        engine_count = None,
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
         grand_central = String::from("off"),
         grand_central_address = None,
+        grand_central_ca_cert_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1738,6 +1773,9 @@ impl Router {
         mesh_tls_key = None,
         mm_allow_private_media_hosts = false,
         mm_allowed_media_domains = None,
+        mm_fetch_initial_backoff_ms = None,
+        mm_fetch_max_backoff_ms = None,
+        mm_fetch_max_retries = None,
         mm_fetch_timeout_ms = None,
         mm_per_request_image_limit = None,
         mm_pixel_cache_mb = None,
@@ -1763,6 +1801,8 @@ impl Router {
         policy_spec = None,
         postgres_config = None,
         power_of_two_load_metric = String::from("expected_wait"),
+        prefill_dp_aware = true,
+        prefill_engine_count = None,
         prefill_expected_workers = None,
         prefill_max_inflight_requests_per_worker = -1,
         prefill_min_ready_percent = None,
@@ -1833,6 +1873,7 @@ impl Router {
         tokenizer_cache_l1_max_memory = 52428800,
         tokenizer_path = None,
         tool_call_parser = None,
+        trust_remote_code = false,
         trust_tenant_header = false,
         upstream_http2 = false,
         upstream_pool_idle_timeout_secs = 3,
@@ -1897,15 +1938,19 @@ impl Router {
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
         debug_headers: bool,
+        decode_dp_aware: bool,
+        decode_engine_count: Option<usize>,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -1918,14 +1963,18 @@ impl Router {
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
+        encode_dp_aware: bool,
+        encode_engine_count: Option<usize>,
         encode_policy: Option<PolicyType>,
         encode_selector: HashMap<String, String>,
         encode_urls: Option<Vec<(String, Option<u16>)>>,
+        engine_count: Option<usize>,
         engine_metrics: bool,
         epd_disaggregation: bool,
         eviction_interval_secs: u64,
         grand_central: String,
         grand_central_address: Option<String>,
+        grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -1972,6 +2021,9 @@ impl Router {
         mesh_tls_key: Option<String>,
         mm_allow_private_media_hosts: bool,
         mm_allowed_media_domains: Option<Vec<String>>,
+        mm_fetch_initial_backoff_ms: Option<u64>,
+        mm_fetch_max_backoff_ms: Option<u64>,
+        mm_fetch_max_retries: Option<u32>,
         mm_fetch_timeout_ms: Option<u64>,
         mm_per_request_image_limit: Option<usize>,
         mm_pixel_cache_mb: Option<usize>,
@@ -1997,6 +2049,8 @@ impl Router {
         policy_spec: Option<String>,
         postgres_config: Option<PyPostgresConfig>,
         power_of_two_load_metric: String,
+        prefill_dp_aware: bool,
+        prefill_engine_count: Option<usize>,
         prefill_expected_workers: Option<usize>,
         prefill_max_inflight_requests_per_worker: i32,
         prefill_min_ready_percent: Option<u8>,
@@ -2067,6 +2121,7 @@ impl Router {
         tokenizer_cache_l1_max_memory: usize,
         tokenizer_path: Option<String>,
         tool_call_parser: Option<String>,
+        trust_remote_code: bool,
         trust_tenant_header: bool,
         upstream_http2: bool,
         upstream_pool_idle_timeout_secs: u64,
@@ -2187,15 +2242,19 @@ impl Router {
             control_plane_auth,
             cors_allowed_origins,
             debug_headers,
+            decode_dp_aware,
+            decode_engine_count,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,
@@ -2208,14 +2267,18 @@ impl Router {
             enable_rl,
             enable_trace,
             enable_wasm,
+            encode_dp_aware,
+            encode_engine_count,
             encode_policy,
             encode_selector,
             encode_urls,
+            engine_count,
             engine_metrics,
             epd_disaggregation,
             eviction_interval_secs,
             grand_central,
             grand_central_address,
+            grand_central_ca_cert_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2262,6 +2325,9 @@ impl Router {
             mesh_tls_key,
             mm_allow_private_media_hosts,
             mm_allowed_media_domains,
+            mm_fetch_initial_backoff_ms,
+            mm_fetch_max_backoff_ms,
+            mm_fetch_max_retries,
             mm_fetch_timeout_ms,
             mm_per_request_image_limit,
             mm_pixel_cache_mb,
@@ -2287,6 +2353,8 @@ impl Router {
             policy_spec,
             postgres_config,
             power_of_two_load_metric,
+            prefill_dp_aware,
+            prefill_engine_count,
             prefill_expected_workers,
             prefill_max_inflight_requests_per_worker,
             prefill_min_ready_percent,
@@ -2357,6 +2425,7 @@ impl Router {
             tokenizer_cache_l1_max_memory,
             tokenizer_path,
             tool_call_parser,
+            trust_remote_code,
             trust_tenant_header,
             upstream_http2,
             upstream_pool_idle_timeout_secs,
