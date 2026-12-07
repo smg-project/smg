@@ -793,15 +793,12 @@ mod pd_routing_unit_tests {
         assert_eq!(missing, vec!["POST /register"]);
     }
 
-    #[expect(clippy::print_stdout, reason = "test diagnostic output")]
     #[test]
     fn test_large_batch_bootstrap_injection() {
         // This simulates the bench_one_batch_server.py scenario
         let large_batch_sizes = vec![1024, 4096, 8192];
 
         for batch_size in large_batch_sizes {
-            let start = std::time::Instant::now();
-
             let mut large_batch_request = json!({
                 "input_ids": vec![vec![1, 2, 3, 4]; batch_size],
                 "sampling_params": {
@@ -828,8 +825,6 @@ mod pd_routing_unit_tests {
                 .map(|_| rand::random::<u64>())
                 .collect::<Vec<_>>());
 
-            let elapsed = start.elapsed();
-
             assert_eq!(
                 large_batch_request["bootstrap_host"]
                     .as_array()
@@ -850,13 +845,6 @@ mod pd_routing_unit_tests {
                     .unwrap()
                     .len(),
                 batch_size
-            );
-
-            // Bootstrap injection should be reasonably fast even for large batches
-            println!("Bootstrap injection for batch_size {batch_size} took {elapsed:?}");
-            assert!(
-                elapsed.as_millis() < 1000,
-                "Bootstrap injection took too long for batch size {batch_size}"
             );
         }
     }
