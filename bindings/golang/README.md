@@ -243,7 +243,7 @@ type ClientConfig struct {
     Endpoint string
 
     // TokenizerPath is the path to the tokenizer directory containing
-    // tokenizer configuration files (e.g., tokenizer.json, vocab.json)
+    // tokenizer configuration files (e.g., tokenizer.json, or vocab.json with merges.txt)
     // Required field.
     TokenizerPath string
 }

@@ -579,7 +579,6 @@ difference between implementations.
   `token_to_id` returns `None`; `id_to_token` reads the encoder and answers. Hub-loaded models (via `from_dir`) answer both.
 - The crate keeps process-lifetime activity counters, which the gateway exports (see
   [Prometheus cache activity](#prometheus-cache-activity)); there is no dynamic batching layer.
-- Dynamic batching / sequence pooling code that earlier READMEs mentioned never landed in Rust.
 
 ## Usage Examples
 ```rust
@@ -659,6 +658,7 @@ The gateway exports process-lifetime totals across tokenizer instances on `/metr
 | `smg_tokenizer_cache_reused_bytes_total` | `layer=l0` or `l1` | UTF-8 input bytes served by hits: whole input for L0, matched prefix for L1 |
 | `smg_tokenizer_encode_path_loads_total` | `path=v1`, `native` or `tokenizers` | Hugging Face tokenizers loaded, by the encode path chosen at load (see `encode_path.rs`); a tokenizer loaded twice counts twice |
 | `smg_tokenizer_encode_fallbacks_total` | `reason=piece_declined` | Inputs the direct byte-level encoder gave up to `tokenizers` after the load's choice |
+| `smg_detokenize_prefix_mismatch_total` | `kind=byte_run` or `decoder` | Incremental decode steps and end-of-input finishes whose output no longer started with the text already decoded: `byte_run`, an invalid byte collapsed a byte-fallback run already decoded; `decoder`, another decoder step rewrote decoded text |
 
 Labels are fixed; no model IDs or prompt text are retained. L0 hits bypass L1,
 so each layer's hit ratio uses its own lookup count. Disabled layers have no
