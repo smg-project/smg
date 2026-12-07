@@ -1135,7 +1135,8 @@ async fn preprocess_batch(
 }
 
 /// One decoded clip through the processor: the frames it holds, else its RGB
-/// buffers by the fast path, else the frames materialized from them.
+/// buffers by the fast path with the sampling its decoder reported, else the
+/// frames materialized from them.
 fn preprocess_clip(
     processor: &dyn VisionPreProcessor,
     video: &VideoClip,
@@ -1149,8 +1150,9 @@ fn preprocess_clip(
     }
 
     if let Some(rgb_video) = video.rgb_video() {
+        let sampling = video.sampling();
         match rgb_video.frame_refs() {
-            Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
+            Ok(refs) => match processor.preprocess_video_rgb_sampled(&refs, &clip, sampling) {
                 Ok(preprocessed) => return Ok(preprocessed),
                 // The frame path reads the same sizes through the same plan:
                 // it would refuse the same shape or ask for the same output
