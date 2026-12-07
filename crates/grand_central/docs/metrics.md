@@ -617,7 +617,7 @@ The engine writes it with the admissions' families, under any spec.
   | `reason` | When |
   |---|---|
   | `saturated` | Every worker that could serve the request is over its overload thresholds, and the spec sheds such a request. |
-  | `flow-limit` | A hold is full, or a rate limit has no room for the request. |
+  | `flow-limit` | A hold is full, a band is at its entry's cap, or a rate limit has no room for the request. |
   | `no-endpoints` | The filters and the checks left no worker for the request. |
   | `policy-declined` | Grand Central declined the request by name, or the profile's picker took none of the workers left. |
   | `deadline` | The request's time budget ran out before a decision. |
@@ -635,7 +635,7 @@ The engine writes it with the admissions' families, under any spec.
   A refusal that the call answers under another name counts under that name.
 
 - A request that waits in a hold counts nothing while it waits.
-  One that finds its hold full counts under `admission`, and one over a rate limit counts under `admission-limit`.
+  One that finds its hold full, or its band at its entry's cap, counts under `admission`, and one over a rate limit counts under `admission-limit`.
   A new request behind a hold's close counts under `admission-closed`, as `policy-declined`.
 
 - A held request that its host ends counts nothing here either: its wait ran out, or its hold closed while it waited.
