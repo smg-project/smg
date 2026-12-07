@@ -141,9 +141,11 @@ the ConfigMap's key under /etc/smg/discovery, where the router pod mounts it.
 Admission config validation -- the values the gateway would refuse at
 start-up or ignore with a warning: the tenant rate limit enabled without its
 YAML (the gateway requires --tenant-rate-limit-config with the flag), and a
-rate-limit or scheduler ConfigMap without its feature enabled (the gateway
-ignores --tenant-rate-limit-config and --priority-scheduler-config without
-their enabled flags). Renders nothing.
+scheduler ConfigMap without the scheduler enabled (--priority-scheduler-config
+is ignored without --priority-scheduler-enabled). A rate-limit ConfigMap
+without its flag is not refused: the chart rendered it before this check, the
+gateway reads the limit as off and leaves the file unread, and a refusal would
+fail the upgrade of a release that names it. Renders nothing.
 */}}
 {{- define "smg.validateAdmission" -}}
 {{- if and (.Values.router.tenantRateLimit).enabled (not ((.Values.router.tenantRateLimit).configMap).name) -}}
@@ -151,9 +153,6 @@ their enabled flags). Renders nothing.
 {{- end -}}
 {{- if and ((.Values.router.priorityScheduler).configMap).name (not .Values.router.priorityScheduler.enabled) -}}
 {{- fail "router.priorityScheduler.configMap.name without router.priorityScheduler.enabled: the gateway ignores --priority-scheduler-config without --priority-scheduler-enabled" -}}
-{{- end -}}
-{{- if and ((.Values.router.tenantRateLimit).configMap).name (not .Values.router.tenantRateLimit.enabled) -}}
-{{- fail "router.tenantRateLimit.configMap.name without router.tenantRateLimit.enabled: the gateway ignores --tenant-rate-limit-config without --tenant-rate-limit-enabled" -}}
 {{- end -}}
 {{- end -}}
 
