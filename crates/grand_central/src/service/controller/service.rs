@@ -66,7 +66,6 @@ use super::{
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
-    membership::MembershipCalls,
     policy::generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
@@ -81,9 +80,13 @@ use super::{
     },
     session,
     snapshot::{self, SnapshotQuery},
-    watch_regime::{self, Regimes, Seats},
-    watch_workers::{self, Feed, Readers, Source, Start, Watching},
-    wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    wire,
+    workers::{
+        membership::MembershipCalls,
+        watch_regime::{self, Regimes, Seats},
+        watch_workers::{self, Feed, Readers, Source, Start, Watching},
+    },
+    PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::{
     document::{

@@ -2,7 +2,7 @@
 //! ones the store's engine is told.
 //!
 //! The replica's load monitor publishes its workers' reports as one snapshot
-//! on one channel ([`LoadMonitor::loads`](super::worker_objects::LoadMonitor::loads)).
+//! on one channel ([`LoadMonitor::loads`](super::workers::worker_objects::LoadMonitor::loads)).
 //! Every deciding thread holds that channel from its start and keeps the
 //! newest snapshot at hand ([`FrameLoads`]). A frame's request is given it
 //! ([`FrameRequest::reading`](super::frame_request::FrameRequest::reading)),

@@ -12,7 +12,7 @@ use smg_worker::kv_events::port::BatchOutcome;
 use super::*;
 use crate::{
     engine::{HashSeeds, PromptHashes},
-    service::controller::worker_objects::WorkerObjects,
+    service::controller::workers::worker_objects::WorkerObjects,
     store::Signals,
     worker_host::tests::stored_chain,
 };

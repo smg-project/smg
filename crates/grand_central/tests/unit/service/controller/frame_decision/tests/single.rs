@@ -19,7 +19,7 @@ use crate::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
     },
-    service::controller::{worker_objects::WorkerObjects, Controller},
+    service::controller::{workers::worker_objects::WorkerObjects, Controller},
     store::Signals,
     worker_host::tests::stored_chain,
 };

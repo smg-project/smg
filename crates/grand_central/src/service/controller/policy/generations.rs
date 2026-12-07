@@ -77,7 +77,7 @@ use tracing::{debug, warn};
 use super::super::{
     spec_store::{SpecStore, StoreRefused},
     wire,
-    worker_wire::{self, Refused as Unfollowed},
+    workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
     ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES,

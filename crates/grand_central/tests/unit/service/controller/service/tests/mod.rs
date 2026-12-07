@@ -1037,7 +1037,7 @@ async fn a_list_that_settles_with_no_watch_holds_no_watch_of_the_run_before() {
 
     use crate::{
         engine::view::{Role, WireModes},
-        service::{controller::watch_workers::Watching, proto::worker_event::Event},
+        service::{controller::workers::watch_workers::Watching, proto::worker_event::Event},
     };
 
     /// What `stream` has for its watcher at one poll, with no turn of the

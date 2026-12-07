@@ -489,7 +489,7 @@ The stock image holds neither command, so the provider cannot start there: run i
 - `--router-selector` and `--model-alias` stay with the gateway.
 
 [What is not built yet](../REFERENCE.md#what-is-not-built-yet) lists what discovery does not do yet.
-[Discovery flags](../src/service/controller/discovery/flags.rs)
+[Discovery flags](../src/service/controller/workers/discovery/flags.rs)
 
 ## A gateway that calls the service
 
