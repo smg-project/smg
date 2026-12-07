@@ -1390,6 +1390,8 @@ fn k3_drops_from_a_strict_tool_a_bound_pair_no_value_lies_within() {
         json!({"minItems": 4, "maxItems": 2}),
         json!({"minLength": 9, "maxLength": 1}),
         json!({"minProperties": 3, "maxProperties": 0}),
+        // Integers past 2^53 compared exactly, not as floats.
+        json!({"minimum": 9_007_199_254_740_993_u64, "maximum": 9_007_199_254_740_992_u64}),
     ]
     .into_iter()
     .filter(|bounds| {
@@ -1398,6 +1400,13 @@ fn k3_drops_from_a_strict_tool_a_bound_pair_no_value_lies_within() {
     .map(|bounds| bounds.to_string())
     .collect::<Vec<_>>();
     assert!(kept.is_empty(), "pairs no value lies within kept: {kept:?}");
+    // A property or a definition named like a data keyword is a schema.
+    let named = json!({"type": "object",
+        "properties": {"default": {"type": "array", "minItems": 2, "maxItems": 1}},
+        "$defs": {"enum": {"type": "string", "minLength": 3, "maxLength": 1}}});
+    let kept = json!({"type": "object", "properties": {"default": {"type": "array"}},
+        "$defs": {"enum": {"type": "string"}}});
+    assert_eq!(normalized_parameters("kimi-k3", true, named).0, kept);
     // In a definition and an alternative as well, and the order of the rest kept.
     let nested = json!({"type": "object", "properties": {"n": {"$ref": "#/$defs/N"}},
         "$defs": {"N": {"anyOf": [{"type": "array", "minItems": 2, "maxItems": 1, "items": {}}]}}});
@@ -1419,6 +1428,9 @@ fn bound_pairs_that_leave_a_value_and_other_tools_stay_whole() {
         json!({"exclusiveMinimum": 1, "maximum": 2}),
         json!({"minItems": 2, "maxItems": 2}),
         json!({"minLength": 0}),
+        // 2^53 + 1 lies within both, read without rounding.
+        json!({"exclusiveMinimum": 9_007_199_254_740_992_u64, "maximum": 9_007_199_254_740_993_u64}),
+        json!({"exclusiveMinimum": 9_007_199_254_740_992.0, "maximum": 9_007_199_254_740_993_u64}),
     ] {
         let parameters = bounded(bounds.clone());
         assert_eq!(
@@ -1446,6 +1458,62 @@ fn bound_pairs_that_leave_a_value_and_other_tools_stay_whole() {
         normalized_parameters("kimi-k3", true, data.clone()),
         (data, true)
     );
+}
+
+#[test]
+fn k3_edits_a_tool_list_it_holds_alone_in_place_from_the_first_tool_with_a_pair() {
+    let empty = bounded(json!({"minimum": 5, "maximum": 1}));
+    let whole = bounded(json!({}));
+    let tool = |name: &str, strict: bool, parameters: &Value| {
+        json!({"type": "function", "function": {
+            "name": name, "strict": strict, "parameters": parameters}})
+    };
+    let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "kimi-k3",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("clean", true, &whole), tool("loose", false, &empty), tool("plan", true, &empty)]
+    }))
+    .expect("request deserializes");
+    let before = req.tools.as_deref().map(|tools| tools.as_ptr());
+    req.normalize();
+    let tools = req.tools.as_deref().expect("tools stay");
+    assert_eq!(
+        Some(tools.as_ptr()),
+        before,
+        "the list held alone is edited in place"
+    );
+    let parameters: Vec<_> = tools
+        .iter()
+        .map(|tool| tool.function.parameters.clone())
+        .collect();
+    assert_eq!(parameters, [Some(whole.clone()), Some(empty), Some(whole)]);
+}
+
+#[test]
+fn k3_drops_the_pair_of_a_strict_tool_declared_on_a_system_or_developer_message() {
+    let empty = bounded(json!({"minimum": 5, "maximum": 1}));
+    for role in ["system", "developer"] {
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "kimi-k3",
+            "messages": [
+                {"role": role, "content": "", "tools": [{"type": "function", "function": {
+                    "name": "plan", "strict": true, "parameters": empty}}]},
+                {"role": "user", "content": "hi"}
+            ]
+        }))
+        .expect("request deserializes");
+        req.normalize();
+        let declared = match &req.messages[0] {
+            ChatMessage::System { ext, .. } => ext.tools.as_ref(),
+            ChatMessage::Developer { ext, .. } => ext.tools.as_ref(),
+            _ => None,
+        };
+        let parameters = declared
+            .and_then(|tools| tools.typed())
+            .and_then(|tools| tools.first())
+            .and_then(|tool| tool.function.parameters.clone());
+        assert_eq!(parameters, Some(bounded(json!({}))), "{role}");
+    }
 }
 
 fn include_usage(req: &ChatCompletionRequest) -> Option<bool> {
