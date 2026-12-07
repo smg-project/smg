@@ -439,7 +439,9 @@ async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
 
 /// A member that missed a node's leave and then probed the stopped node
 /// holds it `Suspected` at the version the node wrote `Leaving` at. The
-/// two entries meet in either order, and the member holds `Leaving`.
+/// two entries meet in either order, and the member holds `Leaving`. A
+/// member held `Alive` at that version keeps it: the leave takes the place
+/// of a suspicion alone.
 #[test]
 fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
     use std::{collections::BTreeMap, sync::Arc};
@@ -459,6 +461,7 @@ fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
     let kept = [
         (NodeStatus::Suspected, NodeStatus::Leaving),
         (NodeStatus::Leaving, NodeStatus::Suspected),
+        (NodeStatus::Alive, NodeStatus::Leaving),
     ]
     .map(|(held, incoming)| {
         let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(
@@ -473,7 +476,11 @@ fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
 
     assert_eq!(
         kept,
-        [(NodeStatus::Leaving, 2), (NodeStatus::Leaving, 2)],
-        "held Suspected, then took Leaving; held Leaving, then took Suspected"
+        [
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Alive, 2)
+        ],
+        "held Suspected, then took Leaving; held Leaving or Alive, kept it"
     );
 }
