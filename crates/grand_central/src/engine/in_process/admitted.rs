@@ -930,7 +930,8 @@ impl Owed<'_> {
 /// ([`Engine::profile_reads_affinity`]): its decision names them. A
 /// request that was charged before owes nothing and takes the word made
 /// again: a retry, a later ask of its call and a ticket's turn. Those
-/// tests stand first, so a request is charged once whatever its estimate.
+/// tests stand ahead of the look, so a request is charged once whatever
+/// its estimate.
 ///
 /// **The look.** An estimate costs the naming of the prompt. So the
 /// limits that enforce are looked at first ([`limits::lacks_ahead`]).
@@ -993,9 +994,12 @@ pub(super) fn charge_looking<'d>(
     // A retry and a call's later ask owe no charge: each takes the word
     // that any list makes it, by that list's one rule ([`charge_at`]). An
     // estimate stands in the first word alone: where that word ended
-    // untrued, its part went back to the uncached budget.
-    let first = facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| first && body_tokens != 0 && reads()) else {
+    // untrued, its part went back to the uncached budget. The size and the
+    // profile are tested ahead of the first ask: a request that states no
+    // size, or whose profile names no holder, is tested for its first ask
+    // once, by the rule it is handed to.
+    let first = || facts.attempt == 0 && first_ask(late);
+    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
