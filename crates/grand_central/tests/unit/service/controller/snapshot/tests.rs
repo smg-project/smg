@@ -38,8 +38,10 @@ use crate::{
             gateways::{tests::leading, Gateways, SpecAnswer},
             policy::generations::{tests::LEAST_LOAD, Format, Generations},
             replication::{election::LeasePlace, tests::journaled_from},
-            watch_workers::{fill_within, PAGE_BYTES},
-            worker_wire,
+            workers::{
+                watch_workers::{fill_within, PAGE_BYTES},
+                worker_wire,
+            },
         },
         proto::{self, snapshot_request::Slice},
     },

@@ -42,8 +42,6 @@ pub(crate) mod admin;
 pub(crate) mod config;
 mod decide;
 mod decision_slots;
-#[cfg(feature = "discovery")]
-mod discovery;
 mod floor;
 mod frame_decision;
 mod frame_loads;
@@ -51,12 +49,8 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod hello_pages;
-#[cfg(test)]
-#[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
-mod kv_feed;
 mod lease_words;
 mod lifecycle;
-mod membership;
 pub(crate) mod metrics;
 mod policy;
 mod principal;
@@ -68,11 +62,8 @@ mod session;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
-mod watch_regime;
-mod watch_workers;
 pub(crate) mod wire;
-mod worker_objects;
-pub(crate) mod worker_wire;
+pub(crate) mod workers;
 
 use std::{
     convert::Infallible, future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, sync::Arc,
@@ -179,19 +170,19 @@ pub struct Controller {
     admin_addr: SocketAddr,
     /// The replica's worker objects: one object of the worker crate a row
     /// of the store, followed by one task of the serve.
-    workers: Arc<worker_objects::WorkerObjects>,
+    workers: Arc<workers::worker_objects::WorkerObjects>,
     kv_feed: KvFeed<Members>,
     /// The health probes of the replica's workers: one task of the serve,
     /// which probes while this replica leads.
-    prober: worker_objects::Prober,
+    prober: workers::worker_objects::Prober,
     /// The load reports of the replica's workers: one task of the serve,
     /// which polls while this replica leads. The deciding threads hold its
     /// channel from the bind.
-    monitor: worker_objects::LoadMonitor,
+    monitor: workers::worker_objects::LoadMonitor,
     /// Worker discovery, where the configuration names a provider: one task
     /// of the serve, which runs the provider while this replica leads.
     #[cfg(feature = "discovery")]
-    discovery: Option<Box<discovery::Discovery>>,
+    discovery: Option<Box<workers::discovery::Discovery>>,
 }
 
 /// Sets an accepted socket to send at once. An answer is a few small writes
@@ -671,8 +662,8 @@ impl Controller {
             .map(DiscoverySettings::found_dial)
             .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
-        let found = worker_objects::FoundDial::default();
-        let workers = Arc::new(worker_objects::WorkerObjects::stating(
+        let found = workers::worker_objects::FoundDial::default();
+        let workers = Arc::new(workers::worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
             found,
@@ -684,7 +675,8 @@ impl Controller {
         journal.0.lend_cache_indexes(workers.cache_indexes());
         // The load monitor is built stopped, ahead of the deciding threads:
         // each takes its channel at its start, and the serve runs its task.
-        let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
+        let monitor =
+            workers::worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
         // The feed takes the monitor's two parts ahead of its first stream.
         // The load records on the workers' streams go to the monitor while
         // this replica leads. The monitor says whose loads are wanted, so a
@@ -703,8 +695,11 @@ impl Controller {
         ));
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
-        let prober =
-            worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
+        let prober = workers::worker_objects::Prober::new(
+            Arc::clone(&workers),
+            elector.fence(),
+            Arc::clone(&lag),
+        );
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
@@ -740,12 +735,12 @@ impl Controller {
                 // The replica's own writes are admitted as a control call's
                 // are: under the term its store leads, read at each write.
                 let own = Service::new(Vec::new(), Arc::clone(&shared));
-                let door = membership::ReplicaMembershipWriter::new(
+                let door = workers::membership::ReplicaMembershipWriter::new(
                     Arc::clone(&shared.door),
                     principal::Principal::replica(&config.controller_id),
                     move || own.leading(std::time::Instant::now()),
                 );
-                discovery::Discovery::registering(
+                workers::discovery::Discovery::registering(
                     settings,
                     &workers.holder(),
                     Arc::new(door),

@@ -60,7 +60,7 @@ use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     policy::generations::Generations,
     service::{names_successor, not_leader},
-    watch_workers, worker_wire,
+    workers::{watch_workers, worker_wire},
 };
 use crate::{
     service::{

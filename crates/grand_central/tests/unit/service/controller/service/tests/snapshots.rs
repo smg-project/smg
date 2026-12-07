@@ -7,7 +7,7 @@ use tonic::{Response, Status};
 
 use super::*;
 use crate::service::{
-    controller::worker_wire, proto::replication_event::Event as Sent, replication::Event,
+    controller::workers::worker_wire, proto::replication_event::Event as Sent, replication::Event,
 };
 
 /// What a `GetSnapshot` call answers.

@@ -842,7 +842,7 @@ const COMMAND_LINE: &str = include_str!("../src/service/controller/run.rs");
 fn flags() -> Vec<String> {
     [
         COMMAND_LINE,
-        include_str!("../src/service/controller/discovery/flags.rs"),
+        include_str!("../src/service/controller/workers/discovery/flags.rs"),
     ]
     .into_iter()
     .flat_map(declared)
