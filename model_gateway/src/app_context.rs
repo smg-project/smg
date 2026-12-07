@@ -489,6 +489,9 @@ fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
     Ok(Some(Tls::of(root, None)))
 }
 
+/// A policy spec in force with its checked form, as a start's check leaves it.
+type SpecInForce = (PolicySpec, AppliedSpec);
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -891,11 +894,8 @@ impl AppContextBuilder {
         // host registered: ahead of the stores, the storage hooks and every
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
-        // checked here. A host's table is made the gateway's first, with
-        // this gateway's own words (`RouterConfig::stage_table`): it lends
-        // its ring, states a request's caller and says what a caller can be.
-        let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
-        let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
+        // checked here.
+        let (policy, policy_stages) = Self::spec_checked(&router_config, policy_stages)?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
@@ -908,15 +908,6 @@ impl AppContextBuilder {
             (_, true) => (None, policy_stages),
             (false, false) => (None, None),
         };
-        // The overload veto's two words are read once below, where the
-        // registration settings are made and the registry's shed word is set.
-        // A supplied document this gateway refuses for them ends the start
-        // here, behind the document's own check and in the same form. Under
-        // a controller each pushed spec sets the shed word again, and the
-        // pairing word with it (`PolicyRegistry::put_pushed`).
-        router_config
-            .supplied_overload_words()
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         // A served model aliased under a vendor name keeps that vendor's
         // contract profile after the alias is resolved into the served name.
         ProviderProfile::register_model_aliases(
@@ -1332,6 +1323,35 @@ impl AppContextBuilder {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
         Ok(Some((document, spec)))
+    }
+
+    /// A start's whole check of its policy spec, and nothing else of a
+    /// start: the spec in force with its checked form
+    /// ([`Self::policy_in_force`]), then the overload veto's two words. A
+    /// host's table is made the gateway's first, with this gateway's own
+    /// words (`RouterConfig::stage_table`): it lends its ring, states a
+    /// request's caller and says what a caller can be. The table comes back
+    /// for the maker of later specs.
+    ///
+    /// The veto's two words are read again where the registration settings
+    /// are made and the registry's shed word is set. A supplied document
+    /// this gateway refuses for them is refused here, behind the document's
+    /// own check and in the same form. Under a controller each pushed spec
+    /// sets the shed word again, and the pairing word with it
+    /// (`PolicyRegistry::put_pushed`).
+    ///
+    /// A start runs this first, and `--check-policy-spec` runs it alone: a
+    /// spec passes that switch exactly where a start takes it.
+    pub(crate) fn spec_checked(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+    ) -> Result<(Option<SpecInForce>, Option<StageRegistry>), String> {
+        let stages = stages.map(|own| config.stage_table(Some(own)));
+        let policy = Self::policy_in_force(config, stages.as_ref())?;
+        config
+            .supplied_overload_words()
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        Ok((policy, stages))
     }
 
     /// Starts Grand Central over `policy`, where the configuration runs

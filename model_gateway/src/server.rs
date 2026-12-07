@@ -83,7 +83,7 @@ use crate::{
         json::AdminJson,
         params::{AdminPath, AdminQuery},
     },
-    app_context::{effective_max_concurrent_requests, AppContext},
+    app_context::{effective_max_concurrent_requests, AppContext, AppContextBuilder},
     config::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
@@ -2570,6 +2570,17 @@ async fn build_app_context(
         )
         .await?,
     ))
+}
+
+/// What `--check-policy-spec` asks: the policy spec of `config` checked as
+/// a start checks it first ([`AppContextBuilder::spec_checked`]), over the
+/// table of policy stages the host added. Nothing is built or started, and
+/// a refusal reads as a start's own.
+pub(crate) fn policy_spec_checked(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages).map(drop)
 }
 
 /// What the start line says places this process's requests: the policy

@@ -224,8 +224,9 @@ That flag turns on sticky sessions, which keep the requests that share a routing
 Check a spec in the program that will run it, because each program supports a different set of fields:
 
 - **The gateway.**
-  A gateway that runs Grand Central itself refuses a bad spec at its start, and says where the fault is.
-  [Run Grand Central inside the gateway](run-in-the-gateway.md) lists what it refuses.
+  Add `--check-policy-spec` to the start line of a gateway that runs Grand Central itself: it checks the file as a start would, and starts nothing.
+  A start refuses a bad spec too, and says where the fault is.
+  [Run Grand Central inside the gateway](run-in-the-gateway.md#check-the-file-before-a-start) shows both.
 - **The controller.**
   Its `ApplyPolicySpec` call, in the mode `DRY_RUN`, checks a spec and changes nothing.
 - **A starting point.**
