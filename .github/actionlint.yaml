@@ -1,8 +1,9 @@
-# Custom self-hosted runner labels used by this repo's workflows, so
-# actionlint's runner-label check recognizes them.
+# Additional runner labels used by this repository.
 self-hosted-runner:
   labels:
     - k8s-runner-cpu
     - k8s-runner-gpu
     - 1-gpu-h100
     - 4-gpu-h100
+    # Standard GitHub-hosted ARM64 image newer than actionlint's label table.
+    - ubuntu-26.04-arm
