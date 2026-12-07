@@ -201,6 +201,34 @@ fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
     for usage in ["5", "[1]", r#""usage""#] {
         assert_eq!(read(usage), None, "{usage}");
     }
+    // An object keyed first by the raw value token of serde_json reads as
+    // the JSON text of its string, and that text is read whole: a text that
+    // goes on past its value reads none.
+    let token = "$serde_json::private::RawValue";
+    let text = r#"{\"prompt_tokens\":5,\"completion_tokens\":1}"#;
+    assert_eq!(
+        read(&format!(r#"{{"{token}":"{text}"}}"#)),
+        counts(5, 1, None)
+    );
+    assert_eq!(read(&format!(r#"{{"{token}":"{text} x"}}"#)), None);
+}
+
+#[test]
+fn buffered_messages_usage_whose_input_sum_overflows_reads_none() {
+    // A messages input is its own count plus both cache counts: a sum past
+    // a u64 reads no usage, not a saturated count.
+    let max = u64::MAX;
+    for cache in [
+        r#""cache_read_input_tokens":1"#,
+        r#""cache_creation_input_tokens":1"#,
+    ] {
+        let body = format!(r#"{{"usage":{{"input_tokens":{max},"output_tokens":1,{cache}}}}}"#);
+        assert_eq!(
+            extract_buffered_usage(MESSAGES_ROUTE, body.as_bytes()),
+            None,
+            "{body}"
+        );
+    }
 }
 
 #[test]
