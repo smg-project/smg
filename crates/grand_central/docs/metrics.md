@@ -408,7 +408,7 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 - `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
   `applied` counts each spec it put in force, the spec of its start among them.
-  `rejected` counts each spec that was refused, where the spec before stays in force.
+  `rejected` counts each refusal of a spec, where the spec before stays in force.
 
 - A gateway under a controller numbers each pushed spec itself.
   The spec runs under the gateway's next number, whatever number the controller pushed it under.
@@ -416,6 +416,8 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 - Whether a gateway took a pushed spec reads from its counter: `applied` rises where it took one, and `rejected` where it refused one.
   A push of the spec the gateway runs already counts as neither.
+
+- A refused spec counts again at each push of it: a controller pushes its spec at each reconnect, so `rejected` can rise with no new spec.
 
 - The standalone controller's page shows the two names for the spec its source keeps, as [its table of series](#the-services-metrics) says.
 

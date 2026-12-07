@@ -53,7 +53,9 @@ impl InProcess {
     /// the families listed here, and no recorder of its host shows one of
     /// them: a family is this writer's or a recorder's, never both on one
     /// page. A family joins the list in its own change, which takes it
-    /// off every recorder of the workspace that shows it.
+    /// off every recorder that shows it on a page this call writes. The
+    /// spec's two stay on the recorder of the crate's controller, whose
+    /// page appends the other families alone.
     ///
     /// The admission's six, under a document that turns an admission on:
     ///

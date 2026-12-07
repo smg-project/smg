@@ -4,8 +4,11 @@
 //! it. This module writes that read in the Prometheus text form
 //! ([`Engine::render_series`]), so a family is named once, here, for every
 //! host that serves a scrape: a host appends the text to its page and
-//! keeps no series of these families. The door of a gateway's own process
-//! is [`InProcess::render_series`](crate::engine::InProcess::render_series),
+//! keeps no series of these families. The spec's two are named twice:
+//! the crate's controller keeps them in its recorder too, for the spec
+//! its source keeps, and its page appends the other families alone. The
+//! door of a gateway's own process is
+//! [`InProcess::render_series`](crate::engine::InProcess::render_series),
 //! whose doc lists the families.
 //!
 //! The text is written and not handed to a host's recorder for one reason:
@@ -14,7 +17,8 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the families writes nothing.
+//! the admissions' and the tenants' families writes none of them, and
+//! [`render_spec`] writes the spec's two under every document.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 

@@ -327,5 +327,5 @@ A plugin named in a live profile and in a shadow profile has one breaker, so the
 
 - A gateway that refuses a spec from its controller logs a warning: `a pushed policy spec is refused: the spec in force stays`, with the reason and the spec's *generation*, its number.
 - The controller logs a warning too: `a gateway refused a pushed policy spec: its own engine keeps the spec it ran before`, with the gateway's name, the generation and the reason.
-- The controller's `GetPolicySpec` call lists the last answer of each connected gateway, and no series counts a refusal.
+- The controller's `GetPolicySpec` call lists the last answer of each connected gateway, and that gateway's own `smg_policy_spec_apply_total{result="rejected"}` counts each push it refuses.
 - What to do: read the reason, then change the spec, or that gateway's flags or build, until the gateway accepts it.
