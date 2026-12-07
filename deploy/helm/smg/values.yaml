@@ -282,7 +282,7 @@ router:
   #    /etc/smg/rate-limit and read with --tenant-rate-limit-config (the key
   #    names the file). Enabled without a ConfigMap is refused at render: the
   #    gateway requires the file with the flag. A ConfigMap without enabled
-  #    renders the file flag alone: the gateway ignores it with a warning.
+  #    renders the file flag alone: the gateway leaves the file unread.
   tenantRateLimit:
     enabled: false
     configMap:

@@ -143,8 +143,9 @@ start-up or ignore with a warning: the tenant rate limit enabled without its
 YAML (the gateway requires --tenant-rate-limit-config with the flag), and a
 scheduler ConfigMap without the scheduler enabled (--priority-scheduler-config
 is ignored without --priority-scheduler-enabled). A rate-limit ConfigMap
-without its flag renders: values may name the file ahead of the flag, and the
-gateway ignores the file with a warning until the flag is set. Renders nothing.
+without its flag is not refused: the chart rendered it before this check, the
+gateway reads the limit as off and leaves the file unread, and a refusal would
+fail the upgrade of a release that names it. Renders nothing.
 */}}
 {{- define "smg.validateAdmission" -}}
 {{- if and (.Values.router.tenantRateLimit).enabled (not ((.Values.router.tenantRateLimit).configMap).name) -}}
