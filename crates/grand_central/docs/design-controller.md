@@ -183,8 +183,11 @@ For any other, the frame's one decision is the engine's over its three lists, he
 
 What that decision answers for its encoders stands, and so does a gap it names over the lists whole, as in the one call (section 8.2).
 Any other shed of it with no endpoint, or for workers over their thresholds, is the pair's shed under `target-worker`.
-Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to and counts the number itself, as a pair's frame's does **[built]**.
+
+Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to.
+It counts the number itself, as a pair's frame's does **[built]**.
 It counts among the lent decodes that its encode pass admits, behind the prefill it picks, as in the one call (section 8.2).
+
 A number that reaches none of them sheds the frame under `target-worker`, for the decode's side, and any other answer of that decision stands as it is.
 Under a binding that lists labels such a frame is shed that way whatever its number, as in the one call: counting it there is **[planned]** (section 8.2).
 
