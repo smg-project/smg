@@ -18,8 +18,8 @@ use super::{
 };
 use crate::{
     crds::{
-        HTTPBackendRef, HTTPRoute, ParentReference, RouteParentStatus, CORE_GROUP,
-        GATEWAY_API_GROUP, INFERENCE_API_GROUP,
+        BackendObjectReference, HTTPBackendRef, HTTPRoute, HTTPRouteFilterType, ParentReference,
+        RouteParentStatus, CORE_GROUP, GATEWAY_API_GROUP, INFERENCE_API_GROUP,
     },
     matcher::{
         hostname, BackendTarget, CompiledRule, RequestMatcher, RouteEntry, RouteFilter,
@@ -70,8 +70,41 @@ struct RouteRefs {
     backends: BTreeSet<BackendIdentity>,
 }
 
+#[derive(Clone, Copy)]
+struct BackendRefView<'a> {
+    group: Option<&'a str>,
+    kind: Option<&'a str>,
+    name: &'a str,
+    namespace: Option<&'a str>,
+    port: Option<i32>,
+}
+
+impl<'a> From<&'a HTTPBackendRef> for BackendRefView<'a> {
+    fn from(b: &'a HTTPBackendRef) -> Self {
+        Self {
+            group: b.group.as_deref(),
+            kind: b.kind.as_deref(),
+            name: &b.name,
+            namespace: b.namespace.as_deref(),
+            port: b.port,
+        }
+    }
+}
+
+impl<'a> From<&'a BackendObjectReference> for BackendRefView<'a> {
+    fn from(b: &'a BackendObjectReference) -> Self {
+        Self {
+            group: b.group.as_deref(),
+            kind: b.kind.as_deref(),
+            name: &b.name,
+            namespace: b.namespace.as_deref(),
+            port: b.port,
+        }
+    }
+}
+
 fn resolve_backend(
-    backend: &HTTPBackendRef,
+    backend: BackendRefView<'_>,
     namespace: &str,
     pools: &BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
     grants: &ReferenceGrantIndex,
@@ -79,8 +112,8 @@ fn resolve_backend(
     register_traffic: bool,
     out: &mut RouteRefs,
 ) -> Result<BackendTarget, RefError> {
-    let group = backend.group.as_deref().unwrap_or(CORE_GROUP);
-    let kind = backend.kind.as_deref().unwrap_or("Service");
+    let group = backend.group.unwrap_or(CORE_GROUP);
+    let kind = backend.kind.unwrap_or("Service");
     let is_service = group == CORE_GROUP && kind == "Service";
     let is_pool = group == INFERENCE_API_GROUP && kind == "InferencePool";
     if !is_service && !is_pool {
@@ -89,10 +122,10 @@ fn resolve_backend(
             format!("backend kind {group}/{kind} is not supported"),
         ));
     }
-    let target_ns = backend.namespace.as_deref().unwrap_or(namespace);
+    let target_ns = backend.namespace.unwrap_or(namespace);
     if !grants.is_allowed(
         (GATEWAY_API_GROUP, "HTTPRoute", namespace),
-        (group, kind, target_ns, &backend.name),
+        (group, kind, target_ns, backend.name),
     ) {
         return Err((
             reasons::REF_NOT_PERMITTED,
@@ -118,17 +151,17 @@ fn resolve_backend(
                 CORE_GROUP.to_owned(),
                 "Service".to_owned(),
                 target_ns.to_owned(),
-                backend.name.clone(),
+                backend.name.to_owned(),
             ));
         }
         return Ok(BackendTarget::Service {
             namespace: target_ns.to_owned(),
-            name: backend.name.clone(),
+            name: backend.name.to_owned(),
             port,
             filters,
         });
     }
-    let key = ObjectKey::new(target_ns, &backend.name);
+    let key = ObjectKey::new(target_ns, backend.name);
     match pools.get(&key) {
         None => Err((
             reasons::BACKEND_NOT_FOUND,
@@ -194,7 +227,7 @@ fn compile_route(
                 }
             };
             let target = match resolve_backend(
-                backend,
+                BackendRefView::from(backend),
                 &key.namespace,
                 ctx.pools,
                 ctx.grants,
@@ -213,9 +246,44 @@ fn compile_route(
                 target,
             });
         }
+        // Resolve mirror targets up front, like `backendRefs`, so a missing
+        // or unauthorized mirror shows in `ResolvedRefs` even when the rule
+        // fails for another reason.
+        let mirrors: Vec<_> = r
+            .filters
+            .iter()
+            .flatten()
+            .filter(|f| f.type_ == HTTPRouteFilterType::RequestMirror)
+            .filter_map(|f| f.request_mirror.as_ref())
+            .map(|mirror| {
+                let receives_traffic = mirror.percent != Some(0)
+                    && mirror.fraction.as_ref().is_none_or(|f| f.numerator != 0);
+                let target = match resolve_backend(
+                    BackendRefView::from(&mirror.backend_ref),
+                    &key.namespace,
+                    ctx.pools,
+                    ctx.grants,
+                    Arc::from(Vec::new()),
+                    receives_traffic,
+                    &mut out,
+                ) {
+                    Ok(target) => Some(target),
+                    Err(e) => {
+                        out.unresolved.get_or_insert(e);
+                        None
+                    }
+                };
+                (mirror, target)
+            })
+            .collect();
         let compiled = (|| {
             let matchers = rule::compile_matches(r.matches.as_deref())?;
-            let filters = rule::compile_filters(r.filters.as_deref())?;
+            let filters = rule::compile_rule_filters(r.filters.as_deref(), |mirror| {
+                mirrors
+                    .iter()
+                    .find(|(m, _)| std::ptr::eq(*m, mirror))
+                    .and_then(|(_, target)| target.clone())
+            })?;
             let has_redirect = filters
                 .iter()
                 .any(|f| matches!(f, RouteFilter::RequestRedirect(_)));
@@ -226,10 +294,11 @@ fn compile_route(
             }
             rule::check_prefix_replacement(&matchers, &filters)?;
             let timeouts = rule::compile_timeouts(r.timeouts.as_ref())?;
-            Ok::<_, RuleError>((matchers, filters, timeouts))
+            let retry = rule::compile_retry(r.retry.as_ref())?;
+            Ok::<_, RuleError>((matchers, filters, timeouts, retry))
         })();
         match compiled {
-            Ok((matchers, filters, timeouts)) => rules.push((
+            Ok((matchers, filters, timeouts, retry)) => rules.push((
                 Arc::new(CompiledRule {
                     route: key.clone(),
                     route_created: route.metadata.creation_timestamp.clone(),
@@ -238,6 +307,7 @@ fn compile_route(
                     filters,
                     backends: WeightedBackends::new(backends),
                     timeouts,
+                    retry,
                 }),
                 matchers,
             )),

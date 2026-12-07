@@ -47,6 +47,7 @@ fn entries(listener_host: Option<&str>, routes: &[TestRoute]) -> Vec<RouteEntry>
                 filters: compile_filters(r.filters.as_deref()).unwrap(),
                 backends: backend(&format!("{}-{rule_index}", route.name)),
                 timeouts: RouteTimeouts::default(),
+                retry: None,
             });
             for (match_index, matcher) in compile_matches(r.matches.as_deref())
                 .unwrap()
@@ -328,6 +329,7 @@ fn route_order_is_alphabetical_by_namespace_slash_name() {
             filters: Vec::new(),
             backends: backend(namespace),
             timeouts: RouteTimeouts::default(),
+            retry: None,
         })
     };
     let entry = |namespace: &str| RouteEntry {
@@ -819,4 +821,20 @@ fn exact_path_bucket_falls_through_to_prefix_when_method_mismatches() {
         )
         .unwrap();
     assert_eq!(get.rule.route.name, "prefix-any");
+}
+
+#[test]
+fn mirror_fraction_sampling_is_deterministic() {
+    assert!(MirrorFraction::ALL.should_mirror(0));
+    let zero = MirrorFraction {
+        numerator: 0,
+        denominator: 100,
+    };
+    assert!(!zero.should_mirror(0));
+    let quarter = MirrorFraction {
+        numerator: 1,
+        denominator: 4,
+    };
+    let hits = (0..100u64).filter(|&r| quarter.should_mirror(r)).count();
+    assert_eq!(hits, 25);
 }

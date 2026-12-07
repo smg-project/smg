@@ -5,6 +5,8 @@ use http::{
     HeaderMap,
 };
 
+use super::backend::BackendTarget;
+
 /// A filter of a rule or a backend, in the order the route lists them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteFilter {
@@ -16,6 +18,47 @@ pub enum RouteFilter {
     RequestRedirect(RequestRedirect),
     /// Rewrite the host or path before forwarding.
     UrlRewrite(UrlRewrite),
+    /// Mirror a fraction of requests to another backend.
+    RequestMirror(RequestMirror),
+}
+
+/// Fraction of requests to mirror (`numerator / denominator`, `denominator >= 1`,
+/// `numerator <= denominator`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MirrorFraction {
+    /// Numerator (`0..=denominator`).
+    pub numerator: u32,
+    /// Denominator (`>= 1`).
+    pub denominator: u32,
+}
+
+impl MirrorFraction {
+    /// Mirror 100% of matched requests.
+    pub const ALL: Self = Self {
+        numerator: 1,
+        denominator: 1,
+    };
+
+    /// Deterministic sampling decision from a caller-supplied roll.
+    pub fn should_mirror(self, roll: u64) -> bool {
+        if self.numerator == 0 {
+            return false;
+        }
+        if self.numerator >= self.denominator {
+            return true;
+        }
+        (roll % u64::from(self.denominator)) < u64::from(self.numerator)
+    }
+}
+
+/// A compiled `RequestMirror` filter targeting a resolved Service or
+/// InferencePool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestMirror {
+    /// The resolved backend receiving mirrored copies.
+    pub target: BackendTarget,
+    /// Fraction of matched requests to mirror.
+    pub fraction: MirrorFraction,
 }
 
 /// Header edits, applied in the order `set`, `add`, `remove`: `set` replaces,
