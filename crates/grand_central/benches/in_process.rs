@@ -1059,6 +1059,19 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The round-robin pair with a request that bounds its completion: a
+    // demand its decodes alone are held to, which each of them meets.
+    // Under `--entry place_ruled` its rule is asked ahead of the first
+    // decision among the workers that meet the demand, and under
+    // `--entry place_ruled_kept` its cell's word is read among them. Its
+    // count less `pair_round_robin`'s under the same entry is what the
+    // demand costs such a pair.
+    Cell {
+        name: "pair_round_robin_bounded",
+        document: || pair::of("round_robin"),
+        request: pair::bounded,
+        ..Cell::PLAIN
+    },
     // The pair of `pair_round_robin_by_size` with a request's estimated
     // uncached tokens asked in the size's place. Asked by the one call
     // (`--entry place`), each turn's prompt is hashed whole at its making,

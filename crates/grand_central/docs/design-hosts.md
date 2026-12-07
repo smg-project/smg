@@ -443,6 +443,7 @@ A single request that was held ahead of its first decision (a picker that takes 
 Under the crate's own `passthrough` a single request whose pick the rule refused takes no later decision where the rule takes an eligible worker behind the pick: the rule is asked on of the list in its order, and that worker is the request's place (section 5.6).
 Where the rule takes none there, its answers are the hold, and the call decides again as above.
 A pair's rule is asked of each of its two lists, among the places its host states for that side, and its later decisions are held to the workers it takes on each.
+For a pair's own request that states a hard demand it is asked among the workers that meet the demand: its decisions are handed no other.
 
 A pair's first decision that sheds the request as saturated has the rule asked the same way.
 It judged the overload over the whole lists, and the next decision judges it over the workers the rule takes.
@@ -463,9 +464,10 @@ Where no prefill of the lists pairs with a decode, such a shed answers the call 
 The rule is not asked behind it: no rule changes that.
 The gateway's own selection answers a list with no worker, and lists where nothing pairs, whatever its filter takes (`pair_pass` in `model_gateway/src/routers/common/placement.rs`: its tests of the lists whole).
 
-A request that states a hard demand keeps its first shed with no endpoint the same way, with its stage and its side.
+An encode request that states a hard demand keeps its first shed with no endpoint the same way, with its stage and its side.
 Its decision was handed a part of each list, the workers that meet the demand.
 The rule is asked behind such a request's shed as saturated alone.
+A pair's own request that states a hard demand is held as one that states none: its decision asked its question among the workers that meet the demand.
 
 So the rule's one worker of a long list is found, one over its overload thresholds is answered by the binding's rule for a list wholly over them, and one an earlier attempt tried is handed again where no other is left.
 A request whose rule takes no worker of a list is shed with no endpoint under `admits`, but for four cases of a pair and of an encode request's pair.
@@ -477,7 +479,8 @@ That decision judged the lists it was handed, as the gateway's own selection jud
 The rule's lists are the caller's to judge a role by.
 
 The second and the third stand behind a first decision that shed the request as saturated and said the list it shed over.
-They hold for a request that states no hard demand and whose host states no places of the prefills or the decodes.
+They hold for a request held to no part of a list.
+Its host states no places of the prefills or the decodes, and it is no encode request that states a hard demand.
 They hold under a binding that sheds a list wholly over its thresholds, and in both that shed is the answer.
 
 A prefill that pairs with no decode is no prefill of the rule's in either: the gateway's own selection holds no such prefill.
@@ -493,7 +496,7 @@ That is the decision's own side, but the prefill side where none of the rule's p
 The fourth case stands where the rule takes a prefill and no decode, and no shed as saturated stands.
 So it is behind a first decision that picked, shed the request with no endpoint or said the wait.
 It is also behind a shed as saturated that does not stand.
-The request states no hard demand, and its host states no places of the prefills or the decodes.
+The request is held to no part of a list, as in the second and the third.
 One decision more is then held to the rule's prefills, with no decode lent.
 
 Under a binding that sheds a list wholly over its thresholds, that decision may shed the request as saturated: that shed is the answer, for the prefill side.
@@ -526,9 +529,10 @@ That is `healthy` for a worker under a liveness doubt, and `partnered` for one t
 Where two stages each refused such a worker, the first of them in the profile's order of filters names the shed.
 Where no worker of the list has room, the first worker the count names is asked the same way, and a list that holds no worker names `partnered`.
 
-The question is asked over whole lists alone.
-A request's hard demand hands the decision a part of each list, the workers that meet it.
-Behind it the decision asks no question.
+The question is asked over whole lists, and for a pair's own request that states a hard demand among the workers that meet it.
+The gateway's own selection judges those very workers, narrowed by its filter, where one of the list is on the request's wire (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
+An encode request's hard demand hands its pair's decision a part of each list, the workers that meet it.
+Behind that part the decision asks no question.
 Its shed keeps the name of the stage that left a pass nobody, the overload veto's too.
 
 An encode request's pass hands the decision no part.
@@ -592,10 +596,10 @@ One answer of a pair stands open there under rule 6.
 In it the engine's answer is of another kind than the gateway's own selection's: a shed as saturated beside anything but its overload shed, or a shed with no endpoint beside anything but its answer that it has no worker.
 
 - A part of a list.
-  A request's hard demand hands the pair's decision the workers that meet the demand.
-  The places its host states for the prefills or the decodes hand it the workers at them.
+  An encode request's hard demand hands its pair's decision the workers that meet the demand.
+  The places a request's host states for the prefills or the decodes hand it the workers at them.
 
-  Behind a hard demand the decision asks no question.
+  Behind such a demand the decision asks no question.
   The call acts on no word of the prefills or the decodes for a request whose host states places of them, a word of a list that stayed whole too.
   An encode request's pass makes no part: the workers it admits are places of its pair's decision, and the call acts on that decision's word of a list.
 
@@ -606,7 +610,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   The gateway's own selection answers its overload shed under a filter that takes those workers.
 
   Behind a first shed with no endpoint, a request whose host states places is shed under that shed's own stage.
-  One that states a hard demand keeps that shed with its side, whatever the rule takes.
+  An encode request that states a hard demand keeps that shed with its side, whatever the rule takes.
   Where the rule takes only workers of a list that the demand left out, the decision held to them gives the demand's refusal for that list's side.
 
   The gateway's own selection states no places: it holds such a need in its filter and its wire.
@@ -614,7 +618,15 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   Where no worker of a list is on the wire it judges every worker of that list, with no filter (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
   It sheds for overload where those are wholly over their thresholds.
 
-  Behind a hard demand the decision's own shed parts from that judgment too.
+  A pair's own request that states a hard demand is held to no part.
+  Its decision asks its question among the workers that meet the demand, and its rule is asked among them.
+
+  Where a prefill on the request's wire pairs with a decode on it, the engine's answer is of that selection's kind.
+  A probe of 245,976 states of a pair pinned to a wire holds none of another kind there.
+  That is so with a rule and with none, under pickers that keep no order and under ones that take turns.
+  A request whose hard demand is no wire is answered by the same rule: the workers that meet the demand are its list.
+
+  Behind an encode request's hard demand the decision's own shed parts from that judgment too.
   No count of the workers it is handed names its shed: the shed is saturated where the overload veto left a pass nobody, and else has no endpoint.
   That selection counts the list above, a wider one where no worker is on the wire.
   The two differ in kind where the stage's name and the count read otherwise.
@@ -659,16 +671,29 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   A hard demand parts the two further where no pair stands among the workers it leaves and one stands among those it left out.
   The engine refuses over what the demand left: the demand's refusal for a list it left nobody, and else the decision's own shed, saturated or with no endpoint.
 
+  Behind a rule that a pair's own request states, that refusal names no side where the rule is asked behind it.
+  The rule is asked among the workers the demand left and takes none of that list.
+  Under pickers that take turns, a pair held ahead of its first decision keeps the side that refusal names.
+
   Over gRPC, where no prefill is on the request's wire, the gateway's own selection judges the prefills that pair, all of them and with no filter (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
   It refuses for the prefill's role, by its overload shed where they are wholly over their thresholds.
-  So the kind differs where one of the two sheds for overload and the other does not, and the side where the engine named the decodes.
+  So the kind differs where one of the two sheds for overload and the other does not, and the side where the engine named the decodes or named none.
+
+  A limit of a pair's own request stands among those states.
+  A worker of each list is on the wire, no prefill on it pairs with a decode on it, and a pair stands among the workers off it.
+  The engine answers with no endpoint under `partnered`, for the prefill side: no pair stands among the workers that meet the demand.
+
+  In 211 states of the probe that selection sheds for overload there, for the prefill's role, and the engine shed as saturated before.
+  They are 108 with no rule and 103 with one.
+  Under pickers that take turns they are 212, 108 and 104.
+  The two agreed there by the overload veto's name alone, before the decision asked its question behind a demand.
 
   Each is a defect with its cure owed.
-  The answer's defect is cured where the call holds the rule's workers to the part and reads the word of a list that was whole or that a demand alone cut.
-  The defect of the shed behind a hard demand is cured where the decision judges the list that selection judges there.
+  The answer's defect is cured where the call holds the rule's workers to the part and reads the word of a list that was whole.
+  The defect of the shed behind an encode request's hard demand is cured where its decision judges the list that selection judges there.
   That of an encode request's two shapes is cured where the engine is told which workers that selection's encode filter leaves out.
 
-  The refusal ends where the pairing of the lists whole is asked ahead of the demand's cut.
+  The refusal ends where the pairing of the lists whole is asked ahead of the demand's cut, and so does the limit of a pair's own request.
   The last ends where the engine judges the prefills a demand left out as that selection does.
 
 **[built]** A single request can name its worker.
@@ -882,6 +907,7 @@ A rule that takes none sheds the request ahead of a decision, under the rule's n
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.
 
 A pair and an encode request are held so too, over both of the pair's lists, where a picker that may decide a side of the pair takes turns (section 5.6).
+For a pair's own request that states a hard demand the rule is asked there among the workers that meet the demand.
 No such request is shed ahead of a decision.
 Where its rule takes no worker of a list, or no prefill that pairs with a decode, its first decision is made over the lists whole, and the rule is asked of both again behind it.
 On a side that every profile that may decide it runs under the crate's own `round-robin`, that first decision takes no turn of a list.

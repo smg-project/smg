@@ -207,8 +207,8 @@ impl Engine {
     /// branches, where no prefill is eligible and where none is open).
     ///
     /// The question is asked over whole lists alone. Behind a part of a
-    /// list (`PairPools::part`: a hard demand its door judged) it is not
-    /// asked. The shed
+    /// list (`PairPools::part`: a hard demand the encode door judged) it is
+    /// not asked. The shed
     /// keeps the name of the stage that left a pass nobody: it is
     /// saturated where that stage is the overload veto. It says its list
     /// there as it did before the question stood: the prefills that pair

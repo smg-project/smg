@@ -1479,9 +1479,11 @@ impl<'a> PairLists<'a> {
             // request that names its decode by a number beside no places
             // has no demand judged: the engine declines it as it stands. A
             // pair of the labels' road comes with its demand judged, among
-            // the workers its labels left: its sides are a part of their
-            // lists where it states one, as any pair's are
-            // ([`PairPools::part`]).
+            // the workers its labels left. Neither road says a part
+            // ([`PairPools::part`]): the decision asks its one question
+            // among the workers a side keeps, which the gateway's own pair
+            // selection judges too where one of the list is on the
+            // request's wire.
             //
             // The labels' road stands beside the demand's own join, not in
             // it as a third way, and each way reads the stated sides where
@@ -1490,7 +1492,7 @@ impl<'a> PairLists<'a> {
             // side that states no demand was. Each was 16 instructions a
             // pair, counted with Callgrind.
             let spent;
-            let (cx, prefill_side, decode_side, part) = match cut {
+            let (cx, prefill_side, decode_side) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
                     // The labels' road stated the places a decode's
                     // number counts to the decision's scratch, and the
@@ -1501,11 +1503,11 @@ impl<'a> PairLists<'a> {
                         counted,
                         ..*cx
                     };
-                    (&spent, prefill_side, decode_side, !cx.demands.is_none())
+                    (&spent, prefill_side, decode_side)
                 }
                 None => {
                     let demanded = !cx.demands.is_none();
-                    let (cx, prefill_side, decode_side) = if demanded {
+                    if demanded {
                         let [prefill_side, decode_side] = sides;
                         let [prefill_kept, decode_kept] = &mut buffers.meeting;
                         // A number beside no places is the engine's to
@@ -1536,8 +1538,7 @@ impl<'a> PairLists<'a> {
                     } else {
                         let [prefill_side, decode_side] = sides;
                         (cx, prefill_side, decode_side)
-                    };
-                    (cx, prefill_side, decode_side, demanded)
+                    }
                 }
             };
             // A side whose profile shows its rows, or whose shadow's does,
@@ -1586,8 +1587,6 @@ impl<'a> PairLists<'a> {
                 decodes,
                 prefill_signal_cells,
                 decode_signal_cells,
-                // A demand left each side the workers that meet it.
-                part,
                 ..PairPools::default()
             };
             // The decision over the two columns of who holds the prompt, on

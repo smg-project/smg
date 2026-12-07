@@ -680,6 +680,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    A pair and an encode request take the full path, and they are held to their rule's workers the same way where a picker that may decide a side of the pair takes turns.
    The rule is asked of every prefill and then of every decode ahead of the first decision.
+   For a pair's own request that states a hard demand it is asked among the workers that meet the demand.
    A list of which it refuses a worker and takes another is decided among the workers it takes, and a list of which it refuses none takes the turn a request with no rule takes.
    Where it takes no worker of a list, or no prefill that pairs with a decode, the first decision is made over the lists whole.
    A side of that decision takes no turn of its list where every profile that may decide the side runs under the crate's own `round-robin`.
@@ -687,6 +688,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A host whose rule answers of a worker's construction alone can lend a cell beside it (`RuleCell`, `PlaceRequest::admits_kept`): one cell a rule, for the two lists of one generation.
    The first request asks, and the cell keeps the places the rule takes.
    A later request is held to them and asks the rule of neither list ahead.
+   A pair's own request that states a hard demand is held to the ones of them that meet the demand.
    Where they leave no prefill that pairs with a decode, or no decode, it is decided as the first was, over the lists whole.
    The rule is asked of each pick's two workers all the same, so a rule that turns under its cell sends no request to a worker it refuses.
    It costs the evenness of its turns, and a placement where it takes no kept place: that request is shed.
