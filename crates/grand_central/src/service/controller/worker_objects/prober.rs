@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use super::{ElectedLead, WorkerObjects};
 use crate::{
     service::{
-        controller::{metrics::ProbeTotals, standby::Lag},
+        controller::{metrics::ProbeTotals, replication::standby::Lag},
         elector::Fence,
     },
     worker_host::{HealthAdapter, Lead, Members},

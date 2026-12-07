@@ -34,7 +34,9 @@
 //! of another history followed another run. It holds a list that was
 //! proven, and keeps it while its stream stands open and silent. It is told
 //! to start again once this list is proven: a row stands, none reads
-//! pending, and no row and no status was written for [`SETTLE`]. The word's
+//! pending, and no row and no status was written for [`SETTLE`]. The leader
+//! looks from its first take, watched or not: a watcher that resumes
+//! behind the proof is told to start again at once. The word's
 //! bound ends the hold whatever the rows read. From the first watch held so
 //! until then the leader decides nothing ([`MemoryStore::decides_nothing`]),
 //! so the watcher's host decides over the list it kept. A watch that asks
@@ -61,13 +63,14 @@
 //! feed, once its store has let its locks go, and that task wakes the
 //! parked streams, as it does at the role's word: a write pays one wake
 //! however many watch, and none of it under the membership lock. The task
-//! is the feed's. It is started with the feed's first watch, on that
-//! watch's runtime, and ended with the last feed; the serve does not tell
+//! is the feed's. It is started where the serve starts its election, on
+//! the serve's runtime, and by a watch that finds none, on that watch's
+//! runtime. It is ended with the last feed; the serve does not tell
 //! it the stop and the drain does not join it, since it holds nothing a
-//! drain waits on. A write on a feed whose watches have all left still
+//! drain waits on. A write on a feed that nobody watches still
 //! wakes it once, outside the locks. While its replica's list is unproven
-//! the task also wakes once a [`LOOK`] and reads the proof: the one timer
-//! here, for the word's time alone, and no watcher's.
+//! the task also wakes once a [`LOOK`] and reads the proof, watched or
+//! not: the one timer here, for the word's time alone, and no watcher's.
 //!
 //! A watch of some models is told a write when a row it names serves one of
 //! them: the row the write left in the table, or the row it took out. A
@@ -115,7 +118,7 @@ use crate::{
     service::{
         elector::Fence,
         proto,
-        replication::{Entry, Event, Log, ReadStamp},
+        replication::{Entry, Event, Log, LogPositionLost, ReadStamp},
     },
     store::{GatewayId, MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
@@ -158,7 +161,10 @@ pub(crate) const WATCHES_MAX: usize = 4;
 /// move.
 #[derive(Clone, Debug)]
 pub(crate) struct Feed {
-    pub(crate) log: Arc<Log>,
+    /// The store's log, lent to nobody: a stream reads it by the feed's
+    /// own methods, and what is built over the log takes it where the two
+    /// are made ([`journaled_at`](super::replication::journaled_at)).
+    log: Arc<Log>,
     /// The wake of the feed's one task: one a watched write, issued once
     /// the store has let the write's locks go.
     landed: Arc<Notify>,
@@ -195,14 +201,17 @@ impl Feed {
         }
     }
 
-    /// Starts the feed's one task where none lives: with the feed's first
-    /// watch, on that watch's runtime, and again with the next watch where
-    /// the task has ended (its runtime went away). A watch that lives on
-    /// another runtime is woken by no write from that end until that next
-    /// watch. The task wakes the parked streams after each watched write
-    /// and at each word of `role`, off the writer and under no lock of the
-    /// store: of the feed a write wakes this task alone, however many
-    /// watch.
+    /// Starts the feed's one task where none lives. The serve starts it
+    /// where it starts its election
+    /// ([`Shared::elect`](super::service::Shared::elect)), on its own
+    /// runtime. A watch starts it where it finds none, on that watch's
+    /// runtime: the first watch of a feed under no serve, and the next
+    /// watch where the task has ended (its runtime went away). A watch
+    /// that lives on another runtime is woken by no write from that end
+    /// until that next watch. The task wakes the parked streams after each
+    /// watched write and at each word of `role`, off the writer and under
+    /// no lock of the store: of the feed a write wakes this task alone,
+    /// however many watch.
     ///
     /// While the list of `store`'s replica is unproven, the task wakes once
     /// a [`LOOK`] too. It reads the proof there and turns the word where
@@ -217,10 +226,15 @@ impl Feed {
     /// the bound's passing alone ends no look, so no stream held ahead of
     /// the bound waits behind it for a write.
     ///
+    /// The serve's task lives ahead of its replica's first take, so it
+    /// looks from that take on, watched or not. The rows that read proven
+    /// for [`SETTLE`] while no gateway watches prove the list there, and a
+    /// watcher that resumes behind that is held by no look.
+    ///
     /// The task takes nothing of a watch. `role` is the replica's word and
-    /// `store` its store, one of each for every watch: the watch that
-    /// starts the task hands it handles of its own.
-    fn start(&self, mut role: watch::Receiver<Option<u64>>, store: Arc<MemoryStore>) {
+    /// `store` its store, one of each for every watch: whoever starts the
+    /// task hands it handles of its own.
+    pub(super) fn start(&self, mut role: watch::Receiver<Option<u64>>, store: Arc<MemoryStore>) {
         let mut teller = self.teller.lock();
         // A live task alone counts. The set keeps one that ended until it
         // is joined: those are taken out first.
@@ -334,6 +348,46 @@ impl Feed {
         let kept = self.rows.lock();
         let head = self.log.head();
         kept.as_ref().filter(|cut| cut.at == head).cloned()
+    }
+
+    /// The earliest place a reader of the log continues from
+    /// ([`Log::floor`]): a stream names it in its word to start again.
+    fn floor(&self) -> Position {
+        self.log.floor()
+    }
+
+    /// Whether a standby's log stands behind `place` and may come to hold
+    /// it ([`Log::behind`]): a stream that resumes there waits.
+    fn behind(&self, place: Position) -> bool {
+        self.log.behind(place)
+    }
+
+    /// Whether a stream continues from `place` ([`Log::holds`]).
+    fn holds(&self, place: Position) -> bool {
+        self.log.holds(place)
+    }
+
+    /// Whether the log's own line of places passed `place` and retains it
+    /// no more ([`Log::passed`]): its watcher followed this history.
+    fn passed(&self, place: Position) -> bool {
+        self.log.passed(place)
+    }
+
+    /// One read of the log for the stream that stands at `after`
+    /// ([`Log::read_if_moved`]): at most `at_most` entries into `out`, and
+    /// none where the log stands as the read that set `stamp` left it.
+    ///
+    /// # Errors
+    ///
+    /// The log holds `after` no more.
+    fn read_if_moved(
+        &self,
+        stamp: &mut ReadStamp,
+        after: Position,
+        at_most: usize,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), LogPositionLost> {
+        self.log.read_if_moved(stamp, after, at_most, out)
     }
 
     /// A membership entry the wire has no form for: no watch is told it,
@@ -646,7 +700,7 @@ impl Watching {
 
     /// The word to a watcher that cannot continue from its place.
     fn start_again(&mut self) -> Poll<Option<Told>> {
-        let floor = self.source.feed.log.floor();
+        let floor = self.source.feed.floor();
         self.last(Ok(worker_wire::start_again(floor)))
     }
 }
@@ -990,15 +1044,15 @@ impl Watching {
                 At::Ended => return Poll::Ready(None),
                 At::Start(Start::After(place)) => {
                     let place = *place;
-                    let log = &self.source.feed.log;
+                    let feed = &self.source.feed;
                     // A standby's log is its leader's as far as its applier
                     // landed it. A place it may yet come to holds the
                     // stream here until it does. A replica that leads reads
                     // its own history: a place past its head is another's.
-                    if self.source.term.is_none() && log.behind(place) {
+                    if self.source.term.is_none() && feed.behind(place) {
                         return Poll::Pending;
                     }
-                    if !log.holds(place) {
+                    if !feed.holds(place) {
                         // A leader whose list is unproven holds the stream
                         // here, as a standby does above, where the place
                         // is another history's: its watcher followed
@@ -1012,7 +1066,7 @@ impl Watching {
                         // watcher runs meanwhile: it was handed nothing.
                         // One line says the first watch held so, which is
                         // where the leader stops deciding.
-                        let another = self.source.term.is_some() && !log.passed(place);
+                        let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);
                         if another && store.holds_watch(now) {
@@ -1062,8 +1116,8 @@ impl Watching {
                     // A stream comes back to the log after each event and
                     // after each park. Where the log stands as its last
                     // read left it, the read takes nothing and no lock.
-                    let log = &self.source.feed.log;
-                    if log
+                    let feed = &self.source.feed;
+                    if feed
                         .read_if_moved(stamp, *place, HELD, &mut self.entries)
                         .is_err()
                     {

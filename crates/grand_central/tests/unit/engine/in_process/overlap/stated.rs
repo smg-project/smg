@@ -147,20 +147,19 @@ fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
     assert_eq!(named.tree, Some(TreeMatch::new(0, 64)));
 }
 
-/// A string tree's match is carried in chars, a partition's marker in
+/// A string tree's match is carried in UTF-8 bytes, a partition's marker in
 /// neither count, and no count is rounded to a window. A text of forty
-/// chars is under one window: once the tree holds it for a worker, its rows
-/// name that worker with no window held and carry forty of forty, and a
-/// pick of it states them. A text that shares its first hundred chars with
+/// ASCII bytes is under one window: once the tree holds it for a worker, its
+/// rows name that worker with no window held and carry forty of forty, and a
+/// pick of it states them. A text that shares its first hundred bytes with
 /// one the tree holds, a window and a part of the next, carries a hundred
 /// of its own three hundred behind a marker of eighteen chars, where its
 /// holder's row counts one whole window. A text of three bytes a char
-/// carries its chars, where its holder's row counts its bytes. The classic
-/// policy divides the chars its tree matched by the text's chars, both
-/// behind the marker (`select_worker_with_text` in
+/// carries its UTF-8 bytes too, matching `TEXT_BYTES_PER_TOKEN` and the
+/// classic policy (`select_worker_with_text` in
 /// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
-fn a_string_trees_match_is_carried_in_chars_behind_the_marker() {
+fn a_string_trees_match_is_carried_in_bytes_behind_the_marker() {
     let (affinity, _tree) = lending_text(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let short = "a".repeat(40);
@@ -194,13 +193,22 @@ fn a_string_trees_match_is_carried_in_chars_behind_the_marker() {
     );
     assert_eq!(named.tree, Some(TreeMatch::new(100, 300)));
 
-    // Thirty chars of three bytes: ninety bytes are one whole window.
+    // Thirty chars of three bytes (90 bytes) + thirty ASCII bytes (30 bytes)
+    // = 90 of 120 UTF-8 bytes, and ninety bytes are one whole window.
     let stored = "語".repeat(30);
     assert!(bed.worded(&stored, 0, Some(3)).is_empty());
     let asked = format!("{stored}{}", "d".repeat(30));
     let named = bed.worded_whole(&asked, 0, None);
     assert_eq!(named.holders, [(3, 0, 1)]);
-    assert_eq!(named.tree, Some(TreeMatch::new(30, 60)));
+    assert_eq!(named.tree, Some(TreeMatch::new(90, 120)));
+
+    // Behind a multi-byte marker of 18 chars (19 bytes), marker bytes are
+    // excluded from both matched and total byte counts.
+    let wide_under = |prompt: &str| format!("\u{1}§{:016x}{prompt}", 2);
+    assert!(bed.worded(&wide_under(&stored), marker, Some(2)).is_empty());
+    let named = bed.worded_whole(&wide_under(&asked), marker, None);
+    assert_eq!(named.holders, [(2, 0, 1)]);
+    assert_eq!(named.tree, Some(TreeMatch::new(90, 120)));
 }
 
 /// A holder the sample's draw leaves out states a miss. Eight workers hold

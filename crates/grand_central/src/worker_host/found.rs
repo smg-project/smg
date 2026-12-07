@@ -9,7 +9,10 @@ use smg_worker::{
     worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
 };
 
-use super::{membership_writer::Over, object::role};
+use super::{
+    membership_writer::Over,
+    object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -87,7 +90,7 @@ fn takes_images(spec: &WorkerSpec) -> bool {
 /// standing row's. This reading takes both of the worker crate's rule for a
 /// worker ([`accepts_media_refs`], [`runs_gateway_pipeline`]): a gateway's
 /// own selection reads a worker by the same rule, which its own file
-/// states. So a registration that moves either writes it in place, whatever
+/// calls. So a registration that moves either writes it in place, whatever
 /// the standing row states, and a word laid on a standing row by another
 /// hand does not outlast this reading. The block's two other parts, the
 /// number of the worker's runtime and the way it decides a constraint, are
@@ -182,16 +185,6 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     };
     (facts, context_window)
 }
-
-/// The label a worker's KV connector is read from where its spec names
-/// none. A row holds its worker's connector under it ([`labels`]), and a
-/// row's object takes it back into its own field.
-pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
-
-/// The label a row holds its worker's KV transfer engine id under: the id
-/// a handoff to the worker is minted for. A row's object takes it back into
-/// its own field, as it takes the connector.
-pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// The labels a row takes of a worker: the worker's own, and among them
 /// three facts its spec may hold. One is its policy for constrained
@@ -360,8 +353,15 @@ fn answered(built: &dyn Worker) -> HttpVersion {
 /// build, and a gateway's own pair index reads the same descriptor. So the
 /// fields are mapped here and no label is read: one rule says what a worker
 /// reports. A layout fact the store keeps no slot for is left out, since
-/// its rule could not read it. `None` where the worker reports nothing, as
-/// the rule reads a row with no descriptor.
+/// its rule could not read it. `None` where the worker reports none of
+/// these facts, as the rule reads a row with no descriptor.
+///
+/// The mapping states every pairing fact but one: the prepared-input
+/// contract the worker states. A holder of worker objects reads that
+/// contract of the worker object and of no row, so a row laid with this
+/// descriptor states none. A host that derives its pair classes itself
+/// reads the contract through the worker crate's reader
+/// (`PdPairing::prepared`), into the descriptor its member hands the rule.
 ///
 /// A host that tells a worker it keeps no row of states them over
 /// [`facts`]' reading of the worker alone.
@@ -381,6 +381,46 @@ pub fn pairing_descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>>
     }
     descriptor.normalize();
     (descriptor != PairingDescriptor::default()).then(|| Arc::new(descriptor))
+}
+
+/// What the pair rule reads of `worker` where a pairing fact is its worker
+/// object's to state, by the rule of
+/// [`Objects::pair_classes`](super::Objects::pair_classes). `stated` is the
+/// descriptor the row states. Where the row states none, every fact is the
+/// object's: what `worker` offers ([`pairing_descriptor`]). Either is read
+/// with the prepared-input contract `worker` states in place of its own,
+/// a contract or none: that one fact is the worker object's alone. It is
+/// read through the worker crate's reader, and no label is read. That
+/// crate reads a contract past the blanks around it and states no blank
+/// one, so the descriptor made here is normalized as `stated` is.
+///
+/// `None` where the rule reads what the row states as it stands. Either
+/// the row states no descriptor and `worker` offers nothing, no contract
+/// either. Or `stated` and `worker` state one contract, or neither states
+/// any, and no copy is made of `stated`.
+#[cfg(feature = "in-process")]
+pub(super) fn left_to_object(
+    stated: Option<&PairingDescriptor>,
+    worker: &dyn Worker,
+) -> Option<Arc<PairingDescriptor>> {
+    let prepared = worker.pd_pairing().prepared();
+    let Some(stated) = stated else {
+        // The mapping's descriptor has this one owner, so the contract is
+        // written into it where it stands.
+        let mut offered = pairing_descriptor(worker);
+        if let Some(prepared) = prepared {
+            let offered = offered.get_or_insert_with(Arc::default);
+            Arc::make_mut(offered).prepared_input = Some(prepared.to_owned());
+        }
+        return offered;
+    };
+    if stated.prepared_input.as_deref() == prepared {
+        return None;
+    }
+    Some(Arc::new(PairingDescriptor {
+        prepared_input: prepared.map(str::to_owned),
+        ..stated.clone()
+    }))
 }
 
 /// Convert the worker's seconds to the policy's milliseconds, up to the

@@ -4,8 +4,9 @@
 
 use super::*;
 use crate::engine::{
-    decision::{Decision, Shed, ShedReason, Trace},
-    in_process::{admitted::limited, place::Unplaced},
+    decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
+    framework::limits::NoRoom,
+    in_process::{admitted::limited, unplaced::Unplaced},
 };
 
 /// The answer for a request that a limit refused with the hint
@@ -22,19 +23,28 @@ fn shed(retry_after_secs: u16) -> Unplaced {
 
 /// A limit's shed says the reason of a flow limit under the limits' name,
 /// with the hint it is handed: a count of seconds, or zero where no retry
-/// helps. It names no side, lets no host hold the request, and its trace
-/// bears the request's seed and the generation in force, and nothing
-/// more.
+/// helps. It names the amount it is handed, no side, lets no host hold
+/// the request, and its trace bears the request's seed and the generation
+/// in force, and nothing more.
 #[test]
 fn a_limits_shed_says_its_name_and_the_hint_it_is_handed() {
-    for hint in [0_u16, 1, 37, u16::MAX] {
+    let amounts = [LimitAmount::Requests, LimitAmount::Tokens];
+    for (hint, amount) in [0_u16, 1, 37, u16::MAX]
+        .into_iter()
+        .zip(amounts.into_iter().cycle())
+    {
+        let no_room = NoRoom {
+            retry_after_secs: hint,
+            amount: Some(amount),
+        };
         assert_eq!(
-            limited(hint, 11, 4),
+            limited(no_room, None, 11, 4),
             Decision::Shed(Shed {
                 reason: ShedReason::FlowLimit,
                 emptied_by: "admission-limit",
                 retry_after_secs: hint,
                 wait_allowed: false,
+                amount: Some(amount),
                 side: None,
                 trace: Trace {
                     seed: 11,
@@ -131,6 +141,58 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
     }
 }
 
+/// A plain request that a limit in `enforce` refuses at a place one pick
+/// decides but for the charge is shed with no request made, and takes no
+/// turn of its list: the pick behind it is the rotation's next. A request
+/// that its host says it asks again is picked, and judged by no limit.
+///
+/// So it is beside a place of another kind, where the charge stands
+/// inside the decision's pass: the limit's shed is that decision's answer.
+/// And so it is beside a place whose stage takes a word on a lease.
+#[test]
+fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let alone = limiting(stock("round_robin"), 1, limits.clone());
+    refused_ahead(&alone, SingleFirst::Place);
+    refused_ahead(&mixed(limits.clone()), SingleFirst::Decision);
+    refused_ahead(&heard(limits), SingleFirst::Decision);
+}
+
+/// The requests of that case under `document`, whose call asks `first`.
+fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
+    let engine = hosted(document);
+    assert_eq!(engine.in_force().single_first, first);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    let turn = |request: &PlaceRequest<'_>| {
+        let placed = engine.place(request).expect("a placement");
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placed.worker));
+        at.expect("a worker of the list")
+    };
+    let mut took = BTreeSet::from([0, 1].map(|_| turn(&asked(Some("a"), 0, lists))));
+    let refused = engine.place(&asked(Some("a"), 0, lists)).err();
+    let Some(Unplaced::Shed {
+        retry_after_secs, ..
+    }) = refused
+    else {
+        panic!("a request over the budget is shed");
+    };
+    assert_eq!(refused, Some(shed(retry_after_secs)));
+    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
+    let again = PlaceRequest {
+        asked_again: true,
+        ..asked(Some("a"), 0, lists)
+    };
+    took.insert(turn(&again));
+    assert_eq!(took, BTreeSet::from([0, 1, 2]), "the third worker's turn");
+    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+}
+
 /// A pair over a budget in `enforce` is shed at its first decision, ahead
 /// of its two sides, and its shed names no side. A pair that states no
 /// tenant passes a limit by tenant uncounted, as a single request does.
@@ -205,15 +267,15 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     );
 }
 
-/// The budget comes first: a request that a limit refuses is not judged
-/// against its admission's lines, whatever its band.
+/// The budget comes first: a request that a rate limit refuses is not judged
+/// against its admission's load limits, whatever its band.
 #[test]
-fn a_request_that_a_limit_refuses_is_not_judged_against_the_lines() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let mut document = admitting(stock("round_robin"), 1, lines);
+fn a_request_that_a_rate_limit_refuses_is_not_judged_against_the_load_limits() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&document);
     let list = pool(2);
@@ -237,18 +299,22 @@ fn a_request_that_a_limit_refuses_is_not_judged_against_the_lines() {
     assert_eq!(
         counted(engine, Some(-100)),
         (1, 0),
-        "the lines were not asked of the refused request"
+        "the load limits were not asked of the refused request"
     );
 }
 
-/// A pushed document that turns a limit from `log-only` to `enforce`, at
+/// A pushed document that turns a limit from `count-only` to `enforce`, at
 /// its place and by its key, keeps what was spent: the limit refuses from
 /// its next request on, and its counts go on.
 #[test]
 fn a_limit_that_a_pushed_document_turns_to_enforce_refuses_at_once() {
     let by_admission =
         |mode: &str| json!([{ "by": "admission", "requests_per_minute": 2, "mode": mode }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, by_admission("log-only")));
+    let engine = hosted(&limiting(
+        stock("round_robin"),
+        1,
+        by_admission("count-only"),
+    ));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {

@@ -209,11 +209,11 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::{
-    election::Leadership,
     frame_decision::{self, DecodeUnissued, FrameBuffers},
     frame_loads::FrameLoads,
     lease_words::issuing,
     lifecycle,
+    replication::election::Leadership,
     wire::{self, Checked},
 };
 use crate::{
@@ -525,9 +525,11 @@ impl Reads {
     }
 }
 
-/// One request on its way to its decider.
+/// One request on its way to its decider. The job is a few words: its
+/// frame's record goes by its pointer, so a queue's slot holds no frame and
+/// no hand on the way copies one.
 pub(crate) struct Job {
-    pub(crate) request: Checked,
+    pub(crate) request: Box<Checked>,
     /// The gateway the request's stream is: the view is built as that
     /// gateway reaches the pool, under its own vetoes.
     pub(crate) gateway: GatewayId,
@@ -955,8 +957,14 @@ impl Deciding {
         leave(term);
     }
 
-    /// One request's answer: its decision, or `Busy`.
-    fn answer(&mut self, request: Checked, gateway: GatewayId, received: Instant) -> wire::Decided {
+    /// One request's answer: its decision, or `Busy`. The frame's record
+    /// is freed here, where its id leaves for the answer.
+    fn answer(
+        &mut self,
+        request: Box<Checked>,
+        gateway: GatewayId,
+        received: Instant,
+    ) -> wire::Decided {
         // What the claim rests on: a decision does not write the fence, and
         // writes the store at its lease's issue and, where its last read
         // fails, at that lease's release, each whole or not at all under a
@@ -1023,8 +1031,13 @@ impl Deciding {
 
     /// Counts a decision that panicked, and writes one line for a streak
     /// of them: the decider's own catch and the engine's alike.
+    ///
+    /// The frame's filing may not have run. The word of a charge that its
+    /// decision left with this thread ends here, untrued
+    /// ([`frame_decision::faulted`]): no filing of a later frame finds it.
     fn fault_said(&self) {
         self.reads.counts.faults.fetch_add(1, Ordering::Relaxed);
+        frame_decision::faulted();
         if !self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
@@ -1337,7 +1350,10 @@ impl<'a> DecisionCall<'a, Checked> {
 
     /// What the admission step reads of the request's asker: its gateway,
     /// the ticket its frame states and the word of its term. It says too
-    /// whether the gateway's session takes tickets.
+    /// whether the gateway takes a ticket: its frame says that its host
+    /// holds requests, over a session that takes tickets. And it states
+    /// the size its frame states of the request's body, which a limit of
+    /// tokens charges the request (`DecideRequest.body_tokens`).
     ///
     /// The term is the one the request was judged under, and stands where
     /// a lease's id bears it ([`LeaseId::MINTED_UNDER`]). It is under the
@@ -1351,6 +1367,7 @@ impl<'a> DecisionCall<'a, Checked> {
             minted_under: self.term << LeaseId::MINTED_UNDER,
             holds: self.request.takes_tickets(),
             gateway: self.gateway,
+            body_tokens: self.request.body_tokens(),
         }
     }
 
@@ -1635,6 +1652,12 @@ const fn busy_of(refused: DecodeRefused) -> Reason {
 /// or what a later one kept of its stages ([`issuing`]). A side that moved
 /// since was ended or issued anew by another hand, and nothing is told of
 /// it here.
+///
+/// Under a document with an admission the release ends the decodes' part
+/// of the pair's booking first, ahead of the stages' word
+/// ([`frame_decision::decode_taken`]). The issue of a side its sessions
+/// rule keeps from the profile left that part booked, and the lease may
+/// leave the file at this write: no later word then ends it.
 fn take_back(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1644,6 +1667,14 @@ fn take_back(
     reason: ReleaseReason,
 ) {
     if store.unissue_decode(gateway, lease.id, issue) {
+        let stages = world.spec().engine();
+        if stages.admitted().is_some() {
+            frame_decision::decode_taken(stages, lease.id);
+            // The side stands chosen again, and the word of its pair's
+            // charge with it, under a document that states a limit of
+            // tokens: no word of the file says this take-back.
+            frame_decision::decode_unasked(stages, lease.id);
+        }
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);
         }

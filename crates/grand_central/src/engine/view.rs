@@ -607,10 +607,16 @@ pub struct AffinityRows<'a> {
 /// workers its match found, and the request's size. Both are counted in the
 /// tree's own unit, a host's marker in neither. A reader tells the unit by
 /// the request ([`RequestFacts::hash_kind`]): tokens for a request hashed
-/// by its token ids, which its host's token tree matched, and characters
+/// by its token ids, which its host's token tree matched, and UTF-8 bytes
 /// for a request hashed by its text, which its string tree matched. No
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
+///
+/// A host that holds no text names a request hashed by its text in its
+/// token tree, by the hashes of its windows, as a controller does. That
+/// match states UTF-8 bytes as well. Under such a host both counts are of
+/// the hashed head its entry names: whole windows, and no more of the
+/// request than its host hashed.
 ///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
@@ -622,7 +628,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, or characters, the tree holds.
+    /// The request's leading tokens, or UTF-8 bytes, the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,
@@ -1297,18 +1303,37 @@ pub struct RequestFacts<'a> {
     /// The wire's request facts carry it to a controller, and a plugin's
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
+    /// The request's own id handed [`Self::session_key`]: a `rid` source
+    /// of the binding's `routing_key` block, and no header. The prefix
+    /// form of a ring places no request by such a key. It names the
+    /// session alone: a sessions rule pins it, and the ring places the
+    /// request by its prompt, as one that carries no routing key. The
+    /// plain ring places by it as by any session key. The one call sets it
+    /// where it derives the key
+    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
+    /// item's facts state it as false: the key they carry is the item's
+    /// own. A gateway's frame states it to a controller, and a plugin's
+    /// frame states false. A frame of a host older than the field reads
+    /// false: under that host the prefix form places by any session key.
+    pub session_key_from_rid: bool,
     /// The hash ring the request's caller keeps of the model's workers,
     /// lent to this decision ([`LentRing`]): the ring stage places the
     /// request where this ring's walk reaches, and its own ring learns
     /// nothing of the decision. The rows of such a decision carry the ids
-    /// of their workers' addresses ([`WorkerId::from_address`]): a program
-    /// that states ids of its own lends none ([`FixedFacts::id`]). A caller
+    /// the ring's walk names its workers by ([`LentRing::walk_ids`]): the
+    /// ids of their addresses ([`WorkerId::from_address`]), or the ids a
+    /// program states of its own ([`FixedFacts::id`]) where its ring
+    /// answers with those. A caller
     /// that keeps rings lends one with every such request, an empty one
     /// for a model whose ring it has not built: a key its walk hands to no
     /// kept worker goes to the kept worker at the key's position modulo
     /// their count, and under the prefix form to the worker the stages
-    /// behind the ring take. `None` from a caller that keeps no ring, as a
-    /// controller: the stage places by its own. Both sides of a pair take
+    /// behind the ring take. `None` from a caller that keeps no ring: the
+    /// stage places by its own. A controller lends its own lay of its
+    /// gateways' ring, by the wire contract's recipe, to a request whose
+    /// frame states a place ([`Self::ring_positions`]), under a profile
+    /// that places a routing value by its own text or a request by its
+    /// heads. Both sides of a pair take
     /// the one ring, each over its own list: a side takes a worker of the
     /// ring only where its list keeps that worker, and a key no kept
     /// worker of the side takes goes by the same rule over that side's
@@ -1318,7 +1343,7 @@ pub struct RequestFacts<'a> {
     /// items ([`EncodeItems::ring`](crate::engine::EncodeItems::ring)),
     /// where the encode profile reads that ring and its lender places
     /// what it is asked. Every other item is placed by its own key on the
-    /// stage's ring. In-process only.
+    /// stage's ring. No frame carries a ring.
     pub ring: Option<&'a dyn LentRing>,
     /// Where the request stands on the lent ring, as its caller states it:
     /// the position of the value it is placed by ([`LentRing::position`]).
@@ -1336,7 +1361,14 @@ pub struct RequestFacts<'a> {
     /// the prefix form what the lender answers for each head
     /// ([`LentRing::head_position`]). Where a pair's decode side is stated
     /// places of its own ([`Self::decode_ring_positions`]) this is the
-    /// prefill side's list. In-process only: no frame carries it.
+    /// prefill side's list.
+    ///
+    /// A frame carries the list to a controller
+    /// (`RequestFacts.ring_positions` of the wire contract), where the
+    /// asking host's document places the request by one list: a routing
+    /// value's own entry, or the heads' entries, the first 64 of a longer
+    /// list. A pair's two lists cross in no frame: a controller's stages
+    /// place such a pair by their own rings. A plugin's frame carries none.
     pub ring_positions: &'a [u64],
     /// Where the request stands on the lent ring for a pair's decode side,
     /// where the pair's two sides read that ring by two words: one places
@@ -1353,19 +1385,22 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
-    /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
-    /// form of a ring places no request by such a key. It names the
-    /// session alone: a sessions rule pins it, and the ring places the
-    /// request by its prompt, as one that carries no routing key. The
-    /// plain ring places by it as by any session key. The one call sets it
-    /// where it derives the key
-    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
-    /// item's facts state it as false: the key they carry is the item's
-    /// own. A gateway's frame states it to a controller, and a plugin's
-    /// frame states false. A frame of a host older than the field reads
-    /// false: under that host the prefix form places by any session key.
-    pub session_key_from_rid: bool,
+    /// The leading blocks of the prompt that a worker of the request's
+    /// list holds by the model's index of cache events, the deepest such
+    /// prefix and as deep as the request's block hashes read, each block
+    /// [`Self::block_size`] tokens. What the request's estimated uncached
+    /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
+    /// own placing call states it, once a call, under a document a binding
+    /// of which matches by that estimate (`match.uncached_tokens`). A
+    /// pair's list is its prefill list, of its two lists and of an encode
+    /// request's three, and a pair's decode decided again states the count
+    /// of the pair's first call. `0` under every other document, for a
+    /// request no call of the engine made, for a request over no list, and
+    /// where the index names no worker of the list for the prompt. A count
+    /// of blocks, since it fills the two bytes the facts had spare: a
+    /// count of tokens would grow them. In-process only: no frame carries
+    /// it.
+    pub(crate) held_blocks: u16,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -1408,6 +1443,22 @@ pub const fn key_of_session(session: u64, model: u64, phase: Phase) -> u64 {
     h ^ scope.wrapping_mul(SESSION_MIX)
 }
 
+/// The session of the key whose fingerprint is `key` within a model and a
+/// phase: the formula of [`RequestFacts::session`], which calls it. `model`
+/// is the fingerprint of the model's name. A caller in the crate that keeps
+/// that fingerprint and makes no request states a key's session by it, and
+/// hashes no name. `key` is a present key's: no key has no session, and
+/// the caller answers that itself.
+#[inline]
+pub(crate) const fn session_of_key(key: u64, model: u64, phase: Phase) -> Session {
+    let scope = model ^ session_phase(phase).wrapping_mul(SESSION_MIX);
+    let mut h = key ^ scope.wrapping_mul(SESSION_MIX);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Session(if h == 0 { 1 } else { h })
+}
+
 impl<'a> RequestFacts<'a> {
     /// The request's size in tokens for a reader that prices a request of
     /// text by its length (`tokens_or_text`): the count of its token ids
@@ -1419,6 +1470,21 @@ impl<'a> RequestFacts<'a> {
     #[must_use]
     pub const fn prompt_size(&self) -> u32 {
         tokens_or_text(self.prompt_tokens, self.prompt_bytes)
+    }
+
+    /// The request's estimated uncached tokens: its size
+    /// ([`Self::prompt_size`]) less the deepest prefix of it that a
+    /// worker of the request's list holds by the model's index of cache
+    /// events ([`Self::held_blocks`], each block [`Self::block_size`]
+    /// tokens, as the placing call that states them counted). An
+    /// estimate, taken ahead of the answer and once a call. The whole
+    /// prompt where no estimate was taken and where the index names no
+    /// worker of the list for the prompt. A binding's match is its one
+    /// reader (`match.uncached_tokens`).
+    #[inline]
+    pub(crate) fn uncached_tokens(&self) -> u32 {
+        let held = u32::from(self.held_blocks).saturating_mul(self.block_size);
+        self.prompt_size().saturating_sub(held)
     }
 
     /// The rows the host named, where they answer: beside an empty column.
@@ -1508,12 +1574,7 @@ impl<'a> RequestFacts<'a> {
             );
             self.model_fingerprint.0
         };
-        let scope = model ^ session_phase(self.phase).wrapping_mul(SESSION_MIX);
-        let mut h = self.session_key.hash ^ scope.wrapping_mul(SESSION_MIX);
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        Session(if h == 0 { 1 } else { h })
+        session_of_key(self.session_key.hash, model, self.phase)
     }
 }
 

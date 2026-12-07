@@ -321,7 +321,7 @@ pub(super) fn resampled_len(
 /// than the decoded clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its
 /// kernel and its allocation: the resampled clip is held to the cap of the
 /// decoded one, and the length that passed it is the one reserved.
-fn ensure_resampled_within_cap(
+pub(super) fn ensure_resampled_within_cap(
     samples: usize,
     src_sample_rate: usize,
     dst_sample_rate: usize,

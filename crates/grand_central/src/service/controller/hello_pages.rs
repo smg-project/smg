@@ -17,6 +17,19 @@
 //! store files one from a page yet. Of two assertions of one side of a
 //! lease, one stands.
 //!
+//! **A worker named by its key.** A side and a pin name their worker by
+//! its id, and state the fingerprint of its registration key beside it. An
+//! id this replica lists stands, and its key is not read. Under an id it
+//! does not list, the worker is the member whose key has that fingerprint
+//! ([`Pages::follow_keys`]). A controller that numbered its workers anew
+//! lists each under another id, and so does one where a worker was
+//! registered again. Every rule here then reads that member: the rank, a
+//! pair whole or not at all, a lease on file, a remembered pick, a pin
+//! under the document's rules. A key that names no member names none, and
+//! neither does a fingerprint the keys of two members share: such a side
+//! or pin stays on a worker this replica does not list. A pin follows its
+//! key whatever the member's registration states now.
+//!
 //! **A pair's lease.** Its sides are two assertions under one id, joined
 //! once the last page is read ([`Pages::page`]). Both listed, the lease
 //! returns as a single's does, a side at a time: the prefill's dispatch
@@ -27,8 +40,9 @@
 //! names no prefill worker, and the decode's own dispatch files it. A
 //! prefill listed alone is read and not restored, and so is a decode
 //! stated dispatched beside a prefill that waits: no host sends a pair so.
-//! A page states no canary: a decode decided again on a restored pair runs
-//! under its binding's own profiles, whichever decided the pair first.
+//! A page states no canary and no word of a prefill's row. So a decode call
+//! on a pair laid from one takes no worker, whichever decided the pair
+//! first, and the pair keeps the decode its first decision chose.
 //!
 //! **How a lease returns.** A listed lease that is on file stays as its
 //! file holds it, and the engine hears nothing of it: a gateway that says
@@ -73,8 +87,11 @@
 //! listed its leases is not ended under it. Where a page lists a side of a
 //! pair, its gateway's build lists pairs: each dispatched side of its
 //! pairs on file that no page lists is released so too, the side alone.
-//! Where no page lists one, a pair's lease stays: a gateway of an older
-//! build lists none.
+//! So it is where the `Hello` says that it and its pages state all its
+//! gateway holds (`Hello.resume`): a build that says the word lists its
+//! pairs, so pages of it that list none say that it holds none. Where no
+//! page lists one and the `Hello` does not say the word, a pair's lease
+//! stays: a gateway of an older build lists none.
 //!
 //! **Which pins.** A pin of a key that is not 0, on a worker this replica
 //! lists at the rank the page names. Any other is read and not restored,
@@ -115,6 +132,7 @@
 
 use std::time::Instant;
 
+use rustc_hash::FxHashMap;
 use tonic::Status;
 
 use super::{decide, lifecycle};
@@ -144,8 +162,8 @@ use crate::{
 /// The leases a `Hello` counts at most: twice the decisions a gateway's
 /// decide streams hold unanswered at once. No store bounds a gateway's
 /// leases, so the bound is the session's own: the assertions are kept
-/// until the last page, 6 MiB of them at the bound. A `Hello` counts as
-/// many pins at most, kept as long: 1.5 MiB of them at the bound.
+/// until the last page, 6.5 MiB of them at the bound. A `Hello` counts as
+/// many pins at most, kept as long: 2 MiB of them at the bound.
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
 
 // A link lists its leases up to the bound the two sides hold alike.
@@ -162,6 +180,9 @@ const STEP: usize = 512;
 pub(crate) struct Pinned {
     key: u64,
     worker: WorkerId,
+    /// The fingerprint of the worker's registration key, as the page
+    /// states it: 0 for none.
+    worker_key: u64,
     idle_ms: u32,
     rank: u16,
 }
@@ -174,6 +195,7 @@ impl Pinned {
         (said.key != 0 && said.worker_id != 0).then_some(Self {
             key: said.key,
             worker: WorkerId(said.worker_id),
+            worker_key: said.worker_key,
             idle_ms: said.idle_ms,
             rank,
         })
@@ -186,6 +208,9 @@ impl Pinned {
 pub(crate) struct Asserted {
     /// The side as the wire carries it, booking the worker the page names.
     lease: Lease,
+    /// The fingerprint of that worker's registration key, as the page
+    /// states it: 0 for none.
+    worker_key: u64,
     request: u64,
     /// The term the lease's id was minted under.
     term: u64,
@@ -353,6 +378,61 @@ impl Pages {
     pub(crate) fn pin_steps(&self) -> impl Iterator<Item = &[Pinned]> {
         self.pins.chunks(STEP)
     }
+
+    /// Reads each listed side and pin on a worker `store` does not list as
+    /// on the member its stated key names, ahead of the restore: the id
+    /// its page names becomes that member's. The member is the one whose
+    /// registration key has the stated fingerprint, where one member's key
+    /// has it and no second ([`MemoryStore::keyed`]). A side or a pin
+    /// keeps its id where `store` lists it, where its page states no key,
+    /// and where its key names no member or two.
+    ///
+    /// A step of [`STEP`] rows a call, the sides and then the pins, from
+    /// where `read` stands: the answer is whether the step was whole, so
+    /// that rows can be left, and the session lets its thread go between
+    /// two calls. One lookup of the store's members a row that states a
+    /// key. The keys are walked once a hello, and only where a stated key
+    /// is read: a hello whose every worker is listed hashes none.
+    pub(crate) fn follow_keys(&mut self, store: &MemoryStore, read: &mut KeysRead) -> bool {
+        let sides = self.sides.iter_mut();
+        let sides = sides.map(|side| (&mut side.lease.booked, side.worker_key));
+        let pins = self.pins.iter_mut();
+        let pins = pins.map(|pin| (&mut pin.worker, pin.worker_key));
+        let from = read.rows;
+        for (worker, key) in sides.chain(pins).skip(from).take(STEP) {
+            read.rows += 1;
+            if key == 0 || store.holds(*worker) {
+                continue;
+            }
+            let members = read.members.get_or_insert_with(|| by_key(store.keyed()));
+            if let Some(Some(member)) = members.get(&key) {
+                *worker = *member;
+            }
+        }
+        read.rows - from == STEP
+    }
+}
+
+/// Where a hello's key pass stands between two steps
+/// ([`Pages::follow_keys`]): the rows it read, and the member under each
+/// key's fingerprint from the first stated key it read on.
+#[derive(Debug, Default)]
+pub(crate) struct KeysRead {
+    rows: usize,
+    members: Option<FxHashMap<u64, Option<WorkerId>>>,
+}
+
+/// The member under the fingerprint of each key of `keyed`, and none under
+/// a fingerprint that the keys of two members share.
+fn by_key(keyed: Vec<(WorkerId, u64)>) -> FxHashMap<u64, Option<WorkerId>> {
+    let mut members = FxHashMap::default();
+    for (member, key) in keyed {
+        let named = members.entry(key);
+        named
+            .and_modify(|shared| *shared = None)
+            .or_insert(Some(member));
+    }
+    members
 }
 
 /// One assertion of a page, read whole: `at` is its place in the page's
@@ -418,6 +498,7 @@ fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>,
             tokens: lease.tokens,
             ..Lease::default()
         },
+        worker_key: said.worker_key,
         request: fingerprint(&said.request_id),
         term,
         rank,
@@ -596,15 +677,68 @@ fn stated(
 /// The inverse rule: releases, through `hand`, each side of a lease of the
 /// hand's gateway that stands dispatched on file and that `pages` do not
 /// list. A single's lease is released whole. A pair's side is released
-/// alone, and only where the pages list a side of a pair: a gateway whose
-/// pages list none lists no pair it holds. Asked ahead of the restore, so
-/// no lease the restore files is read here.
-pub(crate) fn release_unlisted(store: &MemoryStore, hand: &Hand, pages: &Pages) {
-    let pairs = pages.lists_pairs();
+/// alone, and only where the gateway's build lists pairs. It does where a
+/// page lists a side of a pair, and where its `Hello` says that it and its
+/// pages state all the gateway holds (`states_all`, `Hello.resume`): a
+/// build that says the word lists its pairs, so pages of it that list
+/// none say that the gateway holds none. Pages that list none behind a
+/// `Hello` without the word can be an older build's, which lists no pair
+/// it holds. Asked ahead of the restore, so no lease the restore files is
+/// read here.
+///
+/// `replaced` says whether a newer session of the gateway took the place
+/// of the one whose pages these are. It is asked behind the read of the
+/// file and ahead of each release, and a session that was replaced
+/// releases nothing more. A lease that the newer session dispatched
+/// stands in the read only where that session took the place first, so
+/// no release here ends such a lease, which these pages cannot list.
+pub(crate) fn release_unlisted(
+    store: &MemoryStore,
+    hand: &Hand,
+    pages: &Pages,
+    states_all: bool,
+    replaced: impl Fn() -> bool,
+) {
+    let pairs = states_all || pages.lists_pairs();
     for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
-        if !pages.lists(lease, side) {
-            store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
+        if pages.lists(lease, side) {
+            continue;
         }
+        if replaced() {
+            return;
+        }
+        store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
+    }
+}
+
+/// Whether `hello`, on a session of `protocol`, states that its gateway
+/// holds nothing: it says that it states all the gateway holds
+/// (`Hello.resume`), and counts neither a lease nor a pin. A session of an
+/// older protocol counts none of either, so its `Hello` states no such
+/// thing, whatever word it says.
+pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
+    protocol >= PAGED_FROM && hello.resume && hello.lease_count == 0 && hello.pin_count == 0
+}
+
+/// Releases, through `hand`, each side of a lease of the hand's gateway
+/// that stands dispatched on file, a pair's sides too. A `Hello` that
+/// states its gateway holds nothing ([`holds_nothing`]) orders it: such a
+/// gateway holds none of them, as a process that started again under its
+/// name holds none. A side that waits for its dispatch is left to its
+/// deadline, as the inverse rule leaves it.
+///
+/// `replaced` says whether a newer session of the gateway took the place
+/// of the one that said the word. It is asked behind the read of the
+/// file and ahead of each release, and a session that was replaced
+/// releases nothing more. A lease that the newer session dispatched
+/// stands in the read only where that session took the place first, so
+/// no release here ends such a lease.
+pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn() -> bool) {
+    for (lease, side) in store.dispatched_sides(hand.gateway(), true) {
+        if replaced() {
+            return;
+        }
+        store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
     }
 }
 

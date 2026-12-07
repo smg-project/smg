@@ -7,11 +7,14 @@
 //! one is proven. One word says where the list stands, and it goes one
 //! way:
 //!
-//! - **Unproven**, from that take ([`MemoryStore::lead_taken`]) and for
-//!   [`UNPROVEN_FOR`] at most. A first take over a row that a leader
-//!   before it registered leaves the list proven: a standby holds its
-//!   leader's rows and their statuses. A later take turns nothing: a lead
-//!   given up and taken again keeps the word and its first bound.
+//! - **Unproven**, from that take ([`MemoryStore::lead_taken`]), and for
+//!   [`UNPROVEN_FOR`] at most from where the replica's lead first opens
+//!   ([`MemoryStore::lead_opened`]): no row is written ahead of that
+//!   opening, so the word bears no bound until then. A first take over a
+//!   row that a leader before it registered leaves the list proven: a
+//!   standby holds its leader's rows and their statuses. A later take
+//!   turns nothing, and neither does a later opening: a lead given up and
+//!   taken again keeps the word and its first bound.
 //! - **Holding**, from the first watch the leader holds for the word
 //!   ([`MemoryStore::holds_watch`]): its watcher resumed from a place of
 //!   another history, so it holds a list. From there the leader decides
@@ -32,7 +35,8 @@ use std::{
 use super::MemoryStore;
 use crate::store::WorkerStatus;
 
-/// How long a list stays unproven at most, from the take that began it.
+/// How long a list stays unproven at most, from where its replica's lead
+/// first opens.
 ///
 /// A row is proven by its second passed probe, one check interval behind
 /// its first: 60 seconds by a row's default policy, and 5 more a probe. A
@@ -53,29 +57,51 @@ const PROVEN: u64 = 1;
 /// above [`PROVEN`] whatever this bit says.
 const HOLDING: u64 = 1;
 
+/// The bound of an unproven word whose replica's lead has not opened: none.
+/// No clock reads it passed.
+const UNDATED: u64 = u64::MAX >> 1;
+
 impl MemoryStore {
-    /// This replica takes the lead at `now`: the elector's word, said
-    /// ahead of the term's rise ([`Self::set_term`]).
+    /// This replica takes the lead: the elector's word, said ahead of the
+    /// term's rise ([`Self::set_term`]).
     ///
     /// The replica's first take bears the word, by the rows its store
-    /// holds then. Over no row the list is unproven, until
-    /// [`UNPROVEN_FOR`] behind `now`. No row is written under a term ahead
-    /// of its rise, so a row that stands at the first take is one a leader
-    /// before this one registered, and the store holds it by that leader's
-    /// log: the list is proven.
+    /// holds then. Over no row the list is unproven, and the word bears no
+    /// bound until the lead opens ([`Self::lead_opened`]). No row is
+    /// written under a term ahead of its rise, so a row that stands at the
+    /// first take is one a leader before this one registered, and the
+    /// store holds it by that leader's log: the list is proven.
     ///
     /// A later take turns nothing. A leader gives its lead up and takes it
     /// again where a gateway states a term floor above its term, and where
     /// a renewal came late: that proves no row. The word stays unproven
     /// under its first bound, and a row that stands at such a take may be
     /// this replica's own, of a fleet half registered.
-    pub(crate) fn lead_taken(&self, now: Instant) {
-        let until = self.micros(now + UNPROVEN_FOR) << 1;
+    pub(crate) fn lead_taken(&self) {
         let empty = self.workers.lock().rows.is_empty();
-        let born = if empty { until } else { PROVEN };
+        let born = if empty { UNDATED << 1 } else { PROVEN };
         let _ = self
             .list_word
             .compare_exchange(UNBORN, born, Relaxed, Relaxed);
+    }
+
+    /// This replica's lead opens at `now`: the elector's word, said in the
+    /// step that finds the fence open.
+    ///
+    /// The replica's first opening dates an unproven word: its bound ends
+    /// [`UNPROVEN_FOR`] behind `now`. A row proves the list, and none is
+    /// written ahead of the opening. A take may wait one renew deadline to
+    /// lead, and one whose writes return past that deadline leads nothing:
+    /// a bound from the take would pass there with nothing to prove the
+    /// list. A replica that opens no lead keeps the word with no bound.
+    ///
+    /// A later opening turns nothing, as a later take: the word keeps its
+    /// first bound, and a watch held ahead of the date stays held.
+    pub(crate) fn lead_opened(&self, now: Instant) {
+        let until = self.micros(now + UNPROVEN_FOR) << 1;
+        let _ = self.list_word.try_update(Relaxed, Relaxed, |word| {
+            (word >> 1 == UNDATED).then_some(until | (word & HOLDING))
+        });
     }
 
     /// Whether the list is unproven at `now`: no proof has turned the word,

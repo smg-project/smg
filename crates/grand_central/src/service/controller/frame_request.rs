@@ -22,7 +22,10 @@
 //! ([`FrameRequest::naming_decode`]). A keyed frame's request says that
 //! its key's requests are counted on each worker, and the maker says under
 //! what name ([`RequestMaker::session_counted_under`]): the session's
-//! number, by the decisions the controller holds on file.
+//! number, by the decisions the controller holds on file. A frame that
+//! states its request's places on its gateway's hash ring is lent the
+//! replica's own lay of that ring, under a document that places the
+//! request by them ([`FrameRequest::lending`]).
 //!
 //! **What the maker does not state.**
 //!
@@ -61,6 +64,7 @@ use crate::{
         in_process::{LendsLists, WorkerLists},
         view::{Constraints, Identity, RequestFacts, SessionCountedUnder, WireModes},
     },
+    policies::consistent_hashing::LentRing,
 };
 
 /// One checked `Decide` frame as a request of the engine over worker
@@ -90,6 +94,10 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     stalled: &'a [u32],
     /// Those of `stalled` whose veto no rule lifts.
     held: &'a [u32],
+    /// The hash ring the replica lends the request's decision, with the
+    /// places its frame states on it ([`FrameRequest::lending`]); `None`
+    /// where it lends none.
+    ring: Option<&'a dyn LentRing>,
 }
 
 impl<'a> FrameRequest<'a> {
@@ -124,7 +132,38 @@ impl<'a> FrameRequest<'a> {
             places: None,
             stalled: &[],
             held: &[],
+            ring: None,
         }
+    }
+
+    /// The request lent `ring`: the replica's own lay of its gateways'
+    /// hash ring over the workers of the frame's model
+    /// ([`Objects::ring`](crate::worker_host::Objects)), or `None`. Lent
+    /// one, its decision is stated the places the frame states on its
+    /// gateway's ring ([`Checked::ring_places`]), and a ring stage places
+    /// the request where the lent ring's walk reaches from the first: the
+    /// worker the gateway's own ring gives the request. Under a
+    /// bounded-load rule the stage tries the places in their order.
+    ///
+    /// The maker's caller lends it where the frame states a place and the
+    /// deciding document's word for the request is one list of places: a
+    /// value's own place
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+    /// or the places of the request's heads
+    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)).
+    /// A frame that names its profile states its heads' places where its
+    /// own binding in its gateway's document places no value by its own
+    /// text. Under any other word the frame's places are not read, and the
+    /// stage's own ring places the request.
+    ///
+    /// A request made with no key states no place, a head's either
+    /// ([`Self::unkeyed`]). Under the prefix form a frame's list is its
+    /// key's place as a head, or its prompt's heads', and the frame does
+    /// not say which. So the stage's own ring places such a request, where
+    /// a host's own engine places it by its prompt's heads.
+    #[must_use]
+    pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
+        Self { ring, ..self }
     }
 
     /// The request held to what its gateway may take of a single request's
@@ -219,6 +258,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ring,
         } = self;
         FrameRequest {
             frame,
@@ -229,6 +269,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ring,
         }
     }
 }
@@ -278,12 +319,23 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
         } else {
             facts
         };
+        // The frame's places go beside the ring its replica lends: the
+        // two together, or neither. A request made with no key states no
+        // place: a frame's list may be its key's, and nothing says so. A
+        // request lent no ring pays 25 to 28 instructions here for the
+        // two, counted with Callgrind.
+        let (ring, ring_positions) = match self.ring {
+            Some(ring) if !UNKEYED => (Some(ring), frame.ring_places()),
+            _ => (None, facts.ring_positions),
+        };
         Request {
             id: frame.id(),
             facts: RequestFacts {
                 // The decisions a controller holds on file count a key's
                 // requests on each worker: a keyed frame's count stands.
                 session_counted: !facts.session_key.is_none(),
+                ring,
+                ring_positions,
                 ..facts
             },
             constraints: Constraints {
@@ -326,7 +378,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> LendsLists
 /// frame's cache partition, stated as the key's marker: a frame's hashes
 /// leave a partition's extra key out, and the page parts two partitions
 /// that carry the same hashes. Each page behind it is one block, and the
-/// key states the block's size as the tokens a page stands for.
+/// key states the block's size as the tokens a page stands for. A frame
+/// of text is named so too, a page a window: its key states the tokens
+/// one window stands for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntryRequest<'a> {
     request: FrameRequest<'a>,
@@ -360,6 +414,10 @@ impl RequestMaker for EntryRequest<'_> {
     // hashes whatever the page asked. Its first page is the partition's,
     // which the engine takes off a match's length. Each page behind it is
     // one block, whose size the key states as its unit.
+    //
+    // In line where a decision asks it: as a function of its own it cost a
+    // token frame's decision 32 instructions, counted with Callgrind.
+    #[inline(always)]
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         let (ids, block) = self.request.frame.entry_ids(self.depth, self.block)?;
         let mut key = TokenKey::of(Cow::Owned(ids), super::wire::ENTRY_MARKER_IDS);

@@ -100,7 +100,7 @@ pub(crate) fn sends<'a>(answers: impl IntoIterator<Item = &'a Answer>) -> BTreeM
 ///
 /// The classic router names both sides of a pair with their places: its case
 /// `a_pair_placement_names_both_sides_with_their_positions`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_pair_names_a_prefill_and_a_decode_and_each_side_takes_its_turn() {
     let fleet = fleet(2, 3);
@@ -130,7 +130,7 @@ fn a_pair_names_a_prefill_and_a_decode_and_each_side_takes_its_turn() {
 /// and goes back to a tried worker that is the only one open. Its cases are
 /// `a_pairs_retry_steps_aside_from_the_tried_engines_a_side_at_a_time` and
 /// `a_pairs_retry_goes_back_to_a_tried_worker_that_is_the_only_one_open`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_pairs_retry_names_both_workers_it_tried_and_steps_aside_from_each() {
     let fleet = fleet(2, 2);
@@ -200,9 +200,10 @@ fn a_pairs_retry_names_both_workers_it_tried_and_steps_aside_from_each() {
 /// The classic router answers a pair whose only decode is not ready as the
 /// decode role's unavailability: its case
 /// `a_pair_whose_only_decode_is_not_ready_is_the_decode_roles_unavailability`
-/// (`model_gateway/src/routers/common/placement.rs`). It answers a decode
-/// pool with no worker for the decode's role too (`pair_pass` in that
-/// file: its test of `decode_pool` for a role with no worker).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`). It answers
+/// a decode pool with no worker for the decode's role too (`pair_pass` in
+/// `model_gateway/src/routers/common/placement.rs`: its test of `decode_pool`
+/// for a role with no worker).
 #[test]
 fn a_side_that_cannot_be_sent_to_takes_no_request() {
     let fleet = fleet(2, 3);
@@ -273,7 +274,7 @@ fn a_side_that_cannot_be_sent_to_takes_no_request() {
 ///
 /// The classic router's engine arm says each side by that side's guard: its
 /// case `the_engine_hears_each_side_of_a_placed_pair_by_that_sides_guard`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_both_sides_of_a_pair() {
     for when in [DecodePick::WithPrefill, DecodePick::AfterPrefill] {
@@ -423,13 +424,13 @@ pub(crate) fn in_turn(
 /// `a_decode_asked_again_moves_the_request_and_its_guard_to_the_decode_the_engine_takes`
 /// and
 /// `a_decode_asked_again_that_takes_no_other_worker_leaves_the_first_standing`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 ///
 /// The gateway makes no ask for a decode booked with its prefill either: the
 /// test of `decode_chosen` in `ByEngine::decode_again`
 /// (`crates/grand_central/src/tracking/placed.rs`). The gateway's case is
 /// `a_decode_booked_with_its_prefill_answers_the_ask_as_the_first_decode_standing`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 ///
 /// A pair the classic policies picked is sent the decode its one selection
 /// named, and no decode is picked again: `DecodeBehindPrefill`
@@ -566,7 +567,7 @@ fn a_decode_asked_again_is_read_without_the_request_its_guard_counts_there() {
 ///
 /// The classic router names both sides of a pair in its one selection: its
 /// case `a_pair_placement_names_both_sides_with_their_positions`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_pair_in_turn_under_a_document_that_books_both_sides_takes_its_turns() {
     let fleet = fleet(2, 3);

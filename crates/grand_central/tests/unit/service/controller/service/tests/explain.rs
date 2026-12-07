@@ -313,12 +313,86 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
         .expect("a controller takes a canary by tenants");
 }
 
+/// A spec that states a tenant's highest band (`tenants`) cuts each
+/// frame's band to it ahead of every match, by the controller's own table:
+/// the answer names the binding that the cut band resolved to. A tenant is
+/// found by its plain key and by its fingerprint, and `"*"` bounds every
+/// frame that no id names, one of no tenant too. The controller's page
+/// counts each first frame whose band it lowered, from zero, and a retry's
+/// frame counts nothing.
+#[tokio::test]
+async fn a_frame_is_matched_by_its_band_as_cut_to_its_tenants_highest() {
+    use proto::identity::Form;
+
+    let document = "apiVersion: smg.policy/v1\nprofiles:\n  \
+                    raised: {filter: [healthy], pick: round-robin}\n  \
+                    shared: {filter: [healthy], pick: random}\ntenants:\n  \
+                    acme: {max_priority: 50}\n  \
+                    \"*\": {max_priority: 150}\nbindings:\n  \
+                    - match: {priority: {min: 100}}\n    profile: raised\n  \
+                    - profile: shared\nexplain: {sample: 1}";
+
+    let catalog = controller::Controller::served_catalog(StageRegistry::builtin());
+    let (_elector, _standing, control) = electing_in(true, catalog);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    control
+        .shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a spec that states a tenant's highest band");
+
+    // The requests the controller counted as cut, off its engine's page.
+    let cut = || {
+        let mut page = String::new();
+        let store = &control.shared.store;
+        store.deciding(|world| world.applied().render_series(&mut page));
+        let family = "smg_policy_tenant_priority_cut_total ";
+        let row = page.lines().find_map(|row| row.strip_prefix(family));
+        let count = row.unwrap_or_else(|| panic!("the family is shown: {page}"));
+        count.parse::<u64>().expect("a count")
+    };
+    assert_eq!(cut(), 0, "shown ahead of any frame");
+
+    let stated = |form: Form| Some(proto::Identity { form: Some(form) });
+    let acme = || stated(Form::Plain("acme".to_owned()));
+    let other = || stated(Form::Plain("other".to_owned()));
+    let hashed = stated(Form::Hash(crate::engine::fingerprint(b"acme")));
+    for (id, tenant, band, attempt, binding, profile, counted) in [
+        (1, acme(), 200, 0, 1, "shared", 1),
+        (2, hashed, 100, 0, 1, "shared", 2),
+        // A band at the tenant's highest, or under it, stands.
+        (3, acme(), 50, 0, 1, "shared", 2),
+        // Every other frame reads the band of `"*"`.
+        (4, other(), 120, 0, 0, "raised", 2),
+        (5, other(), 200, 0, 0, "raised", 3),
+        (6, None, 200, 0, 0, "raised", 4),
+        // A retry's frame is cut too, and counts nothing.
+        (7, acme(), 200, 1, 1, "shared", 4),
+    ] {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.tenant = tenant;
+        facts.priority = band;
+        facts.attempt = attempt;
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{id}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding), "{id}");
+        assert_eq!(record.profile_name, profile, "{id}");
+        assert_eq!(cut(), counted, "{id}");
+    }
+}
+
 /// A controller takes a sessions rule beside a match on a fact of the
 /// request: its catalog says that a request is keyed by its own binding,
 /// by its clients' word. The stock table says no such word: it takes the
-/// two rules of one key, and refuses two rules of two keys at the first
-/// rule's path, which the controller's catalog takes. A decision takes the
-/// key its frame states and
+/// two rules of one key, and refuses two rules of two keys by the later
+/// rule's path, with the place of the first binding. The controller's
+/// catalog takes them. A decision takes the key its frame states and
 /// derives none. So one session's frames under two bindings go to one
 /// worker, each under the binding its prompt's size resolved to, and a
 /// frame that states no key is decided by its binding's profile.
@@ -352,8 +426,9 @@ async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a
         .expect_err("the stock table does not say the word");
     assert_eq!(
         refused.to_string(),
-        "bindings[0].sessions: a sessions key chosen by a fact of the request is not in \
-         this build"
+        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in \
+         this build: it differs from that of bindings[0], which takes requests of the same \
+         model"
     );
     stock
         .shared

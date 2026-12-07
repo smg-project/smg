@@ -13,6 +13,7 @@
 //! request is served is not changed by it.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -106,6 +107,26 @@ impl InProcess {
             if (count.binding, count.side) == (binding, ShadowSide::Single) {
                 kinds[count.kind.index()] = count.count;
             }
+        });
+        kinds
+    }
+
+    /// The counts of the shadows beside the pairs of each binding that
+    /// names one, read as a host is told them ([`Self::shadow_counts`]):
+    /// the prefill's and the decode's beside a first decision, then the
+    /// decode's beside a decode decided again. Each is agreed, another
+    /// target, another outcome, skipped. A host is told no count of a
+    /// binding that names no shadow.
+    pub(crate) fn pair_shadow_kinds(&self) -> BTreeMap<u32, [[u64; 4]; 3]> {
+        let mut kinds = BTreeMap::<u32, [[u64; 4]; 3]>::new();
+        let _ = self.shadow_counts(|count| {
+            let side = match count.side {
+                ShadowSide::Prefill => 0,
+                ShadowSide::Decode => 1,
+                ShadowSide::DecodeAgain => 2,
+                other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+            };
+            kinds.entry(count.binding).or_default()[side][count.kind.index()] = count.count;
         });
         kinds
     }
@@ -717,6 +738,7 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
         None,
         now,
         word,
+        single::Unstepped,
     );
     // The shadow's picker takes the row behind the live pick's: the live
     // pick's alternate.
@@ -1396,6 +1418,7 @@ fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );

@@ -787,3 +787,23 @@ fn a_merged_removal_pins_the_later_revision_of_a_worker_both_pin() {
         assert_eq!(kept, pins(merged), "{held:?} then {newer:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_queue_ends_its_status_cleanup() {
+    let metrics = Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
+    let statuses = Arc::downgrade(&queue.status_map);
+    drop(queue);
+    // The cleanup wakes once a minute: two of its rounds pass.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        before,
+        "a task of the dropped queue is still alive"
+    );
+    assert!(
+        statuses.upgrade().is_none(),
+        "the status cleanup of a dropped queue keeps its statuses"
+    );
+}

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::{
-    document::spec::Override,
+    document::spec::{Bounds, Override},
     engine::in_process::with_shadow::tests::{Rule, Takes},
 };
 
@@ -244,6 +244,169 @@ fn a_pair_that_names_another_profile_is_not_the_canarys_at_either_call() {
         placement.sent(Side::Prefill);
         assert_eq!(placement.decode_again(&request), Ok(()));
         assert_eq!(shown(&lists, &placement), stands, "{name:?}, again");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A prompt the first binding of [`canaries_by_size`] takes, and one it
+/// leaves to the second.
+const LONG: &[u32] = &[7; 8];
+const SHORT: &[u32] = &[7; 7];
+
+/// An engine under the stock pair document stated by two bindings, whose
+/// caller asks a pair's decode again behind its prefill. A prompt of eight
+/// token ids or more takes the first binding, and every other request the
+/// second. The first names the decode profile `decode`, which takes the
+/// first decode of its list, and the second names `short_own`: that
+/// profile, or one of its own beside the canary. The first binding's
+/// canary takes every pair of its binding and names the decode profile
+/// `long-next`, which takes the second decode. Where `both` is set the
+/// second binding's canary does the same with `short-next`, which takes
+/// the third: where not, that binding names no canary. The catalog says
+/// that its host hands a later decode its pair's first decision.
+fn canaries_by_size(both: bool, short_own: &str) -> &'static InProcess {
+    let (document, catalog) = pairs_by_size(both, short_own);
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("a valid document")))
+}
+
+/// The document of [`canaries_by_size`] and its catalog.
+fn pairs_by_size(both: bool, short_own: &str) -> (PolicySpec, StageRegistry) {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut catalog = StageRegistry::builtin().following_first_decisions();
+    let takes = ["takes-first", "takes-second", "takes-third"];
+    for (place, name) in ["decode", "long-next", "short-next"]
+        .into_iter()
+        .enumerate()
+    {
+        let added = catalog.picker(takes[place], taking(takes[place], place));
+        added.expect("a free name");
+        let mut profile = document.profiles["decode"].clone();
+        profile.filter.clear();
+        profile.pick = takes[place].into();
+        document.profiles.insert(name.to_owned(), profile);
+    }
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.insert(0, long);
+    let short = &mut document.bindings[1].profiles;
+    short.insert("decode".to_owned(), short_own.to_owned());
+    for (at, next) in ["long-next", "short-next"].into_iter().enumerate() {
+        if at == 0 || both {
+            let canary = format!(r#"{{ "profiles": {{ "decode": "{next}" }}, "percent": 100 }}"#);
+            document.bindings[at].canary = serde_json::from_str(&canary).ok();
+            assert!(document.bindings[at].canary.is_some(), "{canary}");
+        }
+    }
+    (document, catalog)
+}
+
+/// A fact of the request chooses a canary's decode profile, and a placement
+/// labels its decode side by the binding its request takes. A pair its
+/// canary took bears the label of that canary's decode profile, and the
+/// decode that profile takes. No one binding answers for the model there,
+/// so the call finds the label by the request. A pair no canary took bears
+/// its binding's own, and beside the canary the two bindings may name one
+/// each.
+///
+/// A decode decided again runs the canary's decode profile of the binding
+/// its own call's request takes, for a pair a canary took. A call that
+/// states the size of the first call stays on its decode. A call that
+/// states the other size takes the decode of the other binding's canary, or
+/// of that binding's own profile where it names no canary. A pair no canary
+/// took runs the own profile of the binding its later call's request takes.
+/// The placement keeps the label of its first decision.
+#[test]
+fn a_placement_labels_a_canarys_decode_by_the_binding_its_request_takes() {
+    // Whether the second binding names a canary, then its own decode
+    // profile and the decode that profile takes.
+    let own = ("decode", 0);
+    for (both, plain) in [(true, own), (false, own), (false, ("short-next", 2))] {
+        let engine = canaries_by_size(both, plain.0);
+        let lists = Lists::of(1, 3);
+        let classes = lists.every();
+        let sized = |tokens: &'static [u32]| {
+            let pair = lists.under(&classes, &Open);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+            request.prompt.tokens = Some(tokens);
+            request.decode_again = true;
+            request
+        };
+        // The label and the decode of a pair each binding's canary took,
+        // and of a pair no canary took under the second binding.
+        let short = if both { ("short-next", 2) } else { plain };
+        let taken = |tokens: &'static [u32]| {
+            if tokens == LONG {
+                ("long-next", 1)
+            } else {
+                short
+            }
+        };
+        for (first, again) in [(LONG, LONG), (LONG, SHORT), (SHORT, SHORT), (SHORT, LONG)] {
+            let sizes = (first.len(), again.len(), both, plain.0);
+            let mut placement = engine.place(&sized(first)).expect("a placement");
+            let (label, decode) = taken(first);
+            assert_eq!(placement.decode_profile, Some(label), "{sizes:?}");
+            assert_eq!(lists.places(&placement), (0, decode), "{sizes:?}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+            // The short prompts' pair is no canary's where its binding
+            // names none: its later call runs the own profile of the
+            // binding that call's request takes.
+            let under = first == LONG || both;
+            let (_, later) = match (under, again == LONG) {
+                (true, _) => taken(again),
+                (false, true) => own,
+                (false, false) => plain,
+            };
+            assert_eq!(lists.places(&placement), (0, later), "{sizes:?}, again");
+            assert_eq!(placement.decode_profile, Some(label), "{sizes:?}, again");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// Beside a match a pair's binding lets a request name its profile where
+/// the model's pair bindings name a canary each ([`pairs_by_size`], in a
+/// host that hands names). The document held for a name writes it on that
+/// binding's two sides and no canary there, beside the other binding's
+/// canary and its own decode profile. So a long pair that names another
+/// profile is no canary's, at its first call and at its decode decided
+/// again: the named profile runs both sides, though the binding's canary
+/// takes every pair its own profiles would decide. A long pair that names
+/// none is the canary's at both calls, through the same call.
+#[test]
+fn a_named_pair_beside_a_match_is_not_its_bindings_canarys() {
+    let (mut document, catalog) = pairs_by_size(true, "decode");
+    document.bindings[0].profile_override = Override::Allowed;
+    let spec = AppliedSpec::validate_in(&document, &catalog.naming_profiles(), &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    request.prompt.tokens = Some(LONG);
+    request.decode_again = true;
+    // The name, the two labels, and the decode both calls take.
+    let cases = [
+        (&b""[..], ("prefill", "long-next"), 1),
+        (&b"short-next"[..], ("short-next", "short-next"), 2),
+    ];
+    for (name, (prefill, decode), place) in cases {
+        let placed = engine.place_overriding(&request, name);
+        let mut placement = placed.expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, (prefill, Some(decode)), "{name:?}");
+        assert_eq!(lists.places(&placement).1, place, "{name:?}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, (prefill, Some(decode)), "{name:?}, again");
+        assert_eq!(lists.places(&placement).1, place, "{name:?}, again");
     }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

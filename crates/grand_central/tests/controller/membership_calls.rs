@@ -146,33 +146,34 @@ async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
 
 /// A checked worker nobody dials: it stays pending.
 fn spec(url: &str) -> proto::WorkerSpec {
-    proto::WorkerSpec {
-        url: url.to_owned(),
-        wire: proto::WireMode::Grpc as i32,
-        role: proto::Role::Single as i32,
-        runtime: RuntimeType::Vllm.as_str().to_owned(),
-        models: vec!["model-a".to_owned()],
-        ..Default::default()
-    }
+    let mut worker_spec = proto::WorkerSpec::default();
+    url.clone_into(&mut worker_spec.url);
+    worker_spec.wire = proto::WireMode::Grpc as i32;
+    worker_spec.role = proto::Role::Single as i32;
+    RuntimeType::Vllm
+        .as_str()
+        .clone_into(&mut worker_spec.runtime);
+    worker_spec.models = vec!["model-a".to_owned()];
+    worker_spec
 }
 
 /// The same with its checks off: ready from its registration.
 fn unchecked(url: &str) -> proto::WorkerSpec {
-    proto::WorkerSpec {
-        health_policy: Some(proto::HealthPolicy {
-            disabled: true,
-            ..Default::default()
-        }),
-        ..spec(url)
-    }
+    let mut worker_spec = spec(url);
+    worker_spec.health_policy = Some({
+        let mut health_policy = proto::HealthPolicy::default();
+        health_policy.disabled = true;
+        health_policy
+    });
+    worker_spec
 }
 
 fn ask(spec: proto::WorkerSpec, mode: Mode) -> proto::RegisterWorkerRequest {
-    proto::RegisterWorkerRequest {
-        spec: Some(spec),
-        mode: mode as i32,
-        wait_ready: false,
-    }
+    let mut register_worker_request = proto::RegisterWorkerRequest::default();
+    register_worker_request.spec = Some(spec);
+    register_worker_request.mode = mode as i32;
+    register_worker_request.wait_ready = false;
+    register_worker_request
 }
 
 /// The row of an answer that carries one.
@@ -294,17 +295,14 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     // revision its registration made (a status change moves none).
     let engine_url = format!("http://{engine}");
     // It states its bootstrap port, and the answer's row tells it back.
-    let with_port = proto::WorkerSpec {
-        pairing: Some(proto::PairingDescriptor {
-            bootstrap_port: 8_998,
-            ..Default::default()
-        }),
-        ..unchecked(&engine_url)
-    };
-    let waited = proto::RegisterWorkerRequest {
-        wait_ready: true,
-        ..ask(with_port, Mode::Add)
-    };
+    let mut with_port = unchecked(&engine_url);
+    with_port.pairing = Some({
+        let mut pairing_descriptor = proto::PairingDescriptor::default();
+        pairing_descriptor.bootstrap_port = 8_998;
+        pairing_descriptor
+    });
+    let mut waited = ask(with_port, Mode::Add);
+    waited.wait_ready = true;
     let told = operator
         .register_worker(stated(waited))
         .await
@@ -333,10 +331,8 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .expect("answered")
         .into_inner();
     assert_eq!((row_of(&same), same.membership_epoch), (rows[0].clone(), 5));
-    let labelled = proto::WorkerSpec {
-        labels: [("tier".to_owned(), "gold".to_owned())].into(),
-        ..spec(&phantom(1))
-    };
+    let mut labelled = spec(&phantom(1));
+    labelled.labels = [("tier".to_owned(), "gold".to_owned())].into();
     let moved = operator
         .register_worker(stated(ask(labelled, Mode::Upsert)))
         .await
@@ -372,12 +368,10 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
 
     // A patch merges under the revision its caller read; a stale one is
     // refused.
-    let patch = proto::PatchWorkerRequest {
-        worker_id: rows[2].id,
-        labels: [("lane".to_owned(), "b".to_owned())].into(),
-        revision: rows[2].revision,
-        ..Default::default()
-    };
+    let mut patch = proto::PatchWorkerRequest::default();
+    patch.worker_id = rows[2].id;
+    patch.labels = [("lane".to_owned(), "b".to_owned())].into();
+    patch.revision = rows[2].revision;
     let patched = operator
         .patch_worker(stated(patch.clone()))
         .await
@@ -397,10 +391,8 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     );
 
     // A registration the store cannot hold whole is refused by its path.
-    let wide = proto::WorkerSpec {
-        dp_size: 65,
-        ..spec(&phantom(9))
-    };
+    let mut wide = spec(&phantom(9));
+    wide.dp_size = 65;
     let refused = operator
         .register_worker(stated(ask(wide, Mode::Add)))
         .await
@@ -427,10 +419,12 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     );
 
     // A drain answers the status change, a removal the row as it last stood.
-    let drain = proto::DeregisterWorkerRequest {
-        worker_id: rows[2].id,
-        revision: 2,
-        drain: true,
+    let drain = {
+        let mut deregister_worker_request = proto::DeregisterWorkerRequest::default();
+        deregister_worker_request.worker_id = rows[2].id;
+        deregister_worker_request.revision = 2;
+        deregister_worker_request.drain = true;
+        deregister_worker_request
     };
     let draining = operator
         .deregister_worker(stated(drain))
@@ -439,19 +433,19 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .into_inner();
     assert_eq!(
         draining.event,
-        Some(Event::Status(proto::StatusChanged {
-            worker_id: rows[2].id,
-            old: proto::WorkerStatus::Pending as i32,
-            new: proto::WorkerStatus::Draining as i32,
-            health: proto::HealthFlag::Draining as u32,
+        Some(Event::Status({
+            let mut status_changed = proto::StatusChanged::default();
+            status_changed.worker_id = rows[2].id;
+            status_changed.old = proto::WorkerStatus::Pending as i32;
+            status_changed.new = proto::WorkerStatus::Draining as i32;
+            status_changed.health = proto::HealthFlag::Draining as u32;
+            status_changed
         }))
     );
     // The removal names the revision the drain was sent under: the drain
     // moved the status, not the stated facts.
-    let removal = proto::DeregisterWorkerRequest {
-        drain: false,
-        ..drain
-    };
+    let mut removal = drain;
+    removal.drain = false;
     let removed = operator
         .deregister_worker(stated(removal))
         .await
@@ -459,11 +453,13 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         .into_inner();
     assert_eq!(
         removed.event,
-        Some(Event::Removed(proto::Removed {
-            worker_id: rows[2].id,
-            registration_key: phantom(3),
-            revision: 2,
-            draining: true,
+        Some(Event::Removed({
+            let mut removed = proto::Removed::default();
+            removed.worker_id = rows[2].id;
+            removed.registration_key = phantom(3);
+            removed.revision = 2;
+            removed.draining = true;
+            removed
         }))
     );
 
@@ -477,11 +473,10 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
             .expect("registered")
             .into_inner(),
     );
-    let lost = proto::DeregisterWorkerRequest {
-        worker_id: first.id,
-        revision: first.revision,
-        drain: false,
-    };
+    let mut lost = proto::DeregisterWorkerRequest::default();
+    lost.worker_id = first.id;
+    lost.revision = first.revision;
+    lost.drain = false;
     operator
         .deregister_worker(stated(lost))
         .await
@@ -609,36 +604,36 @@ async fn the_store_holds_the_rows_the_door_answered() {
             .into_inner();
         // The second registration states what its worker states for a
         // request's hard demands.
-        let stating = proto::WorkerSpec {
-            demand_facts: Some(proto::DemandFacts {
-                runtime: 7,
-                references: true,
-                host_pipeline: false,
-                window: 32_768,
-                decoding: 3,
-            }),
-            // It states that its worker takes images too.
-            vision: Some(true),
-            // And its worker's end of the encode handoff.
-            encode: Some(proto::EncodeOffer {
-                handoff: proto::EncodeHandoff::Push as i32,
-                producer: true,
-                consumer: false,
-                connector: "connector-a".to_owned(),
-                references: false,
-                contract: String::new(),
-            }),
-            // And a priority and a drain window of its own.
-            priority: Some(-5),
-            drain_settle_secs: Some(45),
-            ..unchecked("http://127.0.0.1:9/b")
-        };
+        let mut stating = unchecked("http://127.0.0.1:9/b");
+        stating.demand_facts = Some({
+            let mut demand_facts = proto::DemandFacts::default();
+            demand_facts.runtime = 7;
+            demand_facts.references = true;
+            demand_facts.host_pipeline = false;
+            demand_facts.window = 32_768;
+            demand_facts.decoding = 3;
+            demand_facts
+        });
+        // It states that its worker takes images too.
+        stating.vision = Some(true);
+        // And its worker's end of the encode handoff.
+        stating.encode = Some({
+            let mut encode_offer = proto::EncodeOffer::default();
+            encode_offer.handoff = proto::EncodeHandoff::Push as i32;
+            encode_offer.producer = true;
+            encode_offer.consumer = false;
+            encode_offer.connector = "connector-a".to_owned();
+            encode_offer.references = false;
+            encode_offer.contract = String::new();
+            encode_offer
+        });
+        // And a priority and a drain window of its own.
+        stating.priority = Some(-5);
+        stating.drain_settle_secs = Some(45);
         let block = stating.demand_facts;
         let offer = stating.encode.clone();
-        let waited = proto::RegisterWorkerRequest {
-            wait_ready: true,
-            ..ask(stating, Mode::Add)
-        };
+        let mut waited = ask(stating, Mode::Add);
+        waited.wait_ready = true;
         let unchecked = operator
             .register_worker(stated(waited))
             .await
@@ -715,10 +710,8 @@ async fn the_store_holds_the_rows_the_door_answered() {
         assert_eq!([kept(&rows[0]), kept(&rows[1])], numbers);
 
         // A registration that states two ranks is answered a row a rank.
-        let ranked = proto::WorkerSpec {
-            dp_size: 2,
-            ..spec("http://127.0.0.1:9/c")
-        };
+        let mut ranked = spec("http://127.0.0.1:9/c");
+        ranked.dp_size = 2;
         let ranks = operator
             .register_worker(stated(ask(ranked, Mode::Add)))
             .await
@@ -740,11 +733,10 @@ async fn the_store_holds_the_rows_the_door_answered() {
 
         // A removal through the door leaves the holder without the row, and
         // the store at the epoch the answer names.
-        let removal = proto::DeregisterWorkerRequest {
-            worker_id: told[0].id,
-            revision: told[0].revision,
-            drain: false,
-        };
+        let mut removal = proto::DeregisterWorkerRequest::default();
+        removal.worker_id = told[0].id;
+        removal.revision = told[0].revision;
+        removal.drain = false;
         let removed = operator
             .deregister_worker(stated(removal))
             .await

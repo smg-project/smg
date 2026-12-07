@@ -450,14 +450,13 @@ fn a_built_worker_of_the_host_local_wire_waits_for_its_handshake() {
 /// table: the next leader's health loop judges it.
 #[test]
 fn a_built_registration_whose_lead_left_behind_its_write_leaves_the_row_pending() {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         holds: AtomicUsize::new(0),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let calls = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     let calls = Arc::new(calls);
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&calls), operator(), under(TERM));

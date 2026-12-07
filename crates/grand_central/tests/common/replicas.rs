@@ -574,17 +574,17 @@ impl Replica {
                 .map_err(|_| "no answer".to_owned())?
                 .map_err(|status| format!("{:?}", status.code()))?
                 .into_inner();
-        let hello = Hello {
-            gateway_id: gateway.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = gateway.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = term_floor;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .map_err(|_| "the stream closed".to_owned())?;

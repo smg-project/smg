@@ -1,8 +1,35 @@
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use axum::{
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json,
+};
 use serde_json::json;
-use smg_mcp::Tool as McpTool;
+use smg_mcp::{
+    McpConfig, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport, Tool as McpTool,
+};
+use tokio::net::TcpListener;
 
 use super::*;
-use crate::test_support::counting_alloc;
+use crate::{
+    anthropic::{
+        context::{RequestContext, RouterContext},
+        non_streaming, streaming,
+    },
+    mcp_utils::DEFAULT_MAX_ITERATIONS,
+    openai_bridge::FormatRegistry,
+    tenant::{TenantKey, TenantRequestMeta},
+    test_support::{counting_alloc, http_client, text_of, StubWorker, StubWorkers},
+};
 
 #[test]
 fn mcp_tool_schema_keeps_the_servers_key_order() {
@@ -378,3 +405,296 @@ fn a_round_takes_the_message_content_and_copies_it_once() {
 
 /// Allocation calls of the moved shape for six blocks, today.
 const PINNED_ROUND_CALLS: usize = 58;
+
+/// The server the relay cases connect to and their requests name.
+const COUNTING_SERVER: &str = "counting-server";
+
+/// The address `app` serves on, at a loopback port of the system's choice.
+async fn serve(app: axum::Router) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test server that lives as long as the test's runtime; nothing waits for it"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("the stub serves");
+    });
+    addr
+}
+
+/// An MCP server over HTTP that initializes, lists one tool, `lookup`, and
+/// answers its calls, counting them in `calls`; the URL it serves on.
+async fn counting_mcp_server(calls: Arc<AtomicUsize>) -> String {
+    let mcp = move |Json(message): Json<Value>| {
+        let calls = Arc::clone(&calls);
+        async move {
+            let result = match message["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "counting", "version": "1"}
+                }),
+                Some("tools/list") => json!({"tools": [{
+                    "name": "lookup", "description": "the lookup tool",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }]}),
+                Some("prompts/list") => json!({"prompts": []}),
+                Some("resources/list") => json!({"resources": []}),
+                Some("tools/call") => {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({"content": [{"type": "text", "text": format!("result {call}")}]})
+                }
+                _ => return StatusCode::ACCEPTED.into_response(),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result})).into_response()
+        }
+    };
+    let addr = serve(axum::Router::new().route("/mcp", post(mcp))).await;
+    format!("http://{addr}/mcp")
+}
+
+/// A model at a loopback address whose n-th answer is `answers[n]` (the
+/// last one again past the end), of `content_type`; the URL it serves on.
+async fn model_answering(content_type: &'static str, answers: Vec<String>) -> String {
+    let turn = Arc::new(AtomicUsize::new(0));
+    let messages = move || {
+        let n = turn.fetch_add(1, Ordering::SeqCst).min(answers.len() - 1);
+        let answer = answers[n].clone();
+        async move { ([(CONTENT_TYPE, content_type)], answer).into_response() }
+    };
+    let addr = serve(axum::Router::new().route("/v1/messages", post(messages))).await;
+    format!("http://{addr}")
+}
+
+/// A model turn of `calls` calls of `lookup`, ids from `first` on; with no
+/// call, the final text.
+fn model_turn(first: usize, calls: usize) -> Value {
+    let content: Vec<Value> = (first..first + calls)
+        .map(|i| json!({"type": "tool_use", "id": format!("toolu_{i}"), "name": "lookup", "input": {}}))
+        .collect();
+    let (content, stop_reason) = if calls == 0 {
+        (vec![json!({"type": "text", "text": "done"})], "end_turn")
+    } else {
+        (content, "tool_use")
+    };
+    json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "content": content,
+        "model": "m", "stop_reason": stop_reason, "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+}
+
+/// [`model_turn`] as the events of a streamed message.
+fn model_turn_streamed(first: usize, calls: usize) -> String {
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let mut turn = model_turn(first, calls);
+    let blocks = turn["content"].as_array_mut().map(std::mem::take);
+    let mut text = event(
+        "message_start",
+        json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "content": [], "model": "m",
+            "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }}),
+    );
+    for (index, mut block) in blocks.unwrap_or_default().into_iter().enumerate() {
+        let delta = if block["type"] == "text" {
+            block["text"] = json!("");
+            json!({"type": "text_delta", "text": "done"})
+        } else {
+            json!({"type": "input_json_delta", "partial_json": "{}"})
+        };
+        text += &event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": block}),
+        );
+        text += &event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        );
+        text += &event(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": index}),
+        );
+    }
+    text += &event(
+        "message_delta",
+        json!({"type": "message_delta",
+            "delta": {"stop_reason": turn["stop_reason"], "stop_sequence": null},
+            "usage": {"output_tokens": 1}}),
+    );
+    text + &event("message_stop", json!({"type": "message_stop"}))
+}
+
+/// The relay's contexts for a request to the model at `model_url` that
+/// names the MCP server at `mcp_url`, streamed or not.
+async fn relay_to(model_url: &str, mcp_url: &str, stream: bool) -> (RouterContext, RequestContext) {
+    let orchestrator = McpOrchestrator::new(McpConfig {
+        servers: vec![McpServerConfig {
+            name: COUNTING_SERVER.to_string(),
+            transport: McpTransport::Streamable {
+                url: mcp_url.to_string(),
+                token: None,
+                headers: Default::default(),
+            },
+            proxy: None,
+            required: true,
+            tools: None,
+            builtin_type: None,
+            builtin_tool_name: None,
+            internal: false,
+        }],
+        ..Default::default()
+    })
+    .await
+    .expect("the orchestrator connects to the counting server");
+    let binding = McpServerBinding {
+        label: "counting".to_string(),
+        server_key: COUNTING_SERVER.to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    };
+    assert!(
+        McpToolSession::new(&orchestrator, vec![binding.clone()], "probe")
+            .has_exposed_tool("lookup"),
+        "the model's calls name the tool as the session exposes it"
+    );
+    let router = RouterContext {
+        mcp_orchestrator: Arc::new(orchestrator),
+        mcp_format_registry: FormatRegistry::new(),
+        http_client: http_client(),
+        workers: Arc::new(StubWorkers::default()),
+        request_timeout: Duration::from_secs(30),
+    };
+    let request = serde_json::from_value(json!({
+        "model": "m", "max_tokens": 64, "stream": stream,
+        "messages": [{"role": "user", "content": "look it up"}]
+    }))
+    .expect("a request");
+    let req_ctx = RequestContext {
+        request,
+        headers: None,
+        model_id: "m".to_string(),
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("t")),
+        mcp_servers: Some(vec![binding]),
+        worker: StubWorker::at(model_url),
+    };
+    (router, req_ctx)
+}
+
+/// The calls the counting server saw and the answer's `mcp_tool_result`
+/// blocks of a non-streamed request whose model answers `turns` of calls,
+/// then its final text; the answer's status is 200.
+async fn run_turns(turns: &[usize]) -> (usize, Vec<Value>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mcp_url = counting_mcp_server(Arc::clone(&calls)).await;
+    let mut answers = Vec::new();
+    let mut first = 0;
+    for &n in turns.iter().chain([0].iter()) {
+        answers.push(model_turn(first, n).to_string());
+        first += n;
+    }
+    let model_url = model_answering("application/json", answers).await;
+    let (router, req_ctx) = relay_to(&model_url, &mcp_url, false).await;
+
+    let response = non_streaming::execute(&router, req_ctx).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: Value = serde_json::from_str(&text_of(response).await).expect("a JSON answer");
+    let results = answer["content"]
+        .as_array()
+        .expect("the answer's blocks")
+        .iter()
+        .filter(|block| block["type"] == "mcp_tool_result")
+        .cloned()
+        .collect();
+    (calls.load(Ordering::SeqCst), results)
+}
+
+/// The text of a call past the allowance, as the model and the client read it.
+const NOT_RUN_PAST_ALLOWANCE: &str =
+    "Not executed - the tool call limit of this request was reached";
+
+/// Whether `result` is the not-executed error of a call past the allowance.
+fn not_executed(result: &Value) -> bool {
+    result["is_error"] == true && result.to_string().contains(NOT_RUN_PAST_ALLOWANCE)
+}
+
+/// A request whose model asks more MCP tool calls than the request's
+/// allowance, [`DEFAULT_MAX_ITERATIONS`], gets that many run: each call past
+/// it comes back to the model as not executed, an error result, and the
+/// answer stays 200 with the model's final message.
+#[tokio::test]
+async fn calls_past_the_requests_allowance_come_back_not_executed() {
+    let (calls, results) = run_turns(&[25]).await;
+
+    assert_eq!(calls, DEFAULT_MAX_ITERATIONS);
+    assert_eq!(results.len(), 25);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(
+            not_executed(result),
+            i >= DEFAULT_MAX_ITERATIONS,
+            "{i}: {result}"
+        );
+    }
+}
+
+/// The allowance is the request's, counted over every turn of the loop.
+#[tokio::test]
+async fn the_allowance_counts_the_calls_of_every_turn() {
+    let (calls, results) = run_turns(&[4, 4, 4]).await;
+
+    assert_eq!(calls, DEFAULT_MAX_ITERATIONS);
+    assert_eq!(results.len(), 12);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(
+            not_executed(result),
+            i >= DEFAULT_MAX_ITERATIONS,
+            "{i}: {result}"
+        );
+    }
+}
+
+/// Calls within the allowance all run and read as before.
+#[tokio::test]
+async fn calls_within_the_allowance_all_run() {
+    let (calls, results) = run_turns(&[3]).await;
+
+    assert_eq!(calls, 3);
+    assert_eq!(results.len(), 3);
+    assert!(
+        results.iter().all(|result| result["is_error"] != true),
+        "{results:?}"
+    );
+}
+
+/// The streamed loop keeps the same allowance: the calls past it are
+/// streamed back as not executed and the stream ends with the model's
+/// final message, not an error.
+#[tokio::test]
+async fn a_streamed_request_keeps_the_allowance() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mcp_url = counting_mcp_server(Arc::clone(&calls)).await;
+    let answers = vec![model_turn_streamed(0, 25), model_turn_streamed(25, 0)];
+    let model_url = model_answering("text/event-stream", answers).await;
+    let (router, req_ctx) = relay_to(&model_url, &mcp_url, true).await;
+
+    let response = streaming::execute(&router, req_ctx).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text_of(response).await;
+    assert_eq!(calls.load(Ordering::SeqCst), DEFAULT_MAX_ITERATIONS);
+    let not_run = body
+        .split("\n\n")
+        .filter(|frame| {
+            frame.contains(NOT_RUN_PAST_ALLOWANCE) && frame.contains(r#""is_error":true"#)
+        })
+        .count();
+    assert_eq!(not_run, 25 - DEFAULT_MAX_ITERATIONS, "{body}");
+    assert!(body.contains("event: message_stop"), "{body}");
+    assert!(!body.contains("event: error"), "{body}");
+}

@@ -30,10 +30,9 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::holder,
-            election::LeasePlace,
             membership::{MembershipCalls, ReplicaMembershipWriter},
             principal::Principal,
-            replication::tests::journaled_from,
+            replication::{election::LeasePlace, tests::journaled_from},
             Config,
         },
         elector::{ElectionSettings, Elector},
@@ -86,10 +85,10 @@ fn door(
     Arc<Objects<Members>>,
     Arc<dyn MembershipWriter>,
 ) {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
-    let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+    let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let leading = move || {
         if leads {
             Ok(TERM)

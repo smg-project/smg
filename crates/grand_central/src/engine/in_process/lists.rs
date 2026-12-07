@@ -2,38 +2,22 @@
 //! engine's value of the list in it.
 //!
 //! A program that decides in its own process keeps its workers in the lists
-//! its registry publishes: one shared list of worker objects for a model at
-//! each membership change, and the lists the program derives from that one.
-//! The engine keeps one value of each list ([`PoolMembers`]). This is where
-//! that value lives and how the engine comes to it:
+//! its registry publishes. The engine keeps one value of each list
+//! ([`PoolMembers`]), in a cell the program lends with the list:
 //!
-//! - [`ListCell`] is the cell: one beside each list, in the program's own
-//!   value of a membership generation, empty when the list is published.
-//! - [`LentList`] is a list lent with its cell and with what the program
-//!   knows of the list's workers beside their objects: how a program names
-//!   a list to the engine.
-//! - [`PublishedList`] is a list with its cell and its facts in one value:
-//!   what a program keeps of a list it publishes, and lends from.
+//! - [`ListCell`] is the cell, empty when its list is published.
+//! - [`LentList`] is a list lent with its cell and its workers' facts.
+//! - [`PublishedList`] is a list with its cell and its facts in one value.
+//! - [`wire_number`] is the number such a program may state for a worker's
+//!   runtime and transport among those facts.
 //! - [`ModelLists`] is the program's side: for a model, each list published
-//!   so far, lent so. A program hands it once, beside the engine's start
-//!   ([`InProcess::set_lists`]), and the engine's own task fills a
-//!   model's cells through it, ahead of the model's requests.
+//!   so far, lent so ([`InProcess::set_lists`]).
 //! - [`InProcess::members_of`] is the engine's read of a lent list: the
 //!   value the cell holds under the document in force, made first where
-//!   it holds none. That read stands beside the document it reads under,
-//!   and the cell's part of it stands here.
+//!   it holds none.
 //!
 //! The engine keeps no list and no value of one. A value made here lives in
 //! its cell, and falls with the list that the cell stands beside.
-//!
-//! A value is made under one applied document, by the engine that decides
-//! under it. A cell holds a value for each document its list is asked
-//! under, and an engine reads the one made under its own.
-//!
-//! Where the build follows a controller (the feature `follower`), a cell
-//! holds one thing more, of no document: the places of a long list's
-//! workers by address, which a host under a controller finds an answer's
-//! workers by ([`ListCell`]).
 
 use std::{
     fmt,
@@ -42,7 +26,7 @@ use std::{
 
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
@@ -57,49 +41,39 @@ use crate::engine::view::FixedFacts;
 /// publishes the next list with an empty cell of its own. A cell is lent
 /// with the list it stands beside ([`LentList`]).
 ///
-/// A value is made under one applied document, by the engine that decides
-/// under it, and an engine reads the value made under its own document and
-/// no other. So a cell holds one value for
-/// each applied document that asked its list, of one engine or of several,
-/// until the list is published again. A value is neither freed nor moved
-/// while its list stands: a decision under way keeps the one it read.
-/// Nothing else bounds them. A host that applies a document while its
-/// lists stand grows each asked cell by one value an apply, the newest
-/// last, and a read walks past each value made before its own. A host for
-/// which that matters publishes its lists again behind an apply: the lists
-/// published then stand beside empty cells.
+/// An engine reads the value made under its own applied document and no
+/// other. So a cell holds one value for each applied document that asked
+/// its list, of one engine or of several, until the list is published
+/// again. A value is neither freed nor moved while its list stands: a
+/// decision under way keeps the one it read. Nothing else bounds them: an
+/// apply while the lists stand grows each asked cell by one value, and a
+/// read walks past each value made before its own. A host for which that
+/// matters publishes its lists again behind an apply.
 ///
-/// The engine asks a cell inside the decision or the pick that is lent
-/// its list ([`WorkerLists`](super::WorkerLists),
-/// [`InProcess::pick`]), where it decides over the list. The first ask
-/// under a document fills the cell: it reads each worker's registration
-/// and writes the list's records, so its cost grows with the list. Where
-/// the program handed its lists ([`InProcess::set_lists`]), the
-/// engine's own task asks first, off the path of a request, behind the
-/// registry's word of the membership change. Else, and for a request that
-/// comes ahead of the task, the request that asks first pays the fill.
-/// Every later ask is one read and one compare of the document's number
-/// where its value is the cell's first. For a value made behind that one
-/// the ask walks from the cell again, at one more of both for each value
-/// up to its own. A program asks the engine for no value of a list.
+/// The first ask under a document fills the cell: it reads each worker's
+/// registration and writes the list's records, so its cost grows with the
+/// list. Where the program handed its lists ([`InProcess::set_lists`]),
+/// the engine's own task asks first, off the path of a request. Else, and
+/// for a request that comes ahead of the task, the request that asks first
+/// pays the fill. Every later ask is one read and one compare of the
+/// document's number where its value is the cell's first. A value made
+/// behind that one costs one more of both for each value before it.
 ///
-/// A host under a controller places a request on the workers an answer
-/// names, and finds each of them in the request's lists. Where the build
-/// follows a controller (the feature `follower`), the cell of a list of
-/// more than twenty-one workers holds what that takes: the places of the
-/// list's workers by the addresses of their objects. The first such answer
-/// over the list makes them, on its request's thread, and every later one
-/// looks a worker up in them. They are a map of under forty bytes a worker
-/// and are never written again: the list beside them does not change. A
-/// shorter list is walked, and its cell holds none.
+/// In a build that follows a controller (the feature `follower`), a host
+/// finds the workers an answer names in the request's lists. The cell of a
+/// list of more than twenty-one workers then holds its workers' places, by
+/// the addresses of their objects. The first such answer over the list
+/// makes them, on its request's thread. They are a map of under forty
+/// bytes a worker and are never written again. A shorter list is walked,
+/// and its cell holds none.
 ///
 /// The cell is two words in the program's value, filled or empty. A build
-/// that follows a controller adds two for the places: four words there, in
-/// the cell of every list, asked or not. Each value stands in an allocation
-/// of its own: it is aligned to cache lines of its own, for the word a pick
-/// writes, and a cell that held it in place would give the program's value
-/// that alignment and that size for every list, asked or not. The places
-/// stand in an allocation of their own too.
+/// that follows a controller adds two for the places, in the cell of every
+/// list, asked or not. Each value stands in an allocation of its own: it
+/// is aligned to cache lines of its own, for the word a pick writes. A
+/// cell that held it in place would give the program's value that
+/// alignment and that size for every list. The places stand in an
+/// allocation of their own too.
 #[derive(Default)]
 pub struct ListCell(
     OnceLock<Box<Made>>,
@@ -126,7 +100,7 @@ impl fmt::Debug for ListCell {
 
 impl Drop for ListCell {
     /// The cell's values fall one behind the other, and not each inside the
-    /// fall of the one made before it: a cell holds as many values as
+    /// fall of the one made before it. A cell holds as many values as
     /// documents asked its list, and their fall takes no deeper a stack.
     fn drop(&mut self) {
         let mut next = self.0.take();
@@ -187,7 +161,7 @@ impl ListCell {
 #[cfg(feature = "follower")]
 impl ListCell {
     /// The first place of `worker` in `workers`, the list the cell is lent
-    /// with: what a walk of the list answers, and `None` for a worker the
+    /// with, as a walk of the list answers it. `None` for a worker the
     /// list does not hold. A list of [`WALKED`] workers or fewer is walked,
     /// in the caller's own code. A longer one is looked up in its places
     /// ([`Self::looked_up`]).
@@ -204,8 +178,8 @@ impl ListCell {
     }
 
     /// [`Self::place_of`] for a list too long to walk, by the list's places
-    /// ([`Places`]). The first ask makes them into the cell, once a list:
-    /// several may come here at once for an empty cell, and one of them
+    /// ([`Places`]). The first ask makes them into the cell, once a list.
+    /// Several may come here at once for an empty cell, and one of them
     /// makes the places while the others wait. A build with debug
     /// assertions holds the places to the list they were made of, as
     /// [`Self::found_or_made`] holds a value. It stands outside its
@@ -218,7 +192,7 @@ impl ListCell {
     ) -> Option<usize> {
         let places = self.1.get_or_init(|| Box::new(Places::of(workers)));
         debug_assert!(
-            Arc::ptr_eq(&places.list, workers),
+            places.are_of(workers),
             "a cell is lent with the list it stands beside"
         );
         places.place_of(workers, worker)
@@ -227,7 +201,7 @@ impl ListCell {
 
 /// One value of a list in its cell: the engine's value, the number of the
 /// applied document it was made under, and the cell of the value made
-/// behind it under another number.
+/// behind it.
 struct Made {
     under: u64,
     members: PoolMembers,
@@ -236,7 +210,7 @@ struct Made {
 
 /// A list of this many workers or fewer is walked for a worker's place, and
 /// no places are made of it. The number is the count's: a lookup costs what
-/// a walk of a list this long costs, so a longer list is found faster by its
+/// a walk of a list this long costs. So a longer list is found faster by its
 /// places and a shorter one by the walk. The cell of a small fleet's list
 /// keeps nothing.
 #[cfg(feature = "follower")]
@@ -244,10 +218,6 @@ pub(super) const WALKED: usize = 21;
 
 /// The places of a list's workers by the addresses of their objects, and
 /// the list they are of: what a cell holds beside the engine's values.
-///
-/// An answer names a worker by its record, and its host holds one object
-/// for the record. Where that object stands in a lent list is looked up
-/// here, in place of a walk that compares every worker's address.
 #[cfg(feature = "follower")]
 struct Places {
     /// The list the places were made of: the one the cell stands beside.
@@ -271,6 +241,13 @@ impl Places {
         }
     }
 
+    /// Whether the places were made of `workers`: of that very list, by its
+    /// address. A cell asks it of the list it is lent with, in a build with
+    /// debug assertions.
+    fn are_of(&self, workers: &Arc<[Arc<dyn Worker>]>) -> bool {
+        Arc::ptr_eq(&self.list, workers)
+    }
+
     /// The first place of `worker` in `workers`. The list is asked itself at
     /// the place found, in every build: a place is answered only where
     /// `workers` holds that very object there. So places made of another
@@ -287,10 +264,9 @@ fn address(worker: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(worker).cast::<()>().addr()
 }
 
-/// A worker list lent with its cell and its facts: a shared list the
-/// program's registry published, or one the program derived from it, the
-/// cell the program keeps beside that list, and what the program knows of
-/// the list's workers beside their objects.
+/// A worker list lent with its cell and its facts. The list is a shared
+/// one the program's registry published, or one the program derived from
+/// it.
 ///
 /// The cell is the one beside `workers` and is lent with no other list: the
 /// value in it is of the list that filled it.
@@ -307,14 +283,8 @@ pub struct LentList<'a> {
     /// every worker of the list then states the default.
     ///
     /// A program makes them once a list, with the list's workers at hand,
-    /// and keeps them beside the list for as long as it stands. Where a
-    /// registry makes the program's value of a generation under its own
-    /// guard, the program makes them behind that, at the list's first
-    /// lending or by what ordered the membership change: no member is read
-    /// under the guard. They are read where the list's cell is filled: by
-    /// the engine's own task ahead of the list's requests
-    /// ([`ModelLists::lists_of`]), or inside the first decision or pick
-    /// that asks it, and nowhere else.
+    /// and keeps them beside the list for as long as it stands. They are
+    /// read where the list's cell is filled, and nowhere else.
     ///
     /// An id the program states of a worker ([`FixedFacts::id`]) rides
     /// them: the list's records carry it at the worker's place. A program
@@ -324,7 +294,7 @@ pub struct LentList<'a> {
     /// release build does not look.
     ///
     /// Facts of another count than the list are an error of the program,
-    /// refused where the list's value is made, in every build, and the cell
+    /// refused where the list's value is made, in every build. The cell
     /// takes no value, so every later ask of the list lent so is refused
     /// again. The refusal is a panic. A pick passes it to its caller
     /// ([`InProcess::pick`]), and so does a pair's or an encode
@@ -353,18 +323,53 @@ impl<'a> LentList<'a> {
     }
 }
 
+/// The number a host may state for a runtime over a transport: one for
+/// each pair of the worker crate's two lists, never zero, which states
+/// none, and under 16,777,216, where a controller's own numbers begin.
+///
+/// A host states it of each worker among the facts it lends with a list
+/// ([`DemandFacts::runtime`](crate::engine::DemandFacts::runtime)), and as
+/// the demand of a request it holds to one runtime and transport
+/// ([`Demands::runtime`](crate::engine::Demands::runtime)). The engine
+/// compares the two and reads no more of a number, so a host may number
+/// its pairs another way. A controller numbers a row by this table, above
+/// that bound.
+#[inline]
+#[must_use]
+pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u32 {
+    // Every runtime and transport by its name and no rest: one added later
+    // does not build until it has a number of its own, and no number told
+    // moves with the order of the worker crate's lists.
+    let runtime = match runtime {
+        RuntimeType::Unspecified => 0,
+        RuntimeType::Sglang => 1,
+        RuntimeType::Vllm => 2,
+        RuntimeType::Trtllm => 3,
+        RuntimeType::Mlx => 4,
+        RuntimeType::TokenSpeed => 5,
+        RuntimeType::Generic => 6,
+        RuntimeType::External => 7,
+    };
+    let connection = match connection {
+        ConnectionMode::Http => 1,
+        ConnectionMode::Grpc => 2,
+        ConnectionMode::Zmq => 3,
+    };
+    // The transport stands in the low byte: one added later takes the next
+    // number, and no two pairs share one.
+    (runtime << 8) | connection
+}
+
 /// A worker list as a program publishes it: the list, the cell beside it,
 /// and what the program states of the list's workers. It is what a program
 /// keeps of each list it lends. [`Self::lent`] lends the three together,
 /// so the cell goes out with no other list than its own.
 ///
-/// A program builds one where it has the list at hand. [`Self::new`] states
-/// nothing, reads no worker and takes no lock: it fits where a registry
-/// makes the program's value of a generation under its own guard. A list
-/// with facts is built with its workers read, so behind that guard: at the
-/// list's first lending, in a once-cell of the program's value. Its facts
-/// are whole from then on, and a lending reads that one cell and no second
-/// one in here.
+/// [`Self::new`] states nothing, reads no worker and takes no lock: it fits
+/// where a registry makes the program's value of a generation under its own
+/// guard. A list with facts is built with its workers read, so behind that
+/// guard: at the list's first lending, in a once-cell of the program's
+/// value.
 #[derive(Debug)]
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
@@ -401,7 +406,7 @@ impl PublishedList {
     /// # Panics
     ///
     /// Facts of another count than the list are an error of the program,
-    /// refused here in every build: a list lent so would be refused at
+    /// refused here in every build. A list lent so would be refused at
     /// each ask of it ([`LentList::facts`]).
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
@@ -446,9 +451,9 @@ impl PublishedList {
 /// engine.
 pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// Hands `hand` each list of `model`'s workers that the program has
-    /// published so far, with the list's cell and facts: the model's shared
-    /// list, and each list the program derived from it. A model the program
-    /// holds no worker of is handed nothing.
+    /// published so far, with its cell and facts: the model's shared list,
+    /// and each list derived from it. A model the program holds no worker
+    /// of is handed nothing.
     ///
     /// A program that builds a derived list at its first use hands the lists
     /// built so far. A list built later is not lost: its cell is filled at
@@ -457,9 +462,7 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// Each list is lent for the length of one call of `hand`. The
     /// engine's own task calls this, off the path of a request, to fill a
     /// model's cells ahead of the model's requests
-    /// ([`InProcess::set_lists`]): `hand` asks each list's value under
-    /// the engine's document, and so fills a cell that holds none. No
-    /// decision calls this.
+    /// ([`InProcess::set_lists`]). No decision calls this.
     ///
     /// `hand` reads each worker of a list it fills, so an implementation
     /// calls it under no guard of its registry. `hand` does not panic: a
@@ -471,7 +474,7 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// behind the registry's word of a membership change, which can be
     /// ahead of the program's own record of that change. So a program that
     /// makes a list's facts of such a record hands the list once the record
-    /// stands, and nothing of the model until then: a cell filled with
+    /// stands, and nothing of the model until then. A cell filled with
     /// facts that are not whole keeps them for as long as its list stands.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
 }
@@ -497,15 +500,11 @@ impl InProcess {
     /// model's requests ([`Self::run`]), by the registry the program handed
     /// ([`Self::set_registry`]). Behind a word of a registration, a
     /// replacement or a removal it asks the lists of each model the word's
-    /// worker serves ([`ModelLists::lists_of`]), and behind a whole read of
-    /// the registry the lists of each model a standing worker serves. It
-    /// asks each handed list's value under the engine's document. A cell
-    /// that holds none is filled there, off the path of a request, and the
-    /// request that asks the list first reads a filled cell. Words that
-    /// stand ready together are heard first, and their models are asked
-    /// behind the last of them, each once. The task's upkeep asks what is
-    /// owed at that minute, with words still standing: a model asked there
-    /// is asked again behind the last word, and that ask reads the cell.
+    /// worker serves ([`ModelLists::lists_of`]). Behind a whole read of the
+    /// registry it asks the lists of each model a standing worker serves.
+    /// A cell that holds no value is filled there, off the path of a
+    /// request, and the request that asks the list first reads a filled
+    /// cell.
     ///
     /// The task asks behind a word alone, and it asks the lists that stand
     /// at its ask. So these are filled ahead only where a later ask of
@@ -519,20 +518,15 @@ impl InProcess {
     /// - A list published with no word of the registry. The worker crate's
     ///   registry publishes each model's list again where a worker's model
     ///   cards are refreshed, and sends no event of it.
-    /// - A list of a model its word's worker does not state. A worker
-    ///   names its models by its cards of the minute, and the worker
+    /// - A list of a model its word's worker does not state. The worker
     ///   crate's registry keeps a worker in the list of a model its
     ///   refreshed cards left out, until the worker is removed.
-    /// - A list the program lends under no model a worker serves, such as
-    ///   a list of every worker for a request that names no model.
+    /// - A list the program lends under no model a worker serves.
     /// - A list the program builds behind the task's ask.
     ///
-    /// The task runs the program's `lists_of` and each fill on its own
-    /// loop: meanwhile it hears no word and keeps no newer load snapshot.
-    /// Each value made counts as a pool made, as one a request makes: a
+    /// Each value made counts as a pool made, as one a request makes. So a
     /// stage that keeps what it learned of a pool by that count, as the
-    /// hash ring's does on its own walk, learns each pool again at its
-    /// next keyed request.
+    /// hash ring's does, learns each pool again at its next keyed request.
     ///
     /// A panic in a fill is held and counted ([`Self::upkeep_faults`]). A
     /// list lent with facts of another count than its workers costs its
@@ -545,10 +539,10 @@ impl InProcess {
     /// At its next upkeep the task asks the lists of every model a standing
     /// worker serves, once, and each word from then on asks its own. So a
     /// caller may rely on this: the lists that stand are filled within one
-    /// upkeep of the call, and a request that comes sooner fills its own
-    /// list, as under an engine handed no lists. A call ahead of the
-    /// task's first poll costs nothing more: the task's first whole read
-    /// of the registry asks them.
+    /// upkeep of the call. A request that comes sooner fills its own list,
+    /// as under an engine handed no lists. A call ahead of the task's first
+    /// poll costs nothing more: the task's first whole read of the registry
+    /// asks them.
     ///
     /// An engine handed lists and no registry fills nothing ahead.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {

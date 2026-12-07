@@ -29,14 +29,16 @@ use super::{
     config::tests::valid,
     decide,
     decision_slots::{tests as bed, TERM_MARK},
-    election::{self, ElectionObservation},
     following,
     principal::{tests::told, Layer},
     readiness::{
         tests::{detached, fenced},
         Phase, State,
     },
-    standby::{Lag, Lapse},
+    replication::{
+        election::{self, ElectionObservation},
+        standby::{Lag, Lapse},
+    },
     tell_readiness, tell_role, unnamed_port, Bound, ConfigError, Controller, Error, NoFollow,
     Scope, Service,
 };

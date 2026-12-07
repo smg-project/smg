@@ -24,7 +24,7 @@ use super::{
     log_mm_timing_enabled,
     process::on_pool_unrecorded,
     serialize::{
-        model_specific_to_tensor_bytes, recycle_encoder_input, serialize_encoder_input_owned,
+        model_specific_rows_to_tensor_bytes, recycle_encoder_input, serialize_encoder_input_owned,
         serialize_model_specific, serialize_tokenspeed_encoder_input,
         serialize_tokenspeed_encoder_input_owned, wire_dtype,
     },
@@ -1313,19 +1313,21 @@ fn serialize_model_specific_for_item<'k>(
 ) -> Result<HashMap<String, TensorBytes>> {
     let mut serialized = HashMap::with_capacity(model_specific.len());
     for (key, value) in model_specific {
-        let item_value = match field_layouts.get(key) {
+        // The rows of this item are encoded in place; a value with no layout is
+        // shared by every item and encoded whole.
+        let rows = match field_layouts.get(key) {
             Some(FieldLayout::Batched) => value
-                .slice_first_dim(item_index, 1)
+                .first_dim_span(item_index, 1)
                 .with_context(|| format!("failed to slice model_specific tensor {key}"))?,
             Some(FieldLayout::Flat { sizes_key }) => {
                 let (start, len) = flat_spans.span(model_specific, sizes_key, item_index)?;
                 value
-                    .slice_first_dim(start, len)
+                    .first_dim_span(start, len)
                     .with_context(|| format!("failed to slice flat model_specific tensor {key}"))?
             }
-            None => value.clone(),
+            None => None,
         };
-        if let Some(tensor) = model_specific_to_tensor_bytes(&item_value) {
+        if let Some(tensor) = model_specific_rows_to_tensor_bytes(value, rows.as_ref()) {
             serialized.insert(key.clone(), tensor);
         } else {
             warn!(tensor_key = %key, "Dropping unsupported model_specific value during multimodal serialization");

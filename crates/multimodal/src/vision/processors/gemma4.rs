@@ -33,6 +33,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
+        scratch,
         transforms::{
             pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, TransformError,
         },
@@ -328,14 +329,6 @@ impl RgbSource for RgbFrameRef<'_> {
     }
 }
 
-/// One encoded image or frame: `max_patches * patch_pixels` values,
-/// `max_patches * 2` positions and the soft-token count.
-struct Encoded<T> {
-    values: Vec<T>,
-    positions: Vec<i64>,
-    tokens: usize,
-}
-
 /// The geometry of one image or frame after the resize rule: its size and
 /// its patch grid, within the budget.
 struct Layout {
@@ -416,26 +409,23 @@ impl Layout {
     }
 }
 
-/// The resized, patchified and padded form of one image or frame.
+/// One image or frame appended to its batch: its patches in reading order,
+/// then the zero padding to `max_patches * patch_pixels` values, onto
+/// `values`, and its `max_patches * 2` positions onto `positions`; the
+/// soft-token count.
 fn encode<F: RgbSource, T: Copy + Default>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
     lut: &[[T; 256]; 3],
-) -> Result<Encoded<T>, TransformError> {
+    values: &mut Vec<T>,
+    positions: &mut Vec<i64>,
+) -> Result<usize, TransformError> {
     let (source_w, source_h) = frame.dimensions();
     let (source_w, source_h) = (source_w as usize, source_h as usize);
     let layout = Layout::new(source_w, source_h, params, pixels)?;
     let patch_pixels = params.patch_pixels();
-    // The patches in reading order, then the zero padding, each element
-    // written once into a plain allocation: a zeroed allocation of this size
-    // costs the allocator's page faults per image, and the patches overwrite
-    // all of it but the padding. Reserved before the resize, so a refusal is
-    // the request's error before that work.
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(params.max_patches() * patch_pixels)
-        .map_err(refused)?;
+    let end = values.len() + params.max_patches() * patch_pixels;
     let data = layout.pixels(frame.rgb()?, source_w, source_h, pixels.filter)?;
     let row_bytes = layout.width * CHANNELS;
     for patch_y in 0..layout.grid_h {
@@ -454,14 +444,11 @@ fn encode<F: RgbSource, T: Copy + Default>(
             }
         }
     }
-    values.resize(params.max_patches() * patch_pixels, T::default());
-    let mut positions = vec![0_i64; params.max_patches() * 2];
-    layout.write_positions(&mut positions);
-    Ok(Encoded {
-        values,
-        positions,
-        tokens: layout.num_patches() / (params.pool * params.pool),
-    })
+    values.resize(end, T::default());
+    let start = positions.len();
+    positions.resize(start + params.max_patches() * 2, 0);
+    layout.write_positions(&mut positions[start..]);
+    Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
 /// [`encode`] straight into the wire: the patches of one image or frame
@@ -503,29 +490,32 @@ fn encode_wire<F: RgbSource>(
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
-/// Stack encoded items along the first dimension.
+/// Encode a batch of images or frames along the first dimension.
 fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
-    frames: impl Iterator<Item = &'a F>,
+    frames: impl ExactSizeIterator<Item = &'a F>,
     params: Params,
     pixels: &Pixels,
     lut: &[[T; 256]; 3],
+    reserve: impl FnOnce(usize) -> Result<Vec<T>, TransformError>,
 ) -> Result<(Array3<T>, ModelSpecificValue, Vec<usize>), TransformError> {
-    let encoded = frames
-        .map(|frame| encode(frame, params, pixels, lut))
-        .collect::<Result<Vec<_>, _>>()?;
-    let count = encoded.len();
+    let count = frames.len();
     let (max_patches, patch_pixels) = (params.max_patches(), params.patch_pixels());
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(count * max_patches * patch_pixels)
-        .map_err(refused)?;
+    // Every frame encodes straight into the batch, each element written once
+    // into one plain allocation: a zeroed allocation of this size costs the
+    // allocator's page faults, and the patches overwrite all of it but the
+    // padding. Counted and reserved before the first resize, so a batch too
+    // large to count or to reserve is the request's error before that work.
+    let elements = max_patches
+        .checked_mul(patch_pixels)
+        .and_then(|frame| frame.checked_mul(count))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
+        })?;
+    let mut values = reserve(elements)?;
     let mut positions = Vec::with_capacity(count * max_patches * 2);
-    let mut tokens = Vec::with_capacity(count);
-    for item in encoded {
-        values.extend_from_slice(&item.values);
-        positions.extend_from_slice(&item.positions);
-        tokens.push(item.tokens);
-    }
+    let tokens = frames
+        .map(|frame| encode(frame, params, pixels, lut, &mut values, &mut positions))
+        .collect::<Result<Vec<_>, _>>()?;
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
         .map_err(|error| shape(format!("failed to build Gemma 4 patches: {error}")))?;
     let positions = ModelSpecificValue::IntTensor {
@@ -536,16 +526,25 @@ fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
 }
 
 fn encode_batch<'a, F: RgbSource + 'a>(
-    frames: impl Iterator<Item = &'a F>,
+    frames: impl ExactSizeIterator<Item = &'a F>,
     params: Params,
     pixels: &Pixels,
 ) -> Result<(EncoderInput, ModelSpecificValue, Vec<usize>), TransformError> {
     if pixels.emits_pixel_bytes() {
         let lut = [std::array::from_fn(|level| level as u8); 3];
-        let (patches, positions, tokens) = stack(frames, params, pixels, &lut)?;
+        let (patches, positions, tokens) = stack(frames, params, pixels, &lut, |elements| {
+            let mut values = Vec::new();
+            values.try_reserve_exact(elements).map_err(refused)?;
+            Ok(values)
+        })?;
         Ok((EncoderInput::bytes(patches, pixels.norm), positions, tokens))
     } else {
-        let (patches, positions, tokens) = stack(frames, params, pixels, &pixels.lut)?;
+        // From the thread's float pool, where the tensor a sent request wrote out
+        // went back.
+        let (patches, positions, tokens) =
+            stack(frames, params, pixels, &pixels.lut, |elements| {
+                scratch::try_take_f32_cap(elements).map_err(refused)
+            })?;
         Ok((patches.into(), positions, tokens))
     }
 }
@@ -989,7 +988,16 @@ mod tests {
             do_resize: false,
             ..Pixels::from_config(&image_config()).unwrap()
         };
-        let encoded = encode(&frame, params, &pipeline, &pipeline.lut).unwrap();
+        let (mut values, mut positions) = (Vec::new(), Vec::new());
+        let tokens = encode(
+            &frame,
+            params,
+            &pipeline,
+            &pipeline.lut,
+            &mut values,
+            &mut positions,
+        )
+        .unwrap();
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());
         let (grid_w, grid_h) = (width / patch, height / patch);
         let mut expected = vec![0.0_f32; params.max_patches() * patch_pixels];
@@ -1010,11 +1018,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(encoded.values, expected);
-        assert_eq!(
-            encoded.tokens,
-            grid_w * grid_h / (params.pool * params.pool)
-        );
+        assert_eq!(values, expected);
+        assert_eq!(tokens, grid_w * grid_h / (params.pool * params.pool));
     }
 
     #[test]
@@ -1343,6 +1348,14 @@ mod tests {
                         .strip_prefix("cannot reserve Gemma 4 patch output: ")
                         .is_some_and(|cause| !cause.is_empty())),
                 "{result:?}"
+            );
+        }
+        for images in [9, 8192] {
+            let result = processor.preprocess(&vec![&image; images]);
+            assert!(
+                matches!(&result, Err(TransformError::ReserveRefused(message))
+                    if message == "Gemma 4 patch batch size overflow"),
+                "{images} images: {result:?}"
             );
         }
         assert!(matches!(

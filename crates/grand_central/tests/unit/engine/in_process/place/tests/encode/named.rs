@@ -87,7 +87,7 @@ fn gold_rings() -> &'static InProcess {
 /// Three lists of ready workers that carry `tier=gold` where `carries`
 /// says so: the prefills, the decodes, the encoders. Every prefill pairs
 /// with every decode.
-fn gold_lists(carries: [&[bool]; 3]) -> Three {
+pub(super) fn gold_lists(carries: [&[bool]; 3]) -> Three {
     let mut three = Three::of(carries.map(<[bool]>::len), |_, _| false);
     for (list, carries) in carries.into_iter().enumerate() {
         let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {

@@ -52,7 +52,11 @@
 //!
 //! The policy document is pushed on the session, for the gateway's own
 //! engine: a gateway decides by itself where no answer comes in time, and
-//! it decides under the document its controller runs. The `Welcome` tells
+//! it decides under the document its controller runs. A request that
+//! states its controller's ticket is not decided so: it keeps the ticket
+//! and asks again. Nor is a first ask of a band that the document holds
+//! under `enforce`: it waits on a ticket of the gateway's own, which keeps
+//! an ask still out, and asks again where none is. The `Welcome` tells
 //! the number of the generation that stands. Behind it the session pushes
 //! that generation's document, whatever number the `Hello` states: a
 //! controller that starts again counts its generations anew, so a number
@@ -96,7 +100,7 @@ use super::{
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
     },
-    hello_pages::Pages,
+    hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
     wire::{millis, spec_push},
@@ -522,11 +526,33 @@ async fn session(
     // the Welcome leaves, a step at a time: the thread is let go between
     // two. A session a newer one replaced restores nothing from there on:
     // it is asked ahead of each step. The pages' pins follow the leases,
-    // a step at a time too.
+    // a step at a time too. Ahead of the first step a worker this replica
+    // lists under no id of a page is read by the key its page states, in
+    // steps of its own. The inverse rule comes first, and such a session
+    // releases nothing by it either: it is asked again behind the file's
+    // read and ahead of each release, so no lease that the newer session
+    // dispatched is ended here.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
-    if let Some(pages) = pages.as_ref().filter(|_| !seat.replaced()) {
-        hand.release_unlisted(pages);
+    // A `Hello` that says it states all its gateway holds, and counts
+    // neither a lease nor a pin: the gateway holds nothing, so each
+    // dispatched side it left on file is released. A `Hello` that counts
+    // nothing and does not say so releases nothing: its gateway may have
+    // cut its list short, or be of a build that never says the word. A
+    // session a newer one replaced releases nothing: it is asked again
+    // behind the file's read and ahead of each release, so no lease that
+    // the newer session dispatched is ended here.
+    if holds_nothing(&hello, protocol) && !seat.replaced() {
+        hand.release_held(|| seat.replaced());
+    }
+    // Behind pages the same word lets their silence on pairs read as none:
+    // a build that says it lists each pair its gateway holds.
+    if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
+        hand.release_unlisted(pages, hello.resume, || seat.replaced());
+        let mut keys = KeysRead::default();
+        while !seat.replaced() && hand.follow_keys(pages, &mut keys) {
+            tokio::task::yield_now().await;
+        }
         for step in pages.steps().take_while(|_| !seat.replaced()) {
             leases_restored += hand.restored(step, now);
             tokio::task::yield_now().await;

@@ -10,6 +10,7 @@
 use std::sync::mpsc as test_mpsc;
 use std::{
     collections::{BTreeSet, HashSet},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -161,6 +162,21 @@ type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 /// (four shards a CPU).
 const MODEL_MAP_SHARDS: usize = 16;
 
+/// Shards of the maps that no request reads (the per-model overload counts
+/// and imports, the index by connection mode and the per-worker mutation
+/// locks, origins and import records) where the process may run on
+/// `parallelism` CPUs. The library's default takes four shards a CPU,
+/// rounded up to a power of two, and allocates and writes them up front
+/// whether the map holds an entry or not; these maps follow that rule up to
+/// 16 shards, so under four CPUs they hold what the default holds.
+fn capped_shard_amount(parallelism: NonZeroUsize) -> usize {
+    parallelism
+        .get()
+        .saturating_mul(4)
+        .min(16)
+        .next_power_of_two()
+}
+
 /// Model alias to canonical model ID.
 type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
 
@@ -307,6 +323,10 @@ pub struct WorkerRegistry<G> {
     /// the entries a reader of the map can see.
     retry_overrides_allowing: AtomicUsize,
 
+    /// The entries of `model_retry_configs`, moved by the same writes as
+    /// `retry_overrides_allowing`: a read that finds none asks no map.
+    retry_overrides_stored: AtomicUsize,
+
     /// Per model, the members that entered as imports from a peer.
     /// Written with the members themselves, inside the guard of the model's
     /// index entry, so it names exactly the imports the entry holds. An
@@ -370,6 +390,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // cannot grow without bound in practice.
         let (connect_signal_tx, connect_signal_rx) = mpsc::unbounded_channel();
         let empty_generation = Arc::new(G::of(Arc::from(Self::EMPTY_WORKERS)));
+        let capped_shards =
+            capped_shard_amount(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
         Self {
             workers: Arc::new(DashMap::new()),
             model_index: Arc::new(DashMap::with_hasher_and_shard_amount(
@@ -389,22 +411,29 @@ impl<G: Generation> WorkerRegistry<G> {
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
             type_workers: Arc::new(DashMap::new()),
-            connection_workers: Arc::new(DashMap::new()),
+            connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
-            worker_mutation_locks: Arc::new(DashMap::new()),
-            model_overloaded: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::new(parking_lot::Mutex::new(())),
             overload_edges: Arc::new(AtomicU64::new(0)),
-            model_imports: Arc::new(DashMap::default()),
+            model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            )),
             model_retry_configs: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
             retry_overrides_allowing: AtomicUsize::new(0),
-            worker_origins: Arc::new(DashMap::new()),
-            import_records: Arc::new(DashMap::new()),
+            retry_overrides_stored: AtomicUsize::new(0),
+            worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // Sized for fleet-scale bursts (startup registration, probe
             // storms): a lagged subscriber forces a full state resync, so
             // the capacity should comfortably exceed realistic worker
@@ -1200,6 +1229,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// When retries are disabled for the group, the stored `max_retries` is
     /// always 1.
     pub fn get_retry_config(&self, model_id: &str) -> Option<RetryConfig> {
+        if self.retry_overrides_stored.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.model_retry_configs
             .get(model_id)
             .map(|entry| entry.value().config.clone())
@@ -1213,11 +1245,21 @@ impl<G: Generation> WorkerRegistry<G> {
         self.retry_overrides_allowing.load(Ordering::Relaxed) > 0
     }
 
-    /// Keep the count of overrides that allow a retry in step with one write
-    /// of `model_retry_configs`: `before` is the entry the write replaces or
-    /// removes, `after` the entry it stores. Called inside the guard of that
-    /// entry, so no other write of it falls between the map and the count.
+    /// Keep the counts of stored overrides and of those that allow a retry
+    /// in step with one write of `model_retry_configs`: `before` is the entry
+    /// the write replaces or removes, `after` the entry it stores. Called
+    /// inside the guard of that entry, so no other write of it falls between
+    /// the map and the counts.
     fn count_retry_allowance(&self, before: Option<&ModelRetry>, after: Option<&ModelRetry>) {
+        match (before.is_some(), after.is_some()) {
+            (false, true) => {
+                self.retry_overrides_stored.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.retry_overrides_stored.fetch_sub(1, Ordering::Relaxed);
+            }
+            (false, false) | (true, true) => {}
+        }
         let allows =
             |entry: Option<&ModelRetry>| entry.is_some_and(|stored| stored.config.max_retries > 1);
         match (allows(before), allows(after)) {

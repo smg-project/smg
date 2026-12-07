@@ -35,6 +35,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, FixedFacts, Identity, RequestFacts,
             SessionCountedUnder, WireModes, WorkerId,
         },
+        PromptEntry,
     },
     policies::random::Random,
     stages::registry::StageRegistry,
@@ -129,6 +130,22 @@ pub(crate) fn lending_text(spec: AppliedSpec) -> (InProcess, Arc<StringTree>) {
         .affinity()
         .set_indexes(Arc::new(LendsText(Arc::clone(&tree))));
     (engine, tree)
+}
+
+/// A caller's entry for a prompt it holds as text, in the string tree it
+/// lends: the text under no cache partition. The caller holds no token
+/// ids of the prompt.
+pub(crate) struct Words<'a>(pub(crate) &'a str);
+
+impl PromptEntry for Words<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        None
+    }
+
+    fn text_key(&self) -> Option<TextKey<'_>> {
+        let text = Cow::Borrowed(self.0);
+        Some(TextKey { text, marker: 0 })
+    }
 }
 
 /// What a lending host's document holds beyond its preset.
@@ -692,6 +709,7 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -794,7 +812,7 @@ pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
 /// lookup is named. The lookup names the deepest holders alone, so a
 /// shorter copy at another worker reads as none. The read's own answer
 /// picks nobody, so it writes nothing.
-fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+pub(crate) fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut asked = request();
     asked.facts.now_micros = engine.clock.micros(Instant::now());
@@ -899,6 +917,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1016,6 +1035,7 @@ fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1206,6 +1226,7 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -2744,6 +2765,7 @@ fn served(engine: &InProcess, asks: &Asks<'_>, now: Instant) -> Target {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     guard.completed(&outcome, now);
     target

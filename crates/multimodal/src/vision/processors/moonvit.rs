@@ -299,10 +299,21 @@ fn write_wire_patches<const N: usize>(
                         &[]
                     };
                     let row = &mut cells[written..written + patch];
-                    for (cell, pixel) in row.iter_mut().zip(pixels) {
-                        *cell = table[usize::from(pixel[channel])];
+                    // A row the image fills at the model's patch width of 14 is
+                    // walked as arrays of known length, so its lookups unroll.
+                    if let (Ok(full), Ok(pixels)) = (
+                        <&mut [[u8; N]; 14]>::try_from(&mut *row),
+                        <&[[u8; 3]; 14]>::try_from(pixels),
+                    ) {
+                        for (cell, pixel) in full.iter_mut().zip(pixels) {
+                            *cell = table[usize::from(pixel[channel])];
+                        }
+                    } else {
+                        for (cell, pixel) in row.iter_mut().zip(pixels) {
+                            *cell = table[usize::from(pixel[channel])];
+                        }
+                        row[pixels.len()..].fill(table[0]);
                     }
-                    row[pixels.len()..].fill(table[0]);
                     written += patch;
                 }
             }

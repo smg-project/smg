@@ -586,6 +586,65 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
     }
 }
 
+/// A lent worker says the revision of the row its object was built from,
+/// while that object stands for the row. A status its worker takes lays
+/// no object and moves no revision. A patch lays another object: the list
+/// cut ahead of it says the row moved, and the next generation's list says
+/// the patched row's revision. A row nobody wrote says what it said. A
+/// list that lends no worker under the id says so, whatever the holder
+/// holds for the row.
+///
+/// The asker states where it holds the worker to stand in the list, and
+/// every answer is one whatever it states: no place, the worker's own,
+/// another worker's, or one past the list.
+#[cfg(feature = "controller")]
+#[test]
+fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
+    let replica = Replica::new();
+    for url in [A, B] {
+        let prefill = WorkerFacts {
+            role: Role::Prefill,
+            ..facts(url, 1)
+        };
+        replica.write(prefill);
+    }
+    let (a, b) = (replica.row(A), replica.row(B));
+    let generation = || {
+        let registry = replica.objects.registry();
+        let generation = registry.model_generation("m");
+        generation.expect("the model's generation")
+    };
+    // The prefill list holds the two workers, at its places 0 and 1.
+    let says = |generation: &Members, role: Role, id: WorkerId| {
+        let list = replica.objects.lent(generation, role);
+        let at = |place| replica.objects.row_lent(list, id, place);
+        let [said, others @ ..] = [None, Some(0), Some(1), Some(2)].map(at);
+        assert_eq!(others, [said; 3], "one answer whatever place is stated");
+        said
+    };
+    let ahead = generation();
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::At(a.revision));
+    assert_eq!(says(&ahead, Role::Decode, a.id), RowLent::Absent);
+
+    stand(&replica.objects, &replica.store, a.id, WorkerStatus::Ready);
+    let stood = says(&generation(), Role::Prefill, a.id);
+    assert_eq!(stood, RowLent::At(a.revision), "a status writes no row");
+
+    replica.patch(A, labels("gold"));
+    let patched = replica.row(A);
+    assert!(patched.revision > a.revision, "the patch moved the row");
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::Moved);
+    let behind = generation();
+    assert_eq!(
+        says(&behind, Role::Prefill, a.id),
+        RowLent::At(patched.revision)
+    );
+    for generation in [&ahead, &behind] {
+        let other = says(generation, Role::Prefill, b.id);
+        assert_eq!(other, RowLent::At(b.revision), "nobody wrote it");
+    }
+}
+
 /// One batch of `sequence` that stores a chain of blocks from the root,
 /// one for each of `contents`, written through `row`'s lane at rank 0
 /// as the body of an admitted batch writes it. A block is named by its

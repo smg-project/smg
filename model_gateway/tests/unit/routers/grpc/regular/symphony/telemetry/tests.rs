@@ -48,6 +48,17 @@ fn every_registry_table_labels_itself_and_the_rest_is_named() {
 }
 
 #[test]
+fn a_series_is_built_at_its_first_read_alone() {
+    let slots = SeriesSlots::new();
+    let index = series_index(NO_TABLE);
+    assert!(std::ptr::eq(slots.get(index), slots.get(index)));
+    let built: Vec<usize> = (0..SERIES_COUNT)
+        .filter(|&i| slots.0[i].get().is_some())
+        .collect();
+    assert_eq!(built, [index]);
+}
+
+#[test]
 fn a_tally_counts_the_runs_their_bytes_and_where_the_first_one_starts() {
     let mut tally = Tally::default();
     let events = [
@@ -1265,6 +1276,19 @@ fn an_output_of_no_bytes_is_empty_with_the_engines_finish() {
     assert!(logs_contain("req-nothing"));
     assert!(logs_contain("finish=\"stop\""));
     assert!(logs_contain("bytes=0"));
+}
+
+/// The reader takes a stop sequence as another finish spelled `stop`, so that it closes no call;
+/// the line spells it as the API does, and any other finish the crate does not interpret as
+/// `other`.
+#[test]
+fn a_stop_sequences_finish_is_spelled_stop_on_the_line() {
+    assert_eq!(finish_label(&FinishReason::Stop), "stop");
+    assert_eq!(finish_label(&FinishReason::Other("stop".into())), "stop");
+    assert_eq!(
+        finish_label(&FinishReason::Other("content_filter".into())),
+        "other"
+    );
 }
 
 /// The empty lines have a bucket of their own: a flow of empty outputs past the burst

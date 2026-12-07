@@ -1,11 +1,11 @@
 # Shared AMD CI scheduling
 
 All times are UTC. The shared machines are `amd-mi300x-1` and `amd-mi300x-2`.
-Router retains daily 05:00-06:30. SMG PD retains Monday-Saturday 09:45;
-on Sunday non-AMD rows remain at 09:45 and AMD rows are dispatched at 22:35.
-The Sunday AMD dispatch retains its agreed 22:35 time even though the benchmark
-moves to Monday. It queues behind any work that still owns the lease; changing
-the PD schedule is a separate decision.
+Router retains daily 05:00-06:30. SMG PD runs the non-AMD rows daily at 09:45
+(`nightly-pd`) and dispatches the AMD rows (`vllm-amd`, when `SMG_RUN_AMD_LEGS` is
+`true`) daily at 22:35 on their own `nightly-pd-amd` concurrency group so a stalled
+AMD row cannot block daily NVIDIA/CPU PD runs. The daily AMD dispatch shares the
+machines behind any active Monday work that still owns the lease.
 A delayed schedule is classified by its triggering cron, not the current weekday.
 Manual engine selection remains unchanged.
 
@@ -17,7 +17,7 @@ unselected engine waves before runner allocation; per-model filters still run
 inside each selected job.
 
 Monday 07:17 AMD BFCL (when `SMG_RUN_AMD_BFCL` and automatic AMD selection are
-enabled), Monday 09:45 AMD PD and ordinary AMD jobs share the same machines and
+enabled), daily 22:35 AMD PD and ordinary AMD jobs share the same machines and
 lease with the benchmark. BFCL currently declares five AMD model rows with
 360-minute job caps; it can add substantial queue contention. Deferred Sunday
 AMD work can also reach Monday. These waves do

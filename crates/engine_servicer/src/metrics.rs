@@ -458,10 +458,10 @@ impl MediaStage {
 }
 
 /// How a request's worker-side media processing ended: processed, refused
-/// before processing (references this worker does not take, a missing
-/// processor, no slot), or the processor's verdict (the caller's media, a
-/// transient failure, an invalid request, an unavailable or a failed
-/// processor).
+/// (before processing: references this worker does not take, a missing
+/// processor, no slot; or by the processor: a spent budget), or the
+/// processor's verdict (the caller's media, a transient failure, an invalid
+/// request, an unavailable or a failed processor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaOutcome {
     Ok = 0,

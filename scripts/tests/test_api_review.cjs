@@ -39,7 +39,7 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.equal(apiPath('bindings/golang/client_test.go'), false);
   assert.equal(apiPath('model_gateway/tests/api/chat.rs'), false);
   assert.equal(apiPath('bindings/python/README.md'), false);
-  assert.equal(apiPath('crates/radix_tree/src/lib.rs'), false);
+  assert.equal(apiPath('crates/kv_index/src/lib.rs'), false);
 });
 
 test('only a designated non-author approval on the current head counts; comments are not decisions', () => {
@@ -168,6 +168,15 @@ test('a fork close event reevaluates a remaining peer on another branch and owne
   assert.deepEqual(numbers, [2]);
   await evaluate(f, numbers[0], sha);
   assert.equal(f.state.checks.at(-1).conclusion, 'success');
+
+  // The fork policy dispatches the closed fork's number. Its replacement shares the SHA.
+  f.context.eventName = 'workflow_dispatch';
+  f.context.payload = {inputs: {pull_request: String(f.state.pr.number)}};
+  const [closedFork] = await pullNumbers(f);
+  assert.equal(closedFork, f.state.pr.number);
+  await evaluate(f, closedFork, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'success');
+  assert.match(f.state.checks.at(-1).output.summary, /PR #2/);
 });
 
 

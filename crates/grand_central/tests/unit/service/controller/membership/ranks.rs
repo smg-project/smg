@@ -266,14 +266,13 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
 
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         holds: AtomicUsize::new(0),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
 
     let refused = door
@@ -302,15 +301,14 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
 /// A door whose journal loses the lead when told, with `width` ranks of
 /// [`URL`] registered under a lead that holds.
 fn losing(width: u32) -> (Arc<MemoryStore>, MembershipCalls, Arc<LosesTheLead>) {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         holds: AtomicUsize::new(usize::MAX),
     });
     let handed = Arc::clone(&journal);
     let store = Arc::new(MemoryStore::journaled(handed).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     door.register(&operator(), under(TERM), &ask(wide(URL, width), Mode::Add))
         .expect("the ranks registered under a held lead");
@@ -370,14 +368,13 @@ fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
 /// and came back under a later term: the next leader's door, over the
 /// row the first attempt left.
 pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         holds: AtomicUsize::new(0),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     let lost = door
         .register(&operator(), under(TERM), &ask(wide(URL, 3), Mode::Add))

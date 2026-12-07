@@ -20,6 +20,8 @@
 use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
@@ -115,7 +117,7 @@ pub enum InTheWay {
     /// over every worker its caller hands.
     Labels,
     /// The binding's admission, where it is on: a request of a band it
-    /// holds is judged against its pressure lines ahead of its decision,
+    /// holds is judged against its load limits ahead of its decision,
     /// and one pick reads no band. A request is charged in the
     /// admission's limits there too, and one pick charges none.
     Admission,
@@ -170,6 +172,13 @@ enum OnePick {
     /// the profile: no sessions rule, no shadow, no canary, no label and
     /// no fact of the request in its `match`.
     Unread(InTheWay),
+    /// No request, as [`Self::Unread`], but for the charge of the
+    /// binding's admission: the same scorer or picker stands in the way,
+    /// and the binding asks nothing beside the profile and an admission
+    /// that states a rate limit and no load limit, so it holds no request.
+    /// The call that places a request charges the request it states
+    /// itself, ahead of the decision that decides the place.
+    UnreadCharged(InTheWay),
     /// Every request, among the workers that carry the binding's labels:
     /// nothing but the labels stands in the way, and the profile's picker
     /// is one of the crate's own that pick among a part of a list as
@@ -178,7 +187,20 @@ enum OnePick {
     /// by the picker's kind, ahead of the request's making. The labels
     /// stand in the way of a caller that asks for picks of a picker
     /// alone: its pick is made over every worker it hands.
+    ///
+    /// Or nothing but the labels and the charge of the binding's
+    /// admission, which states a rate limit and no load limit: that call
+    /// charges the request ahead of the pick, and the admission is what
+    /// stands in such a caller's way ([`InTheWay::Admission`]).
     Labelled(InTheWay),
+    /// Every request, charged in the rate limits of the binding's admission
+    /// ahead of its pick: nothing but the admission stands in the way, and
+    /// it states a rate limit and no load limit, so it holds no request.
+    /// The call that places a request charges the request and picks its
+    /// place ahead of the request's making. The admission stands in the
+    /// way of a caller that asks for picks of a picker alone: its pick
+    /// charges none.
+    Charged(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
 }
@@ -207,6 +229,11 @@ pub(crate) enum AloneAsks {
     /// a request its seed and the instant alone, so that decision may run
     /// over the bare facts of a plain request, with no request made.
     Bare,
+    /// Nothing, and the request is charged ahead of the pick in the limits
+    /// of the binding's admission ([`OnePick::Charged`]). The short path
+    /// picks nothing there: the call that places a request charges a
+    /// request it states itself, and then asks the profile's picker.
+    Charged,
 }
 
 /// One place a binding names: the binding with its position in the
@@ -353,7 +380,22 @@ impl Engine {
     /// one of the crate's own pickers that pick among a part of a list
     /// ([`OnePick::Labelled`]), is answered apart
     /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
-    /// short path is the one it was.
+    /// short path is the one it was. So is a place whose decision reads no
+    /// request but for the charge of the binding's admission
+    /// ([`OnePick::UnreadCharged`], [`Self::drawn_charged_for`]): a request
+    /// of it is charged, and no decision over its bare facts charges one.
+    ///
+    /// A place where the charge of the binding's admission alone stands in
+    /// the way is answered here, with its profile
+    /// ([`OnePick::Charged`], [`AloneAsks::Charged`]). So a request of any
+    /// other place reads no second word for it. The short path picks
+    /// nothing at such a place: the call that places a request charges a
+    /// request it states itself, and then asks the profile's picker.
+    ///
+    /// A place whose admission states a limit of tokens is answered none
+    /// of the three charged words, here or below ([`Self::trues_at`]): a
+    /// request that such a limit charges keeps the word of its charge
+    /// until its lease's end, so it is made and takes its whole decision.
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
@@ -364,7 +406,9 @@ impl Engine {
             OnePick::NoKeyByPicker(_) => Some((profile, AloneAsks::SessionKeyByPicker)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
-            OnePick::Labelled(_) | OnePick::No(_) => None,
+            OnePick::Charged(_) if self.trues_at(place.at) => None,
+            OnePick::Charged(_) => Some((profile, AloneAsks::Charged)),
+            OnePick::Labelled(_) | OnePick::UnreadCharged(_) | OnePick::No(_) => None,
         }
     }
 
@@ -378,6 +422,10 @@ impl Engine {
     /// request it states itself. `None` for any other place, and for a
     /// mask past the 256th of a document: the request is made.
     ///
+    /// The last word says whether the charge of the binding's admission
+    /// stands there beside the labels: that call charges such a request
+    /// ahead of the pick.
+    ///
     /// The mask's place is one search of the masks the engine keeps
     /// ([`Self::mask_place`]): no list of the masks is made here, where a
     /// request of a list's second model asks at each call.
@@ -386,14 +434,122 @@ impl Engine {
         &self,
         model: &str,
         phase: Phase,
-    ) -> Option<(AloneProfile, u8, super::OwnPicker)> {
+    ) -> Option<(AloneProfile, u8, super::OwnPicker, bool)> {
         let place = self.named(model, phase).ok()?;
-        let OnePick::Labelled(_) = self.one_pick(place) else {
+        let OnePick::Labelled(way) = self.one_pick(place) else {
             return None;
         };
         let by = self.own_picker(place.index)?;
         let at = self.mask_place(self.labels_at(place.at));
-        Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
+        let charged = matches!(way, InTheWay::Admission);
+        if charged && self.trues_at(place.at) {
+            return None;
+        }
+        Some((
+            AloneProfile(place.index),
+            u8::try_from(at).ok()?,
+            by,
+            charged,
+        ))
+    }
+
+    /// The profile of the place of `model` and `phase` where nothing but
+    /// the charge of its binding's admission stands between it and its
+    /// picker's draw of two rows ([`OnePick::UnreadCharged`], under one of
+    /// the crate's two pickers that draw two, [`super::DRAWS_TWO`]). The
+    /// call that places a request charges a request it states itself and
+    /// draws such a place for it. `None` for any other place.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn drawn_charged_for(&self, model: &str, phase: Phase) -> Option<AloneProfile> {
+        let place = self.named(model, phase).ok()?;
+        let OnePick::UnreadCharged(_) = self.one_pick(place) else {
+            return None;
+        };
+        let draws = super::DRAWS_TWO.contains(&place.profile.picker.name());
+        (draws && !self.trues_at(place.at)).then_some(AloneProfile(place.index))
+    }
+
+    /// Whether a single place the document names lets a request that
+    /// states a key follow its key's settled pin with no request made
+    /// ([`Self::follow_settled`]): a place where a sessions rule's
+    /// assignment decides a request with no key ([`OnePick::NoKey`]),
+    /// under a rule that holds no cap of a key's requests. The engine of a
+    /// gateway's own process asks it once, where a document is put in
+    /// force: under a document that names no such place the call that
+    /// places a request asks no follow.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn follows_settled(&self) -> bool {
+        let uncapped = |binding: &Binding| {
+            let rule = binding.sessions.as_ref();
+            rule.is_some_and(|rule| rule.inflight_cap == 0)
+        };
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| {
+                matches!(self.one_pick(place), OnePick::NoKey(_)) && uncapped(place.binding)
+            })
+    }
+
+    /// The place in its list of the worker a plain keyed request follows
+    /// with no request made, under the binding at `at`: the first of the
+    /// pins of `key` that `eligible` finds in the list and fit to route to,
+    /// where the key stands settled ([`SessionTable::pins_settled`]). Its
+    /// caller asks at a place where the rule's assignment decides a request
+    /// with no key ([`AloneAsks::SessionKey`]), and `at` is that place's
+    /// binding in the document's order. It is the pin the keyed entry
+    /// follows for the request made ([`Self::decide_keyed`]): no filter of
+    /// such a place asks more of a row than a worker's own test for
+    /// routing, and the pins are read in one order. The picker of such a
+    /// place runs no scorer, so nothing is kept of where a prompt went.
+    ///
+    /// `None` under a rule that holds a cap of a key's requests: a cap
+    /// counts them under their leases, and each is made.
+    ///
+    /// The key is renewed where a pin is followed, and nowhere else, as
+    /// that entry renews it ([`SessionTable::renew_followed`]), and the
+    /// sweep that read owes runs behind it. `now_micros` reads the
+    /// decision's clock for the renewal: it is asked once a pin is found
+    /// fit, so a key that holds no pin costs no clock read. Nothing else
+    /// is written here, and the follow asks no lease of a document whose
+    /// session table alone takes a word of one. The answer names the pin
+    /// and the renewal's instant beside the place: the request's send
+    /// tells the table its dispatch by them, as a lease's would
+    /// ([`SessionTable::followed_sent`]). That dispatch writes nothing
+    /// while the key stands settled, and puts the pin back where a claim
+    /// took its place between the follow and the send.
+    ///
+    /// `None` too where the key is not settled, none of its pins is fit,
+    /// the key is past its end, or another call wrote the key between the
+    /// two reads: nothing is written, and the request is made and decided
+    /// whole.
+    ///
+    /// [`SessionTable::pins_settled`]: crate::engine::sticky_sessions::SessionTable::pins_settled
+    /// [`SessionTable::renew_followed`]: crate::engine::sticky_sessions::SessionTable::renew_followed
+    /// [`SessionTable::followed_sent`]: crate::engine::sticky_sessions::SessionTable::followed_sent
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn follow_settled(
+        &self,
+        at: u32,
+        key: Session,
+        now_micros: impl FnOnce() -> u64,
+        eligible: impl Fn(WorkerId) -> Option<u32>,
+    ) -> Option<(u32, WorkerId, u64)> {
+        let rule = self.binding_at(at)?.sessions.as_ref()?;
+        if rule.inflight_cap != 0 {
+            return None;
+        }
+        let pins = self.sessions.pins_settled(key);
+        let (pin, place) = pins
+            .iter()
+            .filter(|pin| **pin != WorkerId(0))
+            .find_map(|pin| Some((*pin, eligible(*pin)?)))?;
+        let now_micros = now_micros();
+        if !self.sessions.renew_followed(key, now_micros, rule, pins) {
+            return None;
+        }
+        self.sessions.sweep_owed(now_micros);
+        Some((place, pin, now_micros))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
@@ -451,12 +607,122 @@ impl Engine {
     /// document that names no single place answers yes. The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under such a document it asks a plain single request's place
-    /// ahead of the request's maker.
+    /// ahead of the request's maker. A single place whose binding states
+    /// a fact of the request in its `match` is not picked so: a document
+    /// that names one answers no here, and is asked its own word
+    /// ([`Self::singles_alone_by_request`]).
+    ///
+    /// A place that one pick decides but for the charge of its binding's
+    /// admission counts as one ([`OnePick::Charged`]): that call picks it
+    /// too, and charges the request ahead of the pick.
     #[cfg(feature = "in-process")]
     pub(crate) fn singles_alone(&self) -> bool {
         self.places()
             .filter(|place| place.phase == Phase::Single)
-            .all(|place| self.in_the_way(place).is_none())
+            .all(|place| matches!(self.one_pick(place), OnePick::Every | OnePick::Charged(_)))
+    }
+
+    /// Whether one pick of its profile's picker decides every single place
+    /// a binding of the document names, each for the requests its binding
+    /// takes, under a document a single place of which is found by a fact
+    /// of the request its binding states in its `match`. Each single
+    /// place is one pick's for every request ([`OnePick::Every`]), or one
+    /// where nothing but its binding's `match` stands between the place
+    /// and that, and one place at least is of the second kind. The match
+    /// is the last thing [`Self::one_pick`] asks of a place, behind its
+    /// profile's stages and everything else its binding asks, so a place
+    /// it names by the match alone asks nothing more. A request of such a
+    /// document is found its binding by what a match reads of it, with no
+    /// request made, and one pick of that binding's profile is its
+    /// place's whole answer.
+    ///
+    /// A document every single place of which is one pick's for every
+    /// request answers no, whatever a pair's binding states of a request:
+    /// its word is [`Self::singles_alone`], and no request of it is found
+    /// a binding by its facts ahead of a decision. So the two words never
+    /// both hold.
+    ///
+    /// A place that one pick decides but for the charge of its binding's
+    /// admission ([`OnePick::Charged`]) answers no here: the pick under a
+    /// request's binding charges nothing. A document that holds such a
+    /// place beside a matched one is asked a decision first, which charges
+    /// the request.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force, beside [`Self::singles_alone`]: under
+    /// this word a plain single request's place is asked ahead of the
+    /// request's maker of the profile of the binding its own facts find
+    /// ([`Self::drawn_profile_of`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone_by_request(&self) -> bool {
+        let mut by_match = false;
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        let picked = singles.all(|place| match self.one_pick(place) {
+            OnePick::Every => true,
+            OnePick::No(InTheWay::RequestMatch) => {
+                by_match = true;
+                true
+            }
+            OnePick::NoKey(_)
+            | OnePick::NoKeyByPicker(_)
+            | OnePick::NoRingKey(_)
+            | OnePick::Unread(_)
+            | OnePick::UnreadCharged(_)
+            | OnePick::Labelled(_)
+            | OnePick::Charged(_)
+            | OnePick::No(_) => false,
+        });
+        picked && by_match
+    }
+
+    /// Whether one pick of its profile's picker decides a single place a
+    /// binding of the document names for every request
+    /// ([`OnePick::Every`]), and the request of every other single place
+    /// is made. A document that names no place of the first kind answers
+    /// no: none of its requests has a pick to be asked.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force whose counts of sends are all that take a
+    /// word of a lease. Under such a document it asks a plain single
+    /// request's place ahead of the request's maker, and the placement
+    /// owes its send. A request of another place is told so by its list's
+    /// word, and its decision asks that word no second time. So a place
+    /// whose request the decision's pass answers by that word counts
+    /// against the document: one that asks a key ([`OnePick::NoKey`],
+    /// [`OnePick::NoKeyByPicker`], [`OnePick::NoRingKey`]), and one whose
+    /// decision runs over a request's bare facts ([`OnePick::Unread`]).
+    ///
+    /// A labelled place and a charged one count as made: a pick leaves no
+    /// record, and such a document takes a word on a lease
+    /// ([`Self::picks_labelled`], [`Self::picks_charged`]).
+    ///
+    /// A document a binding of which states a fact of the request in its
+    /// `match` answers no ([`Self::matches_requests`]): a model whose
+    /// requests find their bindings by their own facts has no word of its
+    /// list, so a place one pick decides behind such a binding is no
+    /// list's to name.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone_or_made(&self) -> bool {
+        if self.matches_requests() {
+            return false;
+        }
+        let mut alone = false;
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        let fits = singles.all(|place| match self.one_pick(place) {
+            OnePick::Every => {
+                alone = true;
+                true
+            }
+            OnePick::Labelled(_)
+            | OnePick::UnreadCharged(_)
+            | OnePick::Charged(_)
+            | OnePick::No(_) => true,
+            OnePick::NoKey(_)
+            | OnePick::NoKeyByPicker(_)
+            | OnePick::NoRingKey(_)
+            | OnePick::Unread(_) => false,
+        });
+        fits && alone
     }
 
     /// Whether one pick decides a single place the document names among
@@ -466,12 +732,52 @@ impl Engine {
     /// ([`OnePick::Labelled`], [`Self::labelled_for`]). The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under a document that names no such place the call that
-    /// places a request asks no labelled pick.
+    /// places a request asks no labelled pick. A labelled place that is
+    /// charged ahead of its pick counts ([`Self::charges_labelled`]), but
+    /// for one whose admission states a limit of tokens: no pick decides
+    /// that place ([`Self::trues_at`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn picks_labelled(&self) -> bool {
+        let labelled = |place: Named<'_>| match self.one_pick(place) {
+            OnePick::Labelled(InTheWay::Admission) => !self.trues_at(place.at),
+            OnePick::Labelled(_) => true,
+            _ => false,
+        };
         self.places()
             .filter(|place| place.phase == Phase::Single)
-            .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
+            .any(labelled)
+    }
+
+    /// Whether a single place the document names is one pick's among the
+    /// workers that carry its binding's labels but for the charge of its
+    /// admission ([`OnePick::Labelled`] with [`InTheWay::Admission`]).
+    /// Asked once, where a document is put in force: under a document
+    /// that names no such place a labelled pick that names nobody is asked
+    /// no charge. A place whose admission states a limit of tokens is none
+    /// ([`Self::trues_at`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn charges_labelled(&self) -> bool {
+        let charged = |place: Named<'_>| {
+            matches!(self.one_pick(place), OnePick::Labelled(InTheWay::Admission))
+        };
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| charged(place) && !self.trues_at(place.at))
+    }
+
+    /// Whether one pick decides a single place the document names but for
+    /// the charge of its binding's admission, which states a rate limit and no
+    /// load limit ([`OnePick::Charged`], [`Self::alone_for`]). The
+    /// engine of a gateway's own process asks it once, where a document
+    /// is put in force: under a document that names no such place the call
+    /// that places a request asks no charged pick. A place whose admission
+    /// states a limit of tokens is none ([`Self::trues_at`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn picks_charged(&self) -> bool {
+        let charged = |place: Named<'_>| matches!(self.one_pick(place), OnePick::Charged(_));
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| charged(place) && !self.trues_at(place.at))
     }
 
     /// Whether its picker's draw of two rows decides every single place a
@@ -495,14 +801,50 @@ impl Engine {
     /// `match` is another kind too: a document that names one answers no
     /// here, and is asked its own word
     /// ([`Self::singles_drawn_by_request`]).
+    ///
+    /// A place that draw decides but for the charge of its binding's
+    /// admission counts as one ([`OnePick::UnreadCharged`]): that call
+    /// draws it too, and charges the request ahead of the draw
+    /// ([`Self::draws_charged`]).
+    ///
+    /// A place whose admission states a limit of tokens counts beside a
+    /// place that the call draws, and no call draws it
+    /// ([`Self::trues_at`]): its request is asked the draw and then its
+    /// whole decision. A document whose every single place is such a place
+    /// answers no: none of its requests has a draw to be asked, and each
+    /// is asked its decision first.
     #[cfg(feature = "in-process")]
     pub(crate) fn singles_drawn(&self) -> bool {
         let drawn = |place: Named<'_>| {
-            matches!(self.one_pick(place), OnePick::Unread(_))
-                && super::DRAWS_TWO.contains(&place.profile.picker.name())
+            let unread = matches!(
+                self.one_pick(place),
+                OnePick::Unread(_) | OnePick::UnreadCharged(_)
+            );
+            unread && super::DRAWS_TWO.contains(&place.profile.picker.name())
         };
-        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
-        singles.all(drawn)
+        let singles = || self.places().filter(|place| place.phase == Phase::Single);
+        // Of no single place `all` says yes, and so does this word.
+        let trued = singles().next().is_some() && singles().all(|place| self.trues_at(place.at));
+        !trued && singles().all(drawn)
+    }
+
+    /// Whether its picker's draw of two rows decides a single place the
+    /// document names but for the charge of its binding's admission, which
+    /// states a rate limit and no load limit
+    /// ([`OnePick::UnreadCharged`], [`Self::drawn_charged_for`]). The
+    /// engine of a gateway's own process asks it once, where a document is
+    /// put in force: under a document that names no such place the call
+    /// that draws a request's place charges none. A place whose admission
+    /// states a limit of tokens is none ([`Self::trues_at`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn draws_charged(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| {
+                matches!(self.one_pick(place), OnePick::UnreadCharged(_))
+                    && super::DRAWS_TWO.contains(&place.profile.picker.name())
+                    && !self.trues_at(place.at)
+            })
     }
 
     /// Whether its picker's draw of two rows decides every single place a
@@ -533,11 +875,15 @@ impl Engine {
                 OnePick::No(stage) => {
                     self.unread_behind(place, stage) && self.asks_the_profile_and_its_match(place)
                 }
+                // A charge beside a match is a whole decision's: the
+                // document that draws by the request charges none.
                 OnePick::Every
                 | OnePick::NoKey(_)
                 | OnePick::NoKeyByPicker(_)
                 | OnePick::NoRingKey(_)
-                | OnePick::Labelled(_) => false,
+                | OnePick::UnreadCharged(_)
+                | OnePick::Labelled(_)
+                | OnePick::Charged(_) => false,
             };
             unread && super::DRAWS_TWO.contains(&place.profile.picker.name())
         };
@@ -548,19 +894,31 @@ impl Engine {
     /// The profile whose draw decides the place of the request of `facts`,
     /// under a document every single place of which is drawn but for its
     /// match ([`Self::singles_drawn_by_request`]): the profile of the
-    /// binding the facts find, by the one lookup a decision of those facts
-    /// runs (`Engine::resolve_of`). `None` for a request no binding takes.
+    /// binding the facts find. The lookup is the engine's own at a
+    /// request's phase (`Engine::lend_of`), which finds the binding a
+    /// decision of those facts runs under (`Engine::resolve_of`). It is
+    /// read in this frame: the table's answer stands in none of its own.
+    /// No profile for a request no binding takes. Beside it stands the
+    /// place that lookup lends, as it answered it: the decision a call
+    /// asks behind this ask is stated it, and runs no lookup.
+    /// Under a document every single place of which one pick decides but
+    /// for its match ([`Self::singles_alone_by_request`]) it is the
+    /// profile whose pick decides the place.
     ///
     /// Out of line: the draw ahead of a model's one profile holds none of
-    /// this lookup.
+    /// this lookup, and neither does the pick.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn drawn_profile_of(
         &self,
         facts: &super::super::view::RequestFacts<'_>,
-    ) -> Option<AloneProfile> {
-        let (_, index, _) = self.resolve_of(facts, facts.phase)?;
-        Some(AloneProfile(index))
+    ) -> (Option<AloneProfile>, Option<usize>) {
+        let (entry, lent) = self.lend_of(facts, facts.phase);
+        let index = entry.and_then(|entry| profile_index(&entry.binding, facts.phase));
+        // The handle names a profile of this document, as a decision's
+        // lookup answers one.
+        let held = |index: &u16| self.profiles.get(usize::from(*index)).is_some();
+        (index.filter(held).map(AloneProfile), lent)
     }
 
     /// Whether one pick decides every single place a binding of the
@@ -701,7 +1059,9 @@ impl Engine {
             | OnePick::NoKeyByPicker(in_the_way)
             | OnePick::NoRingKey(in_the_way)
             | OnePick::Unread(in_the_way)
+            | OnePick::UnreadCharged(in_the_way)
             | OnePick::Labelled(in_the_way)
+            | OnePick::Charged(in_the_way)
             | OnePick::No(in_the_way) => Some(in_the_way),
         }
     }
@@ -737,7 +1097,11 @@ impl Engine {
     /// whole decision by its scorer or its picker, and that decision reads
     /// no other fact of the request. Where the binding asks nothing beside
     /// the profile ([`Self::asks_the_profile_alone`]) the place says so
-    /// ([`OnePick::Unread`]): one pick decides no request of it.
+    /// ([`OnePick::Unread`]): one pick decides no request of it. Where it
+    /// asks the charge of its admission beside the profile and nothing
+    /// more ([`Self::asks_the_profile_and_its_charge`]) the place says
+    /// that ([`OnePick::UnreadCharged`]). The same stage stands in the
+    /// way of both, so a caller is named what it was named.
     ///
     /// A binding of the single plan that states a sessions rule asks more
     /// of every request that states a key of it: the rule pins such a
@@ -765,6 +1129,18 @@ impl Engine {
     /// passes, or a draw among those that pass. A whole decision held to
     /// them names its worker by the same rule. A host's own maker makes
     /// its request, as before.
+    ///
+    /// A binding that asks nothing but the charge of its admission is
+    /// answered apart too ([`OnePick::Charged`]): the admission is on and
+    /// states a rate limit and no load limit, so it holds no request, and
+    /// the binding is of the single plan and states no label and no fact
+    /// of the request. The call that places a request charges the request
+    /// as its whole decision charges it, and picks the place by the
+    /// profile's own picker. One pick of a caller's own charges none, so
+    /// the admission stands in its way. A host's own maker makes its
+    /// request, as before. A binding that lists labels beside such an
+    /// admission is a labelled place under one of those pickers: its
+    /// request is charged, and then picked among the labelled workers.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -781,6 +1157,8 @@ impl Engine {
             let unread = self.unread_behind(place, stage);
             return if unread && self.asks_the_profile_alone(place) {
                 OnePick::Unread(stage)
+            } else if unread && self.asks_the_profile_and_its_charge(place) {
+                OnePick::UnreadCharged(stage)
             } else {
                 OnePick::No(stage)
             };
@@ -810,7 +1188,22 @@ impl Engine {
             return OnePick::No(InTheWay::Canary);
         }
         if self.admitted_at(place.at) {
-            return OnePick::No(InTheWay::Admission);
+            // An admission of limits alone holds no request: where the
+            // binding asks nothing else, the placing call charges the
+            // request and picks its place. Where the binding lists labels
+            // too, under one of the crate's own pickers, that call picks
+            // among the labelled workers behind the charge.
+            let charged = binding.plan == Plan::Single
+                && self.limits_alone_at(place.at)
+                && !self.asks_at(place.at);
+            let labelled = self.labels_at(place.at) != 0;
+            return if charged && !labelled {
+                OnePick::Charged(InTheWay::Admission)
+            } else if charged && self.own_picker(place.index).is_some() {
+                OnePick::Labelled(InTheWay::Admission)
+            } else {
+                OnePick::No(InTheWay::Admission)
+            };
         }
         if self.labels_at(place.at) != 0 {
             // One word says whether the profile's picker is one of the
@@ -853,6 +1246,25 @@ impl Engine {
         binding.plan == Plan::Single
             && binding.sessions.is_none()
             && !self.asks_more_of_a_keyless_request(place)
+    }
+
+    /// [`Self::asks_the_profile_alone`] but for the charge of the
+    /// binding's admission: whether the binding of `place` asks nothing of
+    /// a request beside its profile's stages and that charge. The single
+    /// plan, no sessions rule, no shadow, no canary, no label, no fact of
+    /// the request in its `match`, and an admission that is on and states
+    /// a rate limit and no load limit ([`Self::limits_alone_at`]). Such an
+    /// admission holds no request: it charges one by the tenant and the
+    /// size that the request states, which a request states with none
+    /// made.
+    fn asks_the_profile_and_its_charge(&self, place: Named<'_>) -> bool {
+        let binding = place.binding;
+        binding.plan == Plan::Single
+            && binding.sessions.is_none()
+            && !self.asks_more_beside_an_admission(place)
+            && !self.asks_at(place.at)
+            && self.admitted_at(place.at)
+            && self.limits_alone_at(place.at)
     }
 
     /// Whether `stage`, which stands in the way of one pick at `place`, is
@@ -927,10 +1339,16 @@ impl Engine {
     /// to ask is written here once. [`Self::one_pick`] names which of them
     /// stands in the way, in its own order.
     fn asks_more_of_a_keyless_request(&self, place: Named<'_>) -> bool {
-        self.shadowed(place)
-            || self.canary_at(place.at).is_some()
-            || self.labels_at(place.at) != 0
-            || self.admitted_at(place.at)
+        self.asks_more_beside_an_admission(place) || self.admitted_at(place.at)
+    }
+
+    /// [`Self::asks_more_of_a_keyless_request`] but for the admission: a
+    /// shadow, a canary or labels. The test of a place whose request is
+    /// charged ahead of its decision reads the list here
+    /// ([`Self::asks_the_profile_and_its_charge`]), so it stays written
+    /// once.
+    fn asks_more_beside_an_admission(&self, place: Named<'_>) -> bool {
+        self.shadowed(place) || self.canary_at(place.at).is_some() || self.labels_at(place.at) != 0
     }
 
     /// Whether the binding at `at`, in the document's order, names an
@@ -950,6 +1368,43 @@ impl Engine {
     )]
     const fn admitted_at(&self, _: u32) -> bool {
         false
+    }
+
+    /// Whether the admission that the binding at `at` names, which is on,
+    /// states a rate limit and no load limit: it charges a request and holds
+    /// none.
+    #[cfg(feature = "in-process")]
+    fn limits_alone_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| {
+            admitted.of_binding(at).is_none() && !admitted.limits_of(at).is_empty()
+        })
+    }
+
+    /// No build without the engine over worker lists turns an admission
+    /// on.
+    #[cfg(not(feature = "in-process"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the form of the build that turns one on"
+    )]
+    const fn limits_alone_at(&self, _: u32) -> bool {
+        false
+    }
+
+    /// Whether the admission that the binding at `at` names, which is on,
+    /// states a limit of tokens
+    /// ([`Admitted::trues_at`](super::admission::Admitted::trues_at)). A
+    /// request that such a limit charges keeps the word of its charge until
+    /// its lease's end, and a pick or a draw ahead of a making takes no
+    /// lease. So the place is none that the placing call charges and then
+    /// picks or draws: its request is made, and takes its whole decision.
+    /// A place of any other admission keeps its charged pick, its charged
+    /// draw and its charge among labelled workers beside it.
+    #[cfg(feature = "in-process")]
+    fn trues_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| admitted.trues_at(at))
     }
 
     /// Whether a decision of `place` asks its binding's shadow: a single's

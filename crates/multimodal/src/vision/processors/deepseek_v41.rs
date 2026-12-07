@@ -27,7 +27,11 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
-        transforms::{pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes, TransformError},
+        scratch,
+        transforms::{
+            buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
+            TransformError, TENSOR_PIXEL_BYTES,
+        },
     },
 };
 
@@ -342,16 +346,14 @@ impl DeepseekV41Processor {
         &self,
         images: &[&DynamicImage],
         plans: &[GridPlan],
+        reserve: impl FnOnce(usize) -> Result<Vec<T>, TransformError>,
         map: impl Fn(u8) -> T,
     ) -> Result<Array4<T>, TransformError> {
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         // Every image's patches land in the one buffer the engine reads, in
         // order; no per-image copy.
-        let mut encoder_input = Vec::new();
-        encoder_input
-            .try_reserve_exact(output_len(&[total_patches, 3, p, p])?)
-            .map_err(refused)?;
+        let mut encoder_input = reserve(output_len(&[total_patches, 3, p, p])?)?;
         for (image, plan) in images.iter().zip(plans) {
             let transformed = self.transform(image, plan)?;
             self.patchify_into(&transformed, plan, &map, &mut encoder_input);
@@ -364,11 +366,31 @@ impl DeepseekV41Processor {
         Ok(encoder_input)
     }
 
+    /// [`Self::plan_image_grid`] held to the allocation limit of the image
+    /// decoder: a plan whose float tensor, the largest buffer of the image (its
+    /// tiles cover the resized image), is above it is refused here, before
+    /// any buffer is built, so the token count and the preprocessing agree on
+    /// every image.
+    fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
+        let plan = self.plan_image_grid(width, height);
+        if let Some((bytes, limit)) = buffer_over_decoder_limit(
+            plan.best_width as u64,
+            plan.best_height as u64,
+            TENSOR_PIXEL_BYTES,
+        ) {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans a {}x{} tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image",
+                plan.best_width, plan.best_height
+            )));
+        }
+        Ok(plan)
+    }
+
     /// The resize plan of every image of the batch, in order.
-    fn plans(&self, images: &[&DynamicImage]) -> Vec<GridPlan> {
+    fn plans(&self, images: &[&DynamicImage]) -> Result<Vec<GridPlan>, TransformError> {
         images
             .iter()
-            .map(|image| self.plan_image_grid(image.width(), image.height()))
+            .map(|image| self.checked_plan(image.width(), image.height()))
             .collect()
     }
 
@@ -384,7 +406,7 @@ impl DeepseekV41Processor {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
         }
-        let plans = self.plans(images);
+        let plans = self.plans(images)?;
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         let patch_bytes = output_len(&[3, p, p, writer.element_size()])?;
@@ -522,16 +544,32 @@ impl VisionPreProcessor for DeepseekV41Processor {
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
-        let plans = self.plans(images);
+        let plans = self.plans(images)?;
         let input = if self.normalize {
             let levels = value_table();
-            self.preprocess_patches(images, &plans, |v| levels[usize::from(v)])?
-                .into()
+            // The float buffer comes from the thread's float pool, where the
+            // tensor a sent request wrote out went back.
+            self.preprocess_patches(
+                images,
+                &plans,
+                |elements| scratch::try_take_f32_cap(elements).map_err(refused),
+                |v| levels[usize::from(v)],
+            )?
+            .into()
         } else {
-            let patches = self.preprocess_patches(images, &plans, |v| v)?;
+            let patches = self.preprocess_patches(
+                images,
+                &plans,
+                |elements| {
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(elements).map_err(refused)?;
+                    Ok(out)
+                },
+                |v| v,
+            )?;
             EncoderInput::bytes(
                 patches,
-                PixelNorm::identity(self.patch_size * self.patch_size),
+                PixelNorm::identity(self.patch_size.saturating_mul(self.patch_size)),
             )
         };
         Ok(with_spans(images, &plans, input))
@@ -563,7 +601,7 @@ impl VisionPreProcessor for DeepseekV41Processor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.plan_image_grid(width, height).num_image_tokens())
+        Ok(self.checked_plan(width, height)?.num_image_tokens())
     }
 
     fn model_name(&self) -> &'static str {
@@ -574,7 +612,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits};
+    use crate::{
+        encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
+        vision::transforms::RGB_PIXEL_BYTES,
+    };
 
     fn plan(width: u32, height: u32) -> GridPlan {
         DeepseekV41Processor::new().plan_image_grid(width, height)
@@ -1010,11 +1051,11 @@ mod tests {
         ));
     }
 
-    /// A patch too large for any allocation, and a batch of them too large
-    /// for `usize` to count: the request reads an error in both forms of the
-    /// output.
+    /// A patch too large for the image decoder's allocation limit plans even a
+    /// one-pixel image past it: the plan refuses the image in both forms of
+    /// the output, alone and in a batch, before any patch output is reserved.
     #[test]
-    fn a_patch_output_that_cannot_be_reserved_is_an_error() {
+    fn a_patch_that_plans_past_the_image_decoders_allocation_limit_is_refused_by_the_plan() {
         let processor = DeepseekV41Processor {
             patch_size: 1 << 30,
             ..DeepseekV41Processor::new()
@@ -1032,12 +1073,65 @@ mod tests {
             processor.preprocess(&[&image]),
         ] {
             assert!(
-                matches!(&result, Err(TransformError::ReserveRefused(message))
-                    if message
-                        .strip_prefix("cannot reserve DeepSeek-V4.1 patch output: ")
-                        .is_some_and(|cause| !cause.is_empty())),
+                matches!(&result, Err(TransformError::ShapeError(message))
+                    if message.contains("the image decoder admits")),
                 "{result:?}"
             );
         }
+    }
+
+    /// A patch output whose size `usize` cannot count is refused with the
+    /// reservation's own error.
+    #[test]
+    fn a_patch_output_that_usize_cannot_count_is_refused() {
+        let result = output_len(&[usize::MAX, 2]);
+        assert!(
+            matches!(&result, Err(TransformError::ReserveRefused(message))
+                if message == "cannot reserve DeepSeek-V4.1 patch output: its size overflows usize"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_past_the_image_decoders_allocation_limit_is_refused_before_any_buffer() {
+        // A pixel floor and a token cap this large plan an ordinary image
+        // whose resized image fits the limit the image decoder admits for one
+        // decoded image while its float tensor passes it: the tensor is the
+        // buffer held. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(640, 480);
+        let pixels = (plan.best_width * plan.best_height) as u64;
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(pixels * RGB_PIXEL_BYTES <= limit);
+        assert!(pixels * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        assert!(DeepseekV41Processor::new()
+            .calculate_num_tokens(640, 480)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_portrait_plan_is_held_to_the_limit_by_its_height() {
+        // The same floor and cap plan a portrait image whose float tensor
+        // passes the limit the image decoder admits for one decoded image
+        // while a square of its width fits it: the plan is read by both of
+        // its sides. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(300, 900);
+        let (width, height) = (plan.best_width as u64, plan.best_height as u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(height > width);
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(300, 900).is_err());
     }
 }

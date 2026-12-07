@@ -18,7 +18,8 @@ use crate::{
         explain::shadow::{ShadowSide, Shadowed, SHADOW_FLOOR},
         framework::DecisionScope,
         in_process::{
-            place::{Made, PlaceRequest},
+            made::Made,
+            request::PlaceRequest,
             with_shadow::tests::{Heard, Rule, Takes},
         },
     },
@@ -36,14 +37,14 @@ const SIDE_PICKERS: [(&str, &str); 2] = [
 /// side's shadow picker, the prefill's then the decode's, and the lease
 /// issues every picker heard.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     asked: [Arc<AtomicU64>; 2],
     heard: Heard,
 }
 
 impl Seen {
     /// How many decisions asked each side's shadow.
-    fn asks(&self) -> [u64; 2] {
+    pub(super) fn asks(&self) -> [u64; 2] {
         self.asked
             .each_ref()
             .map(|asked| asked.load(Ordering::Relaxed))
@@ -56,7 +57,7 @@ impl Seen {
 /// Each side `next` names is shadowed by a profile of the same stages
 /// under that side's own picker. `edit` has the document before it is
 /// applied.
-fn shadowing(
+pub(super) fn shadowing(
     (prefills, decodes): (usize, usize),
     live: [Rule; 2],
     next: [Option<Rule>; 2],
@@ -250,7 +251,8 @@ fn said_behind(
     let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
     let lends: Lends<'_> = &|_| None;
     let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-    let decision = lists.decide_sides::<false>(
+    let mut decision = undecided();
+    lists.decide_sides::<false>(
         own,
         sides,
         None,
@@ -263,6 +265,7 @@ fn said_behind(
         counted,
         room,
         false,
+        &mut decision,
     );
     (decision, said)
 }
@@ -899,6 +902,28 @@ fn a_later_decodes_shadow_is_held_to_the_places_of_its_side() {
     assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [0, 2]));
 }
 
+/// A side that states no place and no mask is stated no constraints of its
+/// own by the pass, and its shadow then reads the request's with no place
+/// and no mask ([`Beside::unstated`]). They are what the side's own
+/// statement turns the request's into ([`Beside::of`]): the side's places
+/// and mask stand in the place of the request's, and what the request
+/// states else stands.
+#[test]
+fn a_side_that_states_nothing_is_shadowed_under_no_place_and_no_mask() {
+    let cx = Constraints {
+        places: Some(&[1]),
+        stalled: &[0],
+        held: &[0],
+        counted_on_decode: true,
+        ..Constraints::default()
+    };
+    let none: &[u32] = &[];
+    for read in [Beside::unstated(&cx), unvetoed(None).of(&cx)] {
+        assert_eq!((read.places, read.stalled, read.held), (None, none, none));
+        assert!(read.counted_on_decode, "what the request states else");
+    }
+}
+
 /// A side's shadow writes nothing to the records of sent prefixes. Under
 /// `cache_aware` on both sides a prompt goes back to the pair it was sent
 /// to at every draw, never to the workers its shadows took: each side's
@@ -1153,7 +1178,8 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
         let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
         let lends: Lends<'_> = &|_| None;
         let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-        let decision = lists.decide_sides::<false>(
+        let mut decision = undecided();
+        lists.decide_sides::<false>(
             own,
             sides,
             None,
@@ -1166,6 +1192,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             counted,
             room,
             false,
+            &mut decision,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
         assert_ne!(shadow.kind, ShadowKind::Skipped, "the shadow ran");

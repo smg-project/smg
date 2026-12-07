@@ -86,6 +86,7 @@ mod link;
 mod pushes;
 pub(crate) mod wire;
 
+pub(crate) use link::Kept;
 pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
@@ -229,6 +230,10 @@ pub enum Error {
     /// queue held are lost with it ([`Link::queue_frame`]). A dial answers
     /// it too, where a veto said ahead of its session's welcome found no
     /// room to spare in that session's queue ([`Link::veto`]).
+    ///
+    /// A session ends under it too where its controller told more turns
+    /// ahead of their answers than the link keeps. The next session is
+    /// told every turn that stands again.
     #[error("the link's report queue was full")]
     FrameQueueFull,
     /// A watch was asked of a link with no session standing.
@@ -240,9 +245,10 @@ pub enum Error {
     /// one's place, as it does at the controller ([`Link::redial`]).
     #[error("the link was dialed again")]
     Redialed,
-    /// The decide stream has no credit left: the gateway decides this
-    /// request itself. Nothing was sent, and the stream stands.
-    #[error("the decide stream has no credit left: the gateway decides this request itself")]
+    /// The decide stream has no credit left. Nothing was sent, and the
+    /// stream stands: the request is its gateway's to decide, or to hold
+    /// on a ticket and ask again.
+    #[error("the decide stream has no credit left: nothing was sent")]
     NoCredit,
     /// The decide stream answered an ask with no usable decision. The
     /// reference client drops its stream on a mismatched id or missing
@@ -535,8 +541,8 @@ pub enum Answer {
     /// items (`DecideRequest.encode`) comes where its items go
     /// (`DecideAnswer.encode`), and `None` beside every other decision.
     Decision(Decision, Option<EncodePlaced>),
-    /// The controller decided nothing, for the reason it names: the gateway
-    /// decides this request itself.
+    /// The controller decided nothing, for the reason it names: the request
+    /// is its gateway's to decide, or to hold on a ticket and ask again.
     Busy(Busy),
 }
 

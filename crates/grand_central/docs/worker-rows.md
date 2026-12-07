@@ -73,7 +73,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   The standing row has no word in either.
 
 - That rule reads the worker's runtime, its wire and its `mm_processor` label.
-  A gateway's own selection reads a worker by the same rule, which its own file states: the rule stands in two places.
+  A gateway's own selection reads a worker by the same rule: its file calls the worker crate's two functions.
 
 - A registration by the `RegisterWorker` call states those two itself, among its demand facts (`WorkerSpec.demand_facts`).
   A block it states is the row's, whole, and one it leaves out keeps the row's.
@@ -91,7 +91,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   The row keeps its own word of every fact that object holds narrower.
 
 - The pair rule and the encode classes read a row's runtime name as that object does.
-  So do the controller's count of members outside the `engines` list and its registration's check of a scrape family.
+  So do the controller's count of members outside the `runtimes` list and its registration's check of a scrape family.
 
 - A name that is not empty and that the worker crate does not know is the exception.
   The object holds no runtime for it, and the four readers compare it as written.

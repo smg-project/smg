@@ -84,7 +84,7 @@ pub struct Engine {
     tokens: Ledger,
     reasoning_tokens: u32,
     stage: Stage,
-    /// Whether the turn's first piece is still to come, for a table with a start row.
+    /// Whether the turn's start row or generated opener still awaits its first piece.
     at_turn_start: bool,
     /// The stay in the current state, as far as a trimmed state or a held lead needs it.
     stay: Stay,
@@ -575,7 +575,7 @@ impl Engine {
         if let Err(why) = format.validate() {
             panic!("{why}");
         }
-        let at_turn_start = format.start().is_some();
+        let at_turn_start = format.start().is_some() || format.generated_opener.is_some();
         let mut engine = Self {
             scanner: format.scanner(),
             format,
@@ -850,10 +850,16 @@ impl Engine {
     /// text piece keeps what it has: the delta's bytes when the scan cut them in place, its own
     /// when the engine held or joined them.
     fn place<'d>(&mut self, piece: Piece<'d>, out: &mut Events<'d>) {
-        self.open_turn(&piece, out);
         match piece {
-            Piece::Text(text) => self.text(text, out),
-            Piece::Marker(index) => self.terminal(index, out),
+            Piece::Text(text) => self.place_text(text, out),
+            Piece::Marker(on) if self.at_turn_start && self.format.generated_opener == Some(on) => {
+                self.at_turn_start = false;
+                self.take_row(on, self.state, None, out);
+            }
+            Piece::Marker(on) => {
+                self.open_turn(&piece, out);
+                self.terminal(on, out);
+            }
         }
     }
 
@@ -1926,19 +1932,22 @@ impl Engine {
     /// list does). Nearly every event has nothing among its bytes and goes out as it is, without
     /// a list of its own.
     fn push_carried_out<'d>(&mut self, mut event: Event<'d>, out: &mut Events<'d>) {
+        // An event without text has no tokens to count and goes out as it came.
         let Some(text) = event_text(&mut event) else {
-            out.push(self.tokens.relabel(event));
+            out.push(event);
             return;
         };
         if text.text.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let from = self.region.out;
         let to = from + text.text.len();
         self.region.out = to;
         if self.region.carried.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let (within, after): (Vec<_>, Vec<_>) = std::mem::take(&mut self.region.carried)
@@ -1946,7 +1955,8 @@ impl Engine {
             .partition(|(at, _)| *at <= to);
         self.region.carried = after;
         if within.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let bytes = std::mem::take(&mut text.text);
@@ -2010,7 +2020,8 @@ impl Engine {
             at_turn_start,
             begun,
         } = self.format.replayed(prompt);
-        self.at_turn_start = at_turn_start;
+        self.at_turn_start =
+            at_turn_start || (prompt.is_empty() && self.format.generated_opener.is_some());
         if state != self.state {
             self.enter(state, out);
         }

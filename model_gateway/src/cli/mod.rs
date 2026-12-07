@@ -175,6 +175,9 @@ struct CliArgs {
     model: ModelArgs,
     #[command(flatten)]
     integrations: IntegrationArgs,
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
 }
 
 /// The routing flags a policy document replaces. `--policy-spec` conflicts
@@ -774,8 +777,10 @@ struct RoutingArgs {
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
     /// engine places every other request over that list. On those routes it
     /// also decides a request when it has no session with the controller, no
-    /// answer in time or no target it can send to. Needs --grand-central on
-    /// and Linux or macOS, and is refused beside worker URLs, a discovery
+    /// answer in time or no target it can send to. A request that an
+    /// admission of the policy spec holds waits on a ticket where no answer
+    /// comes, and the gateway asks again. Needs --grand-central on and
+    /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
@@ -1002,12 +1007,12 @@ struct WorkerArgs {
     /// `auto` (worker when the model spec and the worker both allow it,
     /// else router), `router` (always the gateway), `worker` (the engine,
     /// except that a request whose items carry per-item hints
-    /// (max_long_side_pixel, fps) is preprocessed by the gateway, which
-    /// applies them, unless every media-processing worker of the model
-    /// applies them itself (mm_item_hints) and the request sets no image
-    /// detail, carries no audio and is not pinned to SGLang (a LoRA adapter,
-    /// scoring); models without worker expansion are rejected). Falls back to
-    /// `SMG_MM_PROCESSING`, then `auto`.
+    /// (max_long_side_pixel, fps, detail) is preprocessed by the gateway,
+    /// which applies them, unless every media-processing worker of the model
+    /// applies the required hints itself (mm_item_hints / mm_item_detail)
+    /// and the request carries no audio and is not pinned to SGLang (a LoRA
+    /// adapter, scoring); models without worker expansion are rejected).
+    /// Falls back to `SMG_MM_PROCESSING`, then `auto`.
     #[arg(long, value_parser = parse_mm_processing, help_heading = "Multimodal")]
     mm_processing: Option<MmProcessingMode>,
 

@@ -52,7 +52,8 @@ fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
 }
 
 impl PolicySpec {
-    /// A spec of one preset profile bound to every model and phase.
+    /// A spec of one preset profile bound to every model and phase under the
+    /// `single` plan.
     pub fn preset(name: &str) -> Result<Self, SpecError> {
         let profile = match name {
             "random" => policies::random::profile(),
@@ -89,6 +90,7 @@ impl PolicySpec {
             plugins: BTreeMap::new(),
             profiles,
             admissions: BTreeMap::new(),
+            tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
                 profile: Some(name.to_string()),

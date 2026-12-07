@@ -107,8 +107,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
 | The wait for all the pages of a `Hello` | 30 seconds |
-| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
-| The pins a `Hello` counts for its pages | 65,536, held until the last page in 1.5 MiB |
+| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6.5 MiB |
+| The pins a `Hello` counts for its pages | 65,536, held until the last page in 2 MiB |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -433,6 +433,23 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Each is under an id a controller minted, on a worker the controller lists at the rank the page names.
   `Welcome.leases_restored` counts them, a pair's side as one.
 
+- A page names a worker by its id, and states the fingerprint of that worker's registration key beside it.
+  Under an id it does not list, the controller reads the row on the worker it lists under that key.
+
+- So a lease and a pin return to a controller that started anew and numbered its workers anew, and to a worker registered again since.
+  A standby that takes the lead keeps its leader's ids, and reads no key for them.
+
+- A row is restored by its id alone where it states no key, or one the controller lists no worker under.
+  So is a row whose key's fingerprint two of the controller's workers share.
+
+- A controller that runs alone leads the same term at each start.
+  Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
+
+- So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
+
+- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
+  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
+
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
 
@@ -467,10 +484,21 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
-  Where no page lists one, a pair's lease stays.
+
+- So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
+  Where neither is so, a pair's lease stays.
+
+- On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
+  One that waits for its dispatch is left to its five seconds.
+  Without the word, no side is released.
+
+- A session that a newer one replaced releases nothing more by the word: it asks ahead of each release, so it ends no lease that the newer one sent.
 
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+  The word's release reads so too.
+
+- A session that a newer one replaced releases nothing more that its pages omit: it asks ahead of each release, so it ends no lease of the newer one.
 
 **How a pair's lease returns.**
 
@@ -503,8 +531,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
   So does a pair whose two sides state two kinds.
 
-- A page states no canary.
-  A decode decided again on a restored pair runs under its binding's own profiles.
+- A page states no canary, and no revision of a prefill worker's row.
+  So a pair that the controller neither holds nor remembers takes no second decode.
+  Its decode call is shed `NoEndpoints` under `prefill-gone`, and the gateway sends the decode from the first answer.
 
 **What a restored lease carries.**
 
@@ -531,6 +560,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Behind the leases, the controller restores the session pins the pages list, each on a worker it lists at the page's rank.
   A pin is a single request's key's, or the key's of one side of a pair.
   `Welcome.pins_restored` counts the pins that stand.
+
+- A pin follows its worker's key as a lease does, whatever that worker's registration states now.
+  Its role, its models or its wires may have moved since the session's last request.
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
@@ -575,8 +607,12 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
-- A link that holds no such lease and no pin sends no page, so its controller releases nothing.
-  A link that holds more than 65,536 sides lists none, and no pin.
+- A link that holds no such lease and no pin sends no page, and its `Hello` says that it states all it holds (`resume`).
+  Its controller then releases each dispatched side it still holds of that gateway, as expired.
+  No `Hello` to a replica without protocol 3 says so.
+
+- A link that holds more than 65,536 sides lists none, and no pin.
+  Its `Hello` does not say that it states all it holds, so its controller releases nothing.
 
 - A side no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
   A pair's decode leaves so only once its prefill is listed no more, counted from its prefill's end where one was reported.
@@ -585,7 +621,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`.
   One that reads no page says so behind its `Welcome`.
-  The next `Hello` then sends no page, and the one after it pages again.
+  The next `Hello` then sends no page and does not say that it states all, and the one after it pages again.
 
 - A replica that answers that it does not lead changes nothing here.
   Neither does a refusal behind the pages that names none, nor a dial that reads no `Welcome` in time.
@@ -607,6 +643,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The link keeps at least the 32,768 keys it sent last, and 65,536 at the most.
   It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
 
+- The link states a worker's key where its keeper's worker list holds the worker, and for one that left the list among the last 4,096 that did.
+  It keeps the keys of 8,192 such workers at the most, and a link with no keeper states none.
+
 - A pin idle for over 49.7 days is stated at 49.7 days, the most its page's field can say.
   Where a rule states an idle time the controller restores no pin stated so: its age is not known.
   Where no rule states one it is restored.
@@ -615,9 +654,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What is not restored yet.**
 
-- Anything behind the restart of a controller that runs alone.
-  It numbers its workers anew, so no lease or pin of the earlier run names a worker it lists, and its `Welcome` counts none restored.
-  A standby that takes the lead keeps its leader's ids.
+- A lease or a pin on a worker that a controller started anew has not registered again by the time it reads the pages.
+  Its key names no worker then, and the row waits for no later registration.
+
+- At such a controller, a row that states no key.
+  A gateway of an earlier build states none, and neither does a link with no keeper.
+
+- At a controller started anew that decides on several threads, a lease of the term it leads whose id is in the last quarter of that term's ids.
 
 - A session's pin where its gateway lists none: a key its link no longer keeps.
   Behind a change of leader such a session is placed anew at its next request.
@@ -656,7 +699,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   It runs with a process-local lease.
 
 - Startup loads the newest file, or starts with no spec in an empty store.
-  An empty store can report ready and shed requests until the first apply.
+  An empty store can report ready.
+  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
 - Enforce persists before publishing, and retains the newest eight files normally.
 
@@ -903,7 +947,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   An explicit generation keeps a stale number from taking over.
 
 - A controller that holds no spec decides nothing.
-  It answers each request `Busy` with no reason, and the request's gateway decides it.
+  It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+  A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
 - So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
 
@@ -911,6 +956,12 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
+
+- While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.
+  Each gateway then decides by itself, under the spec it holds.
+
+- Keep the lease file on a quiet local volume.
+  On a volume that other work writes, a sync can take over a second.
 
 - For slower storage the lease flags can give more time.
 
@@ -950,6 +1001,26 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - So a changed `sent_ttl_ms` applies from the next read.
 
+- One tally is the exception, where both specs state an admission's load limit: a load limit's tally under another `sent_report_delay_ms`.
+  Under no `sent_ttl_ms` it goes on with a standing tally: the one its load limit read, or one that the push leaves behind.
+
+- That standing tally has no time limit and no `spill.uncached_credit`.
+  The load limit's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
+
+- It takes the one its load limit read where the push leaves that tally behind.
+
+- It takes it too where another tally keeps the old settings and no load limit reads that tally.
+  That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
+
+- Where a second load limit's tally holds the one its load limit read, the load limit's tally takes a copy of it.
+  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the load limit reads on.
+
+- The tally that an admission's load limit of `sent.uncached_tokens` reads is no such tally: it credits a send's remainder.
+  Under settings that no standing tally has it is built new and takes a copy.
+
+- Under no `sent_ttl_ms` that load limit reads the copy as ended: the term starts with no send.
+  Under `sent_ttl_ms` it reads each send of the copy to that limit, at the size the copied tally gave it: whole, where that tally counts whole.
+
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.
 
@@ -987,6 +1058,10 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - `InProcess::place` can give a single request no lease where tallies of sends alone take that word: its placement owes its send.
   Every tally of sends in force counts that send once, a tally built since too.
 
+- `InProcess::place` can give a single request with a session key no lease where the session table alone takes that word.
+  It follows its key's pin, and its placement owes the table its send.
+  The table hears it once, as a lease's dispatch, whatever spec is in force then.
+
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
 
 - A pair whose request states a later decode holds its lease under either spec.
@@ -995,7 +1070,10 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 
-- No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+- No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
+
+- Where an admission with a load limit is on, the admissions count that dispatch in a tally of their own, which their load limits alone read.
+  Each reads that tally less each pick whose request has ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
 
 - The session table can still hear that dispatch.
 
@@ -1042,6 +1120,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
 
+- A profile is built anew too where a load limit's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
+  Such a push changes the `sent_report_delay_ms` of a profile under a load limit, and this profile shared that profile's tally.
+
 **A plugin's stage built anew.**
 
 - A plugin outlives the stage that forwards a lease's words to it.
@@ -1065,10 +1146,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 **The tally of sends.**
 
-- A tally of sends stands where a profile that reads it is kept.
-  A profile built new beside it reads the same tally, and a send is counted once.
+- A tally of sends stands where the standing spec holds one under the same settings, whether a profile that reads it is kept or not.
+  A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
-- A tally none of whose readers is kept is built new, and carries over as [Sends across specs](#sends-across-specs) says.
+- A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
+  That section names one exception: a load limit's tally under another `sent_report_delay_ms` can go on with a standing tally.
+
+- Where a load limit's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.
@@ -1078,7 +1162,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - The keep stands between two specs validated over the stock stage table.
   It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 
-- A host that builds its table anew for each spec keeps nothing.
+- A host that builds its table anew for each spec keeps no stage: its tallies of sends go on.
 
 - A host's judge on a table (`StageRegistry::judged_by`) builds no stage.
   The keep stands over a judged table as over the same table with no judge.
@@ -1129,7 +1213,7 @@ The validator refuses these, among others.
 - A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
 
 - No bindings at all in a spec of more than one profile.
-  A spec of one profile and no binding binds it to everything.
+  A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
   Two bindings may match one request: the first then wins.
 
 - Unsafe headers, unknown stages, unsupported active fields and stage factory errors.

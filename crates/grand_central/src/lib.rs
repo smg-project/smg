@@ -62,7 +62,7 @@
 //!   [`service::elector::LeaseBackend`] (the lease file and the in-process record
 //!   here, the Kubernetes `Lease` next), terms that only grow, and the
 //!   [`service::elector::Fence`] a shard thread reads before every decision it sends.
-//! - 5.4, replication ([`service::replication`]): the log of the store's replicated
+//! - 10.3, replication ([`service::replication`]): the log of the store's replicated
 //!   writes (membership and status, a term's start), each at its
 //!   position under its term, told by the store through
 //!   [`store::Journal`]; the rejoin rule and the bounded read a standby or a watcher of
@@ -156,9 +156,14 @@
 //! path: a policy (`policies::least_load::LeastLoad`), a plugin kind
 //! (`plugins::wasm::Plugin`), a part of the service
 //! (`service::controller::Config`). So does a file whose names read only
-//! with its own: `store::pairing::key`, `service::controller::metrics::STATE`.
+//! with its own: `store::pairing::key`.
 //! Three constants of the protocol have a second path: `service::protocol`
 //! is their home, and `service::controller` names them where they stood.
+//! Four names have a newer path beside the one they had: `spec` for
+//! `document`, `plugins::grpc::PluginSpec` for `GrpcPluginSpec`,
+//! `service::link_keeper` for `service::worker_follower`, and
+//! `LinkKeeperSettings` for `WorkerFollowerSettings` in it. The older path
+//! of each stays readable for one release.
 //!
 //! [`RequestFacts`]: engine::RequestFacts
 //! [`Candidate`]: engine::Candidate
@@ -212,6 +217,10 @@ pub mod store;
 pub mod tracking;
 #[cfg(feature = "worker-host")]
 pub mod worker_host;
+
+/// The policy spec's module under the word the pages use for it. `spec` and
+/// `document` are one module: the older path stays readable for one release.
+pub use self::document as spec;
 
 /// SplitMix64 over a decision's seed: the only randomness a stage gets, so a
 /// decision replays from its trace.

@@ -1,5 +1,5 @@
 //! The cases of an admission whose bindings hold their workers to labels
-//! (`match.labels`): its lines count the workers of a list that carry the
+//! (`match.labels`): its load limits count the workers of a list that carry the
 //! labels, and no other worker of it.
 
 use std::time::Instant;
@@ -11,7 +11,7 @@ use crate::{
     document::spec::Bounds,
     engine::{
         decision::ShedReason,
-        in_process::place::{Prompt, Unplaced},
+        in_process::{request::Prompt, unplaced::Unplaced},
     },
 };
 
@@ -56,16 +56,16 @@ fn tiers(carry: &[bool]) -> Arc<[Arc<dyn Worker>]> {
     carry.iter().enumerate().map(made).collect()
 }
 
-/// The lines of an admission whose binding holds its workers to labels
+/// The load limits of an admission whose binding holds its workers to labels
 /// count the workers of the list that carry them, and no other. A request
 /// that the whole list's limit would pass has no room under the limit of
 /// those workers, and is counted as one the admission would hold.
 #[test]
-fn a_line_counts_the_workers_that_its_bindings_labels_keep() {
+fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
     // Four workers of two sends each, and two of them carry the label:
     // the limit is four, where the whole list's would be eight.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = holding(&gold(admitting(stock("round_robin"), 1, lines)));
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let list = tiers(&[true, false, true, false]);
     let members = PublishedList::new(Arc::clone(&list));
     let sent = || {
@@ -80,24 +80,32 @@ fn a_line_counts_the_workers_that_its_bindings_labels_keep() {
     places.sort_unstable();
     assert_eq!(places, [Some(0), Some(0), Some(2), Some(2)]);
     assert_eq!(counted(engine, Some(-100)), (4, 0));
-    assert_eq!(lines_of(engine), [(4.0, 4.0, 2)], "the two that carry it");
+    assert_eq!(
+        load_limits_of(engine),
+        [(4.0, 4.0, 2)],
+        "the two that carry it"
+    );
     let fifth = sent();
     assert_eq!(
         counted(engine, Some(-100)),
         (4, 1),
         "at the limit of the two"
     );
-    assert_eq!(lines_of(engine), [(5.0, 4.0, 2)], "placed all the same");
+    assert_eq!(
+        load_limits_of(engine),
+        [(5.0, 4.0, 2)],
+        "placed all the same"
+    );
     drop((first, fifth));
 }
 
 /// A worker of the list that does not carry the labels stands in no pool:
-/// its report restates no line, at the list's first ask and at each later
+/// its report restates no load limit, at the list's first ask and at each later
 /// snapshot.
 #[tokio::test(start_paused = true)]
-async fn a_report_of_a_worker_outside_the_cut_restates_no_line() {
-    let lines = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 10 }]);
-    let mut document = gold(admitting(stock("round_robin"), 1, lines));
+async fn a_report_of_a_worker_outside_the_cut_restates_no_load_limit() {
+    let load_limits = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = gold(admitting(stock("round_robin"), 1, load_limits));
     document.view.max_report_age_ms = Some(15_000);
     let engine = holding(&document);
     let list = tiers(&[true, false, true]);
@@ -112,22 +120,34 @@ async fn a_report_of_a_worker_outside_the_cut_restates_no_line() {
     settle().await;
     let request = request(-100, 0, WorkerLists::Single(members.lent()));
     drop(engine.place(&request).expect("a placement"));
-    assert_eq!(lines_of(engine), [(8.0, 20.0, 2)], "the first and third");
+    assert_eq!(
+        load_limits_of(engine),
+        [(8.0, 20.0, 2)],
+        "the first and third"
+    );
 
     feed.publish(&queued(&[3, 9, 5]));
     settle().await;
-    assert_eq!(lines_of(engine), [(8.0, 20.0, 2)], "the second's report");
+    assert_eq!(
+        load_limits_of(engine),
+        [(8.0, 20.0, 2)],
+        "the second's report"
+    );
     feed.publish(&queued(&[3, 9, 6]));
     settle().await;
-    assert_eq!(lines_of(engine), [(9.0, 20.0, 2)], "the third's report");
+    assert_eq!(
+        load_limits_of(engine),
+        [(9.0, 20.0, 2)],
+        "the third's report"
+    );
     task.abort();
 }
 
 /// Two bindings of every model. The first asks a prompt of eight tokens or
 /// more, holds its workers to `tier=gold` and names the admission `batch`,
-/// with `lines`. The second takes every other request: it lists no label
+/// with `load_limits`. The second takes every other request: it lists no label
 /// and names no admission.
-fn long_held(lines: Value) -> PolicySpec {
+fn long_held(load_limits: Value) -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{
@@ -138,17 +158,17 @@ fn long_held(lines: Value) -> PolicySpec {
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document = serde_json::from_str(text).expect("a well-formed document");
-    admitting(document, 1, lines)
+    admitting(document, 1, load_limits)
 }
 
 /// A binding of the model that lists no label and names no admission
 /// decides over the whole list, and its request is judged by nobody. A
-/// line reads what its workers hold: such a binding's send to a worker of
-/// the cut is in the line, and its send to another worker is in none.
+/// load limit reads what its workers hold: such a binding's send to a worker of
+/// the cut is in the load limit, and its send to another worker is in none.
 #[test]
 fn a_send_of_a_binding_that_names_no_admission_counts_on_a_worker_of_the_cut() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = holding(&long_held(lines));
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = holding(&long_held(load_limits));
     let list = tiers(&[true, false, true, false]);
     let members = PublishedList::new(Arc::clone(&list));
     let sent = |tokens: &'static [u32]| {
@@ -169,28 +189,32 @@ fn a_send_of_a_binding_that_names_no_admission_counts_on_a_worker_of_the_cut() {
     let short: Vec<_> = (0..4).map(|_| sent(&[7; 7])).collect();
     assert!(short.iter().all(|(profile, _)| *profile == "short"));
     assert_eq!(counted(engine, Some(-100)), (0, 0), "judged by nobody");
-    assert_eq!(lines_of(engine), [(2.0, 4.0, 2)], "two sends of the four");
-    // The upkeep reads those sends in the count the line reads.
+    assert_eq!(
+        load_limits_of(engine),
+        [(2.0, 4.0, 2)],
+        "two sends of the four"
+    );
+    // The upkeep reads those sends in the count the load limit reads.
     engine.admitted_swept(Instant::now());
-    assert_eq!(lines_of(engine), [(2.0, 4.0, 2)], "behind a restate");
+    assert_eq!(load_limits_of(engine), [(2.0, 4.0, 2)], "behind a restate");
     // A long request is the labelled binding's: it is judged against the
-    // line that the short ones moved.
+    // load limit that the short ones moved.
     let long = sent(&[7; 8]);
     assert_eq!(long.0, "long");
     assert_eq!(counted(engine, Some(-100)), (1, 0));
-    assert_eq!(lines_of(engine), [(3.0, 4.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(3.0, 4.0, 2)]);
     drop((short, long));
 }
 
 /// A worker's labels are its registration's, so one that registers again
 /// with other labels comes in its host's next list. That list's first ask
 /// enters its own cut. Once the list before it falls, the upkeep's pass
-/// lets go the worker that carries the label no more: the line counts it
+/// lets go the worker that carries the label no more: the load limit counts it
 /// no more.
 #[test]
-fn a_worker_registered_again_without_the_label_leaves_the_line_at_the_next_pass() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = holding(&gold(admitting(stock("round_robin"), 1, lines)));
+fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next_pass() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let ask = |members: &PublishedList| {
         let request = request(-100, 0, WorkerLists::Single(members.lent()));
         drop(engine.place(&request).expect("a placement"));
@@ -198,27 +222,35 @@ fn a_worker_registered_again_without_the_label_leaves_the_line_at_the_next_pass(
     let list = tiers(&[true, true]);
     let before = PublishedList::new(Arc::clone(&list));
     ask(&before);
-    assert_eq!(lines_of(engine), [(0.0, 4.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(0.0, 4.0, 2)]);
     // The second address registers again with another tier: the next list
     // holds the first worker and the new object.
     let again: Arc<[Arc<dyn Worker>]> = [Arc::clone(&list[0]), tiered(1, false)].into();
     let after = PublishedList::new(again);
     ask(&after);
-    assert_eq!(lines_of(engine), [(0.0, 4.0, 2)], "the list before stands");
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 4.0, 2)],
+        "the list before stands"
+    );
     drop((before, list));
     engine.admitted_swept(Instant::now());
-    assert_eq!(lines_of(engine), [(0.0, 2.0, 1)], "the one that carries it");
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 2.0, 1)],
+        "the one that carries it"
+    );
 }
 
 /// A list none of whose workers carries the labels is a pool with no
 /// worker, as a list that stands empty is, and not a pool whose workers
-/// are not counted. Its line has no room, and a request of a held band
+/// are not counted. Its load limit has no room, and a request of a held band
 /// passes with nothing booked, as at any pool with no worker: it is
 /// counted as passed, ahead of the shed that its binding's labels make.
 #[test]
 fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = holding(&gold(admitting(stock("round_robin"), 1, lines)));
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = holding(&gold(admitting(stock("round_robin"), 1, load_limits)));
     let members = PublishedList::new(tiers(&[false, false]));
     let request = request(-100, 0, WorkerLists::Single(members.lent()));
     let shed = Unplaced::Shed {
@@ -228,12 +260,14 @@ fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
         side: None,
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
-    assert_eq!(lines_of(engine), [(0.0, 0.0, 0)]);
+    assert_eq!(load_limits_of(engine), [(0.0, 0.0, 0)]);
     assert_eq!(counted(engine, Some(-100)), (1, 0), "no worker: it passes");
     let spec = engine.spec();
     let admitted = spec.engine().admitted().expect("an admission is on");
-    let lines = admitted.lines(0, MODEL).expect("the admission's lines");
-    assert!(lines.unstaffed(), "as a list that stands empty reads");
+    let load_limits = admitted
+        .load_limits(0, MODEL)
+        .expect("the admission's load limits");
+    assert!(load_limits.unstaffed(), "as a list that stands empty reads");
 }
 
 /// A side's list of one ready worker of `worker_type` a place, which
@@ -255,18 +289,18 @@ fn tiered_side(name: &str, worker_type: WorkerType, carry: &[bool]) -> Arc<[Arc<
     carry.iter().enumerate().map(made).collect()
 }
 
-/// A pair's lines count the workers of each side's own list that carry
-/// the labels: its prefills' line those prefills, and its decodes' line
-/// those decodes. Each side's send goes to one of them, and the pair is
-/// judged under their limits.
+/// A pair's load limits count the workers of each side's own list that
+/// carry the labels: its prefills' load limit those prefills, and its
+/// decodes' load limit those decodes. Each side's send goes to one of them,
+/// and the pair is judged under their limits.
 #[test]
-fn a_pairs_lines_count_the_workers_of_each_side_that_carry_the_labels() {
-    let lines = json!([
+fn a_pairs_load_limits_count_the_workers_of_each_side_that_carry_the_labels() {
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = holding(&gold(admitting(presets, 1, lines)));
+    let engine = holding(&gold(admitting(presets, 1, load_limits)));
     // The prefills at 0 and 2 carry the label, and the decode at 1: two
     // sends a side, where the whole lists would take three and four.
     let prefills = tiered_side("prefill", WorkerType::Prefill, &[true, false, true]);
@@ -294,22 +328,26 @@ fn a_pairs_lines_count_the_workers_of_each_side_that_carry_the_labels() {
     };
     let first = [sent(), sent()];
     assert_eq!(counted(engine, Some(-100)), (2, 0));
-    // A send to a worker outside a side's cut would be in no line.
-    assert_eq!(lines_of(engine), [(2.0, 2.0, 2), (2.0, 2.0, 1)]);
+    // A send to a worker outside a side's cut would be in no load limit.
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 2.0, 1)]);
     let third = sent();
-    assert_eq!(counted(engine, Some(-100)), (2, 1), "both lines are full");
-    assert_eq!(lines_of(engine), [(3.0, 2.0, 2), (3.0, 2.0, 1)]);
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (2, 1),
+        "both load limits are full"
+    );
+    assert_eq!(load_limits_of(engine), [(3.0, 2.0, 2), (3.0, 2.0, 1)]);
     drop((first, third));
 }
 
 /// The pair twin of [`long_held`]: the stock pair of two rotations, stated
 /// by two bindings. The first asks a prompt of eight tokens or more, holds
 /// its workers to `tier=gold` and names the admission `batch`, with
-/// `lines`. The second takes every other pair: it lists no label and names
-/// no admission.
-fn long_held_pairs(lines: Value) -> PolicySpec {
+/// `load_limits`. The second takes every other pair: it lists no label and
+/// names no admission.
+fn long_held_pairs(load_limits: Value) -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = gold(admitting(presets, 1, lines));
+    let mut document = gold(admitting(presets, 1, load_limits));
     let mut rest = document.bindings[0].clone();
     rest.matcher.labels.clear();
     rest.admission = None;
@@ -325,16 +363,16 @@ fn long_held_pairs(lines: Value) -> PolicySpec {
 /// where one of the model's two pair bindings names the admission and the
 /// other names none. A short pair is the second binding's: it is judged by
 /// nobody and takes each worker of its two lists in its turn, and its send
-/// to a worker of the cut is in that side's line. A long pair is the
+/// to a worker of the cut is in that side's load limit. A long pair is the
 /// labelled binding's: it is judged over the labelled cut of each side,
 /// and held to it.
 #[test]
 fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
-    let engine = holding(&long_held_pairs(lines));
+    let engine = holding(&long_held_pairs(load_limits));
     // The prefill at 0 carries the label, and the decode at 1.
     let prefills = tiered_side("prefill", WorkerType::Prefill, &[true, false]);
     let decodes = tiered_side("decode", WorkerType::Decode, &[false, true]);
@@ -385,12 +423,12 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
         assert_eq!(took, [Some(0), Some(1)], "side {side}");
     }
     assert_eq!(counted(engine, Some(-100)), (0, 0), "judged by nobody");
-    assert_eq!(lines_of(engine), [(1.0, 4.0, 1), (1.0, 4.0, 1)]);
+    assert_eq!(load_limits_of(engine), [(1.0, 4.0, 1), (1.0, 4.0, 1)]);
     // A long pair is the labelled binding's: it is judged against the
-    // lines the short ones moved, and held to the cut of each side.
+    // load limits the short ones moved, and held to the cut of each side.
     let long = sent(&[7; 8]);
     assert_eq!(long.0, (Some(0), Some(1)));
     assert_eq!(counted(engine, Some(-100)), (1, 0));
-    assert_eq!(lines_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
+    assert_eq!(load_limits_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
     drop((short, long));
 }

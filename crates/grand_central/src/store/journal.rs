@@ -1,6 +1,6 @@
 //! The journal: where the store tells its replicated writes, each inside the
 //! write's own critical section, so the order of the calls is the order the
-//! store applied the writes (design 5.4, the leader's log).
+//! store applied the writes (design 10.3, the leader's log).
 //!
 //! The store knows the trait alone. The replication log
 //! ([`crate::service::replication::Log`]) is its one implementation: a store with a

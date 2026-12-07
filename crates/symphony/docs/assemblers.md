@@ -719,8 +719,9 @@ What the syntax says, and what the assembler does with it:
   `sunny! Enjoy`), so that a tool named and not called keeps its own reason. Such a character
   ends the row before it and leaves as text itself (a `,` or a bracket as the list's wrapping),
   and the whitespace after it is dropped: a sentence it parts is one stretch of text a row, not
-  one stretch. The four pythonic tables share the rule: the list between markers (`olmo3`,
-  `lfm2.5`, `lfm2.5_quoted`) and the turn's bare list once a call opened it (`llama4`).
+  one stretch. The five pythonic tables share the rule: the list between markers (`olmo3`,
+  `lfm2.5`, `lfm2.5_quoted`, `lfm2.5_single_quoted`) and the turn's bare list once a call opened
+  it (`llama4`).
 - **A list bare in the turn** (`Assembler::bare`, which the engine picks for a table no row of
   which enters the arguments state, as it picks the bare JSON list): a `[` is held with the name
   after it until a `(` says it opens a list, or anything else gives it back as content. At the

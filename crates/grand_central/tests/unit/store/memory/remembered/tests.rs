@@ -47,7 +47,7 @@ fn single(key: Key, now: Instant) -> Sides {
 /// place is the first.
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(key, single(key, ended), false, false, ended)
+    table.keep(key, single(key, ended), false, (false, 0), ended)
 }
 
 /// Whether `table` answers gateway 1's lease `id` at `now`.
@@ -129,11 +129,11 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(other, single(other, t0), true, true, t0);
+    table.keep(other, single(other, t0), true, (true, 7), t0);
     // A dispatch takes the lease out, with what its filing said.
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
-    assert!(!taken.canary);
+    assert_eq!((taken.canary, taken.prefill_row), (false, 0));
     assert!(!remembers(&mut table, 1, t0), "taken once");
     // A release or an end forgets it.
     table.forget(&key(1, 2));
@@ -142,7 +142,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     table.forget_gateways(&[GatewayId(1)]);
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
     let kept = table.take(&other).expect("another gateway's stands");
-    assert!(kept.keyed && kept.canary);
+    assert_eq!((kept.keyed, kept.canary, kept.prefill_row), (true, true, 7));
     // Each place stands until the front reaches it, whoever took its lease.
     assert_eq!(table.held(), (0, 5));
     // Its file is emptied.
@@ -178,20 +178,20 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
     let held = key(1, 1);
-    table.hold(held, single(held, later), true, true, later);
+    table.hold(held, single(held, later), true, (true, 7), later);
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
     // Its first end's place left at the bound: the held lease stands,
-    // with the two words it was held under.
+    // with the words it was held under.
     assert_eq!(table.held(), (REMEMBERED + 1, REMEMBERED));
     assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
     let kept = table.take(&held).expect("the held lease");
-    assert!(kept.keyed && kept.canary);
+    assert_eq!((kept.keyed, kept.canary, kept.prefill_row), (true, true, 7));
     assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
 
     let mut alone = Remembered::default();
-    alone.hold(held, single(held, t0), false, false, t0);
+    alone.hold(held, single(held, t0), false, (false, 0), t0);
     assert_eq!(alone.held(), (1, 0));
     // No place leaves for it at an end's pass, and it leaves at its age
     // where a word asks for it.

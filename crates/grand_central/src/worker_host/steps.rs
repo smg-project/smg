@@ -68,20 +68,20 @@ pub const DRAIN_WORKERS_IN_STORE_STEP: &str = "drain_workers_at_door";
 pub const REMOVE_WORKERS_FROM_STORE_STEP: &str = "remove_workers_at_door";
 
 /// Write the workers the preceding steps created in one registration.
-pub struct WriteWorkersToStore<G> {
+pub(crate) struct WriteWorkersToStore<G> {
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<G>>,
 }
 
 /// Mark the rows that still stand for the workers this removal names.
-pub struct DrainWorkersInStore<G> {
+pub(crate) struct DrainWorkersInStore<G> {
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<G>>,
     scope: UnhealthyRemovalScope,
 }
 
 /// Remove the rows of the workers that drained and are still held.
-pub struct RemoveWorkersFromStore<G> {
+pub(crate) struct RemoveWorkersFromStore<G> {
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<G>>,
     scope: UnhealthyRemovalScope,

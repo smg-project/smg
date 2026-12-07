@@ -107,27 +107,27 @@ const DEFAULT_BLOCK_SIZE: u32 = 16;
 /// The matched share under which a request is balanced instead of pinned,
 /// when the document names no threshold. The warm-up slice counts a hit as
 /// a miss at or under the same share when it names none.
-pub const DEFAULT_THRESHOLD: f32 = 0.3;
+pub(crate) const DEFAULT_THRESHOLD: f32 = 0.3;
 
 /// How long after admission a worker counts as warming, in seconds, when
 /// the document names no time.
-pub const DEFAULT_WARMUP_SECS: u64 = 60;
+pub(crate) const DEFAULT_WARMUP_SECS: u64 = 60;
 
 /// The share of misses offered to warming workers when the document names
 /// none.
-pub const DEFAULT_WARMUP_SHARE: f32 = 0.25;
+pub(crate) const DEFAULT_WARMUP_SHARE: f32 = 0.25;
 
 /// The index growth after which a worker is warm, in blocks, when the
 /// document names none.
-pub const DEFAULT_WARMUP_BLOCKS: u64 = 1024;
+pub(crate) const DEFAULT_WARMUP_BLOCKS: u64 = 1024;
 
 /// The share of the fleet's median index under which a worker is thin, when
 /// the document names none.
-pub const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
+pub(crate) const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
 
 /// One hit in this many is diverted to a thin worker when the document
 /// names no count.
-pub const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
+pub(crate) const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
 
 /// The gates the affinity stages of one profile share: the spill gate of
 /// `prefix-affinity`, the fleet KV gate of `kv-pressure`, and the block size
@@ -301,10 +301,8 @@ impl Gates {
 
     /// A lent tree's match of `matched` units in tokens, for the held
     /// prefix's price ([`TreeMatch`]): its whole blocks of the tree's unit
-    /// at the view's block size, as the classic policy prices a tree's
-    /// match. That policy's block of text is as many characters as a block
-    /// has tokens, where a request's window of text is four times as many
-    /// bytes: the price is the one count of a tree's match still rounded.
+    /// (tokens for a token tree, UTF-8 bytes for a string tree) at the view's
+    /// block size, as the classic policy prices a tree's match.
     fn tokens_in_tree(&self, matched: u32, kind: HashKind) -> f32 {
         let block = self.block_size.max(1);
         tokens_within((matched / block * block) as f32, kind)
@@ -312,8 +310,7 @@ impl Gates {
 }
 
 /// `units` of a request hashed in `kind` in tokens: tokens, and under the
-/// text kind bytes, or a string tree's characters, at
-/// [`TEXT_BYTES_PER_TOKEN`] a token.
+/// text kind UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`] a token.
 fn tokens_within(units: f32, kind: HashKind) -> f32 {
     match kind {
         HashKind::Token => units,

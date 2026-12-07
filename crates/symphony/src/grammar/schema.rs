@@ -105,6 +105,19 @@ fn starts_of(required: impl Iterator<Item = bool>) -> (Option<usize>, usize) {
     (first_required, first_required.map_or(count, |at| at + 1))
 }
 
+/// `pairs` as alternatives, any number of them, `separator` between two: what a tool takes
+/// instead of its [`joined`] pairs where [`takes_alternatives`] says so. It grows by the pairs,
+/// not by their square, and holds neither a required pair nor the rule that a pair stands once;
+/// every pair keeps its own value.
+pub(super) fn alternatives(pairs: &[(Grammar, bool)], separator: &str) -> Grammar {
+    let one = Grammar::Or(pairs.iter().map(|(pair, _)| pair.clone()).collect());
+    let more = Grammar::Star(Box::new(Grammar::Sequence(vec![
+        Grammar::ConstString(separator.to_string()),
+        one.clone(),
+    ])));
+    Grammar::Optional(Box::new(Grammar::Sequence(vec![one, more])))
+}
+
 /// The nodes [`joined`] makes of pairs of the given weights (each a pair's nodes), as
 /// [`Grammar::nodes`] counts them: each pair is copied into every start before it, so the pair at
 /// `i` goes into `i + 1` starts, or into every start when the required pairs leave fewer, each
@@ -125,6 +138,25 @@ pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
     let or = usize::from(may_start > 1);
     let optional = usize::from(first_required.is_none());
     starts + or + optional
+}
+
+/// How many nodes the pairs of one object may take once [`joined`] has copied each into the
+/// starts before it, the objects below them included: an object of objects would multiply the
+/// copies at every level. A builder counts them first ([`joined_nodes`]): past the bound, Gemma's
+/// writes the open form it writes for a schema without properties, and the others take the
+/// pairs as [`alternatives`] where those are fewer nodes ([`takes_alternatives`]) and an end
+/// closes the tag; a tag the stop ends takes no bound.
+pub(super) const NODES: usize = 4_096;
+
+/// Whether pairs of the given weights take the form of [`alternatives`] rather than
+/// [`joined`]: where joined they would pass [`NODES`] and as alternatives, which hold every pair
+/// twice, they take fewer nodes. Pairs whose joined form is already about their sum, as one
+/// heavy required pair, stay joined, with their required pairs and the rule that a pair stands
+/// once.
+pub(super) fn takes_alternatives(pairs: &[(usize, bool)]) -> bool {
+    let joined = joined_nodes(pairs);
+    let alternatives = 2 * pairs.iter().map(|(weight, _)| weight).sum::<usize>() + 7;
+    joined > NODES && alternatives < joined
 }
 
 /// The schema's own keyword, or its `$ref` target's: a `$ref` lends its target's keywords, and
@@ -264,33 +296,25 @@ impl<'a> Definitions<'a> {
     /// Whether every local pointer in `schema` names something, and every pointer in what it
     /// names, as far as the pointers reach: the definitions travel with the property, so a pointer
     /// at nothing inside one of them reaches the engine too. A definition that names itself is
-    /// followed once.
+    /// followed once. The pointers are followed from a pending list, as [`Self::reached_from`]
+    /// follows them, so a long chain of definitions takes no deeper stack than one of them.
     pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
-        self.whole || self.pointers_resolve_from(schema, &mut HashSet::new())
-    }
-
-    fn pointers_resolve_from<'s>(self, schema: &'s Value, followed: &mut HashSet<&'s str>) -> bool
-    where
-        'a: 's,
-    {
-        match schema {
-            Value::Object(map) => map.iter().all(|(key, value)| {
-                let local = value
-                    .as_str()
-                    .filter(|pointer| is_reference(key) && pointer.starts_with('#'));
-                let named_resolves = local.is_none_or(|pointer| match self.resolve(pointer) {
-                    None => false,
-                    Some(target) => {
-                        !followed.insert(pointer) || self.pointers_resolve_from(target, followed)
-                    }
-                });
-                named_resolves && self.pointers_resolve_from(value, followed)
-            }),
-            Value::Array(items) => items
-                .iter()
-                .all(|item| self.pointers_resolve_from(item, followed)),
-            _ => true,
+        if self.whole {
+            return true;
         }
+        let mut followed: HashSet<&str> = HashSet::new();
+        let mut pending: Vec<&Value> = vec![schema];
+        while let Some(node) = pending.pop() {
+            for pointer in local_pointers(node) {
+                let Some(target) = self.resolve(pointer) else {
+                    return false;
+                };
+                if followed.insert(pointer) {
+                    pending.push(target);
+                }
+            }
+        }
+        true
     }
 
     /// The property's schema as the engine gets it: its annotations dropped, and the root's

@@ -489,6 +489,7 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -554,7 +555,8 @@ thread_local! {
 }
 
 /// Raises the fault a case armed, once. [`InProcess::upkeep`] calls it
-/// ahead of the engine's own sweep, which no case can make panic.
+/// ahead of the engine's own sweep, which no case can make panic, and
+/// [`InProcess::reported`] ahead of the lines' read of a snapshot.
 pub(super) fn raise_the_armed_fault() {
     let armed = UPKEEP_FAULT.with(|armed| armed.replace(false));
     assert!(!armed, "the upkeep's sweep");
@@ -573,6 +575,23 @@ fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 1, "held and counted");
     engine.upkeep(now);
+    assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
+    assert_eq!(engine.faults(), 0, "no decision panicked");
+}
+
+/// A host that spawns no task of the engine tells it each load snapshot
+/// itself. A panic in that read is held and counted with the task's: the
+/// call returns to the host, and the host's next call reads.
+#[test]
+fn a_panic_at_a_hosts_load_snapshot_is_counted_and_the_call_returns() {
+    let engine = preset("least_load");
+    let (loads, now) = (LoadSnapshot::default(), Instant::now());
+    engine.reported(&loads, now);
+    assert_eq!(engine.upkeep_faults(), 0, "a read with no fault");
+    UPKEEP_FAULT.with(|armed| armed.set(true));
+    engine.reported(&loads, now);
+    assert_eq!(engine.upkeep_faults(), 1, "held and counted");
+    engine.reported(&loads, now);
     assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }

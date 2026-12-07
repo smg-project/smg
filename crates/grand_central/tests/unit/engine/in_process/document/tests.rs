@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
@@ -59,6 +60,26 @@ impl InProcess {
     /// It is never freed.
     pub(crate) fn standing_spec(&self) -> &'static AppliedSpec {
         &self.loaded().document.spec
+    }
+
+    /// The engine as it holds its document where the process had no number
+    /// left for a name when it took it: no profile a request may name bears
+    /// one. The process numbers 65,535 names, and every case shares them,
+    /// so no case spends them. No spec could spend them either: each such
+    /// profile holds a document of its own. The numbers are taken from the
+    /// engine's own document instead. The caller holds the engine alone,
+    /// and so the engine holds its document alone.
+    pub(crate) fn with_no_number(self) -> Self {
+        let mut document = self.document.into_inner();
+        let held = Arc::get_mut(&mut document);
+        let held = held.expect("an engine no thread shares holds its document alone");
+        for named in &mut held.named {
+            named.number = None;
+        }
+        Self {
+            document: ArcSwap::new(document),
+            ..self
+        }
     }
 
     /// [`Loaded::decide_without_lease`] under the document in force, for a
@@ -111,7 +132,7 @@ impl InProcess {
     ) -> Result<Decision, DecisionRefused> {
         let document = self.in_force();
         self.under(&document)
-            .decide_encode_without_lease(maker, items, placed, now, sides)
+            .decide_encode_without_lease(maker, items, placed, None, now, sides)
     }
 
     /// [`Loaded::count_shadow`] under the document in force, for a case of
@@ -287,10 +308,23 @@ fn stock_anew(name: &str, number: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
+/// The stock document `name` under the generation `number`, whose profile
+/// writes a report delay on its count of sends: no count of a stock
+/// document stands under those settings, so a running engine builds the
+/// count new, and it takes a copy.
+fn stock_delayed(name: &str, number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut(name);
+    profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
 /// A profile's count of sends taken over at the call stands behind the
 /// joins the call tells: a join told of a worker that stands drops nothing
-/// the standing document counted for it. The later document's profile has
-/// another text, so its count is built new and takes the standing one over.
+/// the standing document counted for it. The later document's profile
+/// writes a report delay, so its count is built new and takes a copy of
+/// the standing one's sends.
 /// It stands behind the whole read of the registry the call owes the
 /// engine's task too: that read tells no worker the task holds as joined
 /// again. The case makes the task's two steps itself, the first ahead of
@@ -311,7 +345,7 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
     assert!([id(0), id(1)].contains(&sent_to.id), "a worker that stands");
     assert_eq!(sends_to(&engine, &sent_to), 1, "the send is counted");
 
-    let applied = engine.apply(stock_anew("least_load", 2));
+    let applied = engine.apply(stock_delayed("least_load", 2));
     applied.expect("a number above the standing one");
     assert_eq!(engine.spec().generation(), 2);
     assert_eq!(sends_to(&engine, &sent_to), 1, "behind the told joins");
@@ -326,11 +360,14 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
 /// count, as a dispatch told behind a leave does. A count built new does
 /// not hold that rank once the call returns. A count kept hears no list at
 /// the call: it lets the rank go at the task's next upkeep, where the whole
-/// read the call owes tells every stage the ids that stand.
+/// read the call owes tells every stage the ids that stand. A count under
+/// the standing count's settings is kept, under a profile kept and under
+/// one built anew.
 #[test]
 fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     for (later, at_the_call) in [
-        (stock_anew("least_load", 2), 0),
+        (stock_delayed("least_load", 2), 0),
+        (stock_anew("least_load", 2), 1),
         (stock("least_load", 2), 1),
     ] {
         let engine = InProcess::new(stock("least_load", 1));
@@ -672,7 +709,9 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
 /// alone, a single request needs the ring and a pair's two phases need
 /// none: a ring that another phase's profile alone needs is not read for
 /// them. A request of several phases needs it where one of them does. The
-/// word is the document's in force, and turns where one is applied.
+/// word is the document's in force. An engine says it as the document it
+/// was made with says it, and it turns each way where one is applied. A
+/// refused apply leaves the word.
 #[test]
 fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     use crate::engine::view::Phase;
@@ -689,17 +728,32 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
 
     // A ring picker under the single phase alone, ahead of a plain
     // binding of every phase.
-    let mut ringed = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    let mut rest = plain();
-    ringed.profiles.append(&mut rest.profiles);
-    ringed.bindings[0].matcher.phase = vec![Phase::Single];
-    ringed.bindings.append(&mut rest.bindings);
-    let applied = engine.apply(checked(ringed, 2));
+    let ringed = || {
+        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+        let mut rest = plain();
+        document.profiles.append(&mut rest.profiles);
+        document.bindings[0].matcher.phase = vec![Phase::Single];
+        document.bindings.append(&mut rest.bindings);
+        document
+    };
+    let applied = engine.apply(checked(ringed(), 2));
     applied.expect("a number above the standing one");
     assert!(engine.needs_ring(&single), "the single phase's picker");
     assert!(!engine.needs_ring(&pair), "another phase's ring");
     assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
     assert!(!engine.needs_ring(&[]), "no phase");
+
+    // The word turns back where a document with no ring picker is put in
+    // force, and a refused apply leaves it.
+    let applied = engine.apply(checked(plain(), 3));
+    applied.expect("a number above the standing one");
+    assert!(!engine.needs_ring(&single), "no ring picker again");
+    let refused = engine.apply(checked(ringed(), 3));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(!engine.needs_ring(&single), "what stood");
+    let made = InProcess::new(checked(ringed(), 1));
+    assert!(made.needs_ring(&single), "made under the word");
+    assert!(!made.needs_ring(&pair), "another phase's ring");
 }
 
 /// A word of a lease issued under a document that was replaced since is
@@ -1507,7 +1561,11 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
 /// it: the count takes the send once.
 #[test]
 fn an_older_requests_send_is_counted_once_by_the_count_in_force() {
-    for later in [stock_anew("least_load", 2), stock("least_load", 2)] {
+    for later in [
+        stock_delayed("least_load", 2),
+        stock_anew("least_load", 2),
+        stock("least_load", 2),
+    ] {
         let engine = InProcess::new(stock("least_load", 1));
         let members = PublishedList::new(pool(2));
         let asks = Asks::of(request(), Some(&members));

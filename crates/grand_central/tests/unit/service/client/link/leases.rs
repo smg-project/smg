@@ -383,9 +383,10 @@ async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hell
 /// link, whatever becomes of that session: the lease is listed no more.
 /// Where the next hello lists another lease its controller frees the
 /// omitted one. A hello that lists none sends no page, as the last one
-/// here, and its controller frees nothing by it. A line at its bound
-/// drops its oldest report, and an end dropped there takes its lease out
-/// the same way.
+/// here: it says that it states all the link holds, and its controller
+/// frees each dispatched side it still holds of the gateway. A line at
+/// its bound drops its oldest report, and an end dropped there takes its
+/// lease out the same way.
 #[tokio::test]
 async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -403,6 +404,7 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     }
     assert_eq!(link.frames_dropped(), 1);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
+    assert!(states_all(&link, PAGED), "the list is whole, and empty");
 }
 
 /// The entries of `count` leases laid in the link's table as their askers'
@@ -463,6 +465,7 @@ fn the_pages_list_each_lease_once_inside_both_bounds_of_a_page() {
         dispatched: true,
         age_ms: u32::MAX,
         chosen: true,
+        worker_key: u64::MAX,
     };
     let page = HelloPage {
         leases: vec![longest],
@@ -488,6 +491,42 @@ fn a_link_past_the_hellos_bound_lists_no_lease() {
     );
     held(&link, u64::from(HELLO_LEASES) + 1, 8);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
+}
+
+/// Whether the hello made for a controller whose replica offers `offered`
+/// says that it states all the link holds (`Hello.resume`).
+fn states_all(link: &Link, offered: u32) -> bool {
+    let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
+    let first = frames.next().expect("the hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame is the hello: {first:?}");
+    };
+    hello.resume
+}
+
+/// A hello says that it states all its link holds where its list is
+/// whole: for a link that holds nothing, and for one within the hello's
+/// bound. Its controller releases what it holds of the gateway behind
+/// such a hello that counts nothing. The hello does not say so where its
+/// list is cut short: past the bound, for a controller that reads no
+/// page, and behind a refusal that named the pages. Such a link may hold
+/// leases that its hello does not count.
+#[test]
+fn a_hello_says_that_it_states_all_only_where_its_list_is_whole() {
+    let link = Link::idle();
+    assert!(states_all(&link, PAGED), "a link that holds nothing");
+    held(&link, u64::from(HELLO_LEASES), 8);
+    assert!(states_all(&link, PAGED), "at the bound, each lease listed");
+    assert!(!states_all(&link, PAGED - 1), "no page is read there");
+    held(&link, u64::from(HELLO_LEASES) + 1, 8);
+    assert!(!states_all(&link, PAGED), "past the bound");
+
+    let link = Link::idle();
+    held(&link, 3, 8);
+    assert!(states_all(&link, PAGED), "three leases, each listed");
+    let refusal = Status::unimplemented(format!("{PAGE_NAMED} is not served by this build"));
+    dial_ended(&link, &refusal);
+    assert!(!states_all(&link, PAGED), "its pages were refused by name");
 }
 
 /// A session's queue follows its hello's last page: a veto said ahead of
@@ -842,7 +881,12 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
         dp_rank: u32::MAX,
         idle_ms: u32::MAX,
         model: String::new(),
+        worker_key: u64::MAX,
     };
+    // A pin at its longest takes 41 bytes of its page: its body, and its
+    // entry's tag and length.
+    let body = longest.encoded_len();
+    assert_eq!(1 + length_delimiter_len(body) + body, 41);
     let page = HelloPage {
         pins: vec![longest; PAGE_PINS],
         last: true,
@@ -895,4 +939,84 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     let (kept, pins) = pinned(&link, PAGED);
     assert_eq!(u64::from(kept), generation + 1, "a full generation and one");
     assert_eq!(pins[..2], [(again, 71, 2), (newer, 70, 1)]);
+}
+
+/// The workers the pages of the link's next hello name, each with the key
+/// stated beside it: the leases' in the order of their ids, then the pins'
+/// in the order of their session keys.
+fn keys_stated(link: &Link) -> [Vec<(u64, u64)>; 2] {
+    let (_, leases, pins) = paged(link, PAGED);
+    let leases = leases.iter().map(|said| (said.worker_id, said.worker_key));
+    let pins = pins.iter().map(|pin| (pin.worker_id, pin.worker_key));
+    [leases.collect(), pins.collect()]
+}
+
+/// A page states beside a worker the key its row stated, as the link's
+/// keeper told it: beside the worker of a lease, the one its dispatch
+/// named, and beside the worker of a pin. A worker the keeper told nothing
+/// of is stated with no key. A worker that left the keeper's list keeps
+/// its key, by a replacement, a removal or a snapshot that holds it no
+/// more: a request in flight and a session that idles name it still.
+#[tokio::test]
+async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    link.key_row(None, Some((WorkerId(70), 700)));
+    let _ = taken(&mut peer, 1, keyed(7, 41, &[70, 71])).await;
+    assert_eq!(keys_stated(&link), [vec![(70, 700)], Vec::new()]);
+    link.queue_frame(sent(7, 1));
+    let untold = [vec![(71, 0)], vec![(71, 0)]];
+    assert_eq!(keys_stated(&link), untold, "the keeper told no key of it");
+    link.key_row(None, Some((WorkerId(71), 710)));
+    let told = [vec![(71, 710)], vec![(71, 710)]];
+    assert_eq!(keys_stated(&link), told);
+
+    // The worker is registered again under another id, and that one leaves.
+    link.key_row(Some(WorkerId(71)), Some((WorkerId(72), 710)));
+    assert_eq!(keys_stated(&link), told, "a worker that was replaced");
+    link.key_row(Some(WorkerId(72)), None);
+    assert_eq!(keys_stated(&link), told);
+
+    // A snapshot's list takes the place of the keeper's list whole: a
+    // worker it holds no more left, and one it holds stands under its key.
+    link.key_row(None, Some((WorkerId(73), 730)));
+    let _ = taken(&mut peer, 2, keyed(8, 42, &[73, 74])).await;
+    link.key_rows(vec![(WorkerId(74), 740)]);
+    assert_eq!(keys_stated(&link)[0], [(71, 710), (73, 730)]);
+    link.queue_frame(sent(8, 1));
+    let both = vec![(71, 710), (74, 740)];
+    assert_eq!(keys_stated(&link), [both.clone(), both]);
+}
+
+/// The link keeps the keys of the workers that left its keeper's list in
+/// two generations of 4,096: of at least the 4,096 that left last, and of
+/// 8,192 at the most. A leave past a full generation turns the two, and
+/// the workers of the older one are forgotten: a page states no key of
+/// theirs. A worker of the list stands apart from both, whatever leaves.
+#[test]
+fn the_link_keeps_the_keys_of_the_workers_that_left_last_in_two_generations() {
+    let link = Link::idle();
+    let generation = u64::try_from(KEYS_LEFT).expect("a generation's size");
+    assert_eq!(generation, 4_096);
+    let stated = |worker: u64| key_of(&link, WorkerId(worker));
+    let leave = |workers: std::ops::RangeInclusive<u64>| {
+        for worker in workers {
+            link.key_row(None, Some((WorkerId(worker), worker + 1)));
+            link.key_row(Some(WorkerId(worker)), None);
+        }
+    };
+    link.key_row(None, Some((WorkerId(u64::MAX), 9)));
+    leave(1..=2 * generation);
+    let last = 2 * generation;
+    assert_eq!((stated(1), stated(last)), (2, last + 1), "both are full");
+
+    // One more leaves: the workers of the first generation are forgotten.
+    leave(last + 1..=last + 1);
+    assert_eq!((stated(1), stated(generation)), (0, 0));
+    assert_eq!(stated(generation + 1), generation + 2);
+    assert_eq!(stated(last + 1), last + 2);
+    assert_eq!(stated(u64::MAX), 9, "a worker of the list");
+    // A worker the keeper told no key of leaves nothing behind.
+    link.key_row(Some(WorkerId(u64::MAX - 1)), None);
+    assert_eq!(stated(u64::MAX - 1), 0);
 }

@@ -12,6 +12,10 @@
 //! own doc where a literal of it must fail to build, or by review alone
 //! where its module still expects the lint.
 //!
+//! The wire's generated types (`service::proto`) bear one mark for all of
+//! them, a row of the crate's build script. One enum and one oneof of them
+//! are matched here, and their arms hold that row.
+//!
 //! The records a policy document states have a file of their own,
 //! `growing_types_cases/document.rs`. Ten of them have no start: their
 //! cases read one from a document's text, a road a crate outside this one
@@ -26,6 +30,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "in-process")]
+use smg_grand_central::engine::Declined;
 #[cfg(feature = "in-process")]
 use smg_grand_central::engine::{GivenUp, Refusal, TextKey, TokenKey};
 use smg_grand_central::{
@@ -184,6 +190,23 @@ fn a_match_on_a_refusal_names_todays_case_and_keeps_an_arm_for_the_rest() {
     assert_eq!(word(Refusal::Limit { retry_after: hint }), "limit");
     let none = Refusal::Limit { retry_after: None };
     assert_eq!(word(none), "limit, no retry helps");
+}
+
+/// What the engine declined a request by name for is matched with the
+/// three answers it has today and an arm for the rest, on every build of
+/// the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_a_decline_by_name_keeps_an_arm_for_the_rest() {
+    let word = |word: Declined| match word {
+        Declined::Unbound => "unbound",
+        Declined::Profile => "profile",
+        Declined::By(name) => name,
+        _ => ANOTHER,
+    };
+    assert_eq!(word(Declined::Unbound), "unbound");
+    assert_eq!(word(Declined::Profile), "profile");
+    assert_eq!(word(Declined::By("a-picker")), "a-picker");
 }
 
 /// The two records a stage answers with are made by their calls, and a
@@ -1080,4 +1103,35 @@ mod lent {
         );
         assert!(entry.is_none());
     }
+}
+
+/// The wire's generated types bear one mark, a row of the crate's build
+/// script, so one enum and one oneof of them stand here for that row: each
+/// is matched with the cases it has today and an arm for the rest. A wire
+/// message starts from its default and takes its fields by assignment.
+#[cfg(feature = "protocol")]
+#[test]
+fn a_match_on_a_wire_enum_or_oneof_keeps_an_arm_for_the_rest() {
+    use smg_grand_central::service::proto::{decide_answer::Answer, ApplyMode, Busy, DecideAnswer};
+
+    let mode = |mode: ApplyMode| match mode {
+        ApplyMode::Unspecified => "unspecified",
+        ApplyMode::Enforce => "enforce",
+        ApplyMode::Audit => "audit",
+        ApplyMode::DryRun => "dry-run",
+        _ => ANOTHER,
+    };
+    assert_eq!(mode(ApplyMode::Audit), "audit");
+
+    let answer = |answer: &Answer| match answer {
+        Answer::Decision(_) => "decision",
+        Answer::Busy(_) => "busy",
+        Answer::Credit(_) => "credit",
+        _ => ANOTHER,
+    };
+    let mut frame = DecideAnswer::default();
+    frame.term = 7;
+    frame.answer = Some(Answer::Busy(Busy::default()));
+    assert_eq!(frame.answer.as_ref().map(answer), Some("busy"));
+    assert_eq!(frame.term, 7);
 }

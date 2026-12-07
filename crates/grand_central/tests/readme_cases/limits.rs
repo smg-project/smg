@@ -91,7 +91,7 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "The leases a `Hello` counts for its pages",
-        "65,536, held until the last page in 6 MiB",
+        "65,536, held until the last page in 6.5 MiB",
         &[(
             "service/controller/hello_pages.rs",
             "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
@@ -99,7 +99,7 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "The pins a `Hello` counts for its pages",
-        "65,536, held until the last page in 1.5 MiB",
+        "65,536, held until the last page in 2 MiB",
         &[(
             "service/controller/hello_pages.rs",
             "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
@@ -231,7 +231,7 @@ const LIMITS: [Limit; 25] = [
         "The watched events kept for replication",
         "4,096",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "pub(crate) const WATCHED_EVENTS: usize = 4_096;",
         )],
     ),
@@ -239,7 +239,7 @@ const LIMITS: [Limit; 25] = [
         "The snapshot restores a leader holds at once",
         "4",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "const RESTORES: usize = 4;",
         )],
     ),

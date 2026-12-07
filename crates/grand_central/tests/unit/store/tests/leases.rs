@@ -47,6 +47,7 @@ fn a_lease_above_the_stores_term_is_refused_and_one_below_is_kept() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     assert!(leases.completed(gateway, LeaseId(1), &outcome));
     assert!(!leases.released(gateway, LeaseId(1), None, ReleaseReason::ClientGone));

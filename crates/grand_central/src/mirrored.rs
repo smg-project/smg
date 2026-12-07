@@ -16,9 +16,9 @@
 
 use crate::{
     engine::{
-        AffinityFacts, Candidate, Constraints, HashKind, Health, LiftedVeto, LoadRow, MediaCounts,
-        OverloadRegime, Pair, PoolFacts, Queue, RequestFacts, Shed, SignalSource, Target, Trace,
-        ZoneCapacity,
+        AffinityFacts, Candidate, Constraints, HashKind, Health, LiftedVeto, LimitAmount, LoadRow,
+        MediaCounts, OverloadRegime, Pair, PoolFacts, Queue, RequestFacts, Shed, SignalSource,
+        Target, Trace, ZoneCapacity,
     },
     tracking::{Lease, LeaseKind, Membership, Outcome, ReleaseReason, Signal, TransportClass},
 };
@@ -72,6 +72,7 @@ pub fn outcome() -> &'static [&'static str] {
             tokens_in,
             tokens_out,
             duration_micros,
+            tokens_cached,
         }
     )
 }
@@ -221,10 +222,11 @@ pub fn request_facts() -> &'static [&'static str] {
             model_fingerprint,
             signal_cells,
             client_key,
+            session_key_from_rid,
             ring,
             ring_positions,
             decode_ring_positions,
-            session_key_from_rid,
+            held_blocks,
         }
     )
 }
@@ -407,8 +409,24 @@ pub fn shed() -> &'static [&'static str] {
             emptied_by,
             retry_after_secs,
             wait_allowed,
+            amount,
             side,
             trace
+        }
+    )
+}
+
+/// The cases of [`LimitAmount`].
+#[must_use]
+pub fn limit_amount() -> &'static [&'static str] {
+    cases!(
+        LimitAmount,
+        LimitAmount {
+            Requests,
+            Tokens,
+            OutputTokens,
+            UncachedTokens,
+            CachedTokens
         }
     )
 }

@@ -62,23 +62,25 @@ use super::{
     config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{
-        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
-        Running,
-    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
-    generations::{
-        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
-    },
-    hello_pages::{self, Asserted, Pages, Pinned},
+    hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
+    policy::generations::{
+        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
+    },
     principal::{self, Layer, Principal},
-    replication::{Batches, Replication},
+    replication::{
+        election::{
+            self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+            Running,
+        },
+        standby::{Follower, Lag, Lapse},
+        Batches, Replication,
+    },
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag, Lapse},
     watch_regime::{self, Regimes, Seats},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
@@ -95,7 +97,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        replication::NotLeading,
+        replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
     store::{GatewayId, Hand, MemoryStore},
@@ -235,9 +237,13 @@ pub(crate) struct Shared {
     /// of the drain's settle window on. An open decide stream ends at it.
     /// The drain alone says it: a listener holds this receiver.
     pub(crate) stop: watch::Receiver<bool>,
-    /// The log that store journals to and the wake of its watched writes:
-    /// what a watch of the rows reads. No method of this state returns it
-    /// or its log, owned or lent.
+    /// The log that store journals to: what a standby's applier is built
+    /// over ([`Self::follower`]). No method of this state returns it, owned
+    /// or lent.
+    log: Arc<Log>,
+    /// The feed of that log, with the wake of its watched writes: what a
+    /// watch of the rows reads. No method of this state returns it, owned
+    /// or lent.
     feed: Feed,
     /// The term this replica leads, if it leads one, told at a change alone
     /// by the run loop's one task: how an idle watch learns its replica
@@ -264,7 +270,7 @@ pub(crate) struct Shared {
     /// far behind its leader this replica is while it follows one. The
     /// standby writes that lag, through the one writer the bind made with
     /// it, and this state reads it. The lag holds the bound a standby reads
-    /// synced under ([`synced_within`](super::standby::synced_within)): the
+    /// synced under ([`synced_within`](super::replication::standby::synced_within)): the
     /// bind makes it once, where the configuration is known. A watch of the
     /// rows holds this reader too ([`Self::watch`]).
     follows: Arc<Follows>,
@@ -282,8 +288,8 @@ impl Shared {
     /// holds, and its door is built under that fence where `place`, the
     /// lease's, is one another replica can take
     /// ([`Generations::stating`]): no later step puts it there.
-    /// `deciders` is how many threads decide. The store comes with
-    /// the feed of the log it journals to, the one value one place builds
+    /// `deciders` is how many threads decide. The store comes with the
+    /// log it journals to and that log's feed, the three one place builds
     /// ([`journaled`](super::replication::journaled)), and with the holder
     /// of the replica's worker objects, whose rows stand in that store: the
     /// deciders decide over their lists. The run loop's side comes as a
@@ -305,8 +311,9 @@ impl Shared {
             watch::Receiver<Option<u64>>,
             Arc<Lag>,
         ),
-        (store, feed, objects, loads): (
+        (store, log, feed, objects, loads): (
             Arc<MemoryStore>,
+            Arc<Log>,
             Feed,
             Arc<Objects<Members>>,
             LoadReceiver,
@@ -338,7 +345,7 @@ impl Shared {
             address,
             elector,
             standing,
-            Arc::clone(&feed.log),
+            Arc::clone(&log),
         );
         let deciders = DecisionSlots::start(
             deciders,
@@ -377,13 +384,13 @@ impl Shared {
             // deciding threads read.
             door: Arc::new(MembershipCalls::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 Arc::clone(&objects),
             )),
             // A standby's first copy is cut from the same objects.
             replication: Replication::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 elector.fence(),
                 objects,
             )
@@ -402,6 +409,7 @@ impl Shared {
                 session::PRESENT_MAX,
                 snapshot::SNAPSHOTS_WAITING,
             )),
+            log,
             feed,
             role,
             floors: Floors::default(),
@@ -412,11 +420,11 @@ impl Shared {
     }
 
     /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
     /// says it once, ahead of the first listener.
     #[must_use]
     pub(crate) fn polling(mut self, every: Duration) -> Self {
-        self.regimes.least = watch_regime::least(every);
+        self.regimes.polled_every(every);
         self
     }
 
@@ -427,6 +435,11 @@ impl Shared {
     /// planned hand-over at a term's mark, and a `StepDown`, the planned
     /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
+    /// The feed's task is started here too, ahead of that thread
+    /// ([`Feed::start`]), on the runtime of this call: the serve's. So it
+    /// lives at the replica's first take, and looks at an unproven list
+    /// from there whether a gateway watches or none does.
+    ///
     /// # Errors
     ///
     /// The election's thread could not be started.
@@ -435,6 +448,10 @@ impl Shared {
         mut elector: Elector,
         standing: watch::Sender<ElectionObservation>,
     ) -> io::Result<Running> {
+        // No watch is waited for: the list a first take leaves unproven
+        // settles by this task's looks, and a gateway that comes back
+        // behind them is held by none.
+        self.feed.start(self.role.clone(), Arc::clone(&self.store));
         // At a take the door is its source's again, and a replica that
         // deferred its start's document applies it at its first one, behind
         // the stamp and under the fence: a take that never leads publishes
@@ -570,7 +587,7 @@ impl Shared {
     pub(crate) fn follower(&self) -> Follower {
         Follower::new(
             Arc::clone(&self.store),
-            Arc::clone(&self.feed.log),
+            Arc::clone(&self.log),
             Arc::clone(&self.objects),
         )
     }
@@ -804,10 +821,33 @@ impl LeaseHand {
         lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
     }
 
+    /// Reads a step of the workers those pages name by their keys, where
+    /// the hand's store lists none under a page's id
+    /// ([`Pages::follow_keys`]): asked ahead of the restore's first step,
+    /// until it answers a step that was not whole.
+    pub(crate) fn follow_keys(&self, pages: &mut Pages, read: &mut KeysRead) -> bool {
+        pages.follow_keys(&self.store, read)
+    }
+
     /// The inverse rule of the pages the hand's gateway said behind its
-    /// `Hello` ([`hello_pages::release_unlisted`]).
-    pub(crate) fn release_unlisted(&self, pages: &Pages) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages);
+    /// `Hello` ([`hello_pages::release_unlisted`]). `states_all` is that
+    /// `Hello`'s word that it and its pages state all the gateway holds.
+    /// `replaced` says whether a newer session took the place of the one
+    /// that said them.
+    pub(crate) fn release_unlisted(
+        &self,
+        pages: &Pages,
+        states_all: bool,
+        replaced: impl Fn() -> bool,
+    ) {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    }
+
+    /// The word of a `Hello` that states all the hand's gateway holds and
+    /// counts nothing ([`hello_pages::release_held`]). `replaced` says
+    /// whether a newer session took the place of the one that said it.
+    pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
+        hello_pages::release_held(&self.store, &self.hand, replaced);
     }
 
     /// One step of the restore of those pages' leases at `now`
