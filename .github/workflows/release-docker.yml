@@ -179,6 +179,31 @@ jobs:
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
 
+      - name: Verify the published gateway manifests
+        id: verify-gateway
+        if: inputs.gateway_release_tag && steps.should-push.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest=$(mktemp)
+          trap 'rm -f "$manifest"' EXIT
+          for image in "lightseekorg/smg:${VERSION}" "ghcr.io/${GITHUB_REPOSITORY_OWNER}/smg:${VERSION}"; do
+            docker buildx imagetools inspect --raw "$image" > "$manifest"
+            read -r hash _ < <(sha256sum "$manifest")
+            if [[ "sha256:$hash" != "$DIGEST" ]]; then
+              echo "::error::$image resolved to sha256:$hash, expected $DIGEST."
+              exit 1
+            fi
+            if ! jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+                sort == ["amd64", "arm64"]' "$manifest" > /dev/null; then
+              echo "::error::$image is missing the expected linux/amd64 and linux/arm64 manifests."
+              exit 1
+            fi
+            echo "Verified $image at $DIGEST for linux/amd64 and linux/arm64."
+          done
+
       # The same build plus one apt layer: every other layer is a cache hit from the step above.
       - name: Build and push the variant with the Slurm clients
         id: build-slurm
@@ -263,6 +288,7 @@ jobs:
       - name: Summary
         if: always()
         env:
+          GATEWAY_VERIFICATION: ${{ steps.verify-gateway.outcome }}
           PUSH: ${{ steps.should-push.outputs.push }}
           PUBLISH_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build.outcome }}
           SLURM_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build-slurm.outcome }}
@@ -273,6 +299,10 @@ jobs:
           CONTROLLER_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build-controller.outcome }}
           CONTROLLER_DIGEST: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outputs.digest_grand_central || steps.build-controller.outputs.digest }}
         run: |
+          if [[ -n "${GATEWAY_RELEASE_TAG}" && "${PUSH}" == "true" && "${PUBLISH_OUTCOME}" == "success" && "${GATEWAY_VERIFICATION}" != "success" ]]; then
+            echo "### Gateway registry verification incomplete (\`${GATEWAY_VERIFICATION:-unknown}\`)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           IMAGE="lightseekorg/smg:${VERSION}"
           LATEST_IMAGE="lightseekorg/smg:latest"
           GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/smg:${VERSION}"
