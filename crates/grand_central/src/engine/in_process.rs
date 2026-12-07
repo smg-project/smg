@@ -136,7 +136,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Canary, Engine, Holding, Issuing, NotAlone, OwnPicker,
+        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, NotAlone, OwnPicker,
         Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
@@ -1175,35 +1175,17 @@ impl InProcess {
     }
 
     /// [`Self::told_of`] for a lease that `document` does not tell in
-    /// line ([`InForce::tells_in_line`]): one an earlier document issued,
-    /// any lease under a document that holds requests or states a limit
-    /// of tokens, and one a later document issued. Out of line: a word of
-    /// a document that does neither keeps one telling in its caller, and
-    /// such a word is told here for the requests an apply finds in
-    /// flight.
+    /// line ([`InForce::tells_own`]): one an earlier document issued,
+    /// any lease under a document that states a limit of tokens, and one
+    /// a later document issued. Out of line: a word of a document that
+    /// states no such limit keeps one telling in its caller, and such a
+    /// word is told here for the requests an apply finds in flight.
     ///
-    /// A lease of the document's own comes here with every word where the
-    /// document holds requests. It is tested first, and as in line
-    /// ([`Self::told_own`]): a word the document takes nowhere ends at
-    /// that test, before this door keeps anything for another road.
-    ///
-    /// The test reads the number whose leases the document tells as its
-    /// own ([`InForce::tells_own`]): its own number, by the one compare
-    /// this door always paid. Under a document that states a limit of
-    /// tokens no lease bears that number, and a lease of the document's
-    /// own goes on with the others ([`Self::told_apart`]), where its word
-    /// is told with the limits' part.
-    #[cold]
-    #[inline(never)]
-    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if held.lease.generation == document.tells_own() {
-            return self.told_own(document, held, said);
-        }
-        self.told_elsewhere(document, held, said);
-    }
-
-    /// One word of a lease another document than `document` issued
-    /// ([`Self::told_older`]).
+    /// A lease of the document's own is told in line, under a document
+    /// that holds requests too. Under a document that states a limit of
+    /// tokens no lease bears the number told in line, and a lease of the
+    /// document's own comes here with every word ([`Self::told_apart`]),
+    /// where it is told with the limits' part.
     ///
     /// A lease of a later document than `document` is told by the
     /// document in force, read anew. A thread may keep a document for one
@@ -1213,7 +1195,7 @@ impl InProcess {
     /// and a booking its request keeps ends by it.
     #[cold]
     #[inline(never)]
-    fn told_elsewhere(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation > document.spec.generation() {
             return self.told_apart(&self.document.load_full(), held, said);
         }
@@ -1221,7 +1203,7 @@ impl InProcess {
     }
 
     /// One word of a lease told by `document` out of line
-    /// ([`Self::told_elsewhere`]). The stages that stood by an earlier
+    /// ([`Self::told_older`]). The stages that stood by an earlier
     /// lease's generation hear its word ([`InForce::stood_at`]). A lease
     /// of the document's own comes here where the document was read
     /// anew ([`Self::told_own`]), and with every word under a document
@@ -1262,13 +1244,15 @@ impl InProcess {
         }
     }
 
-    /// One word that `document` takes, of a lease of its own, told with
-    /// the ends of its request's booking ([`Holding`]). Out of line, and
-    /// one body for its callers ([`Self::told_own`]).
+    /// One word that `document` takes, of a lease of its own, told to the
+    /// engine itself as in line, with the ends of its request's booking
+    /// ([`Issuing::BOOKS`]). Out of line, and one body for its callers
+    /// ([`Self::told_own`]). The engine is named here by this road's own
+    /// type ([`Apart`]): the telling in line keeps its one caller.
     #[inline(never)]
     fn told_held(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let sends = document.spec.engine();
-        self.told_of(Holding(sends), sends, held, said);
+        self.told_of(Apart(sends), sends, held, said);
     }
 
     /// [`Self::told_own`] under a document that states a limit of tokens
@@ -3601,13 +3585,14 @@ impl DecisionEngine for InProcess {
         // outlived a stage that stood. Its dispatch is counted by every
         // count of sends in force: a send is a fact of its worker,
         // whatever document decided it.
-        // A document that holds requests tells no lease in line: each
-        // word of one goes by the same door, where the ends of a booking
-        // are told ([`InForce::tells_in_line`]). So does a document that
-        // states a limit of tokens: a lease's end is trued up behind
-        // that door.
+        // A document that states a limit of tokens tells no lease in
+        // line: each word of one goes by the door out of line, where a
+        // lease's end is trued up ([`InForce::tells_own`]). A document
+        // that holds requests tells its leases here, as any other does:
+        // the engine itself hears where a booking ends
+        // ([`Issuing::BOOKS`]).
         let document = self.in_force();
-        if held.lease.generation != document.tells_in_line() {
+        if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
         } else if match held.lease.side {
             Side::Single => document.takes(kind),

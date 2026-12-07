@@ -1624,6 +1624,9 @@ pub(crate) struct Admitted {
     /// number before placed its request ahead of the entry. A worker that
     /// leaves the set moves no number.
     listed_born: AtomicU64,
+    /// Whether an admission keeps a booking ([`Hold::keeps`]): said once,
+    /// where the admission is turned on ([`Self::holds`]).
+    keeps: bool,
 }
 
 impl Admitted {
@@ -1645,6 +1648,7 @@ impl Admitted {
             sized: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
+            keeps: false,
         }
     }
 
@@ -1928,6 +1932,7 @@ impl Admitted {
             }
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
+        self.keeps |= hold.keeps();
         self.admissions.push(Admission {
             name: name.into(),
             bands,

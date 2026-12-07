@@ -278,38 +278,41 @@ pub(in crate::engine) struct InForce {
     /// document tells its end, and the limits take that of a request they
     /// charged.
     tells_ends: bool,
-    /// The generation whose leases the engine tells their words in line
-    /// ([`DecisionEngine::say`]): the document's own. A word of a lease
-    /// that bears another number takes the door out of line, as a lease of
-    /// an earlier document always did.
+    /// The generation behind whose leases a pair's decode call issues its
+    /// side in line: the document's own. A call behind a lease that bears
+    /// another number issues the side on a road apart, as one behind a
+    /// lease of an earlier document always did.
     ///
     /// Under a document one of whose admissions holds requests it is a
     /// number no lease told under the document bears ([`Self::behind`]):
-    /// every word of a lease takes that door, where a lease of the
-    /// document's own is told with the ends of its request's booking
-    /// ([`Holding`](crate::engine::framework::Holding)). So the test a
-    /// word pays in line is the one compare it always paid, and the rule
-    /// it runs in line holds no instruction of a booking. The issue of a
-    /// pair's decode side at its decode call is told by the same word.
-    /// A document that states a limit of tokens tells by that number
-    /// too: the door out of line is where a lease's end trues its
-    /// request up, so the rule in line holds no instruction of a limit.
-    ///
-    /// [`DecisionEngine::say`]: crate::engine::DecisionEngine::say
+    /// every decode call takes that road, where the side's issue ends the
+    /// decodes' part of its pair's booking, or books it on to its send.
+    /// So the test a decode call pays in line is the one compare it
+    /// always paid, and the issue in line holds no instruction of a
+    /// booking. A document that states a limit of tokens issues by that
+    /// number too: the road apart is where the call says that it issued
+    /// the side. A lease's words are told by another number
+    /// ([`Self::tells_own`]).
     tells_in_line: u64,
-    /// The generation whose leases the door out of line tells as the
-    /// document's own ([`InProcess::told_older`](super::InProcess)): the
-    /// document's own number.
+    /// The generation whose leases the engine tells their words in line
+    /// ([`DecisionEngine::say`]): the document's own number, under a
+    /// document one of whose admissions holds requests too. The engine
+    /// itself hears where a booking ends. A word of a lease that bears
+    /// another number takes the door out of line, as a lease of an
+    /// earlier document always did.
     ///
     /// Under a document that states a limit of tokens ([`Self::settles`])
     /// it is the number [`Self::tells_in_line`] stands at
     /// ([`Self::behind`]), which no lease told under the document bears.
-    /// Every word of a lease then goes one door further, where another
+    /// Every word of a lease then takes that door, where another
     /// document's lease went always, and there a lease of the document's
     /// own is told with the limits' part
-    /// ([`InProcess::told_settling`](super::InProcess)). So a word of a
-    /// document that states no limit of tokens pays the one compare it
-    /// always paid at that door, and no test of a limit.
+    /// ([`InProcess::told_settling`](super::InProcess)): a lease's end
+    /// trues its request up. So a word of a document that states no limit
+    /// of tokens pays the one compare it always paid, and the rule it
+    /// runs in line holds no instruction of a limit.
+    ///
+    /// [`DecisionEngine::say`]: crate::engine::DecisionEngine::say
     tells_own: u64,
     /// A number that no document of the engine bears, before this one or
     /// behind it, where one is known: a number below the first document's,
@@ -805,23 +808,25 @@ impl InForce {
     ///
     /// Under a document one of whose admissions holds requests
     /// ([`Self::pair_beside`]), or states a limit of tokens
-    /// ([`Self::settles`]), no lease
-    /// is told in line ([`Self::tells_in_line`]): the word stands at the
-    /// number above the document's own, which no lease told under the
-    /// document bears. Each document's number is above the one before.
-    /// And the apply of a document that bears this very number stores the
-    /// engine's number ahead of the document, so no thread that kept this
-    /// one is told a lease of the next ([`InProcess::apply`]). The last
-    /// number a document can bear has none above it: the word stands at
-    /// the number no document bears. An engine that bore every number has
-    /// none, and tells in line. A document held for a profile a request
-    /// may name issues its pairs' decode sides itself: it tells by the
-    /// same number.
+    /// ([`Self::settles`]), no decode call issues its side in line
+    /// ([`Self::tells_in_line`]): the word stands at the number above the
+    /// document's own, which no lease told under the document bears. Each
+    /// document's number is above the one before. And the apply of a
+    /// document that bears this very number stores the engine's number
+    /// ahead of the document, so no thread that kept this one meets a
+    /// lease of the next ([`InProcess::apply`]). The last number a
+    /// document can bear has none above it: the word stands at the number
+    /// no document bears. An engine that bore every number has none, and
+    /// issues in line. A document held for a profile a request may name
+    /// issues its pairs' decode sides itself: it issues by the same
+    /// number.
     ///
-    /// A document that states a limit of tokens tells no lease as its own
-    /// at the door out of line either ([`Self::tells_own`]): that word
-    /// stands at the same number, so each lease of the document's own
-    /// goes one door further, where its end trues its request up.
+    /// A document that states a limit of tokens tells no lease's word in
+    /// line either ([`Self::tells_own`]): that word stands at the same
+    /// number, so each lease of the document's own takes the door out of
+    /// line, where its end trues its request up. A document that holds
+    /// requests and states no such limit tells its leases' words in
+    /// line, by its own number.
     pub(super) fn behind(mut self, standing: Option<&Self>) -> Self {
         let own = self.spec.generation();
         self.unborne = match standing {
@@ -852,15 +857,15 @@ impl InForce {
         self
     }
 
-    /// The generation whose leases are told their words in line
-    /// ([`Self::tells_in_line`]).
+    /// The generation behind whose leases a decode call issues its side
+    /// in line ([`Self::tells_in_line`]).
     #[inline(always)]
     pub(super) const fn tells_in_line(&self) -> u64 {
         self.tells_in_line
     }
 
-    /// The generation whose leases the door out of line tells as the
-    /// document's own ([`Self::tells_own`]).
+    /// The generation whose leases are told their words in line
+    /// ([`Self::tells_own`]).
     #[inline(always)]
     pub(super) const fn tells_own(&self) -> u64 {
         self.tells_own
@@ -1538,14 +1543,16 @@ impl InProcess {
             }
         }
         let (number, words) = (next.applied, next.words());
-        // A standing document that holds requests tells no lease in line
-        // by the number above its own ([`InForce::behind`]). Where this
-        // document bears that number, the engine's number is stored ahead
-        // of the document: stored behind it, a thread that kept the
-        // standing document for an entry more could be told a lease of
-        // this one in that line. An entry between the two stores reads
-        // the standing document of the cell once more, and every lease
-        // of this document is issued behind its store.
+        // A standing document that holds requests issues no decode side
+        // in line, and one that states a limit of tokens tells no lease
+        // in line either: each by the number above its own
+        // ([`InForce::behind`]). Where this document bears that number,
+        // the engine's number is stored ahead of the document: stored
+        // behind it, a thread that kept the standing document for an
+        // entry more could meet a lease of this one in that line. An
+        // entry between the two stores reads the standing document of
+        // the cell once more, and every lease of this document is issued
+        // behind its store.
         let number_first = standing.tells_in_line() == offered;
         if number_first {
             self.applied.store(number, Ordering::Release);

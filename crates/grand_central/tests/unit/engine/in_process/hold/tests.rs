@@ -1500,15 +1500,16 @@ fn a_decision_that_panics_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0, 0.0], 0));
 }
 
-/// A document one of whose admissions holds requests tells none of its
-/// leases their words in line: the number it tells in line by stands
-/// above its own, and no lease told under it bears that one. The last
-/// number a document can bear has none above it: the word stands at a
-/// number no document of the engine bears, one under its first document's
-/// or between two in a row. A document that holds nothing tells its own
-/// leases in line.
+/// A document one of whose admissions holds requests issues no decode
+/// side in line: the number it issues in line by stands above its own,
+/// and no lease told under it bears that one. The last number a document
+/// can bear has none above it: the word stands at a number no document of
+/// the engine bears, one under its first document's or between two in a
+/// row. A document that holds nothing issues in line behind its own
+/// leases. Each of them tells the words of its own leases in line, by its
+/// own number.
 #[test]
-fn a_document_that_holds_requests_tells_no_lease_in_line() {
+fn a_document_that_holds_requests_issues_no_decode_side_in_line() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
     let holds = |number: u64| {
         validated(&holding(
@@ -1524,16 +1525,21 @@ fn a_document_that_holds_requests_tells_no_lease_in_line() {
         validated(&document)
     };
     let told = |engine: &InProcess| engine.document.load_full().tells_in_line();
+    let words = |engine: &InProcess| engine.document.load_full().tells_own();
     let last = u64::MAX;
 
     let engine = InProcess::new(holds(0));
     assert_eq!(told(&engine), 1, "the number above its own");
+    assert_eq!(words(&engine), 0, "its leases' words by its own number");
     engine.apply(holds(1)).expect("a number above the standing");
     assert_eq!(told(&engine), 2);
+    assert_eq!(words(&engine), 1);
     engine.apply(plain(7)).expect("a number above the standing");
     assert_eq!(told(&engine), 7, "a document that holds nothing: its own");
+    assert_eq!(words(&engine), 7);
     engine.apply(holds(last)).expect("the last number");
     assert_eq!(told(&engine), 6, "between two documents in a row");
+    assert_eq!(words(&engine), last);
 
     let engine = InProcess::new(holds(last));
     assert_eq!(told(&engine), last - 1, "under the first document's");
@@ -1613,8 +1619,8 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
-    // The document held for the named profile tells no lease in line
-    // either: it tells by the number of the document in force.
+    // The document held for the named profile issues no decode side in
+    // line either: it issues by the number of the document in force.
     let document = engine.in_force();
     let other = document
         .named(0, b"other")
