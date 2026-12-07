@@ -1724,7 +1724,7 @@ fn fan_out_splits_n_into_single_sample_requests() {
     req.request_id = "r1".to_string();
     req.cache_salt = Some("tenant-a".to_string());
 
-    let subs = fan_out_requests(req);
+    let subs: Vec<_> = fan_out_requests(req).collect();
     assert_eq!(subs.len(), 3);
     let rids: Vec<&str> = subs.iter().map(|sub| sub.request_id.as_str()).collect();
     assert_eq!(rids, vec!["r1-0", "r1-1", "r1-2"]);
@@ -1746,16 +1746,17 @@ fn fan_out_splits_n_into_single_sample_requests() {
     }
 
     // No explicit seed: every sub keeps None.
-    let subs = fan_out_requests(tokenized_req(vllm::SamplingParams {
+    let subs: Vec<_> = fan_out_requests(tokenized_req(vllm::SamplingParams {
         n: 2,
         ..Default::default()
-    }));
+    }))
+    .collect();
     assert!(subs
         .iter()
         .all(|sub| sub.sampling_params.as_ref().unwrap().seed.is_none()));
 
     // n<=1 passes through untouched (rid keeps its original form).
-    let single = fan_out_requests(tokenized_req(vllm::SamplingParams::default()));
+    let single: Vec<_> = fan_out_requests(tokenized_req(vllm::SamplingParams::default())).collect();
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].request_id, "r1");
 }
@@ -1779,7 +1780,7 @@ fn fan_out_seeds_reach_the_engine_unsigned() {
         seed: Some(-2),
         ..Default::default()
     }));
-    let seeds: Vec<Option<i64>> = subs.into_iter().map(engine_seed).collect();
+    let seeds: Vec<Option<i64>> = subs.map(engine_seed).collect();
     assert_eq!(seeds, vec![Some(4_294_967_294), Some(4_294_967_295)]);
 
     let single = tokenized_req(vllm::SamplingParams {

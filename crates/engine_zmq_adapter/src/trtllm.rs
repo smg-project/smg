@@ -255,7 +255,7 @@ fn top_logprobs(top: vllm::TopLogProbs) -> Vec<trtllm::TopLogprob> {
 /// engine's own `n` makes them differ.
 pub(crate) fn fan_out_trtllm_requests(
     req: trtllm::GenerateRequest,
-) -> Vec<trtllm::GenerateRequest> {
+) -> impl ExactSizeIterator<Item = trtllm::GenerateRequest> {
     let n = req
         .sampling_config
         .as_ref()
@@ -775,7 +775,7 @@ mod tests {
     fn fan_out_derives_seeds_and_the_constraint_reads_by_kind() {
         let mut req = request("p");
         req.sampling_config.as_mut().unwrap().num_return_sequences = 3;
-        let subs = fan_out_trtllm_requests(req);
+        let subs: Vec<_> = fan_out_trtllm_requests(req).collect();
         assert_eq!(subs.len(), 3);
         for (i, sub) in subs.iter().enumerate() {
             assert_eq!(sub.request_id, format!("p-{i}"));

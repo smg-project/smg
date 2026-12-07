@@ -486,7 +486,9 @@ impl Stream for VllmGenerateStream {
 /// - Usage: every sub reports the full `prompt_tokens` on its `Complete` (the
 ///   subs share one prompt), matching the gRPC engines' n>1 contract — the
 ///   pipeline de-duplicates (max per prompt), so nothing is counted n times.
-pub(crate) fn fan_out_requests(req: vllm::GenerateRequest) -> Vec<vllm::GenerateRequest> {
+pub(crate) fn fan_out_requests(
+    req: vllm::GenerateRequest,
+) -> impl ExactSizeIterator<Item = vllm::GenerateRequest> {
     let n = req.sampling_params.as_ref().map_or(1, |sp| sp.n.max(1));
     fan_out_n(req, n, |sub, i| {
         sub.request_id = format!("{}-{i}", sub.request_id);

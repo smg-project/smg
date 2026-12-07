@@ -402,7 +402,7 @@ impl Stream for SglangGenerateStream {
 /// whole fan-out, so that over-match is harmless today.
 pub(crate) fn fan_out_sglang_requests(
     req: sglang_proto::GenerateRequest,
-) -> Vec<sglang_proto::GenerateRequest> {
+) -> impl ExactSizeIterator<Item = sglang_proto::GenerateRequest> {
     let n = req.sampling_params.as_ref().map_or(1, |sp| sp.n.max(1));
     fan_out_n(req, n, |sub, i| {
         sub.request_id = format!("{}-{i}", sub.request_id);
@@ -2147,14 +2147,15 @@ mod tests {
 
     #[test]
     fn sglang_fan_out_suffixes_rids_and_pins_n() {
-        let subs = fan_out_sglang_requests(sglang_proto::GenerateRequest {
+        let subs: Vec<_> = fan_out_sglang_requests(sglang_proto::GenerateRequest {
             request_id: "r".into(),
             sampling_params: Some(sglang_proto::SamplingParams {
                 n: 3,
                 ..Default::default()
             }),
             ..Default::default()
-        });
+        })
+        .collect();
         assert_eq!(
             subs.iter()
                 .map(|s| s.request_id.as_str())
