@@ -82,8 +82,8 @@
 //! filing takes a look at its part, and an order that stops reads on
 //! through its first ticket's band. `--order W` names the order by its
 //! `queue_order` word, in an entry that ages: for one caller's ticket,
-//! and for the callers of `enforced-queue`, which take no `--bands`.
-//! `--reserve 1` has an admission that
+//! and for the callers of `enforced-queue`, which take no `--bands` and
+//! keep the admission's cap and wait. `--reserve 1` has an admission that
 //! holds the requests' band list an entry of `bands` over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
@@ -196,6 +196,10 @@
 //! limit (the bench's `threads` file). `--admission enforced-queue` has
 //! every request of the callers take one: its load limit holds `--room N`
 //! requests: one by default, fewer than the callers or a lone caller's one.
+//! `--sizes K` has the requests of such a queue state prompts of `K` sizes
+//! under a load limit that counts tokens, and `--tenants K` has them state
+//! `K` tenants: its tickets then differ, as an order by size, by fit or by
+//! tenant needs them to (the bench's `admitted` file).
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
@@ -2142,8 +2146,13 @@ struct Run {
     /// `threads` file reads it.
     seconds: u64,
     shadow: Shadowed,
+    /// How many sizes the prompts of a run of `enforced-queue` take turns
+    /// among; `0`, the default, leaves each request the plain prompt: the
+    /// bench's `admitted` file reads it.
+    sizes: u64,
     /// How many tenants the requests of a run under a limit by tenant take
-    /// turns among; `0`, the default, leaves them the bench's 1,024.
+    /// turns among; `0`, the default, leaves them the bench's 1,024. A run
+    /// of `enforced-queue` states as many, and none under `0`.
     tenants: u64,
     /// How many workers at the end of the list are out of service; `0`
     /// leaves every worker ready, and the list at rest.
@@ -2202,6 +2211,7 @@ fn run() -> Run {
         room: 0,
         seconds: 0,
         shadow: Shadowed::No,
+        sizes: 0,
         tenants: 0,
         unready: 0,
         upkeep_thread: true,
@@ -2290,6 +2300,10 @@ fn run() -> Run {
                     "other" => Shadowed::Other,
                     other => panic!("no shadow {other}"),
                 };
+            }
+            "--sizes" => {
+                run.sizes = number();
+                assert!(run.sizes >= 2, "--sizes: two sizes at the least");
             }
             "--tenants" => {
                 run.tenants = number();
