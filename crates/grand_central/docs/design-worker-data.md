@@ -314,6 +314,8 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
 - **[built]** A request given as text can be decided the same way in the string tree its host lends, where the host names the request's entry by its text (`RequestMaker::text_key`).
   The tree is asked for whatever the model's index holds: an index speaks of token blocks.
   The gateway lends its string trees, and names a request's entry there by classic's own key.
+  A host that lends no string tree can name such a request in its token tree, by ids of its own making.
+  The engine asks for that tree beside an index that holds a block too, and a request of text alone reads it there.
 
 - **[built]** A decision inside a lent tree reads the match by its own two numbers: its size and the request's, in the tree's unit, tokens or UTF-8 bytes, a partition's marker in neither.
   A host whose ids are no token ids states how many tokens one page of its tree stands for (`TokenKey::page_tokens`), and the engine counts both numbers by it.
@@ -344,9 +346,10 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   So under a profile that reads sent prefixes, a host that lends its trees and names the entry of each request that hands a prompt meets none of the three: the gateway does.
   With no tree lent, a single request whose rows the engine names under a tree index is named its holders by the index, or by nothing.
 
-  Beside an index that holds a block no other profile is lent a token tree.
+  Beside an index that holds a block no other profile's request of token ids is decided in a token tree.
   So a prefix stage that reads sent prefixes alone, beside another stage that reads the index's holders, is told none for a request of token ids there.
   A request given as text, whose host names its entry, can be decided in the lent string tree all the same, and that stage is then told its match.
+  So can one in the token tree of a host that lends no string tree.
 
   Under a hash index the hash table can name a single request too, where no lent placement map decides it: for the workers the index holds no block for, and for none where the index names it alone.
   Where the request's profile reads the hash table alone, the table's holders are named ahead of the index's.
@@ -475,6 +478,7 @@ A frame hashed by windows of text names its entry the same way, a page a window.
 Its key states the tokens one window stands for: the window's bytes over four.
 Its leading page is the partition's seed with every bit turned, so the two kinds share no entry in the one tree.
 The engine states such a request's match in bytes again, and it ends where a window ends.
+Such a frame reads no index: it is decided inside the tree beside an index of cache events that holds a block too.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
@@ -492,7 +496,6 @@ A frame can state a block so long that its blocks' tokens together pass 4,294,96
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
 A served text request's match is whole windows in bytes, where a gateway's string tree counts exact UTF-8 bytes.
-Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
