@@ -9,12 +9,14 @@
 //! `routers::common::overload`). Refusing requests with a 503 instead is the
 //! opt-in `--worker-overload-shed`.
 
+use std::{fmt, sync::Arc};
+
 #[cfg(feature = "runtime")]
 use tracing::info;
 
 #[cfg(feature = "runtime")]
 use crate::identity::basic::Worker;
-use crate::worker::{OverloadUpdate, WorkerLoadResponse};
+use crate::worker::{OverloadUpdate, WorkerLoadResponse, WorkerType};
 
 /// Default KV token-usage ceiling (mean across DP ranks). On the replay
 /// harness this is the setting that keeps `cache_aware`'s hit rate while
@@ -98,6 +100,11 @@ pub struct OverloadReading {
     pub kv_pressure: f64,
     /// The worker's thresholds, as the writer holds them.
     pub thresholds: OverloadThresholds,
+    /// The place of the overload limit that holds the worker
+    /// ([`OverloadLimits::crossed`]), where one does: `None` where the
+    /// worker has no limits, no limit holds it, or the writer mirrors a
+    /// verdict judged elsewhere.
+    pub limit: Option<usize>,
 }
 
 /// Write the INFO line of an overload veto's edge on `worker`: the verdict,
@@ -122,10 +129,89 @@ pub fn log_overload_edge(
         kv_pressure = reading.kv_pressure,
         waiting_threshold = ?reading.thresholds.waiting_requests,
         kv_pressure_threshold = ?reading.thresholds.token_usage,
+        limit = ?reading.limit,
         source,
         "Worker overload veto {}",
         if overloaded { "set" } else { "cleared" }
     );
+}
+
+/// Overload limits a host states for a worker beside its two thresholds:
+/// rules over any value the worker's load report carries, each a sum of
+/// named values held against a capacity. The load monitor judges them at
+/// each report with the thresholds, and either vetoes the worker, into
+/// the one latched flag that selection reads. Nothing on a request's path
+/// reads them. A policy document's `overload_limits` builds one for each
+/// role it names, where a gateway runs that document in its own process.
+pub trait OverloadLimits: fmt::Debug + Send + Sync {
+    /// The place of the first limit `load` holds the worker over: for a
+    /// worker not vetoed (`vetoed` false), a limit whose sum is at or above
+    /// its line; for a vetoed one, a limit whose sum is still at or above
+    /// its reopen mark. `None`: no limit holds the worker. A limit whose
+    /// values the report lacks holds no worker.
+    fn crossed(&self, load: &WorkerLoadResponse, vetoed: bool) -> Option<usize>;
+}
+
+/// The overload limits a host states for the workers of each role
+/// ([`OverloadLimits`]). A role with limits takes them in the place of
+/// the host's default thresholds: a worker of that role is judged by its
+/// role's limits and by the thresholds its own registration states. A
+/// role with none keeps the default thresholds.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct RoleOverloadLimits {
+    pub regular: Option<Arc<dyn OverloadLimits>>,
+    pub prefill: Option<Arc<dyn OverloadLimits>>,
+    pub decode: Option<Arc<dyn OverloadLimits>>,
+    pub encode: Option<Arc<dyn OverloadLimits>>,
+}
+
+impl RoleOverloadLimits {
+    /// The same limits for every role: a worker's own, carried through a
+    /// rebuild that has no host's table at hand.
+    pub fn every(limits: Option<Arc<dyn OverloadLimits>>) -> Self {
+        Self {
+            regular: limits.clone(),
+            prefill: limits.clone(),
+            decode: limits.clone(),
+            encode: limits,
+        }
+    }
+
+    /// The limits of a worker of `role`.
+    pub fn of(&self, role: WorkerType) -> Option<&Arc<dyn OverloadLimits>> {
+        match role {
+            WorkerType::Regular => self.regular.as_ref(),
+            WorkerType::Prefill => self.prefill.as_ref(),
+            WorkerType::Decode => self.decode.as_ref(),
+            WorkerType::Encode => self.encode.as_ref(),
+        }
+    }
+
+    /// Whether some role has limits.
+    pub fn any(&self) -> bool {
+        [&self.regular, &self.prefill, &self.decode, &self.encode]
+            .iter()
+            .any(|limits| limits.is_some())
+    }
+}
+
+/// Two tables are equal where each role holds the same limits, by identity:
+/// a rule has no value to compare but the host's build of it.
+impl PartialEq for RoleOverloadLimits {
+    fn eq(&self, other: &Self) -> bool {
+        let same =
+            |a: &Option<Arc<dyn OverloadLimits>>, b: &Option<Arc<dyn OverloadLimits>>| match (a, b)
+            {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        same(&self.regular, &other.regular)
+            && same(&self.prefill, &other.prefill)
+            && same(&self.decode, &other.decode)
+            && same(&self.encode, &other.encode)
+    }
 }
 
 impl OverloadThresholds {

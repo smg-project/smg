@@ -296,10 +296,10 @@ impl RouterConfig {
     /// Two documents are refused, each in words a start ends on. One whose
     /// bindings differ on a word, by the path of the first binding that
     /// differs from the first, with both values. And one whose block is on
-    /// while both of this gateway's thresholds are none: the switch would
-    /// switch nothing on. The Grand Central crate's comparison lets the two
-    /// thresholds stand beside a document whatever they are, so the rule
-    /// is this host's.
+    /// while both of this gateway's thresholds are none and it lists no
+    /// overload limit: the switch would switch nothing on. The Grand
+    /// Central crate's comparison lets the two thresholds stand beside a
+    /// document whatever they are, so the rule is this host's.
     ///
     /// The Grand Central crate walks the bindings once for both words
     /// ([`PolicySpec::overload_words`]), and names a binding that differs
@@ -320,8 +320,9 @@ impl RouterConfig {
         if protection
             && self.worker_overload_waiting_requests.is_none()
             && self.worker_overload_token_usage.is_none()
+            && !document.overload_limits.any()
         {
-            return Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document".to_owned());
+            return Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold or overload limit to switch on, and a worker's own thresholds veto either way; state a threshold or an overload limit, or switch the block off in the document".to_owned());
         }
         Ok(Some(OverloadWords { protection, shed }))
     }
@@ -461,6 +462,14 @@ impl RouterConfig {
         let stages = stages.stating_priorities();
         let stages = if scheduler.is_none() {
             stages.holding_requests()
+        } else {
+            stages
+        };
+        // The gateway builds its workers with the limits of the document it
+        // runs itself (`RouterConfig::worker_overload_limits`): a spec a
+        // controller pushes takes no part in a worker's build.
+        let stages = if self.grand_central_address.is_none() {
+            stages.judging_overload_limits()
         } else {
             stages
         };
@@ -1377,13 +1386,37 @@ mod tests {
         );
     }
 
+    /// The gateway judges a document's overload limits where it builds its
+    /// workers from the document it runs: its table takes the section in
+    /// its own process, and refuses it as not in this build under a
+    /// controller's address, whose pushed spec builds no worker.
+    #[test]
+    fn overload_limits_are_taken_in_process_and_refused_under_an_address() {
+        let mut limited = preset("round_robin");
+        limited.overload_limits = serde_json::from_value(serde_json::json!({
+            "decode": [{ "used": { "load.queued": 1 }, "capacity": 48 }],
+        }))
+        .expect("a well-formed section");
+        let own = supplied(limited.clone()).stage_table(None);
+        limited.validate_in(&own, &[]).expect("taken in process");
+        let addressed = RouterConfig {
+            grand_central_address: Some("http://controller:7000".to_owned()),
+            ..supplied(limited.clone())
+        };
+        match limited.validate_in(&addressed.stage_table(None), &[]) {
+            Err(SpecError::NotInBuild { path, .. }) => assert_eq!(path, "overload_limits"),
+            other => panic!("not refused as not in the build: {other:?}"),
+        }
+    }
+
     /// Both thresholds at none leave a gateway no default threshold to veto
     /// by, and a worker's own thresholds veto either way. They stand
     /// beside a supplied document as every threshold does, so the comparison
     /// takes the document, whatever it is. This gateway then refuses one
     /// whose block is on, by the two settings' names and with the two ways
-    /// out, and takes one whose bindings switch the block off. One threshold
-    /// at none leaves the other to veto by.
+    /// out, and takes one whose bindings switch the block off, or that
+    /// lists an overload limit. One threshold at none leaves the other to
+    /// veto by.
     #[test]
     fn both_thresholds_at_none_are_refused_beside_a_document_whose_block_is_on() {
         let none = |document: PolicySpec| RouterConfig {
@@ -1397,7 +1430,21 @@ mod tests {
         assert_eq!(on.policy_document_in_force(), Ok(preset("round_robin")));
         assert_eq!(
             on.supplied_overload_words(),
-            Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document".to_owned())
+            Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold or overload limit to switch on, and a worker's own thresholds veto either way; state a threshold or an overload limit, or switch the block off in the document".to_owned())
+        );
+
+        // A document that lists an overload limit has one to switch on.
+        let mut limited = preset("round_robin");
+        limited.overload_limits = serde_json::from_value(serde_json::json!({
+            "prefill": [{ "used": { "load.queued": 1 }, "capacity": 48 }],
+        }))
+        .expect("a well-formed section");
+        assert_eq!(
+            none(limited).supplied_overload_words(),
+            Ok(Some(OverloadWords {
+                protection: true,
+                shed: false
+            }))
         );
 
         let off = bound(&[Some(block(false, false)), Some(block(false, false))]);

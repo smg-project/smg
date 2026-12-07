@@ -262,6 +262,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "plugins",
         "profiles",
         "admissions",
+        "overload_limits",
         "tenants",
         "plans",
         "bindings",

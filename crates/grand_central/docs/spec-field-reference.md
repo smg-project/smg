@@ -23,6 +23,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
+| `overload_limits` | map of role to limits | See below; only under a host that builds its workers from the spec it runs in its own process | Empty | Each role's limits on what a worker's load report states, which keep a worker out of selection. |
 | `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
 | `bindings` | list of bindings | Not empty where the spec has several profiles | `[]` | The bindings in order; the first match wins. With none, the spec's one profile serves every request that takes one worker. |
@@ -201,6 +202,36 @@ It does not age, and its order is `fifo`.
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 
+## `overload_limits`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `regular` | list of limits | At most 4 | `[]` | The limits of a worker of no pair. |
+| `prefill` | list of limits | At most 4 | `[]` | The limits of a prefill worker. |
+| `decode` | list of limits | At most 4 | `[]` | The limits of a decode worker. |
+| `encode` | list of limits | At most 4 | `[]` | The limits of an encode worker. |
+
+The host judges a worker's limits at each of its load reports, and keeps the verdict for `not-overloaded` to read: no request reads a limit.
+A role that lists limits takes them in the place of the host's default thresholds (`--worker-overload-waiting-requests` and `--worker-overload-token-usage` on a gateway); a role that lists none keeps them.
+A worker's own registered thresholds apply as well, and `bindings[].overload.enabled: false` switches the limits off with the defaults.
+
+The two flags read as `load.queued` and `load.active_kv_permille`: a queue of 48 is `{ used: { load.queued: 1 }, capacity: 48 }`, a KV usage of 0.95 `{ used: { load.active_kv_permille: 1 }, capacity: 950 }`.
+A permille is rounded to a whole number and is at most 1000, so the second limit keeps a worker out from a usage of 0.9495.
+
+### `overload_limits.<role>[]`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `used` | map of value name to coefficient | At least one; a `load.` field or `signal.<name>`; no coefficient of 0 | Required | What the worker holds, summed as `has-room` sums it. |
+| `capacity` | number, or `signal.<name>` | A number above 0 | Required | What the worker can hold, in the units of `used`. |
+| `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free: the line is the capacity less it. |
+| `reopen` | number | Above 0, at most 1 | `1` | The share of the line a vetoed worker's sum must fall under before the worker is let back. |
+
+A worker is kept out where some limit's sum is at or above its line, and let back where every limit's sum is under its reopen mark.
+The mark holds a worker kept out for any cause, a registered threshold or another limit included: a worker is let back once, not limit by limit.
+A limit whose values the report lacks, or whose capacity reads 0 or less, keeps no worker out.
+A signal's value older than its `max_age_ms` is a value the report lacks.
+
 ## `tenants.<id>`
 
 | Field | Type | Bounds | Default | Meaning |
@@ -250,7 +281,7 @@ The key `"*"` is every request that no id names, and a request of no tenant too.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `enabled` | boolean | | `true` | Whether the host's overload thresholds keep a worker out at all. |
+| `enabled` | boolean | | `true` | Whether the host's overload thresholds and overload limits keep a worker out at all. |
 | `waiting_requests` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |

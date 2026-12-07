@@ -1124,6 +1124,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         zmq_startup_timeout: Duration::from_secs(600),
         zmq_request_timeout: None,
         overload: OverloadThresholds::default(),
+        overload_limits: None,
         http2: false,
         discovered_labels: Arc::default(),
     };
@@ -1156,6 +1157,7 @@ fn test_worker_metadata_find_model() {
         zmq_startup_timeout: Duration::from_secs(600),
         zmq_request_timeout: None,
         overload: OverloadThresholds::default(),
+        overload_limits: None,
         http2: false,
         discovered_labels: Arc::default(),
     };

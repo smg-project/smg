@@ -38,6 +38,10 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
             },
         )]),
         admissions: BTreeMap::from([("held".to_owned(), least_admission())]),
+        overload_limits: serde_json::from_value(serde_json::json!({
+            "prefill": [{ "used": { "load.queued": 1 }, "capacity": 48, "reopen": 0.8 }],
+        }))
+        .expect("a well-formed section"),
         tenants: BTreeMap::from([("acme".to_owned(), TenantSpec::default())]),
         plans: PlansSpec {
             pd_pair: PdPairPlanSpec {

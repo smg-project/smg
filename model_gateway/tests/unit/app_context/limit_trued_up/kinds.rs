@@ -413,7 +413,7 @@ async fn second_chat_under(
 ) -> Answered {
     let second = beside_a_controller_limiting(kind.budgeted(), |limiting| async move {
         let url = worker.await;
-        second_chat_at(limiting, &url, chat).await
+        Box::pin(second_chat_at(limiting, &url, chat)).await
     });
     Box::pin(second).await
 }

@@ -20,7 +20,7 @@ use crate::{
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig},
-        overload::OverloadThresholds,
+        overload::{OverloadThresholds, RoleOverloadLimits},
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
@@ -93,6 +93,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// against. Default empty: a spec block alone still enables protection
     /// for this worker.
     overload_defaults: OverloadThresholds,
+    /// The host's overload limits for each role. The worker takes its
+    /// role's, where that role has limits, and then no default threshold.
+    overload_limits: RoleOverloadLimits,
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
@@ -126,6 +129,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             initial_status: None,
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
+            overload_limits: RoleOverloadLimits::default(),
             discovered_labels: HashMap::new(),
         }
     }
@@ -150,6 +154,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             // hand keeps the effective thresholds.
             .overload(metadata.spec.overload)
             .overload_defaults(metadata.overload)
+            .overload_limits(RoleOverloadLimits::every(metadata.overload_limits.clone()))
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
         // `from_spec` starts on the built-in breaker config; with the live one
@@ -356,6 +361,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Set the host's overload limits for each role. The worker takes its
+    /// role's limits as the spec states the role when it is built, and a
+    /// role with limits takes them in the place of the default thresholds:
+    /// the spec's own block then resolves against none.
+    pub fn overload_limits(mut self, limits: RoleOverloadLimits) -> Self {
+        self.overload_limits = limits;
+        self
+    }
+
     /// Set KV connector type (e.g., "MooncakeConnector", "NixlConnector")
     pub fn kv_connector(mut self, connector: impl Into<String>) -> Self {
         self.spec.kv_connector = Some(connector.into());
@@ -451,8 +465,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .health_config
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
+        let overload_limits = self.overload_limits.of(self.spec.worker_type).cloned();
+        let overload_defaults = if overload_limits.is_some() {
+            OverloadThresholds::default()
+        } else {
+            self.overload_defaults
+        };
         let metadata = WorkerMetadata {
-            overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
+            overload: OverloadThresholds::resolve(&self.spec.overload, overload_defaults),
+            overload_limits,
             pd_pairing: PdPairing::derive(&self.spec),
             redacted_url: self.spec.redacted_url(),
             decoding: DecodingLabels::of(&self.spec),
@@ -580,7 +601,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{connection::client_factory::http_client, identity::basic::Worker};
+    use crate::{
+        connection::client_factory::http_client, health::overload::OverloadLimits,
+        identity::basic::Worker, worker::WorkerLoadResponse,
+    };
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
@@ -743,6 +767,68 @@ mod tests {
         // The block itself rides the spec, so it survives spec-based rebuilds
         // and appears in `GET /workers`.
         assert_eq!(worker.metadata().spec.overload.token_usage, Some(0.5));
+    }
+
+    /// A role with limits takes them in the place of the default
+    /// thresholds: its worker resolves its own block against none. A role
+    /// without keeps the defaults. The role is read off the spec as it is
+    /// built, and a rebuild carries the worker's own limits.
+    #[test]
+    fn a_role_with_limits_takes_them_in_the_place_of_the_defaults() {
+        #[derive(Debug)]
+        struct Never;
+
+        impl OverloadLimits for Never {
+            fn crossed(&self, _: &WorkerLoadResponse, _: bool) -> Option<usize> {
+                None
+            }
+        }
+
+        let limits: Arc<dyn OverloadLimits> = Arc::new(Never);
+        let table = RoleOverloadLimits {
+            decode: Some(Arc::clone(&limits)),
+            ..RoleOverloadLimits::default()
+        };
+        let defaults = OverloadThresholds {
+            waiting_requests: Some(48),
+            token_usage: Some(0.95),
+        };
+        let built = |role: WorkerType| {
+            BasicWorkerBuilder::new("http://w:1")
+                .worker_type(role)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(4),
+                    token_usage: None,
+                })
+                .overload_defaults(defaults)
+                .overload_limits(table.clone())
+                .build()
+        };
+        let decode = built(WorkerType::Decode);
+        let held = decode.metadata().overload_limits.as_ref();
+        assert!(held.is_some_and(|held| Arc::ptr_eq(held, &limits)));
+        assert_eq!(
+            decode.metadata().overload,
+            OverloadThresholds {
+                waiting_requests: Some(4),
+                token_usage: None,
+            }
+        );
+        assert!(decode.metadata().judges_overload());
+        let prefill = built(WorkerType::Prefill);
+        assert!(prefill.metadata().overload_limits.is_none());
+        assert_eq!(
+            prefill.metadata().overload,
+            OverloadThresholds {
+                waiting_requests: Some(4),
+                token_usage: Some(0.95),
+            }
+        );
+        let carried: Arc<dyn Worker> = Arc::new(decode);
+        let rebuilt = BasicWorkerBuilder::carrying(&carried).build();
+        assert_eq!(rebuilt.metadata().overload, carried.metadata().overload);
+        let held = rebuilt.metadata().overload_limits.as_ref();
+        assert!(held.is_some_and(|held| Arc::ptr_eq(held, &limits)));
     }
 
     #[test]

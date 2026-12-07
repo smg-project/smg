@@ -310,7 +310,7 @@ async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
         (
             vec![said(true, false)],
             (None, None),
-            "Grand Central: worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document",
+            "Grand Central: worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold or overload limit to switch on, and a worker's own thresholds veto either way; state a threshold or an overload limit, or switch the block off in the document",
         ),
     ] {
         let refused = build_app_context(&under(bound(&blocks), waiting, usage), Extensions::new())

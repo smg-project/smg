@@ -235,6 +235,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     // ZMQ link: a stream the engine leaves silent ends at it.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
                     .overload_defaults(settings.overload_defaults)
+                    .overload_limits(settings.overload_limits.clone())
                     .labels(labels_for_rank(&labels, dp, &config.labels))
                     // Keep a copy of the report in this rank's space. A later
                     // refresh leaves every label in the spec as the operator set it.

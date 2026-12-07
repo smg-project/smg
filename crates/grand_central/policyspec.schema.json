@@ -71,6 +71,10 @@
         "pattern": "^[a-z][a-z0-9_]{0,62}$"
       }
     },
+    "overload_limits": {
+      "description": "The overload limits of the workers of each role\n([`OverloadLimitsSpec`]).",
+      "$ref": "#/$defs/OverloadLimitsSpec"
+    },
     "tenants": {
       "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 1,024\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
       "type": "object",
@@ -1701,6 +1705,105 @@
           "type": "string",
           "const": "admission"
         }
+      ]
+    },
+    "OverloadLimitsSpec": {
+      "description": "The overload limits of the workers of each role, the document's\n`overload_limits`: rules over what a worker's load report states, each\nheld against a capacity. A host that runs the document in its own\nprocess judges a worker's limits at each of its load reports, with the\nthresholds the worker's registration states, and latches the verdict\ninto the overload veto that `not-overloaded` reads. Nothing on a\nrequest's path reads a limit.\n\nA role that lists limits takes them in the place of the host's default\nthresholds (a gateway's `--worker-overload-waiting-requests` and\n`--worker-overload-token-usage`). A role that lists none keeps them. The\nbindings' `overload.enabled: false` switches the limits off with the\ndefault thresholds. Those two read as `load.queued` and\n`load.active_kv_permille` here: a queue of 48 requests is\n`{ used: { load.queued: 1 }, capacity: 48 }`, and a KV usage of 0.95\n`{ used: { load.active_kv_permille: 1 }, capacity: 950 }`.",
+      "type": "object",
+      "properties": {
+        "regular": {
+          "description": "The limits of a worker of no pair: at most 4.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OverloadLimit"
+          },
+          "maxItems": 4
+        },
+        "prefill": {
+          "description": "The limits of a prefill worker: at most 4.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OverloadLimit"
+          },
+          "maxItems": 4
+        },
+        "decode": {
+          "description": "The limits of a decode worker: at most 4.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OverloadLimit"
+          },
+          "maxItems": 4
+        },
+        "encode": {
+          "description": "The limits of an encode worker: at most 4.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OverloadLimit"
+          },
+          "maxItems": 4
+        }
+      },
+      "additionalProperties": false
+    },
+    "OverloadLimit": {
+      "description": "One overload limit: what a worker holds against what it can hold. A\nworker is vetoed where its sum is at or above its line, the capacity\nless the headroom. A vetoed worker is cleared where every limit's sum\nis under its reopen mark, `reopen` of the line. A limit whose values\nthe worker's report lacks vetoes nothing and holds no veto.",
+      "type": "object",
+      "properties": {
+        "used": {
+          "description": "What a worker holds: names of its load report and their\ncoefficients, summed as `has-room` sums them. A name is a `load.`\nfield, or a signal the document declares, written `signal.<name>`.\nAt least one, and no coefficient is zero.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double",
+            "minimum": -1000000000000000.0,
+            "maximum": 1000000000000000.0,
+            "not": {
+              "const": 0
+            }
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "anyOf": [
+              {
+                "enum": [
+                  "load.active_kv_permille",
+                  "load.kv_usage_permille",
+                  "load.queued",
+                  "load.resident_tokens",
+                  "load.running",
+                  "load.waiting_uncached_tokens"
+                ]
+              },
+              {
+                "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
+              }
+            ]
+          }
+        },
+        "capacity": {
+          "description": "What a worker can hold, in the units of `used`: a number above\nzero, or a signal the document declares. A worker whose capacity\nreads zero or less, or none, is not vetoed by the limit.",
+          "$ref": "#/$defs/Capacity"
+        },
+        "headroom": {
+          "description": "The share of the capacity kept free: from 0 to under 1.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "reopen": {
+          "description": "The share of the line under which a vetoed worker's sum clears the\nlimit: above 0, at most 1. Absent: 1, the veto clears under the\nline, as the threshold flags' veto does.",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "capacity"
       ]
     },
     "TenantSpec": {

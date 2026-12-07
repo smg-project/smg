@@ -10,7 +10,9 @@ use std::time::Duration;
 use smg_worker::{
     connection::http_client::WorkerHttpClientSettings,
     health::{
-        circuit_breaker::CircuitBreakerConfig, liveness::Budgets, overload::OverloadThresholds,
+        circuit_breaker::CircuitBreakerConfig,
+        liveness::Budgets,
+        overload::{OverloadThresholds, RoleOverloadLimits},
     },
     settings::{RegistrationSettings, RoleDpAwareness},
 };
@@ -38,6 +40,32 @@ impl RouterConfig {
             waiting_requests: self.worker_overload_waiting_requests,
             token_usage: self.worker_overload_token_usage,
         }
+    }
+
+    /// The overload limits of each role: those of the policy document
+    /// Grand Central runs in this gateway's own process
+    /// (`overload_limits`), under the overload switch in force. A role with
+    /// limits takes them in the place of [`Self::worker_overload_thresholds`];
+    /// a worker's own `overload` block still applies on top. None with no
+    /// such document, under a controller's address, or with the switch off.
+    ///
+    /// A start refuses a document whose limits its check refuses, so a
+    /// running gateway builds every limit its document lists. One it
+    /// cannot build is logged as an error and judges no worker.
+    pub fn worker_overload_limits(&self) -> RoleOverloadLimits {
+        let document = match &self.policy_spec {
+            Some(document) if self.grand_central && self.grand_central_address.is_none() => {
+                document
+            }
+            _ => return RoleOverloadLimits::default(),
+        };
+        if !self.overload_words_in_force().protection {
+            return RoleOverloadLimits::default();
+        }
+        document.role_overload_limits().unwrap_or_else(|error| {
+            tracing::error!(%error, "the policy document's overload limits judge no worker");
+            RoleOverloadLimits::default()
+        })
     }
 
     /// Every liveness budget this configuration carries: the stall, wedge and
@@ -107,6 +135,7 @@ impl RouterConfig {
             },
             circuit_breaker_enabled: !self.disable_circuit_breaker,
             overload_defaults: self.worker_overload_thresholds(),
+            overload_limits: self.worker_overload_limits(),
             health: self.health_check.to_protocol_config(),
             health_endpoint: self.health_check.endpoint.clone(),
             zmq_startup_timeout_secs: self.zmq_startup_timeout_secs,

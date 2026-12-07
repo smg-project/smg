@@ -4,12 +4,15 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
+    health::{
+        circuit_breaker::CircuitBreakerConfig,
+        overload::{OverloadLimits, OverloadThresholds, RoleOverloadLimits},
+    },
     identity::basic::BasicWorker,
     jobs::WorkerJobAsker,
     settings::RetryConfig,
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
-    worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
+    worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerLoadResponse, WorkerModels},
     workflow::{
         dp_info_from_labels,
         host::testing::{registration_settings, ProbingHost},
@@ -97,6 +100,7 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
             waiting_requests: Some(7),
             token_usage: Some(0.5),
         },
+        overload_limits: Default::default(),
         health: HealthCheckConfig {
             timeout_secs: 13,
             ..HealthCheckConfig::default()
@@ -138,6 +142,51 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
     assert!(!worker.resilience().circuit_breaker_enabled);
     let worker = worker.as_any().downcast_ref::<BasicWorker>().unwrap();
     assert_eq!(worker.circuit_breaker_config(), settings.circuit_breaker);
+}
+
+/// A registration hands its worker the overload limits the settings
+/// state for the worker's role, in the place of the default thresholds.
+#[tokio::test]
+async fn the_creation_hands_a_worker_its_roles_overload_limits() {
+    #[derive(Debug)]
+    struct Never;
+
+    impl OverloadLimits for Never {
+        fn crossed(&self, _: &WorkerLoadResponse, _: bool) -> Option<usize> {
+            None
+        }
+    }
+
+    let limits: Arc<dyn OverloadLimits> = Arc::new(Never);
+    let settings = crate::settings::RegistrationSettings {
+        overload_defaults: OverloadThresholds {
+            waiting_requests: Some(7),
+            token_usage: Some(0.5),
+        },
+        overload_limits: RoleOverloadLimits {
+            regular: Some(Arc::clone(&limits)),
+            ..RoleOverloadLimits::default()
+        },
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+    let mut data = local_data(
+        WorkerSpec::new("worker-a:9000"),
+        ConnectionMode::Grpc,
+        Arc::clone(&host),
+    );
+    data.discovered_labels = labels_of(&[("served_model_name", "m")]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let metadata = ctx.data.actual_workers.as_ref().unwrap()[0].metadata();
+    let held = metadata.overload_limits.as_ref();
+    assert!(held.is_some_and(|held| Arc::ptr_eq(held, &limits)));
+    assert_eq!(metadata.overload, OverloadThresholds::default());
 }
 
 #[tokio::test]

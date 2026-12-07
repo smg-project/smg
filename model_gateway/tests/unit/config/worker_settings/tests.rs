@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use openai_protocol::worker::HttpPoolConfig;
-use smg_grand_central::document::{OverloadSpec, PolicySpec};
+use smg_grand_central::document::{OverloadLimitsSpec, OverloadSpec, PolicySpec};
 use smg_worker::{
     connection::http_client::WorkerHttpClientCache,
     health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
@@ -162,6 +162,43 @@ fn a_supplied_documents_switch_decides_the_default_thresholds() {
         OverloadThresholds::default()
     );
     assert_eq!(under(false, false).worker_overload_thresholds(), stated);
+}
+
+/// Where Grand Central runs a supplied document in this process, each
+/// role that the document's `overload_limits` lists has its limits, and
+/// the registration settings carry them: a worker of that role takes them
+/// in the place of the two threshold settings. A role that lists none has
+/// none. Under a controller's address, with the option off, or with the
+/// document's switch off, no role has limits.
+#[test]
+fn a_supplied_documents_limits_reach_the_registration_settings() {
+    let under = |enabled: bool, grand_central: bool, address: Option<&str>| {
+        let mut document = PolicySpec::preset("round_robin").expect("a stock policy");
+        let mut overload = OverloadSpec::default();
+        overload.enabled = enabled;
+        document.bindings[0].overload = Some(overload);
+        document.overload_limits =
+            serde_json::from_value::<OverloadLimitsSpec>(serde_json::json!({
+                "decode": [{ "used": { "load.queued": 1 }, "capacity": 48 }],
+            }))
+            .expect("a well-formed section");
+        RouterConfig {
+            grand_central,
+            grand_central_address: address.map(str::to_owned),
+            policy_spec: Some(document),
+            ..gateway_config(true, Some(32), Some(0.9))
+        }
+    };
+    let config = under(true, true, None);
+    let limits = config.worker_overload_limits();
+    assert!(limits.decode.is_some());
+    assert!(limits.prefill.is_none() && limits.regular.is_none() && limits.encode.is_none());
+    let settings = config.registration_settings().overload_limits;
+    assert!(settings.decode.is_some() && settings.prefill.is_none());
+    assert!(!under(false, true, None).worker_overload_limits().any());
+    assert!(!under(true, false, None).worker_overload_limits().any());
+    let controlled = under(true, true, Some("http://controller:7000"));
+    assert!(!controlled.worker_overload_limits().any());
 }
 
 /// Each liveness budget comes from its own field.

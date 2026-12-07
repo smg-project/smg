@@ -97,6 +97,10 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
     };
     let admissions = BTreeMap::from([("held".to_owned(), least_admission())]);
     let tenants = BTreeMap::from([("acme".to_owned(), TenantSpec::default())]);
+    let overload_limits: OverloadLimitsSpec = serde_json::from_value(serde_json::json!({
+        "decode": [{ "used": { "load.queued": 1 }, "capacity": 48 }],
+    }))
+    .expect("a well-formed section");
     let changed = [
         (
             "admissions",
@@ -137,6 +141,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "index",
             PolicySpec {
                 index,
+                ..base.clone()
+            },
+        ),
+        (
+            "overload_limits",
+            PolicySpec {
+                overload_limits,
                 ..base.clone()
             },
         ),

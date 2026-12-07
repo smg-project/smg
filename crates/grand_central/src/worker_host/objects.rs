@@ -1886,7 +1886,7 @@ impl<G: Generation> Objects<G> {
     /// The routine leaves when the registry releases and swaps under one
     /// hold of that lock.
     fn release_verdict(&self, standing: &Arc<dyn Worker>, laid: &Arc<dyn Worker>) {
-        let judged = |object: &Arc<dyn Worker>| object.metadata().overload.is_enabled();
+        let judged = |object: &Arc<dyn Worker>| object.metadata().judges_overload();
         if !judged(standing) || judged(laid) {
             return;
         }

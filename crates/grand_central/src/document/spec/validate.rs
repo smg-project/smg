@@ -47,6 +47,7 @@ use crate::{
 mod admission;
 #[cfg(feature = "in-process")]
 mod load_limits;
+mod overload_limits;
 mod profile;
 
 /// A field path under construction, for the messages.
@@ -2844,6 +2845,14 @@ impl PolicySpec {
             asks_by_frames: catalog.states_places_by_frames(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        // The overload limits, judged at a worker's reports by a host that
+        // builds its workers from the document.
+        overload_limits::check_overload_limits(
+            self,
+            &signal_columns,
+            catalog.judges_overload_limits(),
+            &mut deferred,
+        )?;
         // The tenants' highest bands, beside the admissions that hold by
         // a band.
         check_tenants(self, stated.tenants && stated.priorities, &mut deferred)?;

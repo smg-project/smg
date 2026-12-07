@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, RoutingKeySpec,
-    SpecError, ViewSpec, API_VERSION,
+    BindingSpec, ExplainSpec, KeySourceSpec, OverloadLimitsSpec, PlanName, PlansSpec, PolicySpec,
+    RoutingKeySpec, SpecError, ViewSpec, API_VERSION,
 };
 use crate::policies;
 
@@ -90,6 +90,7 @@ impl PolicySpec {
             plugins: BTreeMap::new(),
             profiles,
             admissions: BTreeMap::new(),
+            overload_limits: OverloadLimitsSpec::default(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {

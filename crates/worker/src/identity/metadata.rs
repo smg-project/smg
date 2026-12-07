@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
-    health::overload::OverloadThresholds,
+    health::overload::{OverloadLimits, OverloadThresholds},
     identity::error::{WorkerError, WorkerResult},
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
@@ -62,6 +62,12 @@ pub struct WorkerMetadata {
     /// load monitor's ingestion predicate scores every report against these,
     /// so nothing on a request path re-resolves them.
     pub overload: OverloadThresholds,
+    /// The overload limits of the worker's role, where its host states
+    /// limits for that role ([`OverloadLimits`]): judged with
+    /// [`Self::overload`] at each load report. A role with limits takes
+    /// no default threshold, so [`Self::overload`] then holds what the
+    /// worker's registration states alone.
+    pub overload_limits: Option<Arc<dyn OverloadLimits>>,
     /// Whether the router speaks HTTP/2 prior knowledge to this worker:
     /// `spec.http_pool.http2` when declared, else negotiated at registration
     /// under `upstream_http2`.
@@ -121,6 +127,13 @@ impl DecodingLabels {
 }
 
 impl WorkerMetadata {
+    /// Whether a load report judges the worker's overload: it has a
+    /// threshold ([`Self::overload`]) or limits ([`Self::overload_limits`]).
+    /// Gates the monitor's polling for the verdict and every write of it.
+    pub fn judges_overload(&self) -> bool {
+        self.overload.is_enabled() || self.overload_limits.is_some()
+    }
+
     // ── Identity / transport ────────────────────────────────────────
 
     /// Get the bootstrap hostname for PD mode (parsed from URL at

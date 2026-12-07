@@ -815,12 +815,25 @@ pub struct HasRoomParams {
 /// The schema's pattern of a signal's name as a sum writes it: the
 /// family's name before the signal names' own pattern
 /// ([`SIGNAL_NAME_PATTERN`]), which is written once.
-fn signal_pattern() -> String {
+pub(super) fn signal_pattern() -> String {
     format!(
         "^{}{}",
         SIGNAL_FAMILY.replace('.', r"\."),
         SIGNAL_NAME_PATTERN.trim_start_matches('^')
     )
+}
+
+/// The fields an overload limit may sum: those a worker's load report
+/// states. A limit is judged at each report, so it reads no send of this
+/// host's and no request.
+pub(super) fn report_fields() -> Vec<&'static str> {
+    let mut names: Vec<_> = CostTerm::NAMES
+        .iter()
+        .filter(|(_, term)| term.reads_load())
+        .map(|&(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// The names `has-room` may sum: every term's, the request's size and its

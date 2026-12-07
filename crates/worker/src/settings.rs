@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "runtime")]
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::{
-    health::overload::OverloadThresholds,
+    health::overload::{OverloadThresholds, RoleOverloadLimits},
     worker::{HealthCheckConfig, WorkerType},
 };
 
@@ -150,6 +150,9 @@ pub struct RegistrationSettings {
     pub circuit_breaker_enabled: bool,
     /// Overload thresholds for signals the worker leaves unset.
     pub overload_defaults: OverloadThresholds,
+    /// Overload limits for each role. A role with limits takes them in the
+    /// place of [`Self::overload_defaults`].
+    pub overload_limits: RoleOverloadLimits,
     /// Health probe settings for a worker before its own overrides.
     pub health: HealthCheckConfig,
     /// Path a worker's HTTP health probe requests.

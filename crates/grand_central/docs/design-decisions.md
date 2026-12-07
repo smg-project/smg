@@ -371,6 +371,12 @@ What that leaves of a binding's block:
   At a standby's restore the snapshot's rows are built ahead of its generation: where that generation moves the word, a row it changes is built twice.
   A worker's own thresholds veto either way.
 
+- **A role's limits [built].**
+  The document's top level, not a binding, can state each worker role's overload limits (`overload_limits`): sums of a worker's load report, each against a capacity less a headroom, with a share it must fall under before the worker is let back.
+  A role that lists limits takes them in the place of the program's default; a worker's own thresholds still apply, and the switch above turns them off with the default.
+  A worker object still holds one set: its role's limits or the default, and its own values over them.
+  The host that builds its workers from the document it runs in its own process judges the limits at each load report, into the same veto; any other host refuses the section as not in its build.
+
 ### Decision 11: the crate in CI and in the published set
 
 **How does CI run the kept engine's own tests?**

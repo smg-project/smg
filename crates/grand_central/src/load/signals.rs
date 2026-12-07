@@ -344,11 +344,21 @@ impl SignalColumn {
         self.held(signals.0, 0).copied()
     }
 
+    /// Whether a value a report states under `unit` is taken for the
+    /// signal: its unit is the declared one, byte for byte, and the value
+    /// is in range ([`in_range`]). Every reader of a report's named values
+    /// asks it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn takes(&self, unit: &str, value: f64) -> bool {
+        self.unit() == unit && in_range(value)
+    }
+
     /// One value a report states for the row of `cells` at `position`
     /// under this column, in `unit`, sampled at `sampled_at_micros`, and
     /// whether it was written. It is written where a decision may read it:
-    /// the unit is the column's, byte for byte, and the value is in range
-    /// ([`in_range`]). A place outside the cells takes nothing.
+    /// where the column takes it ([`Self::takes`]). A place outside the
+    /// cells takes nothing.
     #[cfg(feature = "in-process")]
     pub(crate) fn write(
         &self,
@@ -358,7 +368,7 @@ impl SignalColumn {
         value: f64,
         sampled_at_micros: u64,
     ) -> bool {
-        if self.unit() != unit || !in_range(value) {
+        if !self.takes(unit, value) {
             return false;
         }
         let cell = SignalCell {

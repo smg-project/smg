@@ -66,6 +66,12 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 | `has_room` | One decision under a `has-room` rule the spec writes, beside the same profile without the rule. |
 | `load_report_reader` | A registered scorer's read of each row's load report: off the row, and through the view's reader. |
 
+### In `benches/load/`
+
+| Target | What it times |
+|---|---|
+| `overload_limits` (feature `in-process`) | One load report judged against a worker's overload limits: the threshold flags, the two flags as limits, and four limits, with signals aged and not. At one rank and eight. |
+
 ### In `benches/placement/`
 
 | Target | What it times |

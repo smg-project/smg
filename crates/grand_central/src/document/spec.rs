@@ -1101,6 +1101,133 @@ impl Default for OverloadSpec {
     }
 }
 
+/// The most overload limits one role lists.
+pub const MAX_OVERLOAD_LIMITS: usize = 4;
+
+/// The overload limits of the workers of each role, the document's
+/// `overload_limits`: rules over what a worker's load report states, each
+/// held against a capacity. A host that runs the document in its own
+/// process judges a worker's limits at each of its load reports, with the
+/// thresholds the worker's registration states, and latches the verdict
+/// into the overload veto that `not-overloaded` reads. Nothing on a
+/// request's path reads a limit.
+///
+/// A role that lists limits takes them in the place of the host's default
+/// thresholds (a gateway's `--worker-overload-waiting-requests` and
+/// `--worker-overload-token-usage`). A role that lists none keeps them. The
+/// bindings' `overload.enabled: false` switches the limits off with the
+/// default thresholds. Those two read as `load.queued` and
+/// `load.active_kv_permille` here: a queue of 48 requests is
+/// `{ used: { load.queued: 1 }, capacity: 48 }`, and a KV usage of 0.95
+/// `{ used: { load.active_kv_permille: 1 }, capacity: 950 }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct OverloadLimitsSpec {
+    /// The limits of a worker of no pair: at most 4.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_OVERLOAD_LIMITS))]
+    pub regular: Vec<OverloadLimit>,
+    /// The limits of a prefill worker: at most 4.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_OVERLOAD_LIMITS))]
+    pub prefill: Vec<OverloadLimit>,
+    /// The limits of a decode worker: at most 4.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_OVERLOAD_LIMITS))]
+    pub decode: Vec<OverloadLimit>,
+    /// The limits of an encode worker: at most 4.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_OVERLOAD_LIMITS))]
+    pub encode: Vec<OverloadLimit>,
+}
+
+impl OverloadLimitsSpec {
+    /// Each role's name, as the section spells it, with its limits.
+    pub fn roles(&self) -> [(&'static str, &[OverloadLimit]); 4] {
+        [
+            ("regular", &self.regular),
+            ("prefill", &self.prefill),
+            ("decode", &self.decode),
+            ("encode", &self.encode),
+        ]
+    }
+
+    /// Whether some role lists a limit.
+    pub fn any(&self) -> bool {
+        self.roles().iter().any(|(_, limits)| !limits.is_empty())
+    }
+}
+
+/// One overload limit: what a worker holds against what it can hold. A
+/// worker is vetoed where its sum is at or above its line, the capacity
+/// less the headroom. A vetoed worker is cleared where every limit's sum
+/// is under its reopen mark, `reopen` of the line. A limit whose values
+/// the worker's report lacks vetoes nothing and holds no veto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct OverloadLimit {
+    /// What a worker holds: names of its load report and their
+    /// coefficients, summed as `has-room` sums them. A name is a `load.`
+    /// field, or a signal the document declares, written `signal.<name>`.
+    /// At least one, and no coefficient is zero.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "minProperties" = 1,
+        "propertyNames" = {
+            "anyOf": [
+                { "enum": stages::report_fields() },
+                { "pattern": stages::signal_pattern() }
+            ]
+        },
+        "additionalProperties" = {
+            "type": "number",
+            "format": "double",
+            "minimum": -COST_PARAMETER_LIMIT,
+            "maximum": COST_PARAMETER_LIMIT,
+            "not": { "const": 0 }
+        }
+    ))]
+    pub used: BTreeMap<String, f64>,
+    /// What a worker can hold, in the units of `used`: a number above
+    /// zero, or a signal the document declares. A worker whose capacity
+    /// reads zero or less, or none, is not vetoed by the limit.
+    pub capacity: Capacity,
+    /// The share of the capacity kept free: from 0 to under 1.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
+    pub headroom: f64,
+    /// The share of the line under which a vetoed worker's sum clears the
+    /// limit: above 0, at most 1. Absent: 1, the veto clears under the
+    /// line, as the threshold flags' veto does.
+    #[serde(
+        default = "OverloadLimit::default_reopen",
+        skip_serializing_if = "OverloadLimit::reopens_by_default"
+    )]
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
+    pub reopen: f64,
+}
+
+impl OverloadLimit {
+    /// The share of its line at which a limit clears where the document
+    /// writes none: the line itself.
+    const REOPEN: f64 = 1.0;
+
+    const fn default_reopen() -> f64 {
+        Self::REOPEN
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn reopens_by_default(reopen: &f64) -> bool {
+        reopen.to_bits() == Self::REOPEN.to_bits()
+    }
+}
+
 /// What a document's bindings say of the overload switch, taken together
 /// ([`OverloadSpec::enabled`]). A host builds its workers with one default
 /// set of thresholds, so it reads the bindings' words as one
@@ -2344,6 +2471,10 @@ pub struct PolicySpec {
         "propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }
     ))]
     pub admissions: BTreeMap<String, Admission>,
+    /// The overload limits of the workers of each role
+    /// ([`OverloadLimitsSpec`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub overload_limits: OverloadLimitsSpec,
     /// What the document states of a tenant, by the tenant's id as
     /// `match.tenant` writes one: at least one character. At most 1,024
     /// ids. The key `"*"` stands beside them, for every request that no id
@@ -2737,6 +2868,7 @@ impl PolicySpec {
             plugins: BTreeMap::new(),
             profiles,
             admissions: BTreeMap::new(),
+            overload_limits: OverloadLimitsSpec::default(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: Vec::new(),

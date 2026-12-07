@@ -87,6 +87,7 @@ impl GrpcWorker {
             health_config: HealthCheckConfig::default(),
             health_endpoint: "/health".to_string(),
             overload: OverloadThresholds::default(),
+            overload_limits: None,
             // The binding's workers speak gRPC and never run the ZMQ startup handshake:
             // the bound is the router's default, and nothing reads it here.
             zmq_startup_timeout: Duration::from_secs(DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS),

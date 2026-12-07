@@ -4,6 +4,8 @@
 #[cfg(feature = "in-process")]
 pub(crate) mod load_report;
 pub(crate) mod load_report_reader;
+#[cfg(feature = "in-process")]
+pub(crate) mod overload_limits;
 pub(crate) mod signals;
 
 #[cfg(feature = "in-process")]

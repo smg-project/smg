@@ -452,6 +452,7 @@ pub struct StageRegistry {
     /// Whether the host issues session ids (`Self::issuing_session_ids`,
     /// in a build with the `in-process` feature).
     issues_session_ids: bool,
+    judges_overload_limits: bool,
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
@@ -583,6 +584,7 @@ impl StageRegistry {
             keys_by_binding: false,
             names_profiles: false,
             issues_session_ids: false,
+            judges_overload_limits: false,
             holds_labels: false,
             holds_requests: false,
             follows_first_decisions: false,
@@ -947,6 +949,32 @@ impl StageRegistry {
     /// Whether the host issues session ids.
     pub(crate) fn issues_session_ids(&self) -> bool {
         self.issues_session_ids
+    }
+
+    /// The catalog of a host that judges a document's overload limits. The
+    /// host owes one thing for the word: it builds its workers with the
+    /// limits of each one's role ([`PolicySpec::role_overload_limits`]),
+    /// from the document it runs in its own process, so its load monitor
+    /// judges them at each report. A gateway does, for the document it is
+    /// started with and runs itself.
+    ///
+    /// The validator takes a document's `overload_limits` over this
+    /// catalog. Over any other it refuses the section as not in this
+    /// build: under a host that does not judge them, no worker would be
+    /// vetoed by a limit. A build without the `in-process` feature builds
+    /// no limits, and no catalog that says so.
+    ///
+    /// [`PolicySpec::role_overload_limits`]: crate::document::PolicySpec::role_overload_limits
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn judging_overload_limits(mut self) -> Self {
+        self.judges_overload_limits = true;
+        self
+    }
+
+    /// Whether the host judges a document's overload limits.
+    pub(crate) fn judges_overload_limits(&self) -> bool {
+        self.judges_overload_limits
     }
 
     /// The catalog of a host that holds a labelled binding's requests to
@@ -1599,6 +1627,7 @@ impl fmt::Debug for StageRegistry {
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("issues_session_ids", &self.issues_session_ids)
+            .field("judges_overload_limits", &self.judges_overload_limits)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
             .field("follows_first_decisions", &self.follows_first_decisions)

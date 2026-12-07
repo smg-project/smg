@@ -466,7 +466,7 @@ async fn second_of_a_round(
 /// answers every chat with `counts` as its usage.
 async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    second_chat_at(limiting, &url, chat).await
+    Box::pin(second_chat_at(limiting, &url, chat)).await
 }
 
 /// The second answer of a round of `chat`s ([`second_of_a_round`]) through
@@ -603,7 +603,7 @@ async fn a_grpc_generation_that_stated_too_much_leaves_its_tenant_room() {
     let generation = &generation_of(IDS);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_generation(limiting, OUTPUT, generation).await
+        Box::pin(second_generation(limiting, OUTPUT, generation)).await
     });
 
     passes(Box::pin(second).await);
@@ -625,7 +625,7 @@ async fn a_grpc_generations_output_takes_its_tenants_budget() {
     let generation = &generation_of(IDS);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_generation(limiting, OUTPUT, generation).await
+        Box::pin(second_generation(limiting, OUTPUT, generation)).await
     });
 
     is_refused(Box::pin(second).await);
@@ -649,7 +649,7 @@ async fn an_http_chat_that_stated_too_much_leaves_its_tenant_room() {
     stated_too_much(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     passes(Box::pin(second).await);
@@ -674,7 +674,7 @@ async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     output_takes_the_budget(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     is_refused(Box::pin(second).await);

@@ -50,8 +50,9 @@ impl<G: Generation> ClassicLoadSink<G> {
 
     /// The absolute overload verdict of one load report (`None`: a poll that
     /// brought none, which clears the veto; absent means no opinion),
-    /// applied to `worker` under its effective thresholds (resolved at
-    /// registration; nothing happens while they are off). An edge is an
+    /// applied to `worker` under its effective thresholds and its role's
+    /// overload limits (resolved at registration; nothing happens while
+    /// it has neither). An edge is an
     /// INFO line with the report's figures, the thresholds and `source`:
     /// a worker vetoed by overload reads as "unavailable" in a refusal line
     /// exactly like one with an open breaker, and the breaker and the
@@ -64,11 +65,16 @@ impl<G: Generation> ClassicLoadSink<G> {
         load: Option<&WorkerLoadResponse>,
         source: &'static str,
     ) {
-        let overload = worker.metadata().overload;
-        if !overload.is_enabled() {
+        let metadata = worker.metadata();
+        if !metadata.judges_overload() {
             return;
         }
-        let verdict = load.is_some_and(|load| overload.is_overloaded(load));
+        let overload = metadata.overload;
+        // A vetoed worker is held by a limit down to its reopen mark.
+        let limit = load
+            .zip(metadata.overload_limits.as_deref())
+            .and_then(|(load, limits)| limits.crossed(load, worker.is_overloaded()));
+        let verdict = limit.is_some() || load.is_some_and(|load| overload.is_overloaded(load));
         if !self.worker_registry.set_worker_overloaded(worker, verdict) {
             return;
         }
@@ -76,6 +82,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             waiting_requests: load.map_or(0, WorkerLoadResponse::total_waiting_reqs),
             kv_pressure: load.map_or(0.0, WorkerLoadResponse::effective_kv_pressure),
             thresholds: overload,
+            limit,
         };
         log_overload_edge(worker.as_ref(), verdict, &reading, source);
     }

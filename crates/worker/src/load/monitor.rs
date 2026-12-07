@@ -1183,7 +1183,7 @@ impl<G: Generation> WorkerMonitor<G> {
             return true;
         }
         let routing_needs_load = self.sink.needs_loads();
-        let overload_needs_load = asked.any(|w| w.metadata().overload.is_enabled());
+        let overload_needs_load = asked.any(|w| w.metadata().judges_overload());
         routing_needs_load || self.engine_metrics || overload_needs_load
     }
 
@@ -3684,6 +3684,7 @@ mod native_loads_tests {
     mod poll_counts;
     use crate::{
         connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        health::overload::{OverloadLimits, RoleOverloadLimits},
         identity::basic::{ConnectionMode, WorkerLoadGuard, WorkerType},
         model_card::ModelCard,
         runtime::StallReason,
@@ -4235,6 +4236,117 @@ mod native_loads_tests {
             worker.is_overloaded()
         })
         .await;
+    }
+
+    /// Overload limits a host states for a worker's role, alone, judge it
+    /// as thresholds do: they open the poll gate under a load-blind
+    /// policy, and a report over a limit vetoes the worker.
+    #[tokio::test]
+    async fn overload_limits_alone_start_load_polling_and_veto() {
+        /// Over its one limit where the report's mean token usage is at or
+        /// above the share.
+        #[derive(Debug)]
+        struct UsageAtLeast(f64);
+
+        impl OverloadLimits for UsageAtLeast {
+            fn crossed(&self, load: &WorkerLoadResponse, _vetoed: bool) -> Option<usize> {
+                (load.effective_token_usage() >= self.0).then_some(0)
+            }
+        }
+
+        let stub = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let limits: Arc<dyn OverloadLimits> = Arc::new(UsageAtLeast(0.2));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&stub.url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .overload_limits(RoleOverloadLimits {
+                    regular: Some(limits),
+                    ..RoleOverloadLimits::default()
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        assert!(!worker.metadata().overload.is_enabled());
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        monitor.start_event_loop();
+
+        wait_until("token usage 0.25 to cross the 0.2 limit", || {
+            worker.is_overloaded()
+        })
+        .await;
+        assert_eq!(registry.overloaded_worker_count("a"), 1);
+    }
+
+    /// The sink hands a role's limits the worker's own overload flag, so a
+    /// worker kept out for any cause is held by a limit's reopen band: a
+    /// limit that holds only a vetoed worker keeps the flag a registered
+    /// threshold set, though its own line was never crossed.
+    #[tokio::test]
+    async fn a_vetoed_worker_is_held_by_its_limits_reopen_band() {
+        /// Holds a worker only while it is vetoed, and counts the calls
+        /// that told it so.
+        #[derive(Debug, Default)]
+        struct HoldsTheVetoed(AtomicUsize);
+
+        impl OverloadLimits for HoldsTheVetoed {
+            fn crossed(&self, _load: &WorkerLoadResponse, vetoed: bool) -> Option<usize> {
+                if !vetoed {
+                    return None;
+                }
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(0)
+            }
+        }
+
+        let stub = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let limits = Arc::new(HoldsTheVetoed::default());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&stub.url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .overload_limits(RoleOverloadLimits {
+                    regular: Some(Arc::clone(&limits) as Arc<dyn OverloadLimits>),
+                    ..RoleOverloadLimits::default()
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        // The loop's start resets every flag: the worker is kept out by
+        // another cause after it, until a report reaches the limit with the
+        // veto standing (a poll under way can clear it as it is set).
+        monitor.start_event_loop();
+        wait_until("a report to reach the limit of a vetoed worker", || {
+            let reached = limits.0.load(Ordering::Relaxed) > 0;
+            if !reached {
+                registry.set_worker_overloaded(&worker, true);
+            }
+            reached
+        })
+        .await;
+        // No other cause sets the flag from here: a later report finds the
+        // worker still vetoed only because the band held it.
+        wait_until("a second report to find the worker held", || {
+            limits.0.load(Ordering::Relaxed) > 1
+        })
+        .await;
+        assert!(worker.is_overloaded(), "the band holds the vetoed worker");
+        assert_eq!(registry.overloaded_worker_count("a"), 1);
     }
 
     /// With protection off and no spec block the feature is off: an engine
