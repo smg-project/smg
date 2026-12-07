@@ -1,6 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionMessage,
-    common::{StreamOptions, StringOrArray},
+    common::{ChatLogProbs, StreamOptions, StringOrArray},
     responses::ReasoningEffort,
 };
 
@@ -519,6 +519,89 @@ fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
         Some(1.1),
         "repetition_penalty crosses as set"
     );
+}
+
+#[test]
+fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
+    let asked = ResponsesRequest {
+        input: ResponseInput::Text("What is 2+2?".to_string()),
+        model: "local-model".to_string(),
+        include: Some(vec![IncludeField::MessageOutputTextLogprobs]),
+        top_logprobs: Some(2),
+        ..Default::default()
+    };
+    let chat = responses_to_chat(&asked).unwrap();
+    assert!(chat.logprobs, "the include entry asks for logprobs");
+    assert_eq!(chat.top_logprobs, Some(2), "top_logprobs crosses as set");
+
+    let count_alone = ResponsesRequest {
+        include: None,
+        ..asked.clone()
+    };
+    assert!(
+        !responses_to_chat(&count_alone).unwrap().logprobs,
+        "top_logprobs alone attaches none"
+    );
+
+    let streamed = ResponsesRequest {
+        stream: Some(true),
+        ..asked
+    };
+    assert!(
+        !responses_to_chat(&streamed).unwrap().logprobs,
+        "a streamed answer's events have no member for them"
+    );
+}
+
+#[test]
+fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
+    let logprobs: ChatLogProbs = serde_json::from_value(serde_json::json!({
+        "content": [{
+            "token": "Hi",
+            "logprob": -0.25,
+            "bytes": [72, 105],
+            "top_logprobs": [{"token": "Hey", "logprob": -1.5, "bytes": [72, 101, 121]}]
+        }]
+    }))
+    .expect("the chat logprobs parse");
+    let chat_response = ChatCompletionResponse::builder("chatcmpl_logprobs", "test-model")
+        .choices(vec![ChatChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: "assistant".to_string(),
+                content: Some("Hi".to_string()),
+                refusal: None,
+                annotations: Vec::new(),
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: Some(logprobs),
+            finish_reason: Some("stop".to_string()),
+            matched_stop: None,
+            hidden_states: None,
+        }])
+        .usage(Usage::from_counts(5, 1))
+        .build();
+
+    let response = chat_to_responses(
+        &chat_response,
+        &ResponsesRequest::default(),
+        None,
+        Some("resp_logprobs".to_string()),
+    )
+    .expect("chat response should convert");
+    let wire = serde_json::to_value(response).expect("response should serialize");
+    let logprobs = &wire["output"][0]["content"][0]["logprobs"];
+    assert_eq!(
+        logprobs.as_array().map(Vec::len),
+        Some(1),
+        "one entry a token: {logprobs}"
+    );
+    assert_eq!(logprobs[0]["token"], "Hi");
+    assert_eq!(logprobs[0]["logprob"], -0.25);
+    assert_eq!(logprobs[0]["bytes"], serde_json::json!([72, 105]));
+    assert_eq!(logprobs[0]["top_logprobs"][0]["token"], "Hey");
+    assert_eq!(logprobs[0]["top_logprobs"][0]["logprob"], -1.5);
 }
 
 #[test]

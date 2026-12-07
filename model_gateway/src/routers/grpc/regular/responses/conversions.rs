@@ -15,8 +15,8 @@ use openai_protocol::{
         MessageContent,
     },
     common::{
-        ContentPart, FunctionCallResponse, ImageUrl, JsonSchemaFormat, ResponseFormat, Tool,
-        ToolCall, ToolChoice, ToolChoiceValue, Usage,
+        ChatLogProbs, ContentPart, FunctionCallResponse, ImageUrl, JsonSchemaFormat,
+        ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, Usage,
     },
     profile::ProviderProfile,
     responses::{
@@ -594,6 +594,15 @@ fn chat_request(
             None
         },
         parallel_tool_calls: req.parallel_tool_calls,
+        // The output text holds logprobs where `include` names them, and
+        // `top_logprobs` alone attaches none, as the public API reads them.
+        // A streamed answer's events have no member for them, so a streamed
+        // request does not ask the engine for them.
+        logprobs: !is_streaming
+            && req
+                .include
+                .as_ref()
+                .is_some_and(|f| f.contains(&IncludeField::MessageOutputTextLogprobs)),
         top_logprobs: req.top_logprobs,
         top_p: req.top_p,
         // The engine's stop list and the gateway's own trim of a matched
@@ -1007,7 +1016,7 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
         content: vec![ResponseContentPart::OutputText {
             text: content.clone(),
             annotations: vec![],
-            logprobs: choice.logprobs.clone(),
+            logprobs: choice.logprobs.as_ref().and_then(output_text_logprobs),
         }],
         status: if matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) {
             "in_progress"
@@ -1017,6 +1026,19 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
         .to_string(),
         phase: None,
     })
+}
+
+/// A choice's logprobs in the form the Responses API gives an output text:
+/// the list of token entries itself, where the chat form holds that list in
+/// an object beside `refusal`.
+fn output_text_logprobs(logprobs: &ChatLogProbs) -> Option<ChatLogProbs> {
+    match logprobs {
+        ChatLogProbs::Detailed { content, .. } => {
+            let entries = serde_json::to_value(content.as_ref()?).ok()?;
+            Some(ChatLogProbs::Raw(entries))
+        }
+        raw @ ChatLogProbs::Raw(_) => Some(raw.clone()),
+    }
 }
 
 /// The assistant's tool calls as output items, in their order; a call to a
