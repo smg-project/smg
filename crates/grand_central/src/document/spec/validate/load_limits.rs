@@ -33,7 +33,7 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionBand, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_BANDS,
+        BindingSpec, PolicySpec, SpecError, MAX_ADMISSION_BANDS,
     },
     engine::framework::{
         admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
@@ -245,18 +245,16 @@ pub(super) fn admitted_of(
                 queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
                 starvation_threshold_ms: entry.starvation_threshold_ms.unwrap_or(0),
                 queue_size: entry.queue_size.unwrap_or(queue_size),
+                queue_order: entry.queue_order.unwrap_or_default(),
                 reserved_share: entry.reserved_share,
             };
-            let entries = BandEntries::of(admission.bands.iter().map(entry));
-            let orders = admission.bands.iter().map(|entry| entry.queue_order);
-            let orders = orders.map(|order| order == Some(QueueOrder::FirstFit));
             let hold = Hold {
                 enforce,
                 share: if reads_share { admission.share } else { 1.0 },
                 queue_timeout_ms,
                 queue_size,
                 retry_after_s: (least, most.max(least)),
-                entries: entries.choosing(orders),
+                entries: BandEntries::of(admission.bands.iter().map(entry)),
             };
             admitted.admit(name, bands, rules, hold, places());
         }

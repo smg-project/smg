@@ -17,14 +17,23 @@ const LARGE: Part = Part {
 };
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second and reserves nothing.
+/// a second, reserves nothing and is `fifo`.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
+        queue_order: QueueOrder::Fifo,
         reserved_share: 0.0,
+    }
+}
+
+/// [`entry`] with the order `first-fit`.
+fn first_fit(bands: (i32, i32)) -> BandTerms {
+    BandTerms {
+        queue_order: QueueOrder::FirstFit,
+        ..entry(bands)
     }
 }
 
@@ -32,9 +41,15 @@ fn entry(bands: (i32, i32)) -> BandTerms {
 /// tokens at the most and holds 64 tickets. It lists an entry for each
 /// range of `entries`, with whether the entry's order is `first-fit`.
 fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
-    let listed = BandEntries::of(entries.iter().map(|(bands, _)| entry(*bands)));
+    let listed = entries.iter().map(|&(bands, chooses)| {
+        if chooses {
+            first_fit(bands)
+        } else {
+            entry(bands)
+        }
+    });
     let pool = Pool {
-        entries: listed.choosing(entries.iter().map(|(_, first_fit)| *first_fit)),
+        entries: BandEntries::of(listed),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -334,9 +349,8 @@ fn a_look_judges_a_part_under_its_bands_ceiling() {
         reserved_share: 0.5,
         ..entry((-10, -1))
     };
-    let listed = BandEntries::of([entry((-100, -100)), reserving]);
     let pool = Pool {
-        entries: listed.choosing([true, false]),
+        entries: BandEntries::of([first_fit((-100, -100)), reserving]),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -381,16 +395,18 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
 #[test]
 fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
-    let listed = || BandEntries::of([entry(low), entry(high)]);
     assert!(!BandEntries::NONE.chooses());
-    assert!(!listed().chooses());
-    assert!(!listed().choosing([false, false]).chooses());
+    let plain = BandEntries::of([entry(low), entry(high)]);
+    assert!(!plain.chooses() && !plain.walks());
 
-    let second = listed().choosing([false, true]);
+    let second = BandEntries::of([entry(low), first_fit(high)]);
     assert!(second.chooses());
-    assert_eq!(second.first_fit(-50), Some(500), "its entry's threshold");
-    assert_eq!(second.first_fit(-100), None, "its entry is `fifo`");
-    assert_eq!(second.first_fit(0), None, "no entry names it");
+    assert!(second.walks(), "its first tickets go by arrival");
+    assert!(!second.every_turn());
+    let threshold = 500;
+    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, threshold));
+    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, threshold));
+    assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
 }
 
 /// A look writes no sum, so its room may go to another request ahead of
