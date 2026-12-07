@@ -1,4 +1,4 @@
-//! The KV index beside the worker objects (design 5.1, the KV index row):
+//! The KV index beside the worker objects (design 10.1, the cache index row):
 //! one event-fed index a model, each an instance of the `kv-index` crate's
 //! chain index. The worker host writes no index code of its own.
 //!
