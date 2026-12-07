@@ -78,7 +78,7 @@ use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
         framework::admission::{
-            booked::{Left, Under},
+            booked::{Booked, Left, Under},
             BandEntries, LoadLimits, Part, TicketEnd, DECODES,
         },
         view::Phase,
@@ -104,11 +104,10 @@ pub(crate) trait Room {
     /// Whether `part` would stand booked on the load limits of `pools`
     /// now, with no sum written: the look that a turn takes at a ticket
     /// which may pass an earlier one. `band` is the band of the part's
-    /// request, as [`Self::book`] reads it. A room that takes no such look
-    /// says no.
-    fn candidate(&self, _part: Part, _pools: u8, _band: i32) -> bool {
-        false
-    }
+    /// request, as [`Self::book`] reads it. Every room answers it itself:
+    /// a look that said no by default would turn `first-fit` into `fifo`
+    /// with no word.
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
     /// Whether a pool of the load limits holds no worker at all.
@@ -189,45 +188,11 @@ impl Room for LoadLimits {
     }
 
     fn book(&self, part: Part, pools: u8, band: i32) -> bool {
-        // A band that an entry's reserve lies over books under its own
-        // ceiling. An admission that reserves nothing pays this one test.
-        let entries = &self.hold().entries;
-        if entries.reserves() {
-            let level = entries.level_of(band);
-            return if self.sized() {
-                let part = Left(part);
-                Self::book(self, Under { part, level }, pools)
-            } else {
-                Self::book(self, Under { part, level }, pools)
-            };
-        }
-        // The load limits say which kind of part a ticket's is. One that
-        // load limits of another term issued, kept across a pushed
-        // document, states no tokens left to prefill: such load limits
-        // count it whole.
-        if self.sized() {
-            return Self::book(self, Left(part), pools);
-        }
-        Self::book(self, part, pools)
+        counted::<Books>(self, part, pools, band)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
-        // A ticket's part is judged as its booking counts it: under its
-        // band's own ceiling where an entry's reserve lies over the band.
-        let entries = &self.hold().entries;
-        if entries.reserves() {
-            let level = entries.level_of(band);
-            return if self.sized() {
-                let part = Left(part);
-                Self::candidate(self, Under { part, level }, pools)
-            } else {
-                Self::candidate(self, Under { part, level }, pools)
-            };
-        }
-        if self.sized() {
-            return Self::candidate(self, Left(part), pools);
-        }
-        Self::candidate(self, part, pools)
+        counted::<Looks>(self, part, pools, band)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -266,6 +231,57 @@ impl Room for LoadLimits {
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
         Self::ended(self, band, end, waited);
     }
+}
+
+/// What judges a ticket's part once [`counted`] said which kind of part it
+/// is: the booking, or the look that writes no sum.
+trait Judges {
+    /// Whether `part` holds on the load limits of `pools`.
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool;
+}
+
+/// The booking ([`LoadLimits::book`]).
+struct Books;
+
+impl Judges for Books {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.book(part, pools)
+    }
+}
+
+/// The look ([`LoadLimits::candidate`]).
+struct Looks;
+
+impl Judges for Looks {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.candidate(part, pools)
+    }
+}
+
+/// Has `J` judge a ticket's `part` as `load_limits` count it for a request
+/// of `band`. The room's booking and its look share this one dispatch, so
+/// a look judges a part as the booking behind it counts it.
+fn counted<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8, band: i32) -> bool {
+    // A band that an entry's reserve lies over is counted under its own
+    // ceiling. An admission that reserves nothing pays this one test.
+    let entries = &load_limits.hold().entries;
+    if entries.reserves() {
+        let level = entries.level_of(band);
+        return if load_limits.sized() {
+            let part = Left(part);
+            J::judge(load_limits, Under { part, level }, pools)
+        } else {
+            J::judge(load_limits, Under { part, level }, pools)
+        };
+    }
+    // The load limits say which kind of part a ticket's is. One that
+    // load limits of another term issued, kept across a pushed
+    // document, states no tokens left to prefill: such load limits
+    // count it whole.
+    if load_limits.sized() {
+        return J::judge(load_limits, Left(part), pools);
+    }
+    J::judge(load_limits, part, pools)
 }
 
 /// The document in force, as the file asks it for an order's room.
