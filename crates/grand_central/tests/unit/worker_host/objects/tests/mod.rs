@@ -678,7 +678,10 @@ pub(crate) fn stored_chain(
 /// group, through its lane at rank 0: a state group, number 1, whose
 /// blocks are `width` tokens wide. The view names the main blocks that
 /// the batch `chain` stored for `contents` ([`stored_chain`]), and the
-/// group retains the block that ends on each main block of `ends`.
+/// group retains the block that ends on each main block of `ends`. Its one
+/// caller is a case of the stock controller, so it is built with that
+/// feature alone.
+#[cfg(feature = "controller")]
 pub(crate) fn stored_state_group(
     tables: &KvTables,
     row: WorkerId,
