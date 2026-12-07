@@ -2868,6 +2868,9 @@ impl Table {
 
     /// The list's warming rows at the request's instant, into `warming`.
     /// In place in both namings: a list with none costs a test, not a call.
+    /// A request of text is named them as any other: the warm-up stage
+    /// takes no turn at it, and a picker that joins named rows to its draw
+    /// still compares them by the profile's other stages.
     #[inline(always)]
     fn name_warming(
         &self,

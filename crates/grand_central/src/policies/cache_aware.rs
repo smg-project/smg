@@ -1463,6 +1463,14 @@ impl Scorer for KvPressure {
 /// has anything in flight. When the stage takes a request its worker scores
 /// `1.0` and every other `0.0`; otherwise every row scores alike. A fleet
 /// with no warming worker returns before any counter moves.
+///
+/// The stage takes its turn where the classic policy warms: on that
+/// policy's road of cache events, which a request with token ids takes
+/// over a model whose index holds a block. A request hashed by its text
+/// scores every row alike, and so does one that states no prompt: the
+/// stage tells a miss by the blocks the index's events state, and such a
+/// request states none on any row. Over a column none of whose workers
+/// the index holds a block for, nobody warms.
 #[derive(Debug)]
 pub struct WarmupSlice {
     secs_micros: u64,
@@ -1627,6 +1635,17 @@ impl WarmupSlice {
     /// How a pass tells a warming row over a host's column: `None` when
     /// nobody warms. It takes one pass over the column. The fleet's median
     /// is read only where its smallest index is thin against its largest.
+    ///
+    /// Nobody warms over a column none of whose workers the index holds a
+    /// block for, whatever their ages. A column says nothing of its
+    /// model's index, and a list whose model's index holds no block is on
+    /// the classic policy's tree roads, which warm nobody: a pair's side
+    /// reads such a column. One other list reads the same: its workers
+    /// hold no block while workers outside it do. The classic policy is on
+    /// its road of cache events there and slices a miss to a young worker,
+    /// and this pass does not. A host that names its rows knows its index,
+    /// and rules such a list by the rule it is handed
+    /// ([`Scorer::warm_up_rule`]): its young rows warm.
     #[inline(always)]
     fn ruled(&self, column: &[AffinityFacts]) -> Option<Warm<'static>> {
         let mut smallest = u32::MAX;
@@ -1637,7 +1656,7 @@ impl WarmupSlice {
             largest = largest.max(held.indexed_blocks);
             young += usize::from(self.is_young(held));
         }
-        if largest == 0 && young == 0 {
+        if largest == 0 {
             return None;
         }
         // Even the largest index is too low a level to make anyone thin
@@ -1662,10 +1681,11 @@ impl WarmupSlice {
     /// A thin worker is one whatever the fleet's age; workers warming only
     /// because they are young are ones only when the fleet is not all
     /// young. A host that named the rows ruled the same where it derived
-    /// them, or named none (the in-process engine, for a single request
-    /// under an index that holds no block): the pass walks its list beside
-    /// the kept rows of a pool read whole, and searches it a row behind a
-    /// draw (`DRAWN`).
+    /// them, but over a list of no size, whose young rows it names and a
+    /// column's pass does not ([`Self::ruled`]). Or it named none (the
+    /// in-process engine, for a single request under an index that holds
+    /// no block): the pass walks its list beside the kept rows of a pool
+    /// read whole, and searches it a row behind a draw (`DRAWN`).
     fn warming<'a, const DRAWN: bool>(
         &'a self,
         warm: Warm<'a>,
@@ -1904,7 +1924,17 @@ impl ReadsLoad for WarmupSlice {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        if self.share <= 0.0 || self.gates.kv_imbalanced(candidates, kept, load) {
+        // A request that gives no token ids takes no turn: one hashed by
+        // its text, and one that states no prompt, neither a size nor a
+        // block. The classic policy warms on its road of cache events
+        // alone, and sends such a request to its string tree. The stage
+        // tells a miss by the blocks the index's events state, so the
+        // request would be a miss on every row, whatever was sent. Token
+        // ids under one block state their size and keep their turn, as
+        // that policy warms them.
+        let no_ids = facts.hash_kind == HashKind::Text
+            || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
+        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept, load) {
             return neutral(out);
         }
         // The rows a host named answer out of line, so a pass over a column

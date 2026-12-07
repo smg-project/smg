@@ -1,5 +1,5 @@
 use super::{
-    super::{Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
 #[cfg(feature = "in-process")]
@@ -8,7 +8,7 @@ use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
         decision::Targets,
-        view::{Candidate, RequestFacts},
+        view::{Candidate, PoolFacts, RequestFacts},
     },
     stages::{
         filters::{Healthy, NotOverloaded, NotTried},
@@ -1544,4 +1544,80 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
     assert_eq!(capped.follow_settled(0, key, clock, |_| Some(0)), None);
     assert_eq!(table.held(key), stood, "a cap: nothing is written");
     assert_eq!(reads, 0, "a cap: no clock is read");
+}
+
+/// A scorer of the listed scorer's name that says one word the listed
+/// type does not say: the word its field names. Every other word is
+/// [`Named`]'s.
+#[derive(Debug)]
+struct Says(&'static str);
+
+/// The scope [`Says`] states where its word is a scope. It opens and
+/// closes nothing.
+#[derive(Debug)]
+struct Idle;
+
+impl DecisionScope for Idle {
+    fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+    fn close(&self) {}
+}
+
+impl Lifecycle for Says {
+    fn hears(&self) -> EventSet {
+        if self.0 == "a lease" {
+            EventSet::LEASE
+        } else {
+            EventSet::NONE
+        }
+    }
+}
+
+impl Scorer for Says {
+    fn name(&self) -> &'static str {
+        "least-cost"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        self.0 == "a report"
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        (self.0 == "a scope").then_some(&Idle as &dyn DecisionScope)
+    }
+
+    fn owns(&self) -> bool {
+        self.0 == "a request"
+    }
+}
+
+/// The gate asks a scorer of the listed name each word that puts the
+/// listed type on the list, and leaves it unasked only where it says all
+/// four. A host's scorer that answers the listed name and says each word
+/// is left unasked beside the rotation's picker
+/// ([`a_name_is_read_only_where_the_builder_says_whose_the_stages_are`]).
+/// One that hears a lease, refuses a row by a report, states a scope or
+/// owns a request stays in the way under the same name: a type that a
+/// later build makes under it is asked whole until it says all four.
+#[test]
+fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
+    for word in ["a lease", "a report", "a scope", "a request"] {
+        let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
+        profile.filters = vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(NotTried),
+        ];
+        profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
+        let binding = Binding::of("*".to_owned(), 0);
+        let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+        engine.leave_unasked(&[None]);
+        let place = engine.place_for(MODEL, Phase::Single);
+        assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
+    }
 }

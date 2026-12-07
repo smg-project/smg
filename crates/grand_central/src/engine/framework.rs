@@ -5458,16 +5458,26 @@ impl Engine {
     /// it asked its build for: the build makes the type that reads sends
     /// where a term names one. A profile any stage of which asked for
     /// that count is asked whole. The type that reads a signal says that
-    /// it reads the signal cells ([`Needs::signal_cells`]). A profile of
-    /// no scorer is said the same word, and nothing reads it there: no
-    /// scorer of it can stand in the way.
+    /// it reads the signal cells ([`Needs::signal_cells`]). The gate asks
+    /// each scorer the four words that put the listed type on its list
+    /// too: it hears no word of a lease, refuses no row by a report,
+    /// states no scope and owns no request. So a type that a later build
+    /// makes under that name is asked whole until it says all four. A
+    /// profile of no scorer is said the same word, and nothing reads it
+    /// there: no scorer of it can stand in the way.
     ///
     /// The one reader of the two lists, asked once a build. An engine
     /// built in code is not asked: a stage of any name there may be its
     /// host's own.
     pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
         let only_scores = |stage: &WeightedScorer| {
-            stage.scorer.name() == ONLY_SCORES && !stage.scorer.needs().signal_cells
+            let scorer = &stage.scorer;
+            scorer.name() == ONLY_SCORES
+                && !scorer.needs().signal_cells
+                && !scorer.hears().intersects(EventSet::LEASE)
+                && !scorer.refuses_by_reports()
+                && scorer.scope().is_none()
+                && !scorer.owns()
         };
         let profiles = self.profiles.iter().zip(sent_of);
         for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {

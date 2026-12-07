@@ -162,7 +162,8 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
 A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
-While the model's index of cache events is empty, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) warms nobody.
+While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
+A request of text, or one that states no prompt, warms nobody either.
 
 ## `prefix_hash`
 
