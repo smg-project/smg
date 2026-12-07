@@ -6,6 +6,10 @@ The controller is the `smg-grand-central` binary.
 It keeps the worker list, the policy spec and one set of request counts for all the gateways.
 For one gateway by itself, run Grand Central in the gateway's own process: see [Run Grand Central inside the gateway](run-in-the-gateway.md).
 
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
 [Run the service](service.md) is the reference behind this page: it lists every flag and every call.
 [The glossary](glossary.md#as-a-service) explains the terms.
 
@@ -316,8 +320,15 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding. It takes the field on a `single` binding. |
+| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
+| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
+| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
+| Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
+| Reach a worker over ZMQ | A controller reads nothing from a worker that serves the ZMQ wire alone, and sends it no health probe. |
+| Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
+| Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
+| Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |

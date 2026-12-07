@@ -6,6 +6,11 @@ With no controller, the stock gateway decides in its own process.
 Under `--grand-central-address` the gateway follows the service's worker list, and runs the policy spec that the service pushes.
 It asks the service for a single request's worker, for a pair's two workers, and for an encode request's pair with its encoders.
 
+A gateway that asks the service runs in *remote mode*.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
 This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 [Run Grand Central as a service](run-as-a-service.md) has the operator's steps.

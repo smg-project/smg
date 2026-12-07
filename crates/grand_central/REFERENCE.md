@@ -72,6 +72,11 @@ What feeds each signal, and the views a host supplies, stand on [the embedding p
 The standalone service stands on [a page of its own](docs/service.md): its flags, its worker discovery, the calls it serves and the client a host calls it with.
 A host that decides in its own process reads [Embed the engine](docs/embedding.md).
 
+An SMG gateway that asks the service runs in *remote mode*.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](docs/run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](docs/what-works-where.md) list the limits.
+
 An SMG gateway under the service places its pair router's token count itself.
 [A gateway that calls the service](docs/service.md#a-gateway-that-calls-the-service) says why.
 
