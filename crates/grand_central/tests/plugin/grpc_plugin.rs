@@ -12,7 +12,8 @@
 //! `connection.rs`, `stages.rs`, `budgets.rs`, `stream.rs`, `lifecycle.rs`,
 //! `exposure.rs`, `measurement.rs` and `named.rs` (a plugin a document
 //! names). This file holds what they share: the
-//! loads, the profiles and the decisions over the served plugin.
+//! loads, the profiles and the decisions over the served plugin, and a timed
+//! case's witness of a held runner.
 #![expect(
     clippy::expect_used,
     reason = "the served plugin, the certificates and the loads run inside the tests; a failure there is the test's failure"
@@ -30,7 +31,10 @@ mod support {
     pub mod wasm_guest;
 }
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "wasm")]
 use smg_grand_central::plugins::wasm;
@@ -113,6 +117,72 @@ fn load(runtime: &Arc<Runtime>, served: &TestPlugin, name: &str) -> Arc<Plugin> 
 )]
 fn made_again(case: &str, why: &str) {
     println!("{case}: made again in this run: {why}");
+}
+
+/// A run that a held runner kept from its proof says so: the one line of a
+/// run that asserts no count, with what its witness read, so a row of runs
+/// can say in how many a hold reached a case. The line goes to the standard
+/// error by its handle, in every run: the test harness keeps what a passing
+/// case prints to itself, and this line is the only trace of a run that
+/// gave no verdict.
+fn excused(case: &str, why: &str) {
+    use std::io::Write as _;
+
+    // Not the print macros: the harness captures those.
+    drop(writeln!(
+        std::io::stderr(),
+        "{case}: a count is not asserted in this run: {why}"
+    ));
+}
+
+/// The I/O thread's tick: how long it sleeps between two stamps of its
+/// witness under a frame in flight.
+const A_TICK: Duration = Duration::from_millis(1);
+
+/// What a hold of the runner is to a timed case: the I/O thread's promise.
+/// A thread that wakes from a tick's sleep this late was kept off its core
+/// for as long as a stall takes.
+const A_HOLD: Duration = Duration::from_millis(4);
+
+/// A timed case's witness of a held runner: the ticks of its own thread,
+/// and how many of them the runner made late.
+///
+/// The plugin's counts cannot be that witness: they are what the case
+/// judges. The deciding thread waits for its plugin off the CPU by design,
+/// so its time off the CPU over a decision, the WebAssembly cases' witness,
+/// says little here. A tick of its own says it plainly: the thread sleeps
+/// as the I/O thread does under a frame, and what it sleeps past the tick,
+/// the runner kept it off its core.
+#[derive(Debug, Default)]
+struct Wakes {
+    /// The ticks the thread slept.
+    slept: u32,
+    /// Those it woke from a hold or more late ([`A_HOLD`]).
+    late: u32,
+    /// How late it woke at the most, from any of its ticks.
+    latest: Duration,
+}
+
+impl Wakes {
+    /// Sleeps one tick on the calling thread and reads how late it wakes.
+    fn tick(&mut self) {
+        let asked = Instant::now();
+        std::thread::sleep(A_TICK);
+        let late = asked.elapsed().saturating_sub(A_TICK);
+        self.slept += 1;
+        self.late += u32::from(late >= A_HOLD);
+        self.latest = self.latest.max(late);
+    }
+
+    /// Whether the ticks are a held runner's: a tenth of them or more
+    /// ended a hold late. Tried on one core beside heavier neighbours, where
+    /// the I/O thread stalls under nearly every frame, a quarter of this
+    /// thread's ticks or more ended that late. Beside neighbours of its own
+    /// weight, where that thread seldom stalls, fewer than one in thirty
+    /// did: a few late wakes of a run are no held runner.
+    fn of_a_held_runner(&self) -> bool {
+        self.late > 0 && self.late * 10 >= self.slept
+    }
 }
 
 /// The loads of the one WebAssembly guest a case makes at most.
