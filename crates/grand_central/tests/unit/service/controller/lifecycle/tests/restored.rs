@@ -59,11 +59,24 @@ pub(super) fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
     pages
 }
 
-/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does:
+/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does
+/// behind a `Hello` that does not say it states all its gateway holds:
 /// the inverse rule, then each step. How many leases stand.
 pub(super) fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
+    restored_behind(store, pages, false, now)
+}
+
+/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does
+/// behind a `Hello` whose word `states_all` is: the inverse rule, then
+/// each step. How many leases stand.
+pub(super) fn restored_behind(
+    store: &MemoryStore,
+    pages: &Pages,
+    states_all: bool,
+    now: Instant,
+) -> u32 {
     let hand = open(store, GATEWAY);
-    release_unlisted(store, &hand, pages, || false);
+    release_unlisted(store, &hand, pages, states_all, || false);
     let steps = pages.steps();
     steps
         .map(|step| restore(store, &hand, |_, _| true, step, now))
@@ -408,7 +421,7 @@ fn a_dispatched_lease_outlasts_every_lay_behind_it_while_another_thread_works() 
 /// list, the single that stands dispatched is released as expired and its
 /// stages hear it. The single that waits for its dispatch stays: its
 /// deadline ends it. The pair's lease stays, with both its sides: no page
-/// of this build lists one.
+/// lists a pair's side, and the `Hello` does not say that it states all.
 #[test]
 fn of_the_leases_no_page_lists_the_dispatched_single_alone_is_released() {
     let bed = Bed::new();
@@ -483,7 +496,7 @@ fn a_replaced_sessions_pages_release_nothing_more() {
         let pages = listed(vec![sent(3)]);
         let asked = Cell::new(0_u32);
         let replaced = || asked.replace(asked.get() + 1) >= releases;
-        release_unlisted(&bed.store, &hand, &pages, replaced);
+        release_unlisted(&bed.store, &hand, &pages, false, replaced);
         let left = [1, 2].map(|id| state(&bed.store, id));
         let standing = left.iter().filter(|found| found.is_some()).count();
         assert_eq!(standing, stand, "replaced behind {releases} release(s)");

@@ -87,8 +87,11 @@
 //! listed its leases is not ended under it. Where a page lists a side of a
 //! pair, its gateway's build lists pairs: each dispatched side of its
 //! pairs on file that no page lists is released so too, the side alone.
-//! Where no page lists one, a pair's lease stays: a gateway of an older
-//! build lists none.
+//! So it is where the `Hello` says that it and its pages state all its
+//! gateway holds (`Hello.resume`): a build that says the word lists its
+//! pairs, so pages of it that list none say that it holds none. Where no
+//! page lists one and the `Hello` does not say the word, a pair's lease
+//! stays: a gateway of an older build lists none.
 //!
 //! **Which pins.** A pin of a key that is not 0, on a worker this replica
 //! lists at the rank the page names. Any other is read and not restored,
@@ -674,9 +677,14 @@ fn stated(
 /// The inverse rule: releases, through `hand`, each side of a lease of the
 /// hand's gateway that stands dispatched on file and that `pages` do not
 /// list. A single's lease is released whole. A pair's side is released
-/// alone, and only where the pages list a side of a pair: a gateway whose
-/// pages list none lists no pair it holds. Asked ahead of the restore, so
-/// no lease the restore files is read here.
+/// alone, and only where the gateway's build lists pairs. It does where a
+/// page lists a side of a pair, and where its `Hello` says that it and its
+/// pages state all the gateway holds (`states_all`, `Hello.resume`): a
+/// build that says the word lists its pairs, so pages of it that list
+/// none say that the gateway holds none. Pages that list none behind a
+/// `Hello` without the word can be an older build's, which lists no pair
+/// it holds. Asked ahead of the restore, so no lease the restore files is
+/// read here.
 ///
 /// `replaced` says whether a newer session of the gateway took the place
 /// of the one whose pages these are. It is asked behind the read of the
@@ -688,9 +696,10 @@ pub(crate) fn release_unlisted(
     store: &MemoryStore,
     hand: &Hand,
     pages: &Pages,
+    states_all: bool,
     replaced: impl Fn() -> bool,
 ) {
-    let pairs = pages.lists_pairs();
+    let pairs = states_all || pages.lists_pairs();
     for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
         if pages.lists(lease, side) {
             continue;
