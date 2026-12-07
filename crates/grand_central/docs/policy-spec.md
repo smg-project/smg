@@ -441,7 +441,7 @@ It places the request at once.
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
-An SMG gateway answers that shed 429 under `policy_rate_limit_exceeded`, with the hint as `Retry-After`.
+An SMG gateway answers that shed 429 under `policy_rate_limit_exceeded`, with the hint as `Retry-After` unless it is zero.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 
 The standalone service charges a request at the ask it decides, by the size the ask states.
@@ -1125,7 +1125,7 @@ Each refusal names the field's path, its value and the reason.
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
 The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that reads a band.
+Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that holds or matches by a band.
 Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
 The refusal names that field, the setting, its file and the reason.
 

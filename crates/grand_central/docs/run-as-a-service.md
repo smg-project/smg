@@ -270,7 +270,7 @@ A policy spec can set *rate limits*: budgets of requests or tokens a minute, for
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
-A limit by tenant counts a caller by the tenant id that its gateway states, so give every gateway the same tenant keys.
+A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
 
 A budget for one kind of token works there too, for single requests and prefill-decode pairs.
 For an encode request it does not work there yet.
