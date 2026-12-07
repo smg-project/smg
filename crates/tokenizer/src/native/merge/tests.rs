@@ -1502,11 +1502,15 @@ fn a_run_of_one_character_overflows_the_stack_arrays_and_a_pair_no_token_holds_i
 }
 
 /// The model as its section reads into the loading model (the one-pass
-/// read the loader's tables take their merges and largest id from).
+/// read the loader's tables take their merges and largest id from). The
+/// section leaves out `byte_fallback`: one that says it before its
+/// vocabulary goes to the listing reader, which builds no model.
 fn read_of(bpe: &BPE) -> LateBoundModel {
     let json =
         serde_json::to_string(&ModelWrapper::BPE(bpe.clone())).expect("the model serializes");
-    serde_json::from_str(&json).expect("the loading model reads its section")
+    let unsaid = json.replace(r#""byte_fallback":false,"#, "");
+    assert_ne!(unsaid, json, "the section says byte_fallback");
+    serde_json::from_str(&unsaid).expect("the loading model reads its section")
 }
 
 /// The model's section as JSON text, read into the loading model without

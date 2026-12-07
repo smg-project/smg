@@ -832,20 +832,28 @@ impl MergeTable {
         }
     }
 
-    /// Every merge of a table without the grid, as its operands, in rank
-    /// order: what the model's own merge map holds, read back from the
-    /// buckets for a model that is built after the load.
+    /// Every merge of the table, as its operands, in rank order: what the
+    /// model's own merge map holds, read back from the grid (the only record
+    /// of a pair within its window) and the buckets for a model that is
+    /// built after the load.
     pub(super) fn pairs_by_rank(&self) -> Vec<[u32; 2]> {
-        debug_assert!(
-            self.hot.is_empty(),
-            "a table with the grid keeps pairs there"
-        );
+        let grid = self
+            .hot
+            .iter()
+            .enumerate()
+            .filter(|(_, merge)| **merge != Merge::NONE)
+            .map(|(at, merge)| {
+                let a = self.hot_base + (at >> HOT_SIDE_BITS) as u64;
+                let b = self.hot_base + (at & (HOT_SIDE as usize - 1)) as u64;
+                (merge.rank(), Self::pair_key(a as u32, b as u32))
+            });
         let mut ranked: Vec<(u32, u64)> = self
             .buckets
             .iter()
             .flat_map(|bucket| bucket.0.iter())
             .filter(|entry| entry.key != EMPTY_KEY)
             .map(|entry| (entry.merge.rank(), entry.key))
+            .chain(grid)
             .collect();
         ranked.sort_unstable();
         ranked

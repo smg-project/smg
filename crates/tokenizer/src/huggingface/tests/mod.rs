@@ -1429,3 +1429,125 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
         }
     }
 }
+
+/// A byte-level file whose model section says `byte_fallback` before its
+/// vocabulary loads without the model of the `tokenizers` crate (a token for
+/// every byte: the direct path asks no model); the same file without the key
+/// loads with it. Both loads answer alike: the encode ids (those of the crate
+/// too), the decode, the stream and its end, the ids and texts of the
+/// vocabulary, its sizes, and the pipeline built at the first ask.
+#[test]
+fn a_byte_level_file_answers_alike_with_its_model_built_or_not() {
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+
+    use crate::byte_level::tests::{byte_level_tokenizer, SPECIAL};
+    let mut hf = byte_level_tokenizer();
+    hf.with_pre_tokenizer(Some(ByteLevel::default().add_prefix_space(false)));
+    let said = hf.to_string(false).expect("the tokenizer serializes");
+    let unsaid = said.replace(r#""byte_fallback":false,"#, "");
+    assert_ne!(unsaid, said, "the model section says byte_fallback");
+    let load = |json: &str| {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("tokenizer.json");
+        fs::write(&path, json).unwrap();
+        HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    };
+    let (listed, built) = (load(&said), load(&unsaid));
+    assert!(
+        listed.core.vocabulary.is_some(),
+        "the load with the key builds no model"
+    );
+    assert!(
+        built.core.vocabulary.is_none(),
+        "the load without it builds the model"
+    );
+
+    let texts = [
+        String::new(),
+        "hello world".to_owned(),
+        "hello  world\n\t hello".to_owned(),
+        "caf\u{e9} \u{e0}\u{20ac} \u{1F600}!".to_owned(),
+        "\u{FFFD} \u{FFFD}\u{FFFD}".to_owned(),
+        format!("hello{SPECIAL} world <tool>x"),
+    ];
+    for text in &texts {
+        for add in [false, true] {
+            let ids = listed.encode(text, add).unwrap().token_ids().to_vec();
+            assert_eq!(
+                ids,
+                built.encode(text, add).unwrap().token_ids(),
+                "{text:?}"
+            );
+            assert_eq!(
+                ids,
+                hf.encode(text.as_str(), add).unwrap().get_ids(),
+                "{text:?}"
+            );
+            for skip in [false, true] {
+                assert_eq!(
+                    listed.decode(&ids, skip).unwrap(),
+                    built.decode(&ids, skip).unwrap(),
+                    "{text:?} skip={skip}"
+                );
+                let stream = |tokenizer: &HuggingFaceTokenizer| {
+                    let mut decoder = tokenizer.incremental_decoder(skip).expect("a stream");
+                    let steps: Vec<String> =
+                        ids.iter().map(|&id| decoder.step(id).unwrap()).collect();
+                    let mut end = String::new();
+                    decoder.finish_into(&mut end).unwrap();
+                    (steps, end)
+                };
+                assert_eq!(stream(&listed), stream(&built), "{text:?} skip={skip}");
+            }
+        }
+    }
+    let batch: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let ids_of = |tokenizer: &HuggingFaceTokenizer| -> Vec<Vec<u32>> {
+        tokenizer
+            .encode_batch(&batch, true)
+            .unwrap()
+            .iter()
+            .map(|encoding| encoding.token_ids().to_vec())
+            .collect()
+    };
+    assert_eq!(ids_of(&listed), ids_of(&built));
+
+    assert_eq!(listed.vocab_size(), built.vocab_size());
+    assert_eq!(
+        listed.vocab_size_with_added_tokens(),
+        built.vocab_size_with_added_tokens()
+    );
+    assert_eq!(
+        format!("{:?}", listed.get_special_tokens()),
+        format!("{:?}", built.get_special_tokens())
+    );
+    let end = built.vocab_size_with_added_tokens() as u32 + 2;
+    for id in 0..end {
+        assert_eq!(listed.id_to_token(id), built.id_to_token(id), "id {id}");
+        let one = [id];
+        assert_eq!(
+            listed.decode(&one, false).ok(),
+            built.decode(&one, false).ok(),
+            "id {id}"
+        );
+    }
+    for (token, id) in hf.get_vocab(true) {
+        assert_eq!(listed.token_to_id(&token), Some(id), "{token:?}");
+        assert_eq!(built.token_to_id(&token), Some(id), "{token:?}");
+    }
+    assert_eq!(listed.token_to_id("no such token"), None);
+    assert!(
+        listed.core.whole.get().is_none(),
+        "no answer above built the model"
+    );
+    let (listed_pipeline, built_pipeline) =
+        (listed.tokenizers_pipeline(), built.tokenizers_pipeline());
+    assert_eq!(
+        listed_pipeline.get_vocab(true),
+        built_pipeline.get_vocab(true)
+    );
+    assert_eq!(
+        listed_pipeline.to_string(false).unwrap(),
+        built_pipeline.to_string(false).unwrap()
+    );
+}

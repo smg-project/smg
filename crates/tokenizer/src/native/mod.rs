@@ -331,11 +331,13 @@ fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
 /// stay under, three quarters of them in packed slots, the table's
 /// included, and a quarter in the maps and the wide tables. A thread's packed
 /// table starts
-/// at 64 slots (2 KiB) and grows as the thread meets pieces (to 1,024 slots
+/// at 64 slots and grows as the thread meets pieces (to 1,024 slots
 /// in its first step, then by four up to
 /// 4,096 slots, by two above), up to the slots for its cap, and is cut back to
 /// the slots of a smaller cap when it is cleared (made anew only past its
-/// reservation), so a thread that encodes little holds little and the packed
+/// reservation); the slots of its reservation that its cap can grow it to are
+/// written where it is made (528 KiB at most), so a thread holds them from its
+/// first call, and the packed
 /// tables of one tokenizer stay under 352 MiB up to some 680 threads (sixteen
 /// threads at the full bound hold 264 MiB; more threads share the total, each
 /// table rounded up to a power of two slots, at most eight thirds of the total
@@ -807,7 +809,7 @@ impl PieceCache {
     /// with none, the maps empty.
     fn with_share(share: usize) -> Self {
         Self {
-            packed: ShortPieceTable::new(),
+            packed: ShortPieceTable::for_share(share),
             wide: WidePieceTable::new(),
             short: PieceIds::default(),
             long: PieceIds::default(),
@@ -1940,6 +1942,13 @@ pub(crate) struct NativeEncoder {
     /// the seed holds is merged over; `None` for a model the table cannot
     /// stand in for, whose such pieces the model itself tokenizes.
     merges: Option<MergeTable>,
+    /// The listing and its text index where the loader keeps them in the
+    /// model's place (a byte-level vocabulary with a token for every byte):
+    /// the whole-piece lookup `ignore_merges` asks for reads them.
+    entries: Option<(
+        std::sync::Arc<Listing>,
+        std::sync::Arc<crate::byte_level::TextIndex>,
+    )>,
     /// The tables of the sentencepiece path, for a vocabulary with byte
     /// fallback (see [`sentencepiece`]): the stages are empty and `merges`
     /// is `None` then, the pieces come from character symbols. Boxed, so
@@ -2087,6 +2096,7 @@ impl NativeEncoder {
             learned: OnceLock::new(),
             seed_covers_short_entries: false,
             misses_wait: false,
+            entries: None,
             long_entries: None,
             merges,
             chars: None,
@@ -2172,6 +2182,7 @@ impl NativeEncoder {
             learned: OnceLock::new(),
             seed_covers_short_entries: false,
             misses_wait: false,
+            entries: None,
             long_entries: None,
             merges: None,
             chars: Some(Box::new(chars)),
@@ -2512,10 +2523,35 @@ impl NativeEncoder {
             Self::merges_every_short_piece(self.merges.as_ref(), self.seed_covers_short_entries);
     }
 
-    /// On the sentencepiece path, whose encode reads no model, the merges'
+    /// On a path whose encode reads no model (the sentencepiece path, and
+    /// the byte-level path with a token for every byte), the merges'
     /// operands in rank order.
-    pub(crate) fn sentencepiece_pairs_by_rank(&self) -> Option<Vec<[u32; 2]>> {
-        self.chars.as_deref().map(CharSymbols::pairs_by_rank)
+    pub(crate) fn pairs_by_rank(&self) -> Option<Vec<[u32; 2]>> {
+        match (self.chars.as_deref(), self.merges.as_ref()) {
+            (Some(chars), _) => Some(chars.pairs_by_rank()),
+            (None, Some(table)) => Some(table.pairs_by_rank()),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the encode of this byte-level path asks no model: its merge
+    /// table has a token for every byte, so no piece is the model's, and
+    /// the whole-piece lookup reads the entries the loader keeps.
+    pub(crate) fn reads_no_model(&self) -> bool {
+        self.chars.is_none()
+            && self
+                .merges
+                .as_ref()
+                .is_some_and(|table| table.missing_bytes() == 0)
+    }
+
+    /// Keeps the listing and its index for the whole-piece lookup.
+    pub(crate) fn keep_entries(
+        &mut self,
+        listing: std::sync::Arc<Listing>,
+        index: std::sync::Arc<crate::byte_level::TextIndex>,
+    ) {
+        self.entries = Some((listing, index));
     }
 
     /// Whether this is the sentencepiece path.
@@ -2918,6 +2954,7 @@ impl NativeEncoder {
             learned: OnceLock::new(),
             seed_covers_short_entries: false,
             misses_wait: Self::merges_every_short_piece(Some(&merges), false),
+            entries: None,
             long_entries: None,
             merges: Some(merges),
             chars: None,
@@ -5225,7 +5262,11 @@ impl NativeEncoder {
             let whole = if table.ignore_merges
                 && self.may_be_entry(vacancy.map(|vacancy| vacancy.key()), bytes)
             {
-                model.and_then(|model| model.token_to_id(self.mapped(bytes, mapped)))
+                let key = self.mapped(bytes, mapped);
+                match &self.entries {
+                    Some((listing, index)) => index.get(&**listing, key.as_bytes()),
+                    None => model.and_then(|model| model.token_to_id(key)),
+                }
             } else {
                 None
             };

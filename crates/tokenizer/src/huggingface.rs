@@ -537,9 +537,10 @@ struct EncoderCore {
 }
 
 /// The vocabulary of a BPE section whose model the load did not build (one
-/// that says `byte_fallback`, on the sentencepiece path, whose encode and
-/// decode read the crate's own tables): the read's listing and the ids by
-/// their text.
+/// that names `byte_fallback` before its vocabulary, on the sentencepiece
+/// path or on a byte-level path with a token for every byte, whose encode
+/// and decode read the crate's own tables): the read's listing and the ids
+/// by their text.
 struct Vocabulary {
     listing: Arc<Listing>,
     index: Arc<TextIndex>,
@@ -596,13 +597,12 @@ impl EncoderCore {
         };
         self.whole.get_or_init(|| {
             // The load keeps a vocabulary in the model's place on the
-            // sentencepiece path alone, whose merges resolve in its listing:
-            // a model that does not build here is a broken load, and says so.
+            // sentencepiece path and on a byte-level path with a token for
+            // every byte, whose merges resolve in its listing: a model that
+            // does not build here is a broken load, and says so.
             let built = match (
                 self.tokenizer.get_model(),
-                self.native
-                    .as_ref()
-                    .and_then(NativeEncoder::sentencepiece_pairs_by_rank),
+                self.native.as_ref().and_then(NativeEncoder::pairs_by_rank),
             ) {
                 (ModelWrapper::BPE(settings), Some(merges)) => {
                     bpe_of(settings, &vocabulary.listing, merges.into_iter(), 0)
@@ -1506,7 +1506,11 @@ impl HuggingFaceTokenizer {
             .native
             .as_ref()
             .is_some_and(NativeEncoder::is_sentencepiece);
-        if unbuilt.is_some() && !sentencepiece {
+        let reads_no_model = encoders
+            .native
+            .as_ref()
+            .is_some_and(NativeEncoder::reads_no_model);
+        if unbuilt.is_some() && !sentencepiece && !reads_no_model {
             let model = tokenizer.get_model();
             let built = match (
                 model.wrapper(),
@@ -1565,13 +1569,17 @@ impl HuggingFaceTokenizer {
             pieces.is_some(),
             token_texts.is_some(),
         );
-        // On the sentencepiece path with a piece table, a model that was not
-        // built is never built: the listing and its index answer in its
-        // place. Anywhere else a decode runs the model, and it is built here.
+        // On the sentencepiece path with a piece table, and on a byte-level
+        // path with a token for every byte and a byte-level decode table, a
+        // model that was not built is never built: the listing and its index
+        // answer in its place. Anywhere else a decode runs the model, and it
+        // is built here.
         let mut tokenizer = tokenizer;
         let mut vocabulary = None;
         if let (Some(listing), Some(index)) = (&listing, unbuilt) {
-            if pieces.is_some() && !tokenizer.get_decoder().is_some_and(has_byte_level) {
+            let keeps = (reads_no_model && byte_level.is_some())
+                || (pieces.is_some() && !tokenizer.get_decoder().is_some_and(has_byte_level));
+            if keeps {
                 let shadow = tokenizer
                     .get_added_vocabulary()
                     .get_vocab()
@@ -1579,6 +1587,9 @@ impl HuggingFaceTokenizer {
                     .filter(|(text, &id)| index.get(&**listing, text.as_bytes()) != Some(id))
                     .map(|(text, &id)| (text.clone(), id))
                     .collect();
+                if let Some(native) = encoders.native.as_mut() {
+                    native.keep_entries(Arc::clone(listing), Arc::clone(&index));
+                }
                 vocabulary = Some(Vocabulary {
                     listing: Arc::clone(listing),
                     index,
@@ -1588,7 +1599,7 @@ impl HuggingFaceTokenizer {
                 let merges = encoders
                     .native
                     .as_ref()
-                    .and_then(NativeEncoder::sentencepiece_pairs_by_rank)
+                    .and_then(NativeEncoder::pairs_by_rank)
                     .unwrap_or_default();
                 let built = match tokenizer.get_model() {
                     ModelWrapper::BPE(settings) => bpe_of(settings, listing, merges.into_iter(), 0),
@@ -1773,7 +1784,10 @@ impl HuggingFaceTokenizer {
         let added = self.core.tokenizer.get_added_vocabulary();
         let tokens: Vec<String> = ids
             .iter()
-            .filter_map(|&id| self.core.pipeline().id_to_token(id))
+            .filter_map(|&id| match self.core.vocabulary {
+                None => self.core.tokenizer.id_to_token(id),
+                Some(_) => self.token_text(id),
+            })
             .filter(|token| !skip_special_tokens || !added.is_special_token(token))
             .collect();
         finish_byte_level_chain(decoder, tokens)

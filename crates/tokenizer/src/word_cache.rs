@@ -628,14 +628,11 @@ fn bpe_section<'de, A: MapAccess<'de>>(mut map: A) -> Result<LateBoundModel, A::
             "byte_fallback" => {
                 if let Some(fallback) = map.next_value::<Option<bool>>()? {
                     builder = builder.byte_fallback(fallback);
-                    // The rest of a section that says so before its vocabulary
-                    // is read by the listing reader (the opt-in pipeline writes
-                    // the model out again, and keeps this reader).
-                    if fallback
-                        && vocab.is_none()
-                        && merges.is_none()
-                        && !cfg!(feature = "tokenizers-v1")
-                    {
+                    // The rest of a section that names `byte_fallback`, true
+                    // or false, before its vocabulary is read by the listing
+                    // reader (the opt-in pipeline writes the model out again,
+                    // and keeps this reader).
+                    if vocab.is_none() && merges.is_none() && !cfg!(feature = "tokenizers-v1") {
                         match listed_entry(map, builder, prefixed)? {
                             Listed::Model(model) => return Ok(model),
                             Listed::Back(settings, map_vocab, texts) => {
@@ -1426,8 +1423,12 @@ mod tests {
             .add_special_tokens([AddedToken::from("<s>", true)])
             .expect("the special token");
         let json = built.to_string(false).expect("the tokenizer serializes");
+        // Without `byte_fallback`, said before the vocabulary it sends the
+        // rest of the section to the listing reader, which builds no model.
+        let unsaid = json.replace(r#""byte_fallback":false,"#, "");
+        assert_ne!(unsaid, json, "the file says byte_fallback");
         let loading: LoadingTokenizer =
-            serde_json::from_str(&json).expect("the loading tokenizer reads the same file");
+            serde_json::from_str(&unsaid).expect("the loading tokenizer reads the same file");
         loading.get_model().bound(2);
         let rebuilt = Tokenizer::from(loading);
         assert_eq!(rebuilt.get_vocab(true), built.get_vocab(true));
@@ -1543,7 +1544,11 @@ mod tests {
         assert_eq!(loading_reading(&json), json);
         assert_eq!(crate_reading(&json), json);
         let plain = serde_json::to_string(&ModelWrapper::BPE(letters())).expect("serializes");
-        assert_eq!(loading_reading(&plain), plain);
+        // Without `byte_fallback`, which sends the rest of a section that
+        // says it before its vocabulary to the listing reader.
+        let unsaid = plain.replace(r#""byte_fallback":false,"#, "");
+        assert_ne!(unsaid, plain, "the section says byte_fallback");
+        assert_eq!(loading_reading(&unsaid), plain);
     }
 
     #[test]

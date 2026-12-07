@@ -18,15 +18,16 @@
 //! [`MIN_SLOTS`] and grows as the thread meets pieces (to
 //! `FIRST_GROWTH_SLOTS` at first, then by four up to `GROW_BY_FOUR_UP_TO`
 //! slots, by two above), up to the slots for the
-//! thread's share, so a thread that encodes little holds little. A thread's
+//! thread's share. A thread's
 //! table grows in place: its slots are reserved up to
-//! [`THREAD_BACKING_SLOTS`] when it is made (reserved, not written: a page
-//! of the reservation is touched when a growth step extends the table over
-//! it), a growth step extends the table into the reservation and places the
+//! [`THREAD_BACKING_SLOTS`] when it is made, and the slots of the
+//! reservation its share can grow it to are written there, so a growth step
+//! touches no page for the first time; a
+//! growth step extends the table into the reservation and places the
 //! stored entries again where they stand, and only a table that outgrows
-//! the reservation moves to a new allocation; so a thread that encodes
-//! little touches little, and a thread that encodes much pays the pages of
-//! one table, not of every table it grew through.
+//! the reservation moves to a new allocation; so a thread pays the pages its
+//! share allows once, when its table is made, not inside the calls that
+//! grow the table, and not those of every table it grew through.
 
 use super::run_fits;
 
@@ -48,12 +49,13 @@ const MAX_IDS: usize = 15;
 /// starts here and grows.
 pub(super) const MIN_SLOTS: usize = 64;
 /// Slots reserved for a thread's table when it is made: the size a thread
-/// reaches over its first few thousand pieces. The reservation is not
-/// written until a growth step extends the table into it, so a thread of
-/// few pieces touches the pages of its small table alone, and a thread that
-/// grows to the reservation touches its pages once, where growth through
-/// new tables touched every table's (measured: the tables grown through
-/// were 97 % of a cold call's page faults under threads).
+/// reaches over its first few thousand pieces. The slots of it the thread's
+/// share can grow the table to are written when the table is made (33 bytes
+/// a slot, 528 KiB at most): their pages are
+/// touched once, there, and not by the growth steps of later calls, where
+/// each page would take a fault inside an encode; growth through new tables
+/// touched every table's (measured: the tables grown through were 97 % of a
+/// cold call's page faults under threads).
 pub(super) const THREAD_BACKING_SLOTS: usize = 16_384;
 
 /// Slots a thread's table grows to in its first step, inside its
@@ -266,10 +268,24 @@ pub(super) struct ShortPieceTable {
 }
 
 impl ShortPieceTable {
-    /// A thread's table: [`MIN_SLOTS`] slots in a reservation of
-    /// [`THREAD_BACKING_SLOTS`], grown in place (see [`Self::insert`]).
+    /// A thread's table for a share of `share` pieces: [`MIN_SLOTS`] slots in
+    /// a reservation of [`THREAD_BACKING_SLOTS`], grown in place (see
+    /// [`Self::insert`]), the slots of the reservation the share can grow it
+    /// to written here, so that no growth step touches a page for the first
+    /// time.
+    pub(super) fn for_share(share: usize) -> Self {
+        let written = Self::slots_for(share.min(THREAD_BACKING_SLOTS)).min(THREAD_BACKING_SLOTS);
+        let mut table = Self::with_slots(written, THREAD_BACKING_SLOTS);
+        table.tags.truncate(MIN_SLOTS);
+        table.entries.truncate(MIN_SLOTS);
+        table.mask = MIN_SLOTS - 1;
+        table
+    }
+
+    /// A thread's table at a share past its reservation.
+    #[cfg(test)]
     pub(super) fn new() -> Self {
-        Self::with_slots(MIN_SLOTS, THREAD_BACKING_SLOTS)
+        Self::for_share(usize::MAX)
     }
 
     /// A table for about `entries` pieces: the slots that hold them under the
@@ -1526,6 +1542,40 @@ mod tests {
             "made anew inside the reservation"
         );
         assert_eq!(table.slots(), ShortPieceTable::slots_for(100));
+    }
+
+    /// A thread's table writes the slots its share can grow it to where it is
+    /// made, so a growth step touches no page for the first time: a new table
+    /// whose share takes its whole reservation, grown to it, takes no more
+    /// than a few page faults on its thread (a reservation left unwritten
+    /// takes one a page there, about 130).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_table_grows_into_pages_it_wrote_when_made() {
+        let pieces = THREAD_BACKING_SLOTS / 2;
+        let keys: Vec<ShortPieceKey> = (0..pieces).map(|i| key(&i.to_le_bytes())).collect();
+        let mut table = ShortPieceTable::for_share(pieces);
+        let before = thread_minor_faults();
+        for (piece, id) in keys.into_iter().zip(0u32..) {
+            assert!(table.insert(piece, &[id], pieces));
+        }
+        let faults = thread_minor_faults() - before;
+        assert_eq!(table.slots(), THREAD_BACKING_SLOTS);
+        assert_eq!(table.backing(), THREAD_BACKING_SLOTS, "grown in place");
+        assert!(faults < 8, "{faults} page faults while the table grew");
+    }
+
+    /// Minor page faults the calling thread has taken: the eighth field
+    /// after the name in its `stat`.
+    #[cfg(target_os = "linux")]
+    fn thread_minor_faults() -> u64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("the thread's stat");
+        let (_, fields) = stat.rsplit_once(')').expect("the end of the name");
+        fields
+            .split_whitespace()
+            .nth(7)
+            .and_then(|field| field.parse().ok())
+            .expect("the minor faults")
     }
 
     /// A run that wrapped around the old slots' end is placed again whole,
