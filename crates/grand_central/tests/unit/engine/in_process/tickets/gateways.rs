@@ -185,6 +185,71 @@ fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     }
 }
 
+/// A session that says its gateway holds nothing lets the gateway's
+/// tickets go as a gateway that is let go does, and the gateway stays
+/// ([`Tickets::let_go_unless`]). A session that a newer one replaced takes
+/// none off: each ticket stands in its place, with its turn's booking and
+/// the list of the gateway's turns, and no end is counted. The call is
+/// taken all the same: its caller asks no second time.
+#[test]
+fn a_replaced_sessions_word_takes_no_ticket_off() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let turned = held(tickets.admit(&theirs(1), spec.pool(), &spec, now));
+    let waiting = held(tickets.admit(&theirs(2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(spec.pool().booked.get(), 1, "the turn stands booked");
+
+    assert!(tickets.let_go_unless(north, &spec, now, || true), "taken");
+    let stay = [turned, waiting].map(|id| tickets.waiter(id).is_some());
+    assert_eq!(stay, [true, true], "both stand");
+    assert_eq!(spec.pool().booked.get(), 1, "and the turn's booking");
+    assert!(ended(spec.pool()).is_empty(), "no end is counted");
+    assert_eq!(tickets.turned_of(north).take(), [turned], "and the list");
+
+    assert!(tickets.let_go_unless(north, &spec, now, || false), "taken");
+    let left = [turned, waiting].map(|id| tickets.waiter(id).is_none());
+    assert_eq!(left, [true, true], "both left the file");
+    let given_up = (-100, TicketEnd::Client, Duration::ZERO);
+    assert_eq!(ended(spec.pool()), [given_up; 2], "each as a give-up");
+    assert_eq!(spec.pool().booked.get(), 0, "no part stays booked");
+}
+
+/// The gateway of a session that says it holds nothing stays, and so does
+/// the list of its turns ([`Tickets::let_go_unless`]). Each ticket that
+/// leaves takes its own place off the list. A session that took the list
+/// ahead of that word hears the turn of the gateway's next ticket through
+/// it: no second list stands beside it for that turn.
+#[test]
+fn a_gateway_that_stays_keeps_its_list_of_turns() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let gone = held(tickets.admit(&theirs(1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, gone), Some(Wait::Now), "its turn came");
+    // A session of the gateway holds the list across the word.
+    let turns = tickets.turned_of(north);
+
+    assert!(tickets.let_go_unless(north, &spec, now, || false), "taken");
+    assert!(turns.take().is_empty(), "what left is listed no more");
+
+    spec.pool().free.set(0);
+    let next = held(tickets.admit(&theirs(2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(turns.take(), [next], "the list it holds hears that turn");
+}
+
 /// A gateway's give-up and a gateway let go keep the rule of a host's own
 /// give-up ([`Tickets::give_up`]). A call that is lent an earlier document
 /// than the file last heard put in force takes no ticket off. A turn's
