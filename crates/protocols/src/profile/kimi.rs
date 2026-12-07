@@ -265,10 +265,11 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
 
 /// A strict tool whose parameters declare a schema no finite value satisfies
 /// is refused: a value of such a schema would nest without end, as its
-/// required properties or the items of an array of `minItems` 1 or more lead
-/// back into the recursion. Only that recursion is judged; keywords that
-/// conflict otherwise are left to the engine. The request-level tools and the
-/// tools declared on system and developer messages are judged alike.
+/// required properties or the items of an array whose `minItems` exceeds the
+/// length of its `prefixItems` lead back into the recursion. Only that
+/// recursion is judged; keywords that conflict otherwise are left to the
+/// engine. The request-level tools and the tools declared on system and
+/// developer messages are judged alike.
 fn validate_strict_tool_schemas(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -326,8 +327,9 @@ struct SchemaGraph<'a> {
 #[derive(Default)]
 struct SchemaNode {
     /// Schemas every value of this one holds a value of: the required
-    /// properties of an object, the items of an array of `minItems` 1 or more,
-    /// each `allOf` branch and the `$ref` target.
+    /// properties of an object, the items of an array whose `minItems` exceeds
+    /// the length of its `prefixItems`, each `allOf` branch and the `$ref`
+    /// target.
     needs: Vec<usize>,
     /// The branches of each `anyOf` and `oneOf`, and the two kinds of a `type`
     /// list of object and array: a value holds one of them.
@@ -397,7 +399,12 @@ impl<'a> SchemaGraph<'a> {
         let all_of = object.get("allOf").and_then(Value::as_array);
         let items = object.get("items").filter(|items| !items.is_array());
         let min_items = object.get("minItems").and_then(Value::as_u64);
-        let items_needed = min_items.is_some_and(|min| min > 0);
+        // Beside `prefixItems`, `items` holds only the elements past the prefix.
+        let prefix = object
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let items_needed = min_items.is_some_and(|min| min > prefix as u64);
         let object_branch = || {
             let mut branches = all_of.into_iter().flatten().filter_map(Value::as_object);
             branches.any(|branch| named_kinds(branch).is_some_and(|kinds| kinds == ["object"]))

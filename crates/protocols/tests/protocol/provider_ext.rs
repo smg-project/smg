@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 15] {
+fn endless_schemas() -> [(&'static str, Value); 16] {
     let link = endless_link();
     [
         (
@@ -1740,6 +1740,13 @@ fn endless_schemas() -> [(&'static str, Value); 15] {
             "the same split where the branch names the object type as a list of one",
             json!({"allOf": [{"type": ["object"], "properties": {"next": {"$ref": "#"}}},
                              {"required": ["next"]}]}),
+        ),
+        (
+            "an array whose minItems reaches past its prefix, of items that cycle",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"type": "string"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 2}}}),
         ),
     ]
 }
@@ -1859,6 +1866,13 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                        "properties": {"link": {"$ref": "#/$defs/Link"}},
                        "items": {"$ref": "#/$defs/Link"}}},
                    "required": ["node"], "$defs": {"Link": link}}),
+        ),
+        (
+            "an array whose prefix reaches its minItems, of items that cycle",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"type": "string"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
         ),
     ] {
         let codes = error_codes(&strict_tool_request("kimi-k3", true, &parameters));
