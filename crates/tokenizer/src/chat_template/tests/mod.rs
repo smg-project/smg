@@ -410,6 +410,42 @@ fn a_parts_list_a_template_prints_comes_out_as_the_engine_writes_it() {
     );
 }
 
+/// A template of the openai content format gets a tool result of text parts
+/// alone as one text, its parts joined by a newline, as the engine hands it;
+/// a tool result with a part of another kind keeps its parts.
+#[test]
+fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+    let template = "{%- for m in messages %}<|{{ m.role }}|>\
+                    {%- if m.content is string %}{{ m.content }}\
+                    {%- else %}{%- for part in m.content %}[{{ part.type }}]\
+                    {%- if part.type == 'text' %}{{ part.text }}{%- endif %}{%- endfor %}\
+                    {%- endif %}{%- endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    let render = |content: JsonValue| {
+        state
+            .apply(
+                &[serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": content})],
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "Sunny, "},
+            {"type": "text", "text": "21 C"}
+        ])),
+        "<|tool|>Sunny, \n21 C"
+    );
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "chart"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        ])),
+        "<|tool|>[text]chart[image_url]"
+    );
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement

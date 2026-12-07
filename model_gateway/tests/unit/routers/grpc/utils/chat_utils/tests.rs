@@ -3818,12 +3818,12 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
     }
 }
 
-/// A tool result of text parts alone reaches a template that takes parts as
-/// one text, its parts joined by a newline, as under the string format; a
-/// user turn of the same parts and a tool result with a media part keep their
-/// parts there.
+/// A tool result of text parts alone reaches a renderer of the openai content
+/// format as its parts: a template's render joins them (the tokenizer crate),
+/// and a native renderer reads them by its own rule; under the string format
+/// the parts are one text, joined by a newline.
 #[test]
-fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+fn a_tool_result_of_text_parts_reaches_the_renderer_as_its_parts() {
     let parts = json!([
         {"type": "text", "text": "Sunny, "},
         {"type": "text", "text": "21 C"}
@@ -3838,7 +3838,7 @@ fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
     ]))
     .unwrap();
     let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
-    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
+    assert_eq!(turns[1]["content"][1]["text"], json!("21 C"));
     assert!(turns[0]["content"].is_array(), "{}", turns[0]);
     assert!(turns[2]["content"].is_array(), "{}", turns[2]);
     let turns =
