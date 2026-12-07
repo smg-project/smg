@@ -264,10 +264,62 @@ pub(super) struct Decode {
     pub(super) side: Held,
     // The decodes the first decision named, where it issued none: the side
     // holds them again once an ask takes a call's issue back.
-    pub(super) named: Option<[(u64, u32); MAX_TARGETS]>,
+    named: Option<[(u64, u32); MAX_TARGETS]>,
 }
 
 impl Decode {
+    /// A pair's decode as an answer books it: `side`, beside the decodes
+    /// its first decision named where it issued none ([`Held::named`]).
+    #[inline]
+    pub(super) fn of(side: Held) -> Self {
+        let named = side.named();
+        Self { side, named }
+    }
+
+    /// A decode call's answer takes the side's place, where the side
+    /// stands chosen ([`Held::stands_chosen`]). A side that a call issued
+    /// or a dispatch booked stays, and `called` is let go.
+    #[inline]
+    pub(super) fn called(&mut self, called: Held) {
+        if self.side.stands_chosen() {
+            self.side = called;
+        }
+    }
+
+    /// The pair's prefill left: whether the decode stays behind it. A side
+    /// that stands chosen leaves with its prefill. Any other stays, and
+    /// counts its span from here where no dispatch of it was reported
+    /// ([`Held::dated_anew`]).
+    #[inline]
+    #[must_use]
+    pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
+        if self.side.stands_chosen() {
+            return false;
+        }
+        self.side.dated_anew();
+        true
+    }
+
+    /// Whether a controller can file nothing of the side at `now`
+    /// ([`Held::lapsed`]).
+    #[inline]
+    pub(super) fn lapsed(&self, now: Instant) -> bool {
+        self.side.lapsed(now)
+    }
+
+    /// The side as a hello lists it: a copy.
+    #[inline]
+    pub(super) fn listed(&self) -> Held {
+        self.side.clone()
+    }
+
+    /// A `Dispatched` names the target at `index` of the side's pick
+    /// ([`Held::dispatched`]).
+    #[inline]
+    pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
+        self.side.dispatched(index)
+    }
+
     /// A decode call asked again takes back the issue of an earlier call
     /// that no dispatch named (`DecideRequest.again`): the side stands
     /// chosen again, on the decodes the first decision named.
@@ -390,13 +442,13 @@ impl Held {
 
     /// Whether the side still stands chosen: a pair's decode that its
     /// first decision named, that no call issued and no dispatch booked.
-    pub(super) fn stands_chosen(&self) -> bool {
+    fn stands_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 
     /// The decodes a chosen side stands on, as its first decision named
     /// them: `None` for a side that decision did not name so.
-    pub(super) fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
+    fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
         self.chosen.then_some(self.targets)
     }
 
@@ -420,7 +472,7 @@ impl Held {
     /// keeps its date.
     ///
     /// [`State::left`]: super::State::left
-    pub(super) fn dated_anew(&mut self) {
+    fn dated_anew(&mut self) {
         if self.sent.is_none() {
             self.made = Instant::now();
         }

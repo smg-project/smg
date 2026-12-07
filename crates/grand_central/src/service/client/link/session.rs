@@ -607,16 +607,18 @@ impl Shared {
     pub(super) fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            let held = match sent.side() {
+            let named = match sent.side() {
                 Side::Decode => {
                     let decode = state.decodes.get_mut(&sent.lease_id);
-                    decode.map(|decode| &mut decode.side)
+                    decode.and_then(|decode| decode.dispatched(sent.target_index))
                 }
                 // An encode's dispatch is of no side the table holds.
                 Side::Encode => None,
-                _ => state.leases.get_mut(&sent.lease_id),
+                _ => {
+                    let held = state.leases.get_mut(&sent.lease_id);
+                    held.and_then(|held| held.dispatched(sent.target_index))
+                }
             };
-            let named = held.and_then(|held| held.dispatched(sent.target_index));
             if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
                 state.pins.sent(key, target, Instant::now());
             }
