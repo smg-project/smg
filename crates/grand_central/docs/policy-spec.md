@@ -1984,8 +1984,12 @@ bindings:
 
 - A pair named on both sides books its decode with its prefill, as a pair does: its decode is not picked again behind the prefill.
 
-- Where the decode's side alone reads the number, a request with an item, or one whose decode needs to take images, is shed under `target-worker`.
-  Its decision counts no number yet.
+- Where the decode's side alone reads the number, a request with an item goes to the decode at its number, behind the prefill its profile picks.
+  So does a request whose decode needs to take images.
+
+- That number counts the decodes that can be sent to.
+  For a request whose decode needs to take images it counts those that take them alone.
+  A number that reaches none of them sheds the request under `target-worker`, for the decode's side.
 
 - A standalone controller counts such a request's number as it counts a pair's, under no route's rule.
   Where the prefill's side reads the number, a number that reaches a worker on each side that reads it gets one decision, held to those workers.

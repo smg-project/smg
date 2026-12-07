@@ -11421,14 +11421,13 @@ mod tests {
         }
     }
 
-    /// Three fleets on which the classic lines place a request that carries
+    /// Two fleets on which the classic lines place a request that carries
     /// an item and names its worker, and Grand Central's first ask places
-    /// nobody. That ask counts the number among the workers the route's
-    /// rules take ([`states_runtime`], [`prepared_decode_is_served`]), and
-    /// the classic lines among the workers an available encoder serves.
+    /// nobody. Both sides of the pair run consistent hashing. That ask
+    /// counts the number among the workers the route's rules take
+    /// ([`states_runtime`], [`prepared_decode_is_served`]), and the classic
+    /// lines among the workers an available encoder serves.
     ///
-    /// - The decode's side alone runs consistent hashing. The engine
-    ///   counts no number of an encode request's decode side.
     /// - The first prefill is on a connector no encoder is on. The classic
     ///   number passes it over. The engine's reaches it, and its encode
     ///   pass takes no prefill there.
@@ -11439,29 +11438,21 @@ mod tests {
     /// Each request names the worker at 0, and any number is counted so.
     /// Behind each miss the classic lines name no gap, and the stage asks
     /// the engine once more with their filter as the request's rule
-    /// ([`WorkerSelectionStage::encode_selection_over`]). On the last two
-    /// fleets the number is then counted as those lines count it, and the
-    /// engine places their pair.
+    /// ([`WorkerSelectionStage::encode_selection_over`]). The number is
+    /// then counted as those lines count it, and the engine places their
+    /// pair. The same request with no number is placed by the engine on
+    /// the classic lines' pair on each fleet: the miss is the count's.
     ///
-    /// On the first fleet the engine places nobody again, and the request
-    /// is refused: 503 `no_available_workers`. The lines ask the engine for
-    /// the pair alone there. That pair is placed and let go, so the answer
-    /// names no policy: another case hears the release
-    /// (`items_the_engine_places_nobody_for_read_one_503_whatever_their_count`).
-    /// The same request with no number is placed by the engine on the
-    /// classic lines' pair on every fleet: the miss is the count's.
-    #[tokio::test]
-    async fn a_named_item_request_is_counted_as_the_classic_lines_count_it_behind_a_miss() {
+    /// Where the decode's side alone runs consistent hashing the engine's
+    /// first ask counts the decode's number as the classic lines do
+    /// (`a_named_item_request_goes_to_the_decode_at_its_number_behind_a_prefill_that_takes_turns`).
+    #[test]
+    fn a_named_item_request_is_counted_as_the_classic_lines_count_it_behind_a_miss() {
         let model = "epd-named-apart";
-        let (ring, turn) = (PolicyConfig::ConsistentHashing, PolicyConfig::RoundRobin);
+        let ring = PolicyConfig::ConsistentHashing;
         let vllm = RuntimeType::Vllm;
         let (cpu, other) = ("ECCPUConnector", "ECOtherConnector");
         type Fleet<'a> = &'a [(WorkerType, RuntimeType, &'a str, bool)];
-        let hashed_decode: Fleet<'_> = &[
-            (WorkerType::Encode, vllm, cpu, true),
-            (WorkerType::Prefill, vllm, cpu, true),
-            (WorkerType::Decode, vllm, cpu, true),
-        ];
         let unserved_prefill: Fleet<'_> = &[
             (WorkerType::Encode, vllm, cpu, true),
             (WorkerType::Prefill, vllm, other, true),
@@ -11474,39 +11465,24 @@ mod tests {
             (WorkerType::Decode, vllm, cpu, false),
             (WorkerType::Decode, vllm, cpu, true),
         ];
-        // What sets the two counts apart, the prefill's policy, the fleet,
-        // whether the decode is held to images, where the classic lines'
-        // prefill and decode stand, and whether the engine places them
-        // behind its miss.
+        // What sets the two counts apart, the fleet, whether the decode is
+        // held to images, and where the classic lines' prefill and decode
+        // stand.
         let fleets = [
             (
-                "the decode's side alone hashes",
-                &turn,
-                hashed_decode,
-                false,
-                (1, 2),
-                false,
-            ),
-            (
                 "the first prefill is on a connector no encoder is on",
-                &ring,
                 unserved_prefill,
                 false,
                 (2, 3),
-                true,
             ),
             (
                 "the first decode takes no images",
-                &ring,
                 sightless_decode,
                 true,
                 (1, 3),
-                true,
             ),
         ];
-        for (port, (what, prefill_policy, workers, sees, classic, again)) in
-            (9520u16..).step_by(10).zip(fleets)
-        {
+        for (port, (what, workers, sees, classic)) in (9530u16..).step_by(10).zip(fleets) {
             let url = |at: u16| format!("grpc://127.0.0.1:{}", port + at);
             let headers = naming("0");
             let inputs = || PlacementInputs {
@@ -11516,28 +11492,14 @@ mod tests {
             let stage = |engine: bool| {
                 WorkerSelectionStage::new(
                     named_fleet(model, port, workers),
-                    Arc::new(pair_side_policies(engine, prefill_policy, &ring)),
+                    Arc::new(pair_side_policies(engine, &ring, &ring)),
                     WorkerSelectionMode::EncodePrefillDecode,
                     None,
                 )
             };
-            let (encoders, prefill, decode, _) = stage(false)
-                .select_encode_prefill_decode_workers(
-                    model,
-                    inputs(),
-                    &[vec![1]],
-                    one_image(sees),
-                    None,
-                )
-                .unwrap_or_else(|_| panic!("the classic lines place the request: {what}"));
-            assert_eq!(encoders.len(), 1, "{what}");
-            assert_eq!(
-                (prefill.url(), decode.url()),
-                (url(classic.0).as_str(), url(classic.1).as_str()),
-                "{what}"
-            );
-            if again {
-                let (encoders, prefill, decode, _) = stage(true)
+            // The classic lines, and then the engine behind its miss.
+            for engine in [false, true] {
+                let (encoders, prefill, decode, _) = stage(engine)
                     .select_encode_prefill_decode_workers(
                         model,
                         inputs(),
@@ -11545,31 +11507,12 @@ mod tests {
                         one_image(sees),
                         None,
                     )
-                    .unwrap_or_else(|_| panic!("the engine places it behind its miss: {what}"));
-                assert_eq!(encoders.len(), 1, "{what}");
+                    .unwrap_or_else(|_| panic!("the request is placed, engine {engine}: {what}"));
+                assert_eq!(encoders.len(), 1, "engine {engine}: {what}");
                 assert_eq!(
                     (prefill.url(), decode.url()),
                     (url(classic.0).as_str(), url(classic.1).as_str()),
-                    "{what}"
-                );
-            } else {
-                let refusal = stage(true)
-                    .admit_encode_prefill_decode_workers(
-                        model,
-                        inputs(),
-                        None,
-                        &[vec![1]],
-                        one_image(sees),
-                        || pictured(1),
-                    )
-                    .await
-                    .err()
-                    .unwrap_or_else(|| panic!("the engine refuses the request: {what}"));
-                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
-                assert_eq!(
-                    error::extract_error_code_from_response(&refusal),
-                    "no_available_workers",
-                    "{what}"
+                    "engine {engine}: {what}"
                 );
             }
             // With no number the engine places the request on that pair.
@@ -11588,6 +11531,213 @@ mod tests {
                 (url(classic.0).as_str(), url(classic.1).as_str()),
                 "{what}"
             );
+        }
+    }
+
+    /// A request that carries an item and names its worker goes to the
+    /// decode at its number where the decode's side alone runs consistent
+    /// hashing, whichever places it. The prefill's side takes turns, and
+    /// the number counts the decodes the request can go to behind that
+    /// prefill. Grand Central counts it at its first ask, among the decodes
+    /// the route's rules take ([`states_runtime`],
+    /// [`prepared_decode_is_served`]) and its encode pass admits. The
+    /// classic lines count among the open partners their filter takes.
+    ///
+    /// Each fleet holds one encoder, two prefills and three decodes.
+    ///
+    /// - The first decode takes no images. A request that holds its decode
+    ///   to no images counts all three decodes, and one that holds it to
+    ///   images passes over the first. So does one whose image is forwarded
+    ///   as a reference: it prefers a decode that takes images.
+    /// - The first decode is not ready: each number passes over it.
+    /// - The first decode states no runtime, so the route's first rule
+    ///   refuses it: each number passes over it.
+    ///
+    /// A number past the decodes it counts, and a text that is no number,
+    /// reach nobody under either: 503 `no_available_workers`.
+    #[tokio::test]
+    async fn a_named_item_request_goes_to_the_decode_at_its_number_behind_a_prefill_that_takes_turns(
+    ) {
+        /// What `stage` answers each number of a request that asks `asks`:
+        /// the decode of `counted` at that number, behind each of the two
+        /// prefills in turn, and nobody past them.
+        async fn counts(
+            stage: &WorkerSelectionStage,
+            model: &str,
+            asks: fn() -> EpdDemands,
+            counted: &[String],
+            what: &str,
+        ) {
+            let mut prefills = std::collections::HashSet::new();
+            for (number, decode) in counted.iter().enumerate() {
+                for _ in 0..2 {
+                    let headers = naming(&number.to_string());
+                    let inputs = PlacementInputs {
+                        headers: Some(&headers),
+                        ..PlacementInputs::default()
+                    };
+                    let (encoders, prefill, placed, _) = stage
+                        .select_encode_prefill_decode_workers(
+                            model,
+                            inputs,
+                            &[vec![1]],
+                            asks(),
+                            None,
+                        )
+                        .unwrap_or_else(|_| panic!("{what}: {number} reaches a decode"));
+                    assert_eq!(encoders.len(), 1, "{what}: {number}");
+                    assert_eq!(placed.url(), decode.as_str(), "{what}: {number}");
+                    prefills.insert(prefill.url().to_owned());
+                }
+            }
+            assert_eq!(prefills.len(), 2, "{what}: the prefill takes its turns");
+            for number in [counted.len().to_string(), "one".to_owned()] {
+                let headers = naming(&number);
+                let inputs = PlacementInputs {
+                    headers: Some(&headers),
+                    ..PlacementInputs::default()
+                };
+                let refusal = stage
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        inputs,
+                        None,
+                        &[vec![1]],
+                        asks(),
+                        || pictured(1),
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: {number} reaches nobody"));
+                assert_eq!(
+                    refusal.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{what}: {number}"
+                );
+                assert_eq!(
+                    error::extract_error_code_from_response(&refusal),
+                    "no_available_workers",
+                    "{what}: {number}"
+                );
+            }
+        }
+
+        /// The decodes of `stage`'s pool in the order a number counts in,
+        /// less the one at `passed` where the numbers pass over it.
+        fn decodes_of(
+            stage: &WorkerSelectionStage,
+            model: &str,
+            passed: Option<&str>,
+        ) -> Vec<String> {
+            let pool = stage
+                .worker_registry
+                .get_routing_pool(model, RoutingPool::GrpcDecode);
+            let decodes = pool.iter().map(|decode| decode.url().to_owned());
+            decodes
+                .filter(|decode| passed != Some(decode.as_str()))
+                .collect()
+        }
+
+        use openai_protocol::worker::WorkerStatus;
+
+        let model = "epd-named-decode";
+        let (ring, turn) = (PolicyConfig::ConsistentHashing, PolicyConfig::RoundRobin);
+        let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
+        let (blind, unstated) = ((vllm, false), (RuntimeType::Unspecified, true));
+        // What a fleet's first decode states, whether it is not ready, what
+        // the request asks, and whether its numbers pass over that decode.
+        type Row = (
+            &'static str,
+            (RuntimeType, bool),
+            bool,
+            fn() -> EpdDemands,
+            bool,
+        );
+        let rows: [Row; 4] = [
+            (
+                "a decode held to no images",
+                blind,
+                false,
+                || one_image(false),
+                false,
+            ),
+            (
+                "a decode held to images",
+                blind,
+                false,
+                || one_image(true),
+                true,
+            ),
+            (
+                "a first decode that is not ready",
+                (vllm, true),
+                true,
+                || one_image(false),
+                true,
+            ),
+            (
+                "a first decode that states no runtime",
+                unstated,
+                false,
+                || one_image(false),
+                true,
+            ),
+        ];
+        for (port, (what, first, down, asks, passes)) in (9700u16..).step_by(10).zip(rows) {
+            let first_decode = format!("grpc://127.0.0.1:{}", port + 3);
+            let workers = [
+                (WorkerType::Encode, vllm, cpu, true),
+                (WorkerType::Prefill, vllm, cpu, true),
+                (WorkerType::Prefill, vllm, cpu, true),
+                (WorkerType::Decode, first.0, cpu, first.1),
+                (WorkerType::Decode, vllm, cpu, true),
+                (WorkerType::Decode, vllm, cpu, true),
+            ];
+            for engine in [false, true] {
+                let registry = named_fleet(model, port, &workers);
+                if down {
+                    let decode = registry.get_by_url(&first_decode);
+                    decode
+                        .expect("the first decode")
+                        .set_status(WorkerStatus::NotReady);
+                }
+                let stage = WorkerSelectionStage::new(
+                    registry,
+                    Arc::new(pair_side_policies(engine, &turn, &ring)),
+                    WorkerSelectionMode::EncodePrefillDecode,
+                    None,
+                );
+                let passed = passes.then_some(first_decode.as_str());
+                let counted = decodes_of(&stage, model, passed);
+                let what = format!("engine {engine}, {what}");
+                assert_eq!(counted.len(), 3 - usize::from(passes), "{what}");
+                counts(&stage, model, asks, &counted, &what).await;
+            }
+        }
+
+        // An image forwarded as a reference, over encoders that take
+        // references: the first decode takes no images.
+        let (model, one, port) = ("epd-named-decode-refs", "one", 9750u16);
+        let fleet = [
+            (port, WorkerType::Encode, cpu, one, false),
+            (port + 1, WorkerType::Prefill, cpu, one, true),
+            (port + 2, WorkerType::Prefill, cpu, one, true),
+            (port + 3, WorkerType::Decode, cpu, one, false),
+            (port + 4, WorkerType::Decode, cpu, one, true),
+            (port + 5, WorkerType::Decode, cpu, one, true),
+        ];
+        let first_decode = format!("grpc://127.0.0.1:{}", port + 3);
+        for engine in [false, true] {
+            let stage = WorkerSelectionStage::new(
+                hints_fleet(model, &fleet),
+                Arc::new(pair_side_policies(engine, &turn, &ring)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let counted = decodes_of(&stage, model, Some(&first_decode));
+            let what = format!("engine {engine}, an image forwarded as a reference");
+            assert_eq!(counted.len(), 2, "{what}");
+            counts(&stage, model, || image_reference(false), &counted, &what).await;
         }
     }
 

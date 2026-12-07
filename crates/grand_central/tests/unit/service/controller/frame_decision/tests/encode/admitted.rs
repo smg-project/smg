@@ -337,15 +337,22 @@ fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
 /// binding no side of which reads the number, the frame is decided as one
 /// that names no worker. Under two hash rings a frame with a key is held
 /// to the pair its number reaches by the entry for three lists, and a
-/// frame with no key by its pair's entry. On each road one request fits a
+/// frame with no key by its pair's entry. Under a ring on the decode's
+/// side alone a frame with a key is lent the decodes its number counts,
+/// by the entry for three lists too. On each road one request fits a
 /// pool. The next takes a ticket and no encoder, and books no part.
 #[test]
 fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
-    for (rings, keys) in [(false, 1), (true, 1), (true, 0)] {
-        let (bed, [p, d, _]) = if rings {
-            holding_under_pair(RING, RING)
-        } else {
-            holding(1)
+    let roads = [
+        (None, 1),
+        (Some((RING, RING)), 1),
+        (Some((RING, RING)), 0),
+        (Some(("round_robin", RING)), 1),
+    ];
+    for (rings, keys) in roads {
+        let (bed, [p, d, _]) = match rings {
+            Some((prefill, decode)) => holding_under_pair(prefill, decode),
+            None => holding(1),
         };
         let named = |n: u8| {
             let mut frame = encode_frame(n, keys);
@@ -354,28 +361,29 @@ fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
             frame
         };
         let (fits, _) = answered(&bed, named(1));
-        assert_eq!(pairs_of(&fits), [(p, d)], "{rings}, {keys}: {fits:?}");
+        assert_eq!(pairs_of(&fits), [(p, d)], "{rings:?}, {keys}: {fits:?}");
         let (held, placed) = answered(&bed, named(2));
         assert!(
             matches!(held, Decision::Queue(_)),
-            "{rings}, {keys}: {held:?}"
+            "{rings:?}, {keys}: {held:?}"
         );
-        assert_eq!(encoders_of(placed.as_ref()), [], "{rings}, {keys}");
+        assert_eq!(encoders_of(placed.as_ref()), [], "{rings:?}, {keys}");
         let booked = booked_on(&bed.0).1;
-        assert_eq!(booked, 1, "{rings}, {keys}: a held request books none");
+        assert_eq!(booked, 1, "{rings:?}, {keys}: a held request books none");
     }
 }
 
-/// A named frame with no key under the pair's presets `prefill` and the
+/// A named frame of `keys` keys under the pair's presets `prefill` and the
 /// hash ring, whose number is left unread once its one prefill is over
-/// its thresholds: the frame is then decided as one that names no worker,
-/// by its pair's entry, over the pair's two lists. One request fits a pool
-/// while the prefill is under its thresholds. The next finds the pools
-/// full: it takes a ticket and no encoder, and books no part.
-fn left_unread_takes_a_ticket(prefill: &str) {
+/// its thresholds: the frame is then decided as one that names no worker.
+/// With no key that is its pair's entry, over the pair's two lists, and
+/// with a key the entry for three lists. One request fits a pool while
+/// the prefill is under its thresholds. The next finds the pools full: it
+/// takes a ticket and no encoder, and books no part.
+fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     let (bed, [p, d, _]) = holding_under_pair(prefill, RING);
     let named = |n: u8| {
-        let mut frame = encode_frame(n, 0);
+        let mut frame = encode_frame(n, keys);
         frame.holds_requests = true;
         frame.named_worker = Some(0);
         frame
@@ -385,7 +393,11 @@ fn left_unread_takes_a_ticket(prefill: &str) {
     named::overload(&bed.1, "p0");
     let (held, placed) = answered(&bed, named(2));
     assert!(matches!(held, Decision::Queue(_)), "no room: {held:?}");
-    assert_eq!(encoders_of(placed.as_ref()), [], "no item, no encoder");
+    assert_eq!(
+        encoders_of(placed.as_ref()),
+        [],
+        "a held request, no encoder"
+    );
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
@@ -394,13 +406,15 @@ fn left_unread_takes_a_ticket(prefill: &str) {
 /// over its thresholds ([`left_unread_takes_a_ticket`]).
 #[test]
 fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
-    left_unread_takes_a_ticket(RING);
+    left_unread_takes_a_ticket(RING, 0);
 }
 
 /// So is one whose pair no prefill opens: under a ring on the decode's
 /// side alone, with its one prefill over its thresholds
-/// ([`left_unread_takes_a_ticket`]).
+/// ([`left_unread_takes_a_ticket`]). A frame with a key is asked there
+/// too, by the entry for three lists.
 #[test]
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
-    left_unread_takes_a_ticket("round_robin");
+    left_unread_takes_a_ticket("round_robin", 0);
+    left_unread_takes_a_ticket("round_robin", 1);
 }

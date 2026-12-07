@@ -171,6 +171,9 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // call, and is given what that call has left.
     let mut made = Made {
         lists: lent,
+        // The number of a request named on its decode side alone, which
+        // each decision of the call counts behind the prefill it picks.
+        named_decode: call.named_decode,
         budget_micros: call.left(request)?,
         ..Made::asked(engine, request, call)
     };

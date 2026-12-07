@@ -78,15 +78,19 @@
 //! laid for is its pair's alone, and answered as a pair is, by the pair's
 //! own entry. One that names no worker is placed as under any other
 //! document: a target source its binding names costs it one lookup of
-//! its header. Where the decode's side alone is the ring's, a request
-//! the pass is laid for that names a worker is shed under that name for
-//! the decode's side: an encode request's decision counts no number.
+//! its header. Where the decode's side alone is the ring's, the call
+//! lends the places of the decodes that can be sent to, as a pair's
+//! does, and each of its decisions counts the decode's number among
+//! those its encode pass admits, over the partners of the prefill it
+//! picks: a decode that takes no images takes no number of a request
+//! held to them.
 //!
 //! **A controller's served decision** counts by the same functions, over
 //! the lists its worker objects lend: a single request's number by
 //! [`reached`], a pair's by [`reached_pair`], and the decodes a pair's
 //! decision counts its decode's number among by [`opened`]. An encode
-//! request's frame is counted as its pair's, by [`reached_pair`]. Its
+//! request's frame is counted as its pair's, by [`reached_pair`], and by
+//! [`opened`] where its decode's side alone reads the number. Its
 //! tests are its own: a place the asking gateway may take, that none of
 //! its standing vetoes holds back, whose worker is available by its own
 //! test. Its frame states the number, which the asking host read by the
@@ -231,6 +235,27 @@ fn encoders_shed(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -
     }
 }
 
+/// Whether the shed of an encode decision that was lent the decodes its
+/// request's number counts is its encode pass's refusal of those places:
+/// the number reached none of the decodes the pass admits, so the request
+/// misses the worker it names, on the decode's side. Four things together
+/// say it: a shed with no endpoint, under the places' name ([`PLACES`]),
+/// that names no side, behind the decision's own word of its decodes
+/// ([`ShedOver::Decodes`]). The pass's refusal of the prefills' places
+/// bears that name on no side too and says no word, and a shed it makes
+/// for the encoders says theirs ([`encoders_shed`]): each stands as it is.
+///
+/// The one test of both doors where the decode's side alone reads the
+/// number: the one call's and a controller's served decision's
+/// (`decode_alone_answer`). It is read behind that shed, ahead of
+/// anything else its thread asks, as [`encoders_shed`] is.
+fn decodes_refused(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -> bool {
+    reason == ShedReason::NoEndpoints
+        && side.is_none()
+        && emptied_by == PLACES
+        && shed_over() == Some(ShedOver::Decodes)
+}
+
 /// [`held_answer`] for an encode request's frame: what its one decision
 /// answered for its encoders, or over its lists whole, stands as it is
 /// ([`encoders_shed`]), as in a host's own process. Any other shed with no
@@ -260,22 +285,51 @@ pub(crate) fn held_encode_answer(decision: Decision) -> Decision {
 #[cfg(feature = "controller")]
 pub(crate) fn held_answer(decision: Decision) -> Decision {
     match decision {
-        Decision::Shed(Shed {
-            reason: ShedReason::NoEndpoints | ShedReason::Saturated,
-            side,
-            trace,
-            ..
-        }) => Decision::Shed(Shed {
-            reason: ShedReason::NoEndpoints,
-            emptied_by: TARGET_WORKER,
-            retry_after_secs: 1,
-            wait_allowed: false,
-            amount: None,
-            side,
-            trace,
-        }),
+        Decision::Shed(
+            shed @ Shed {
+                reason: ShedReason::NoEndpoints | ShedReason::Saturated,
+                ..
+            },
+        ) => {
+            let side = shed.side;
+            missed_behind(shed, side)
+        }
         other => other,
     }
+}
+
+/// What a controller's served decision answers for an encode request's
+/// frame whose decode's side alone reads the number, behind the one
+/// decision that was lent the decodes the number counts: the decision's
+/// own, but that its pass's refusal of those decodes ([`decodes_refused`])
+/// is the request's shed under [`TARGET_WORKER`], for the decode's side,
+/// as in a host's own process. Any other answer stands as it is, as a
+/// pair's frame's does there: a shed of the prefill side is the
+/// decision's own.
+#[cfg(feature = "controller")]
+pub(crate) fn decode_alone_answer(decision: Decision) -> Decision {
+    match decision {
+        Decision::Shed(shed) if decodes_refused(shed.reason, shed.emptied_by, shed.side) => {
+            missed_behind(shed, Some(PairSide::Decode))
+        }
+        other => other,
+    }
+}
+
+/// The shed of a request whose named worker cannot take it, on `side`, as
+/// a controller's served decision answers it behind the decision's own
+/// `shed`: it keeps the trace of the decision that ran.
+#[cfg(feature = "controller")]
+fn missed_behind(shed: Shed, side: Option<PairSide>) -> Decision {
+    Decision::Shed(Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: TARGET_WORKER,
+        retry_after_secs: 1,
+        wait_allowed: false,
+        amount: None,
+        side,
+        ..shed
+    })
 }
 
 /// Where the number a single request names its worker by reaches
@@ -906,18 +960,73 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         super::encode::unnamed(engine, request, lists, items, ruled_out, call)
     }
 
-    /// An encode request's decision counts no number of its decode side:
-    /// the request is refused by name, for that side, and placed nowhere.
+    /// As the pair's own call does ([`decode_alone`]): the places of the
+    /// decodes that can be sent to are lent beside the lists, and each
+    /// decision of the call is stated the number. It counts the number
+    /// among those decodes that its encode pass admits, over the partners
+    /// of the prefill it picks: a decode that takes no images takes no
+    /// number of a request held to them. The call asks as an encode
+    /// request's does ([`super::encode::asks`]), and a request with no
+    /// prefill that opens its pair is placed as one that names no worker
+    /// ([`super::encode::unnamed`]).
+    ///
+    /// The call's answer is mapped as the pair's own call maps it
+    /// ([`decode_alone`]): where no pair its asks named could be sent to,
+    /// the request misses its worker, but behind an ask given up for an
+    /// encoder alone ([`Call::past_encoder`]), which is no miss of the
+    /// decode it names. One answer more is the target's miss, on the
+    /// decode's side: the pass's refusal of the lent decodes
+    /// ([`decodes_refused`]), where the number reached none of the decodes
+    /// the pass admits. Any other answer stands as it is: a shed of the
+    /// prefill side is the decision's own, and so is what the call
+    /// answers for its encoders.
     fn decode_alone(
         self,
-        _: Loaded<'static, '_>,
-        _: &PlaceRequest<'a>,
-        _: &PairLists<'_>,
-        _: [SidePlaces<'_>; 2],
-        _: Named,
-        _: Call,
+        engine: Loaded<'static, '_>,
+        request: &PlaceRequest<'a>,
+        pair: &PairLists<'_>,
+        counted: [SidePlaces<'_>; 2],
+        (named, taken): Named,
+        mut call: Call,
     ) -> Result<Placement<'a>, Unplaced> {
-        Err(missed(Some(PairSide::Decode)))
+        let (lists, items) = self;
+        let lifts = || lifts_under(engine, request, taken);
+        let Some(decodes) = opened(pair, counted, request.admits, lifts) else {
+            // As the pair's call: whether the rule alone left it nobody.
+            let ruled_out = || opened(pair, counted, None, lifts).is_some();
+            return super::encode::unnamed(engine, request, lists, items, &ruled_out, &mut call);
+        };
+        // The rule's prefills, found ahead of the first ask, as the pair's
+        // call finds them.
+        let mut prefills = None;
+        let stated = pair.prefill_places;
+        hold_to_rule(request, Some(pair.prefill), stated, &mut prefills)?;
+        if prefills.is_some() {
+            call.spent.set(1);
+        }
+        // A text that is no number reaches no decode, where a decision counts.
+        call.named_decode = Some(named.unwrap_or(u32::MAX));
+        let held_to = EncodeLists {
+            pair: PairLists {
+                prefill_places: prefills.as_deref().or(stated),
+                decode_places: Some(&decodes),
+                ..*pair
+            },
+            ..*lists
+        };
+        let lent = WorkerLists::Encode(held_to);
+        let placed =
+            super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, &mut call);
+        placed.map_err(|unplaced| match unplaced {
+            Unplaced::NoWorkers if !call.past_encoder => missed(call.unsent),
+            Unplaced::Shed {
+                reason,
+                emptied_by,
+                side,
+                ..
+            } if decodes_refused(reason, emptied_by, side) => missed(Some(PairSide::Decode)),
+            other => other,
+        })
     }
 
     /// An encode request's own asks ([`super::encode::asks`]), lent its
@@ -1269,13 +1378,7 @@ fn decode_alone<'a>(
     (named, taken): Named,
     mut call: Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    // Asked of the binding the number was read under: the model's one,
-    // or the one the request found.
-    let bindings = engine.document.spec.engine();
-    let lifts = || match taken {
-        None => bindings.lifts_prefills(request.model),
-        Some(at) => bindings.lifts_prefills_at(at),
-    };
+    let lifts = || lifts_under(engine, request, taken);
     let Some(decodes) = opened(lists, counted, request.admits, lifts) else {
         // A request that names its worker is not held ahead of its first
         // ask (`pair::Ahead`): its count asked the rule. Whether the rule
@@ -1307,6 +1410,24 @@ fn decode_alone<'a>(
         Unplaced::NoWorkers => missed(call.unsent),
         other => other,
     })
+}
+
+/// Whether the binding a decode's number was read under lifts its prefills
+/// ([`Engine::lifts_prefills`]): the model's one, or the one the request
+/// found (`taken`, the second of [`Named`]). A pair's call and an encode
+/// request's ask it of the same binding.
+///
+/// [`Engine::lifts_prefills`]: crate::engine::framework::Engine::lifts_prefills
+fn lifts_under(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+) -> bool {
+    let bindings = engine.document.spec.engine();
+    match taken {
+        None => bindings.lifts_prefills(request.model),
+        Some(at) => bindings.lifts_prefills_at(at),
+    }
 }
 
 /// The decodes a pair's decision counts its decode's number among, where
