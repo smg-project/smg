@@ -13,7 +13,8 @@ use std::sync::Arc;
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec,
+    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::sticky_sessions::SessionTable;
@@ -131,6 +132,10 @@ pub struct AppliedSpec {
     /// ([`AppliedSpec::names_key_source`]).
     #[cfg(feature = "in-process")]
     names_key_source: bool,
+    /// The bindings that name no key source under a hash ring keyed by the
+    /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
+    #[cfg(feature = "in-process")]
+    keyless_rings: Box<[u32]>,
     /// The number an engine in a host's own process holds the generation
     /// in force under ([`AppliedSpec::held_under`]): zero while none does.
     #[cfg(feature = "in-process")]
@@ -272,6 +277,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
             #[cfg(feature = "in-process")]
+            keyless_rings: keyless_rings(document, &key_sources),
+            #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
         }
@@ -391,6 +398,8 @@ impl AppliedSpec {
             key_sources: Box::default(),
             #[cfg(feature = "in-process")]
             names_key_source: false,
+            #[cfg(feature = "in-process")]
+            keyless_rings: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
             names_target: false,
@@ -822,6 +831,18 @@ impl AppliedSpec {
         self.names_key_source
     }
 
+    /// The places of the bindings that name no source of a routing key
+    /// while a profile they name scores by a `consistent-hash` stage with
+    /// no `prefix_tokens`, decided when the document was applied. No
+    /// request of such a binding carries a key, and that stage scores
+    /// every worker 0 for a request with none: the ring places nothing
+    /// for the binding. The engine says so where it takes the document,
+    /// a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keyless_rings(&self) -> &[u32] {
+        &self.keyless_rings
+    }
+
     /// The number an engine in a host's own process holds this generation
     /// in force under, which no other document of the process has: zero
     /// while no engine holds it. A list's value is made and read under
@@ -960,6 +981,54 @@ impl AppliedSpec {
 fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
     let of_tokens = AdmissionRateLimit::counts_tokens;
     admissions.any(|admission| admission.enabled && admission.rate_limits.iter().any(of_tokens))
+}
+
+/// The profiles `binding` names for the requests a routing key keys: its
+/// own, each side's, its shadow's and its canary's. The encode side of an
+/// `epd` plan is left out: a ring places an item there by the item's
+/// content, whatever keys the request.
+#[cfg(feature = "in-process")]
+fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
+    fn keyed<'a>((side, name): (&String, &'a String)) -> Option<&'a String> {
+        (side != "encode").then_some(name)
+    }
+    let mut names: Vec<&String> = binding.profile.iter().collect();
+    names.extend(binding.profiles.iter().filter_map(keyed));
+    match &binding.shadow {
+        Some(ShadowSpec::Profile(name)) => names.push(name),
+        Some(ShadowSpec::Sides(sides)) => names.extend(sides.iter().filter_map(keyed)),
+        None => {}
+    }
+    if let Some(canary) = &binding.canary {
+        // Empty where the canary names its profiles by side: no profile's.
+        names.push(&canary.profile);
+        names.extend(canary.profiles.iter().filter_map(keyed));
+    }
+    names
+}
+
+/// The places of `document`'s bindings that name no source of a routing
+/// key, by `key_sources` place for place, while a profile they name scores
+/// by a `consistent-hash` stage with no `prefix_tokens`
+/// ([`AppliedSpec::keyless_rings`]). A stage named bare stands at its
+/// defaults, which name no depth. A binding of one profile counts at
+/// every phase it covers, the encode phase among them: its request stands
+/// alone there, keyed by the binding's own sources.
+#[cfg(feature = "in-process")]
+fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> Box<[u32]> {
+    let by_key_alone = |name: &String| {
+        let stages = document.profiles.get(name).map(|profile| &profile.score);
+        stages.into_iter().flatten().any(|stage| match stage {
+            ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) => ring.prefix_tokens.is_none(),
+            bare => bare.name() == "consistent-hash",
+        })
+    };
+    let keyless = |binding: &BindingSpec| keyed_profiles(binding).into_iter().any(by_key_alone);
+    let bindings = document.bindings.iter().zip(key_sources).enumerate();
+    let places = bindings.filter(|(_, (binding, sources))| sources.is_none() && keyless(binding));
+    places
+        .filter_map(|(at, _)| u32::try_from(at).ok())
+        .collect()
 }
 
 #[cfg(test)]
