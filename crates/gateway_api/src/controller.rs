@@ -5,8 +5,9 @@
 //! Every replica runs the controller and serves from its own compiled
 //! state; only status writes wait on [`Leadership`]. The controller needs
 //! `get`, `list` and `watch` on `gatewayclasses`, `gateways`, `httproutes`
-//! and `inferencepools` (and `namespaces` when
-//! [`GatewayControllerConfig::watch_namespace_labels`] is set), and `patch`
+//! and `inferencepools`, on `referencegrants` when watching every namespace,
+//! and on `namespaces` when
+//! [`GatewayControllerConfig::watch_namespace_labels`] is set, and `patch`
 //! on their `status` subresources.
 //!
 //! No state is published until every watch has listed once, so a replica
@@ -54,7 +55,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     compiler::{compile, CompiledGatewayState, CompilerConfig, GatewayInputs},
-    crds::{Gateway, GatewayClass, HTTPRoute, InferencePool},
+    crds::{Gateway, GatewayClass, HTTPRoute, InferencePool, ReferenceGrant},
     snapshot::{snapshot_channel, GatewaySnapshotHandle, GatewaySnapshotPublisher, Leadership},
     status, ObjectKey,
 };
@@ -65,7 +66,10 @@ pub struct GatewayControllerConfig {
     /// The compiler's settings, including the controller name.
     pub compiler: CompilerConfig,
     /// The namespace to watch Gateways, HTTPRoutes and InferencePools in;
-    /// every namespace when unset. GatewayClasses are cluster-scoped.
+    /// every namespace when unset. GatewayClasses are cluster-scoped. When
+    /// set, `ReferenceGrant`s are not watched and every cross-namespace
+    /// reference is refused (`RefNotPermitted`), since the target of such a
+    /// reference lies outside the watched namespace.
     pub namespace: Option<String>,
     /// Optional target Gateway served by this instance (`--gateway-name`).
     /// When set, only that Gateway is compiled into the data plane and only
@@ -144,6 +148,7 @@ struct Stores {
     gateways: Store<Gateway>,
     routes: Store<HTTPRoute>,
     pools: Store<InferencePool>,
+    grants: Store<ReferenceGrant>,
     namespaces: Option<Store<Namespace>>,
 }
 
@@ -170,14 +175,16 @@ impl Stores {
             gateways,
             http_routes: self.routes.state(),
             inference_pools: self.pools.state(),
+            reference_grants: self.grants.state(),
             namespace_labels,
         }
     }
 }
 
-/// A digest of what the compiled state depends on: each object's identity
-/// and generation, and namespace labels. Status writes change neither, so
-/// they do not republish the state.
+/// A digest of what the compiled state depends on: each object's identity and
+/// generation (the API server bumps a custom resource's `generation` on every
+/// change outside `metadata`, `ReferenceGrant` included), and namespace labels.
+/// Status writes change none of these, so they do not republish the state.
 pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     fn add<K: Resource>(hasher: &mut DefaultHasher, tag: u8, objects: &[Arc<K>]) {
         let mut ids: Vec<_> = objects
@@ -200,6 +207,7 @@ pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     add(&mut hasher, 1, &inputs.gateways);
     add(&mut hasher, 2, &inputs.http_routes);
     add(&mut hasher, 3, &inputs.inference_pools);
+    add(&mut hasher, 4, &inputs.reference_grants);
     inputs.namespace_labels.hash(&mut hasher);
     hasher.finish()
 }
@@ -511,6 +519,7 @@ impl GatewayController {
         let (gateways, gateway_writer) = reflector::store();
         let (routes, route_writer) = reflector::store();
         let (pools, pool_writer) = reflector::store();
+        let (grants, grant_writer) = reflector::store();
         let mut watches = vec![
             watch_stream(
                 0,
@@ -521,10 +530,23 @@ impl GatewayController {
             watch_stream(2, self.scoped::<HTTPRoute>(), route_writer),
             watch_stream(3, self.scoped::<InferencePool>(), pool_writer),
         ];
+        // A grant lives in its target's namespace, and when scoped every
+        // referrer and target share the one watched namespace, so no grant
+        // could ever authorize anything: skip the watch (and its RBAC) and
+        // leave the store empty.
+        if self.config.namespace.is_none() {
+            watches.push(watch_stream(
+                watches.len(),
+                Api::<ReferenceGrant>::all(self.client.clone()),
+                grant_writer,
+            ));
+        } else {
+            drop(grant_writer);
+        }
         let namespaces = self.config.watch_namespace_labels.then(|| {
             let (store, writer) = reflector::store();
             watches.push(watch_stream(
-                4,
+                watches.len(),
                 Api::<Namespace>::all(self.client.clone()),
                 writer,
             ));
@@ -535,6 +557,7 @@ impl GatewayController {
             gateways,
             routes,
             pools,
+            grants,
             namespaces,
         };
         let watch_count = watches.len();
@@ -1076,6 +1099,7 @@ mod tests {
         let (gateways, mut gateway_writer) = reflector::store();
         let (routes, _route_writer) = reflector::store();
         let (pools, _pool_writer) = reflector::store();
+        let (grants, _grant_writer) = reflector::store();
 
         let gc = GatewayClass::new(
             "smg",
@@ -1110,6 +1134,7 @@ mod tests {
             gateways,
             routes,
             pools,
+            grants,
             namespaces: None,
         };
         let gw_a = ObjectKey::new("ml", "gw-a");
@@ -1148,5 +1173,44 @@ mod tests {
         let compiled = compile(&CompilerConfig::default(), &scoped, &now);
         assert!(!compiled.status.gateways.contains_key(&gw_a));
         assert_eq!(programmed(&compiled, &gw_b), "True");
+    }
+
+    #[test]
+    fn fingerprint_tracks_reference_grant_generation_and_deletion() {
+        use crate::crds::{ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo};
+
+        let mut grant = ReferenceGrant::new(
+            "allow",
+            ReferenceGrantSpec {
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_owned(),
+                    kind: "HTTPRoute".to_owned(),
+                    namespace: "ml".to_owned(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".to_owned(),
+                    name: Some("svc-a".to_owned()),
+                }],
+            },
+        );
+        grant.metadata.namespace = Some("shared".to_owned());
+        grant.metadata.generation = Some(1);
+        let mut inputs = GatewayInputs {
+            reference_grants: vec![Arc::new(grant.clone())],
+            ..Default::default()
+        };
+        let first = inputs_fingerprint(&inputs);
+
+        // A spec edit bumps `generation`, which changes the fingerprint.
+        grant.spec.to[0].name = Some("svc-b".to_owned());
+        grant.metadata.generation = Some(2);
+        inputs.reference_grants = vec![Arc::new(grant)];
+        let second = inputs_fingerprint(&inputs);
+        assert_ne!(second, first);
+
+        // Deleting the grant changes it too.
+        inputs.reference_grants.clear();
+        assert_ne!(inputs_fingerprint(&inputs), second);
     }
 }

@@ -13,6 +13,7 @@ use super::{
     conditions::{condition, reasons, types},
     listeners::{AllowedFrom, GatewayPlan},
     pools::PoolPlan,
+    reference_grants::ReferenceGrantIndex,
     rule::{self, RuleError},
 };
 use crate::{
@@ -35,6 +36,7 @@ pub(crate) struct RouteContext<'a> {
     pub controller_name: &'a str,
     pub gateways: &'a mut BTreeMap<ObjectKey, GatewayPlan>,
     pub pools: &'a BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    pub grants: &'a ReferenceGrantIndex,
     pub namespace_labels: &'a BTreeMap<String, BTreeMap<String, String>>,
     /// The Gateways each pool is routed to from, filled in by attachment.
     pub pool_parents: &'a mut BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
@@ -52,7 +54,7 @@ type Rules = Vec<(Arc<CompiledRule>, Vec<RequestMatcher>)>;
 struct RouteRefs {
     /// The first backend reference that did not resolve.
     unresolved: Option<RefError>,
-    /// The pools the route sends traffic to, in its own namespace.
+    /// The pools the route sends traffic to (same-namespace or ReferenceGrant-permitted).
     pools: BTreeSet<ObjectKey>,
 }
 
@@ -60,6 +62,7 @@ fn resolve_backend(
     backend: &HTTPBackendRef,
     namespace: &str,
     pools: &BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    grants: &ReferenceGrantIndex,
     filters: Arc<[RouteFilter]>,
     register_pool: bool,
     referenced_pools: &mut BTreeSet<ObjectKey>,
@@ -74,10 +77,17 @@ fn resolve_backend(
             format!("backend kind {group}/{kind} is not supported"),
         ));
     }
-    if let Some(other) = backend.namespace.as_deref().filter(|ns| *ns != namespace) {
+    let target_ns = backend.namespace.as_deref().unwrap_or(namespace);
+    if !grants.is_allowed(
+        (GATEWAY_API_GROUP, "HTTPRoute", namespace),
+        (group, kind, target_ns, &backend.name),
+    ) {
         return Err((
             reasons::REF_NOT_PERMITTED,
-            format!("backend {other}/{} is in another namespace", backend.name),
+            format!(
+                "backend {target_ns}/{} is in another namespace without a matching ReferenceGrant",
+                backend.name
+            ),
         ));
     }
     if is_service {
@@ -92,13 +102,13 @@ fn resolve_backend(
             ));
         };
         return Ok(BackendTarget::Service {
-            namespace: namespace.to_owned(),
+            namespace: target_ns.to_owned(),
             name: backend.name.clone(),
             port,
             filters,
         });
     }
-    let key = ObjectKey::new(namespace, &backend.name);
+    let key = ObjectKey::new(target_ns, &backend.name);
     match pools.get(&key) {
         None => Err((
             reasons::BACKEND_NOT_FOUND,
@@ -157,6 +167,7 @@ fn compile_route(
                 backend,
                 &key.namespace,
                 ctx.pools,
+                ctx.grants,
                 filters,
                 weight > 0,
                 &mut out.pools,
