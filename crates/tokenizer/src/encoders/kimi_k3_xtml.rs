@@ -743,7 +743,7 @@ fn render_assistant_segments(
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
             let rc_str = plain_string(rc);
-            if !rc_str.trim().is_empty() {
+            if !rc_str.is_empty() {
                 push_message_text(out, &rc_str);
             }
         }
@@ -926,7 +926,9 @@ fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>
         None | Some(Value::Null) => (empty_object(), None),
         Some(Value::Object(m)) => (Value::Object(m.clone()), None),
         Some(Value::String(s)) => {
-            if s.trim().is_empty() {
+            // An empty string is no arguments; a blank one is not JSON and is
+            // kept as a raw block below.
+            if s.is_empty() {
                 return (empty_object(), None);
             }
             match serde_json::from_str::<Value>(s) {
@@ -1669,6 +1671,40 @@ mod tests {
             rendered.contains(
                 "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|close|>call<|sep|>"
             ),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blank_string_arguments_render_as_a_json_block() {
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {"name": "get_weather", "arguments": " \n "}
+            }]
+        })];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+        assert!(
+            rendered.contains(
+                "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
+                 <|open|>json type=\"object\"<|sep|> \n <|close|>json<|sep|>\
+                 <|close|>call<|sep|>"
+            ),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blank_reasoning_is_kept_in_the_think_channel() {
+        let messages = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello", "reasoning_content": " \n"}),
+            json!({"role": "user", "content": "again"}),
+        ];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+        assert!(
+            rendered.contains("<|open|>think<|sep|> \n<|close|>think<|sep|>"),
             "got: {rendered}"
         );
     }
