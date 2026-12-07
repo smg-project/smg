@@ -359,11 +359,7 @@ pub(crate) fn preprocess(
         params,
         images,
         transparent_bg,
-        |elements| {
-            let mut out = Vec::new();
-            out.try_reserve_exact(elements).map_err(refused)?;
-            Ok(out)
-        },
+        |elements| buffer_pool::take_empty(elements).map_err(refused),
         |out, rgb, size, grid| write_patches(rgb, size, grid, patch, |_, v| v, out),
         |patches, total| {
             patch_array(patches, total, patch)

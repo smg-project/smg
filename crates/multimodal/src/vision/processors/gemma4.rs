@@ -417,7 +417,7 @@ fn encode<F: RgbSource, T: Copy + Default>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
-    lut: &[[T; 256]; 3],
+    append_row: &impl Fn(&mut Vec<T>, &[u8]),
     values: &mut Vec<T>,
     positions: &mut Vec<i64>,
 ) -> Result<usize, TransformError> {
@@ -436,11 +436,7 @@ fn encode<F: RgbSource, T: Copy + Default>(
                 let source =
                     (patch_y * params.patch + dy) * row_bytes + patch_x * params.patch * CHANNELS;
                 let row = &data[source..source + params.patch * CHANNELS];
-                values.extend(
-                    row.iter()
-                        .zip(lut.iter().cycle())
-                        .map(|(value, lut)| lut[*value as usize]),
-                );
+                append_row(values, row);
             }
         }
     }
@@ -495,7 +491,7 @@ fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
     frames: impl ExactSizeIterator<Item = &'a F>,
     params: Params,
     pixels: &Pixels,
-    lut: &[[T; 256]; 3],
+    append_row: impl Fn(&mut Vec<T>, &[u8]),
     reserve: impl FnOnce(usize) -> Result<Vec<T>, TransformError>,
 ) -> Result<(Array3<T>, ModelSpecificValue, Vec<usize>), TransformError> {
     let count = frames.len();
@@ -514,7 +510,16 @@ fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
     let mut values = reserve(elements)?;
     let mut positions = Vec::with_capacity(count * max_patches * 2);
     let tokens = frames
-        .map(|frame| encode(frame, params, pixels, lut, &mut values, &mut positions))
+        .map(|frame| {
+            encode(
+                frame,
+                params,
+                pixels,
+                &append_row,
+                &mut values,
+                &mut positions,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
         .map_err(|error| shape(format!("failed to build Gemma 4 patches: {error}")))?;
@@ -525,26 +530,38 @@ fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
     Ok((tensor, positions, tokens))
 }
 
+fn append_lut_row(lut: &[[f32; 256]; 3], values: &mut Vec<f32>, row: &[u8]) {
+    values.extend(
+        row.iter()
+            .zip(lut.iter().cycle())
+            .map(|(value, lut)| lut[*value as usize]),
+    );
+}
+
 fn encode_batch<'a, F: RgbSource + 'a>(
     frames: impl ExactSizeIterator<Item = &'a F>,
     params: Params,
     pixels: &Pixels,
 ) -> Result<(EncoderInput, ModelSpecificValue, Vec<usize>), TransformError> {
     if pixels.emits_pixel_bytes() {
-        let lut = [std::array::from_fn(|level| level as u8); 3];
-        let (patches, positions, tokens) = stack(frames, params, pixels, &lut, |elements| {
-            let mut values = Vec::new();
-            values.try_reserve_exact(elements).map_err(refused)?;
-            Ok(values)
-        })?;
+        let (patches, positions, tokens) = stack(
+            frames,
+            params,
+            pixels,
+            |values: &mut Vec<u8>, row| values.extend_from_slice(row),
+            |elements| buffer_pool::take_empty(elements).map_err(refused),
+        )?;
         Ok((EncoderInput::bytes(patches, pixels.norm), positions, tokens))
     } else {
         // From the thread's float pool, where the tensor a sent request wrote out
         // went back.
-        let (patches, positions, tokens) =
-            stack(frames, params, pixels, &pixels.lut, |elements| {
-                scratch::try_take_f32_cap(elements).map_err(refused)
-            })?;
+        let (patches, positions, tokens) = stack(
+            frames,
+            params,
+            pixels,
+            |values: &mut Vec<f32>, row| append_lut_row(&pixels.lut, values, row),
+            |elements| scratch::try_take_f32_cap(elements).map_err(refused),
+        )?;
         Ok((patches.into(), positions, tokens))
     }
 }
@@ -993,7 +1010,7 @@ mod tests {
             &frame,
             params,
             &pipeline,
-            &pipeline.lut,
+            &|values, row| append_lut_row(&pipeline.lut, values, row),
             &mut values,
             &mut positions,
         )

@@ -560,11 +560,7 @@ impl VisionPreProcessor for DeepseekV41Processor {
             let patches = self.preprocess_patches(
                 images,
                 &plans,
-                |elements| {
-                    let mut out = Vec::new();
-                    out.try_reserve_exact(elements).map_err(refused)?;
-                    Ok(out)
-                },
+                |elements| buffer_pool::take_empty(elements).map_err(refused),
                 |v| v,
             )?;
             EncoderInput::bytes(
