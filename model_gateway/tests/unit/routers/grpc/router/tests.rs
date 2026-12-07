@@ -2164,6 +2164,73 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
     }
 }
 
+/// The Responses route reads the marked model by its table under each parser
+/// reading (the default, `--parser legacy`, the request's
+/// `X-SMG-Parser: legacy`), in both modes, whole and streamed: the thought
+/// leaves as the reasoning item, the call as a `function_call` item of the
+/// declared tool whose arguments are the call's, and the answer names
+/// Symphony. A stream is read by the object of its `response.completed`
+/// event, which holds every item its events streamed.
+#[tokio::test]
+async fn a_responses_turn_of_the_model_the_cards_mark_is_read_by_its_table() {
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    for (flag, headers) in [
+        (ParserChoice::Symphony, HeaderMap::new()),
+        (ParserChoice::Legacy, HeaderMap::new()),
+        (ParserChoice::Symphony, legacy),
+    ] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+            register_tokenizer_for(
+                &ctx,
+                MARKED_MODEL,
+                MARKED_CHAT_TEMPLATE,
+                (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+            )
+            .await;
+            for worker_type in roles(mode) {
+                let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                register_worker(
+                    &ctx,
+                    &format!("grpc://127.0.0.1:{port}"),
+                    *worker_type,
+                    ModelCard::new(MARKED_MODEL),
+                );
+            }
+            let router = GrpcRouter::new(&ctx, mode).expect("router");
+            for stream in [false, true] {
+                let (status, parser, body) =
+                    responses(&router, MARKED_MODEL, &headers, stream).await;
+                let case = format!("{flag:?} {headers:?} {mode:?} stream={stream}: {body}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser.as_deref(), Some("symphony"), "{case}");
+                let response: serde_json::Value = if stream {
+                    let frame = body
+                        .split("\n\n")
+                        .find(|frame| frame.starts_with("event: response.completed\n"))
+                        .unwrap_or_else(|| panic!("no completed event: {case}"));
+                    sse_event(frame, "response.completed")["response"].clone()
+                } else {
+                    serde_json::from_str(&body).expect("response json")
+                };
+                let output = response["output"].as_array().cloned().unwrap_or_default();
+                let kinds: Vec<&str> = output
+                    .iter()
+                    .map(|item| item["type"].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(kinds, ["reasoning", "function_call"], "{case}");
+                assert_eq!(output[0]["content"][0]["text"], "plan", "{case}");
+                assert_eq!(output[1]["name"], "lookup", "{case}");
+                let arguments: serde_json::Value =
+                    serde_json::from_str(output[1]["arguments"].as_str().unwrap_or_default())
+                        .unwrap_or_else(|_| json!({}));
+                assert_eq!(arguments, json!({"q": 1}), "{case}");
+            }
+        }
+    }
+}
+
 /// A Responses turn bears the session id its request was issued, under the
 /// header the chat route writes it under, on its JSON answer and on its SSE
 /// answer. The gateway's engine runs a spec whose sessions rule issues ids
