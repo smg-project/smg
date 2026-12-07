@@ -50,6 +50,7 @@ use crate::{
 mod record;
 mod sglang;
 mod tokenspeed;
+mod trtllm;
 mod vllm;
 
 /// What a recorded engine's model info says that shapes the requests a
@@ -360,6 +361,11 @@ async fn serve_on(
                     )
                     .add_optional_service(encoder)
             }
+            SchedulerWire::Trtllm => builder.add_service(
+                trtllm::Server::new(service)
+                    .max_decoding_message_size(max_message_bytes)
+                    .max_encoding_message_size(max_message_bytes),
+            ),
         };
         if let Err(e) = routes
             .add_service(HealthServer::new(health))
@@ -938,6 +944,7 @@ pub(crate) fn service_name(wire: SchedulerWire) -> &'static str {
         SchedulerWire::TokenSpeed => <tokenspeed::Server as NamedService>::NAME,
         SchedulerWire::Vllm => <vllm::Server as NamedService>::NAME,
         SchedulerWire::Sglang => <sglang::Server as NamedService>::NAME,
+        SchedulerWire::Trtllm => <trtllm::Server as NamedService>::NAME,
     }
 }
 

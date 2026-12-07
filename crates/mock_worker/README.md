@@ -34,21 +34,35 @@ Two modes:
   trace file in its output directory (a run already in progress, or a stop with
   none, is a 409)
 
-**gRPC** (one engine's scheduler service, `--grpc-wire tokenspeed|vllm|sglang`,
-TokenSpeed by default — the gateway tokenizes, the worker speaks token ids):
+**gRPC** (one engine's scheduler service,
+`--grpc-wire tokenspeed|vllm|sglang|trtllm`, TokenSpeed by default — the
+gateway tokenizes, the worker speaks token ids):
 `HealthCheck`, `GetModelInfo`, `GetServerInfo`, `Generate` (streamed chunks +
 complete), `GetLoads`, `Abort`, and (realistic mode only) `SubscribeKvEvents`, and
 the admin fan-out's `FlushCache` (every rank's cache cleared at once,
 `success: true`), `StartProfile` and `StopProfile` (a run in progress refused
 with `success: false`, the trace file written at the stop), the same on each
-wire; the other RPCs (`GetTokenizer`, embeddings, LoRA) return `unimplemented`
-(a replay answers `GetTokenizer` where its recording holds the fetch).
+wire; `Embed` answers on the vLLM and SGLang wires with a vector fixed by the
+input ids; the other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
+replay answers `GetTokenizer` where its recording holds the fetch). The
+TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
+admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
+one width of each parallel kind, and its `Embed` answers `unimplemented`, as
+the engine's does. Its `SubscribeKvEvents` streams the load records alone to
+a `loads_only` subscription and answers `unimplemented` to an event
+subscription: the engine relays no KV events on this wire. In a replay of a
+recording made on another wire its model info states the recorded context
+length, input bound and vocabulary size; a recorder on this wire keeps its
+`GetTokenizer` fetch alone. A worker of that wire takes no role (the start
+refuses `--worker-type` with it), and its requests carry no media and name no
+rank.
 `GetLoads` and the pushed load record count a rank's resident tokens
 (`num_resident_tokens`, the context tokens of the requests it runs) on the
-TokenSpeed wire, whose load report has the figure; the other two wires send
+TokenSpeed wire, whose load report has the figure; the other wires send
 none, and so does a canned worker, which runs no engine. The canned
-and scripted answers, the realistic engine, the data-parallel ranks and the
-prefill/decode roles are the same behind each wire; each shapes its own
+and scripted answers, the realistic engine and the data-parallel ranks are
+the same behind each wire, and so are the prefill/decode roles but on the
+TensorRT-LLM wire, which takes none; each shapes its own
 messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
@@ -63,8 +77,8 @@ stated as a text (an entry of the library's `Config::server_args` is always
 one) enter the scheduler map as a list where the text is a JSON array of
 strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
 text stays a text there, and the gateway makes no label of it. The
-encode role (`--worker-type encode`) is the three gRPC wires'. On each of
-them an admitted request's media count in the admin API's
+encode role (`--worker-type encode`) is the TokenSpeed, vLLM and SGLang
+wires'. On each of them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
 `--encode-ms-per-item <ms>` holds its answer that long for each media
 reference it takes (default 0: no wait), so a bench of media processing

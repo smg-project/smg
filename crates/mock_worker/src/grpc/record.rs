@@ -131,6 +131,10 @@ fn kept(path: &str) -> Kept {
         Wire::TokenSpeed
     } else if path.starts_with("/sglang.grpc.scheduler.") {
         Wire::Sglang
+    } else if path == "/trtllm.TrtllmService/GetTokenizer" {
+        // Of the TensorRT-LLM wire the tokenizer fetch alone is kept: its
+        // chunks are the shared proto's, and a replay of this wire reads it.
+        return Kept::Tokenizer;
     } else {
         return Kept::Nothing;
     };
@@ -1681,6 +1685,7 @@ mod tests {
             "/vllm.grpc.engine.VllmEngine/GetTokenizer",
             "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetTokenizer",
             "/sglang.grpc.scheduler.SglangScheduler/GetTokenizer",
+            "/trtllm.TrtllmService/GetTokenizer",
         ] {
             let dir = tempfile::tempdir().expect("temp dir");
             let call = exchange(dir.path(), path);
