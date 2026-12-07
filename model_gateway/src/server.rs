@@ -2662,12 +2662,19 @@ async fn build_app_context(
 /// What `--check-policy-spec` asks: the policy spec of `config` checked as
 /// a start checks it first ([`AppContextBuilder::spec_checked`]), over the
 /// table of policy stages the host added. Nothing is built or started, and
-/// a refusal reads as a start's own.
+/// a refusal reads as a start's own. A spec that passes is warned of as a
+/// start's engine warns of the spec it takes: the check starts no engine
+/// to say so.
 pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages).map(drop)
+    let (policy, _) =
+        AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
+    if let Some((_, spec)) = &policy {
+        smg_grand_central::engine::InProcess::warn_of_start(spec);
+    }
+    Ok(())
 }
 
 /// What the start line says places this process's requests: the policy

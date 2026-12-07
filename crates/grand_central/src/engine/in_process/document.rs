@@ -645,16 +645,16 @@ impl InForce {
     /// profile that reads no holders: the document does not say which
     /// road its host has, so the warning is said for every such load limit.
     ///
-    /// The engine calls it where it takes a document, once for it: the
-    /// documents held for its named profiles say nothing.
-    pub(super) fn warn_of_estimate_depth(&self) {
-        let depth_blocks = self.spec.max_block_hashes();
-        let engine = self.spec.engine();
+    /// [`InProcess::warn_of_start`] says it, once for a document: the documents
+    /// held for its named profiles say nothing.
+    fn warn_of_estimate_depth(spec: &AppliedSpec) {
+        let depth_blocks = spec.max_block_hashes();
+        let engine = spec.engine();
         let by_match = engine.matches_by_estimate();
         let by_line = engine.admitted().is_some_and(|admitted| admitted.sized());
         if (by_match || by_line) && depth_blocks <= ESTIMATE_DEPTH_WARNED {
             warn!(
-                generation = self.spec.generation(),
+                generation = spec.generation(),
                 depth_blocks,
                 by_match,
                 by_line,
@@ -672,16 +672,16 @@ impl InForce {
     /// else says so. The warning names each such binding by its place in
     /// the document, counted from zero.
     ///
-    /// The engine calls it beside [`Self::warn_of_estimate_depth`], once
-    /// for a document it takes.
-    pub(super) fn warn_of_keyless_rings(&self) {
-        let places = self.spec.keyless_rings();
+    /// [`InProcess::warn_of_start`] says it beside
+    /// [`Self::warn_of_estimate_depth`], once for a document.
+    fn warn_of_keyless_rings(spec: &AppliedSpec) {
+        let places = spec.keyless_rings();
         if places.is_empty() {
             return;
         }
         let places: Vec<String> = places.iter().map(u32::to_string).collect();
         warn!(
-            generation = self.spec.generation(),
+            generation = spec.generation(),
             bindings = %places.join(", "),
             "a binding names no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
         );
@@ -1344,6 +1344,23 @@ impl<'d> Loaded<'_, 'd> {
 }
 
 impl InProcess {
+    /// Warns of `spec` as an engine does where it takes a document: the
+    /// two warnings of a document's start, each said once where the
+    /// document earns it. One is for an estimate of uncached tokens that
+    /// the document's view reads at 256 block hashes or fewer, and one for
+    /// a hash ring that no request of its binding can key.
+    ///
+    /// An engine says them by this function where it starts and where it
+    /// puts a document in force, so a host that runs an engine does not
+    /// call it. It is for a host that checks a document and starts no
+    /// engine, such as a gateway's check of a policy spec. Called behind
+    /// that host's own check, it says what a start would, and a document
+    /// that the host refuses says its refusal alone.
+    pub fn warn_of_start(spec: &AppliedSpec) {
+        InForce::warn_of_estimate_depth(spec);
+        InForce::warn_of_keyless_rings(spec);
+    }
+
     /// Puts `spec` in force on the running engine: the next decision is
     /// made under it. A decision under way ends under the document it
     /// began under, and so does a call that places a request, whose
@@ -1488,8 +1505,7 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
-        next.warn_of_estimate_depth();
-        next.warn_of_keyless_rings();
+        Self::warn_of_start(&next.spec);
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept

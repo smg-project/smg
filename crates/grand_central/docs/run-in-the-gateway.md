@@ -143,8 +143,13 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, such as the one for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
+A start's warning outside that check is not printed, but for the two below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
+
+A start says two warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
+The other is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
+A spec that a start would refuse prints its `Error:` line alone.
 
 ## Edit the file while the gateway runs
 
