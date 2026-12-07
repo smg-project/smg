@@ -35,6 +35,7 @@ The answer is the *decision record*:
 |---|---|
 | `decision.pick.targets[0].url` | The worker the request went to. |
 | `decision.shed.reason` | Why a refused request was refused. |
+| `decision.shed.amount` | For a rate limit's refusal, the amount that had no room, in the contract's word: `LIMIT_AMOUNT_TOKENS` for tokens. |
 | `decision.trace.top` | Up to three scored workers, with their scores. |
 | `profile_name`, `filter_names`, `scorer_names`, `picker_name` | The profile that decided, and its stages, in the spec's own names. |
 
