@@ -1123,7 +1123,7 @@ Each refusal names the field's path, its value and the reason.
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
 The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that holds or matches by a band.
+Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
 Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
 The refusal names that field, the setting, its file and the reason.
 

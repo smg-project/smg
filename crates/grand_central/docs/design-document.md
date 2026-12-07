@@ -356,8 +356,10 @@ A prefix ring names no block size, and the view's default is 16 tokens.
 A ring of fewer tokens has no key in that size, so the controller's check refuses its stage, while the gateway's own policy keys a prompt by that many tokens.
 Where no policy of the document names a size, the settings name one for such a ring: the largest size that every ring's depth and every cache boundary ends on a whole block of.
 One flag gives every ring its depth, so `--prefix-token-count 8` says `view.block_size: 8`, and a request carries one block.
-A controller keeps its own prefix ring and reads a key in the request's blocks, hashed by the size its model's workers state.
-A size above the ring's depth leaves no key, and the next stage places it.
+A controller keeps its own prefix ring, and places on it a frame that does not state where its prompt's heads stand on its gateway's ring (section 8.1).
+That ring reads a key in the request's blocks, hashed by the size its model's workers state.
+There a size above the ring's depth leaves no key, and the next stage places it.
+A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
 The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
@@ -372,7 +374,8 @@ So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
 Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print, the document that `--print-policy-spec` writes out.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
-A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
+A library host that says no word is answered as it was, and so is a controller.
+Its own prefix ring still places a frame that states no place of its prompt's heads.
 
 The print is therefore a gateway's own document.
 A controller's check refuses a ring of it whose depth holds no whole block of the size: 256 tokens under `--block-size 512`.

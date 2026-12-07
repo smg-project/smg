@@ -244,3 +244,5 @@ An id whose base median is zero has no percentage: any slower median reads as sl
 
 - A gate judges a change against its base on one runner.
   It sets no bound on a decision's absolute time.
+
+- No gate holds the lines of [many callers](#many-callers-in-wall-clock-time): a change that touches a rate limit's counter or a hold's tickets shows them before and after.

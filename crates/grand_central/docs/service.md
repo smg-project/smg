@@ -1375,6 +1375,10 @@ The spec slice includes retained generations with a store.
 - A principal holds four streams.
   The stream ends `ABORTED` when the replica stops leading.
 
+- A new leader's first frames hold no load report: its load monitor starts when it takes the lead.
+  Such a frame says so: `median_report_age_ms` reads 0, and `queued` and `headroom` read 0 too.
+  Reports return with the monitor's first poll: its polls are `--load-monitor-interval` apart, 10 seconds by default.
+
 **`Replicate`.**
 Automatic following uses the advertised leader host and the same fixed replication port on each replica.
 A replica that follows refuses port 0 on its replication listener.
