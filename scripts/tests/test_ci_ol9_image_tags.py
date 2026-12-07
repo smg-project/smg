@@ -131,6 +131,79 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     assert "cannot mirror" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "merged,merger,base,tip,commits,dispatch",
+    [
+        (True, "slin1237", "main", "merge", [], True),
+        (True, "slin1237", "main", "later", ["merge", "later"], True),
+        (True, "smg-project-bot", "main", "merge", ["merge"], False),
+        (False, "slin1237", "main", "merge", ["merge"], False),
+        (True, "slin1237", "release", "merge", ["merge"], False),
+        (True, "slin1237", "main", "later", ["other"], False),
+    ],
+)
+def test_versioned_backfill_requires_the_maintainers_merge(
+    tmp_path, merged, merger, base, tip, commits, dispatch
+):
+    name = "backfill-gateway-v1.15.0.yml"
+    document = workflow(name)
+    events = document.get("on", document.get(True))
+    assert events == {"push": {"branches": ["main"], "paths": [f".github/workflows/{name}"]}}
+    job = document["jobs"]["dispatch"]
+    assert job["if"] == "github.repository == 'smg-project/smg' && github.run_attempt == '1'"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = api ] && [ "$2" = repos/smg-project/smg/pulls/10746 ]; then\n'
+        '  if [ "$FIRST_OPEN" = yes ] && [ ! -f "$READ_ONCE" ]; then\n'
+        '    touch "$READ_ONCE"; echo \'{"state":"open","merged":false}\'\n'
+        '  else printf "%s\\n" "$PR_JSON"; fi\n'
+        'elif [ "$1" = workflow ]; then\n'
+        '  printf "%s\\n" "$@" > "$DISPATCH_LOG"\n'
+        "else exit 1; fi\n"
+    )
+    gh.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text('#!/bin/sh\n[ "$1" = 15 ]\n')
+    sleep.chmod(0o755)
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"after": tip, "commits": [{"id": sha} for sha in commits]}))
+    log = tmp_path / "dispatch"
+    result = run_step(
+        job["steps"][0],
+        tmp_path,
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+        GITHUB_REPOSITORY="smg-project/smg",
+        GITHUB_EVENT_PATH=str(event),
+        FIRST_OPEN="yes" if dispatch and commits else "no",
+        READ_ONCE=str(tmp_path / "first-read"),
+        PR_JSON=json.dumps(
+            {
+                "state": "closed",
+                "merged": merged,
+                "merged_by": {"login": merger},
+                "base": {"ref": base},
+                "merge_commit_sha": "merge",
+            }
+        ),
+        DISPATCH_LOG=str(log),
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.exists() == dispatch
+    if dispatch:
+        assert log.read_text().splitlines() == [
+            "workflow",
+            "run",
+            "release-docker.yml",
+            "--repo",
+            "smg-project/smg",
+            "--ref",
+            "main",
+            "-f",
+            "gateway_release_tag=v1.15.0",
+        ]
+
+
 @pytest.mark.parametrize("version", ["1.16.0", "1.16.0-rc.1", "1.17.0-dev"])
 def test_release_tags_pair_with_the_router_and_candidates_keep_latest(tmp_path, version):
     step = next(s for s in steps("release-docker.yml") if s.get("id") == "tags")
