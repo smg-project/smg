@@ -1026,7 +1026,10 @@ fn placed_of<const COUNTED: bool>(
     match answer {
         Ok(placement) if owed => {
             let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-            let side = Box::new(placement.kept().sides().0);
+            // The box is allocated first and the side written into it:
+            // boxed behind its making, a release build copied the side
+            // once more on the stack.
+            let side = Box::write(Box::new_uninit(), placement.kept().sides().0);
             Ok(Placed::by_engine(worker, Some(side), key))
         }
         Ok(Placement {
