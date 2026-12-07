@@ -207,7 +207,7 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
         .page(&page(vec![listed], true))
         .expect("the page reads");
 
-    release_unlisted(store, &hand, &pages, || false);
+    release_unlisted(store, &hand, &pages, false, || false);
     let state = |lease: &Lease| {
         let record = MemoryStore::get(store, GATEWAY, lease.id);
         record.map(|record| record.state)

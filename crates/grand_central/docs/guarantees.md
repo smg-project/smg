@@ -484,7 +484,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
-  Where no page lists one, a pair's lease stays.
+
+- So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
+  Where neither is so, a pair's lease stays.
 
 - On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
   One that waits for its dispatch is left to its five seconds.

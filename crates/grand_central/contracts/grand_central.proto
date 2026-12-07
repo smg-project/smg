@@ -239,17 +239,19 @@ message Hello {
   // gateway's single leases the controller holds that they omit, each
   // that was dispatched is released (the inverse rule, design 4.3). One
   // that waits for its dispatch is left to its deadline. Where a page
-  // lists a side of a pair, each dispatched side of the gateway's pairs
-  // that no page lists is released so too, the side alone. Where no page
-  // lists one, a pair's lease stays. A Hello with no page that says it on
+  // lists a side of a pair, or the Hello says it, each dispatched side of
+  // the gateway's pairs that no page lists is released so too, the side
+  // alone: a gateway that says it lists each pair it holds. Where neither
+  // is so, a pair's lease stays. A Hello with no page that says it on
   // protocol 3, and counts neither a lease nor a pin, restores nothing
   // and releases each dispatched side of the gateway on file, a pair's
   // sides too: the gateway holds none of them. A Hello with no page that
   // does not say it restores and releases nothing: a gateway of a build
   // before this meaning sends it so, and so does one whose list is cut
   // short. Neither does one on an older protocol, which counts no lease.
-  // A controller of a build before this meaning reads no such word. The
-  // vetoes are no page's: `vetoes` below lists them whole.
+  // A controller of an older build reads the word on a Hello with no page
+  // alone, and one older still reads no such word. The vetoes are no
+  // page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
