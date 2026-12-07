@@ -363,11 +363,29 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
+- A worker that an update takes off a model keeps its place and its size range under that model.
+  Its sizes go to the worker below it meanwhile, else to the one above.
+  When it serves the model again, it takes its range back and no other range moves.
+
+- The next worker that joins settles the kept places.
+  A worker that is back by then keeps its place, and any other loses it: the sizes are split evenly among the workers left.
+
+- A model whose last worker left keeps its booked sizes, and its next workers' ranges are cut from them.
+
 | Parameter | Default | Bound |
 |---|---|---|
 | `abs_threshold` | 64 tokens | 0 to 4,294,967,295. |
 | `rel_threshold` | 1.5 | Finite, 1 or above. |
 | `adjust_interval_s` | 5 | Above zero. The booking window and the adjustment cadence. |
+
+**Limits.**
+The stage keeps the booked sizes of at most 64 models that have no worker.
+Past that, the model that lost its workers first starts again from an even split.
+
+**Differences from the gateway's built-in `bucket`.**
+A worker that lost its place and serves its model again is listed at once, behind the others, and the sizes are split evenly again.
+The built-in policy gives such a worker no size range until another worker registers.
+The built-in policy keeps every model's booked sizes for as long as the gateway runs.
 
 ### `consistent-hash`
 
