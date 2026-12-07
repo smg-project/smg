@@ -433,8 +433,9 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 /// side itself was issued under. `None` where the pick's first target names
 /// no pair.
 ///
-/// Inlined at each of its two places: a pair's every word builds this
-/// lease, and it pays no call for it.
+/// Inlined at each place that reads it: a pair's word builds this lease
+/// where it reads it, and pays no call for it. A prefill's dispatch reads
+/// none, and neither does its end where no count of sends hears one.
 #[inline(always)]
 fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
@@ -520,7 +521,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
     micros: impl Fn(Instant) -> u64,
 ) {
     let prefill = held.lease;
-    let decode = decode_lent(held);
     let chosen = held.decode.chosen;
     match said {
         Said::Dispatched(dispatch, at) => {
@@ -535,7 +535,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     },
                 ),
                 Side::Decode => {
-                    let (Some(decode), Some(pair)) = (decode, taken.pair) else {
+                    let (Some(decode), Some(pair)) = (decode_lent(held), taken.pair) else {
                         return;
                     };
                     let target = Target {
@@ -660,7 +660,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             if hearers.sends.ends_sends()
                 && ends_a_send(&hearers.dispatched, held.decision, outcome.side)
             {
-                pair_send_ended(hearers.sends, held, said, decode);
+                pair_send_ended(hearers.sends, held, said, decode_lent(held));
             }
             match (hearers.issuing, outcome.side) {
                 (Some(engine), Side::Prefill) => {
@@ -680,7 +680,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     engine.completed(prefill, &outcome);
                 }
                 (Some(engine), Side::Decode) => {
-                    let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
+                    let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) else {
                         return;
                     };
                     if chosen {
@@ -697,6 +697,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             }
         }
         Said::Released(side, reason) => {
+            let decode = decode_lent(held);
             // A release can end a decode's send: the counts are told
             // first here too, under the same test.
             if hearers.sends.ends_sends() {
