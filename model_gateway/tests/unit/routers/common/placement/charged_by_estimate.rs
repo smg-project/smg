@@ -12,8 +12,9 @@ use super::{
 };
 
 /// [`supplied`] by the preset's own profile for every prompt, whose prompts
-/// of 200 tokens or more stand under one limit by admission, in `enforce`:
-/// `budget` tokens a minute of the kind that the field `unit` names.
+/// of [`LONG_FROM`] tokens or more stand under one limit by admission, in
+/// `enforce`: `budget` tokens a minute of the kind that the field `unit`
+/// names. A shorter prompt stands under no limit.
 fn limited_beside_holders(unit: &str, budget: u32) -> RouterConfig {
     let mut config = supplied("cache_aware", "cache_aware");
     let limits = json!([{ "by": "admission", unit: budget, "mode": "enforce" }]);
@@ -60,20 +61,22 @@ const HELD_PART: u32 = 266;
 /// stays in flight on its worker. The same prompt is asked again: its
 /// profile names that worker as its holder, the engine estimates the part
 /// it holds ([`HELD_PART`]), and the limit charges the rest alone, 34
-/// tokens. So 200 tokens are left, and a prompt of 200 tokens that nobody
-/// holds takes them whole: had the limit charged the held prompt one token
-/// more, that prompt would have no room. A prompt of the first one's size
+/// tokens. So [`LONG_FROM`] tokens are left, the fewest of a prompt under
+/// the limit, and a prompt of that size that nobody holds takes them
+/// whole: had the limit charged the held prompt one token more, that
+/// prompt would have no room. A prompt of the first one's size
 /// that nobody holds is then answered the limit's 429, which names the
 /// uncached tokens. Under a limit that charged every prompt whole, the
 /// second request would be answered so.
 #[tokio::test]
 async fn a_held_prompt_takes_an_uncached_budget_by_the_part_nobody_holds() {
     let rest = PROMPT - HELD_PART;
-    let config = limited_beside_holders("uncached_tokens_per_minute", PROMPT + rest + 200);
+    let budget = PROMPT + rest + LONG_FROM;
+    let config = limited_beside_holders("uncached_tokens_per_minute", budget);
     let taken = "the gateway's check takes a kind's budget beside a reader";
     let gateway = gateway_of(&config, taken);
     let held: Vec<u32> = (0..PROMPT).collect();
-    let fits: Vec<u32> = (2000..2200).collect();
+    let fits: Vec<u32> = (2000..2000 + LONG_FROM).collect();
     let other: Vec<u32> = (1000..1000 + PROMPT).collect();
 
     let first = asked(&gateway, &held).await;

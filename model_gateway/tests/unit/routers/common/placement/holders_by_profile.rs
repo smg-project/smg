@@ -20,9 +20,14 @@ use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuil
 
 mod charged_by_estimate;
 
+/// The tokens from which a prompt stands under the first binding of
+/// [`supplied`]: a shorter prompt stands under the second.
+const LONG_FROM: u32 = 200;
+
 /// The `cache_aware` preset's spec under a hash index, as a gateway is
-/// supplied one, with two bindings for every model: prompts of 200 tokens
-/// or more under `long` and every other request under `short`. The
+/// supplied one, with two bindings for every model: prompts of
+/// [`LONG_FROM`] tokens or more under `long` and every other request under
+/// `short`. The
 /// preset's profile stands without its warm-up stage, as a gateway's own
 /// settings write it under a hash index. `indexed` is that profile reading
 /// the workers' cache events alone.
@@ -42,7 +47,7 @@ fn supplied(long: &str, short: &str) -> RouterConfig {
     }
     spec["profiles"]["indexed"] = indexed;
     spec["bindings"] = json!([
-        {"match": {"model": "*", "prompt_tokens": {"min": 200}}, "profile": long},
+        {"match": {"model": "*", "prompt_tokens": {"min": LONG_FROM}}, "profile": long},
         {"match": {"model": "*"}, "profile": short},
     ]);
     RouterConfig {
