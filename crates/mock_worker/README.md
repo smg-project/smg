@@ -24,6 +24,8 @@ Two modes:
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
   message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
+- `GET /model_info` · `/get_model_info` → the model path (the model id) and
+  `is_generation: true`, which the gateway keeps as labels of the worker
 - `POST /flush_cache` · `/start_profile` · `/stop_profile` — the gateway's admin
   fan-out: the flush clears the engine's cache (a canned worker has none) and
   answers 200; a profiling run starts with the body's options and ends with one
