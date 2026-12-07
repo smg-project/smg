@@ -351,9 +351,10 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 /// refuses a row ([`doubted_alone`], [`mask_doubts`]) and the health stage
 /// stood in the pass that ended empty. Each tier's test reads the rows the
 /// request may take ([`places::rows`]): a row at no place of a request
-/// held to places opens no pass. The pass that lifts the liveness veto
-/// reads the rows with no doubt ([`undoubted`]) and is otherwise as the
-/// pass before it: a steering
+/// held to places opens no pass, and each pass over such a request opens
+/// as its first did ([`super::open_held`]). The pass that lifts the
+/// liveness veto reads the rows with no doubt ([`undoubted`]) and is
+/// otherwise as the pass before it: a steering
 /// binding has the overload veto lifted there too, a binding that sheds
 /// keeps it. So under a binding that sheds a doubted worker under its
 /// thresholds takes the request. A pool that pass leaves nobody is shed at
@@ -467,7 +468,9 @@ pub(super) fn emptied(
 /// ([`Buffers::keep_folded`]) where the fold's lead asks it ([`leads`]).
 /// The stages run where the lead does not, and where that pass keeps no
 /// row. The fold is the one the engine made at its build: no decision
-/// makes one. The pass that lifts the liveness veto is staged.
+/// makes one. The pass that lifts the liveness veto is staged. The set
+/// of a request held to places opens by the fold in either pass, as in
+/// its first ([`super::open_held`]).
 #[inline(always)]
 fn overload_pass(
     profile: &Profile,

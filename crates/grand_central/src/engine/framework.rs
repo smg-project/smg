@@ -2158,6 +2158,19 @@ impl Buffers {
         keep_folded(tests, facts, candidates, cx, &mut self.kept)
     }
 
+    /// [`keep_held`], lent the rows kept, which it writes anew: what it
+    /// answers comes back.
+    #[inline(always)]
+    fn keep_held(
+        &mut self,
+        tests: RowTests,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        keep_held(tests, facts, candidates, cx, &mut self.kept)
+    }
+
     /// [`keep_side_folded`], lent the rows kept, which it writes anew: what
     /// it answers comes back.
     #[inline(always)]
@@ -3329,9 +3342,12 @@ fn only(classes: &[u32]) -> Option<u32> {
 ///
 /// A set opens with the places the request is held to, where its host holds
 /// it to any, and with no other row ([`places`]): what a class or a filter
-/// then keeps is among them, under any profile. A pair's decode side that
-/// states a number beside its places opens with the one row the number
-/// reaches among those its classes keep
+/// then keeps is among them, under any profile. A single request's set
+/// held to places is asked the fold a whole pass handed with it first, of
+/// the rows at the places ([`open_held`]): where that keeps a row, the rows
+/// kept are the rows the stages leave, and no stage is asked. A pair's
+/// decode side that states a number beside its places opens with the one
+/// row the number reaches among those its classes keep
 /// ([`Constraints::target_worker`]), here and so in every pass that asks
 /// this half again: `target-worker` where it reaches none. Where its host
 /// counts the number over more places than the side's
@@ -3394,7 +3410,17 @@ fn filter(
                 return Some(PARTNERS);
             }
         }
-        None => buf.open(candidates.len(), cx),
+        // A single request held to places opens out of line: by the fold a
+        // whole pass handed with the set, where one came. Where that keeps
+        // a row, the rows kept are the rows the stages leave, and none is
+        // asked ([`open_held`]).
+        None if places::stated(cx) => {
+            if open_held(facts, cx, buf, &set) {
+                return None;
+            }
+        }
+        // Every row: the places were asked by the arm above, once.
+        None => buf.keep_rows(0..candidates.len() as u32),
     }
     if buf.is_empty() {
         return Some(NO_STAGE);
@@ -3722,7 +3748,8 @@ struct Set<'a> {
     partnered: Option<&'a [u32]>,
     /// The profile's filters as one test of a row, where the pass's caller
     /// holds the engine's fold of them. A whole pass hands it to its stages
-    /// ([`run_whole`]), and the all-vetoed rule's pass with the overload
+    /// ([`run_whole`]): the set of a request held to places opens by it
+    /// ([`open_held`]), and the all-vetoed rule's pass with the overload
     /// veto lifted asks it about a set that is the whole pool
     /// ([`vetoed::emptied`]). A pair's side is handed it too
     /// ([`Self::folded`]) where its profile runs it ([`run_side`]) or an
@@ -4666,7 +4693,8 @@ fn side_pass(
 /// every row of the list, or the rows at the places the side is held to
 /// ([`places::held`]). The rows kept are pushed to `kept` by their
 /// places, in the order they come, and the host's mask is asked at a
-/// row's place.
+/// row's place. The rows at a single request's places are passed so too,
+/// with no class to ask ([`keep_held`]).
 ///
 /// The pass is two loops. The first is the side's lead: it walks to the
 /// first row kept, and ends the pass with a no once [`FOLD_LEAD`] rows
@@ -4843,12 +4871,14 @@ fn run_single(
 /// not the whole pool's either, and comes through another door: its own
 /// run asks the fold beside the side's classes ([`run_side`]).
 ///
-/// The fold is asked only where the request is held to no places and one
-/// of the pool's first rows passes it ([`leads`]): a pool whose every row
-/// is refused is put to the stages at once, which alone say what refused
-/// it, and so is a request held to places. The stages take the fold with
-/// their set: where the overload veto empties the pool, the all-vetoed
-/// rule's pass with that veto lifted asks it ([`vetoed::emptied`]).
+/// The fold is asked about the pool only where the request is held to no
+/// places and one of the pool's first rows passes it ([`leads`]): a pool
+/// whose every row is refused is put to the stages at once, which alone
+/// say what refused it, and so is a request held to places. The stages
+/// take the fold with their set. The set of a request held to places
+/// opens by it, over the rows at them ([`open_held`]). Where the overload
+/// veto empties the pool of a request held to none, the all-vetoed rule's
+/// pass with that veto lifted asks it ([`vetoed::emptied`]).
 ///
 /// A caller that reads the decision's first target and no other
 /// ([`Scratch::first_alone`]) has a door of its own ([`run_whole_first`]),
@@ -5021,8 +5051,9 @@ const FOLD_LEAD: usize = 4;
 ///
 /// A request its host holds to places is the stages' ([`places`]): the
 /// staged pass opens its set with them, and the fold's pass would keep
-/// rows outside them. The places are asked first, so the fold is asked
-/// about no row of such a request. Then one of the pool's first
+/// rows outside them. The places are asked first, so the lead reads no
+/// row of such a request: its staged pass opens by the fold over the rows
+/// at the places ([`open_held`]). Then one of the pool's first
 /// [`FOLD_LEAD`] rows must pass the fold. The fold's pass is a bet that
 /// the pool holds a row every filter keeps, and a pass that keeps nobody
 /// is paid for twice: the stages run behind it. The host's mask is not
@@ -5109,6 +5140,80 @@ fn keep_folded(
         }
     }
     !kept.is_empty()
+}
+
+/// [`keep_folded`] for a request its host holds to places: the one pass
+/// over the rows at them and over no other row ([`places::held`]), in the
+/// order their host states them. A place past the pool's end names no row.
+/// The opening of such a request's staged pass asks it ([`open_held`]).
+///
+/// The pass leads itself, where a pass over the pool asks its lead first
+/// ([`leads`]): it ends with a no once [`FOLD_LEAD`] of the rows at the
+/// places were refused and none is kept ([`side_pass_over`]). The host's
+/// mask is asked as over the pool: by a row's place in it, never by its
+/// turn among the places, and a mask as long as the pool is taken to name
+/// every row of it.
+///
+/// Where it kept a row, these are the rows the stages leave: their set
+/// opens with the places, and each stage then drops the rows its own
+/// `keep` refuses ([`filter`]). A row at the places that every filter
+/// keeps outlives every stage, so no stage empties the set and no soft
+/// filter steps aside. Where it kept none, `kept` is left empty and its
+/// caller opens the stages' set: they alone name the stage that emptied a
+/// set, let a soft filter step aside and ask the all-vetoed rule.
+///
+/// Out of line: a request held to no places runs none of it.
+#[inline(never)]
+fn keep_held(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+) -> bool {
+    kept.clear();
+    let masked = tests.masked(cx);
+    if masked && cx.stalled.len() >= candidates.len() {
+        return false;
+    }
+    let rows = places::held(candidates, cx);
+    side_pass_over(tests, facts, rows, cx, kept, masked, |_| true)
+}
+
+/// The opening of a single request's set where its host holds the request
+/// to places ([`filter`]): the rows the stages are to read, or the rows
+/// they would leave. `true` says the second, and no stage is asked.
+///
+/// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
+/// set is the plan's whole pool ([`Set::plain`]), the fold is asked of the
+/// rows at the places in one pass ([`keep_held`]). Where that pass keeps a
+/// row, the rows kept are the rows the stages leave, in their order. Where
+/// it keeps none, or no fold came with the set, the set opens with the
+/// places and the stages run ([`places::open`]). The all-vetoed rule's own
+/// passes over such a request open the same way: their sets hold the fold
+/// too ([`vetoed::emptied`]). The pass of a request an assignment places
+/// is handed none, and stays staged.
+///
+/// Cold and out of line: a set opened over every row keeps the code it
+/// had, as it does beside the places' own opening ([`places::open`]). The
+/// set is lent, not handed: by count, a set handed whole was copied ahead
+/// of the whole pass's lead, and a request held to no places read 3
+/// instructions more.
+#[cold]
+#[inline(never)]
+fn open_held(
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: &Set<'_>,
+) -> bool {
+    if let Some(tests) = set.fold {
+        if set.plain() && buf.keep_held(tests.asked(facts, cx), facts, set.candidates, cx) {
+            return true;
+        }
+    }
+    buf.open(set.candidates.len(), cx);
+    false
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):

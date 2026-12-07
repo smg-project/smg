@@ -138,7 +138,9 @@ fn by_the_pass(decision: &Decision) -> Option<u32> {
 /// places, and the presets that place a request by its pool alone place
 /// every one. A preset with its filters folds them into one test of a row,
 /// asked in one pass (`keep_folded`) behind its lead (`leads`): the lead
-/// sends a request held to places to the staged pass, which decides.
+/// sends a request held to places to the staged pass, whose opening asks
+/// that test of the rows at them (`keep_held`), and whose stages decide
+/// where it keeps none.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [

@@ -1964,13 +1964,14 @@ impl PoolRecords {
     /// every row. A row at no place keeps what the write before left on
     /// it: its copied half is this decision's own, and what a worker
     /// object said and the report's age are an earlier decision's. The
-    /// pass that decides a request held to places opens its set with
-    /// them, and its two looks at the list read the rows at the places
-    /// alone: whether a row is over its thresholds or doubted, where a
-    /// hard filter refuses every place, and whether every report is
-    /// current, where the decision would be taken by rank. So under the
-    /// profiles this write is asked for, no stage and neither look reads
-    /// an older row ([`Engine::folds`]). The next write that reads such a
+    /// pass that decides a request held to places asks its one test of
+    /// the rows at them, or opens its stages' set with them, and its two
+    /// looks at the list read the rows at the places alone: whether a row
+    /// is over its thresholds or doubted, where a hard filter refuses
+    /// every place, and whether every report is current, where the
+    /// decision would be taken by rank. So under the profiles this write
+    /// is asked for, no test, no stage and neither look reads an older
+    /// row ([`Engine::folds`]). The next write that reads such a
     /// row writes those values over it first, as every write over rows
     /// that stand does.
     ///
