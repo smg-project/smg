@@ -2374,6 +2374,33 @@ mod tests {
         );
     }
 
+    /// A body is read by a JSON parser with a depth limit: a chat request
+    /// whose free-form `chat_template_kwargs` value brings the body to 127
+    /// nested arrays and objects is read, and one level more is refused with
+    /// the 400 of a syntax error that names the limit.
+    #[tokio::test]
+    async fn a_body_nested_past_the_parser_depth_limit_is_a_400() {
+        // The request object and the `chat_template_kwargs` map are two of
+        // the `depth` levels; the arrays under its key are the rest.
+        let body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 2), "]".repeat(depth - 2));
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"chat_template_kwargs":{{"k":{open}{close}}}}}"#
+            )
+        };
+        let (status, json) = rejected::<ChatCompletionRequest>(&body(127)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, json) = rejected::<ChatCompletionRequest>(&body(128)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["code"], "invalid_json", "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("recursion limit exceeded")),
+            "{json}"
+        );
+    }
+
     /// A request whose rule checked across fields names its field
     /// (`invalid_at`), and one whose rule over the whole request names none.
     #[derive(Debug, Deserialize, Serialize, Validate)]
