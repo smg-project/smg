@@ -176,3 +176,18 @@ fn an_unknown_role_or_field_is_refused_on_reading() {
     }));
     assert!(field.is_err());
 }
+
+/// The signals a section reads are named once each, from a sum or a
+/// capacity, without their prefix: with the section, what a host builds a
+/// worker's limits from.
+#[test]
+fn the_section_names_each_signal_it_reads_once() {
+    let section: OverloadLimitsSpec = serde_json::from_value(json!({
+        "prefill": [{ "used": { "load.queued": 1, "signal.held": 2 }, "capacity": "signal.size" }],
+        "decode": [{ "used": { "signal.held": 1 }, "capacity": 8 }],
+    }))
+    .expect("a well-formed section");
+    let names: Vec<&str> = section.signal_names().into_iter().collect();
+    assert_eq!(names, ["held", "size"]);
+    assert!(OverloadLimitsSpec::default().signal_names().is_empty());
+}

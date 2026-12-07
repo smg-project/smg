@@ -44,6 +44,10 @@ const SWITCH_OFF: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    
 /// in force that asks no such id the edit is refused.
 const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
 
+/// An edit that lists an overload limit. Each worker object's limits are
+/// built at the start, so the edit is refused.
+const LIMITED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\noverload_limits:\n  decode:\n    - used: { load.queued: 1 }\n      capacity: 48\n";
+
 /// Writes `file` as an operator's tool does: the new content staged beside
 /// it and renamed over it.
 fn edit(file: &Path, content: &str) {
@@ -128,6 +132,18 @@ fn an_edit_of_the_spec_file_is_in_force_with_no_restart() {
     within_ten_seconds("the refusal of the sample", told_twice);
     assert!(logged(&gateway, words).contains("explain.sample"));
     assert_eq!(shown(metrics, rejected).as_deref(), Some("3"));
+    assert!(runs("2"), "the spec in force stays: {:?}", number());
+
+    // So is an edit that lists an overload limit: the workers' limits are
+    // built at the start, and a third refusal says so.
+    edit(&spec, LIMITED);
+    let told_thrice = || {
+        let log = fs::read_to_string(&gateway.log).unwrap_or_default();
+        log.matches(words).count() == 3
+    };
+    within_ten_seconds("the refusal of the limits", told_thrice);
+    assert!(logged(&gateway, words).contains("overload_limits"));
+    assert_eq!(shown(metrics, rejected).as_deref(), Some("4"));
     assert!(runs("2"), "the spec in force stays: {:?}", number());
 
     // The mended file takes force.

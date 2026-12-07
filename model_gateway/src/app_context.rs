@@ -15,7 +15,10 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
-    document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
+    document::{
+        operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, OverloadLimitsSpec, PolicySpec,
+        SignalSpec,
+    },
     engine::{CacheIndexes, InProcess, Members, WorkerData},
     service::worker_follower::{LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
@@ -262,6 +265,22 @@ pub(crate) const DEFAULT_INFLIGHT_PER_CORE: usize = 1024;
 /// Floor of the derived in-flight bound, so a router with few cores still
 /// admits a fleet's worth of long-lived streams.
 pub(crate) const DEFAULT_INFLIGHT_FLOOR: usize = 4096;
+
+/// A document's overload limits as a worker object's limits are built
+/// from them: the section, and the declaration of each signal it reads
+/// (`None` where the document declares no signal of that name). Two
+/// documents with equal answers build the same limits.
+fn limits_as_built(
+    document: &PolicySpec,
+) -> (OverloadLimitsSpec, Vec<(String, Option<SignalSpec>)>) {
+    let limits = &document.overload_limits;
+    let signals = limits
+        .signal_names()
+        .into_iter()
+        .map(|name| (name.to_owned(), document.signals.get(name).cloned()))
+        .collect();
+    (limits.clone(), signals)
+}
 
 /// The in-flight bound used when `max_concurrent_requests` is unset (-1):
 /// 1024 per available core, at least 4096. Far above a healthy router's
@@ -1640,8 +1659,11 @@ impl AppContextBuilder {
     /// Two words of a spec are read by this gateway at its start alone: the
     /// `overload` blocks' switch, which every worker object's default
     /// thresholds are made under, and the pair plan's `pairing`, which the
-    /// routes derive a pair's classes under. An edit that turns either is
-    /// refused in words that name both: a restart turns them.
+    /// routes derive a pair's classes under. So are the `overload_limits`
+    /// and the declarations of the signals they read, which each worker
+    /// object's limits are built from ([`limits_as_built`]). An edit that
+    /// turns either word or changes the limits is refused in words that
+    /// name them: a restart takes them.
     ///
     /// The layer that states a request's own id is laid at a start alone
     /// too, where the start's spec asks that id: it keeps a sample of its
@@ -1667,17 +1689,20 @@ impl AppContextBuilder {
         };
         let protection = config.overload_words_in_force().protection;
         let pairing = config.pd_pairing_in_force();
+        let limits = config.policy_spec.as_ref().map(limits_as_built);
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
+            let same_limits = limits.as_ref() == Some(&limits_as_built(&document));
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_ref())?;
             if edited.overload_words_in_force().protection != protection
                 || edited.pd_pairing_in_force() != pairing
+                || !same_limits
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
-                return Err("Grand Central: the edit turns `overload.enabled` or `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
+                return Err("Grand Central: the edit turns `overload.enabled` or `plans.pd-pair.pairing`, changes `overload_limits` or a signal they read, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
             }
             Ok(checked)
         };

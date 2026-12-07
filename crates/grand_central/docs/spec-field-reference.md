@@ -214,6 +214,7 @@ It does not age, and its order is `fifo`.
 The host judges a worker's limits at each of its load reports, and keeps the verdict for `not-overloaded` to read: no request reads a limit.
 A role that lists limits takes them in the place of the host's default thresholds (`--worker-overload-waiting-requests` and `--worker-overload-token-usage` on a gateway); a role that lists none keeps them.
 A worker's own registered thresholds apply as well, and `bindings[].overload.enabled: false` switches the limits off with the defaults.
+A gateway builds each worker's limits at its start: an edit of its watched spec file that changes them, or a signal they read, is refused until a restart.
 
 The two flags read as `load.queued` and `load.active_kv_permille`: a queue of 48 is `{ used: { load.queued: 1 }, capacity: 48 }`, a KV usage of 0.95 `{ used: { load.active_kv_permille: 1 }, capacity: 950 }`.
 A permille is rounded to a whole number and is at most 1000, so the second limit keeps a worker out from a usage of 0.9495.

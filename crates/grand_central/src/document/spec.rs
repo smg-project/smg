@@ -18,7 +18,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{btree_map, BTreeMap},
+    collections::{btree_map, BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
     sync::LazyLock,
@@ -1156,6 +1156,25 @@ impl OverloadLimitsSpec {
     /// Whether some role lists a limit.
     pub fn any(&self) -> bool {
         self.roles().iter().any(|(_, limits)| !limits.is_empty())
+    }
+
+    /// The names of the declared signals the limits read, in a sum or as
+    /// a capacity: each once, without its `signal.` prefix. With the
+    /// section, the declarations of these names are all a worker's limits
+    /// are built from.
+    pub fn signal_names(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        for (_, limits) in self.roles() {
+            for limit in limits {
+                let capacity = match &limit.capacity {
+                    Capacity::Field(name) => Some(name.as_str()),
+                    Capacity::Fixed(_) => None,
+                };
+                let read = limit.used.keys().map(String::as_str).chain(capacity);
+                names.extend(read.filter_map(|name| name.strip_prefix("signal.")));
+            }
+        }
+        names
     }
 }
 
