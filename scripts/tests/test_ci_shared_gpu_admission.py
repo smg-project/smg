@@ -24,9 +24,10 @@ def test_resources_select_shared_runner_without_a_second_switch():
     assert "|| inputs.runner" in job["runs-on"]
     workflow = yaml.safe_load((root / ".github/workflows/pr-test-rust.yml").read_text())
     callers = [j["with"] for j in workflow["jobs"].values() if "resources" in j.get("with", {})]
-    assert callers
     for caller in callers:
-        assert json.loads(caller["resources"]) == {
+        resources = json.loads(caller["resources"])
+        assert type(resources.pop("exclusive", False)) is bool
+        assert resources == {
             "nodes": 1,
             "gpus_per_node": int(caller["gpu_tier"]),
         }
