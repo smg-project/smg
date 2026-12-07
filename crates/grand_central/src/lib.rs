@@ -62,7 +62,7 @@
 //!   [`service::elector::LeaseBackend`] (the lease file and the in-process record
 //!   here, the Kubernetes `Lease` next), terms that only grow, and the
 //!   [`service::elector::Fence`] a shard thread reads before every decision it sends.
-//! - 5.4, replication ([`service::replication`]): the log of the store's replicated
+//! - 10.3, replication ([`service::replication`]): the log of the store's replicated
 //!   writes (membership and status, a term's start), each at its
 //!   position under its term, told by the store through
 //!   [`store::Journal`]; the rejoin rule and the bounded read a standby or a watcher of

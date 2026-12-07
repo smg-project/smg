@@ -1,4 +1,4 @@
-//! The replication scope's call on the leader (design 5.4): `Replicate`,
+//! The replication scope's call on the leader (design 10.1): `Replicate`,
 //! the log served to a standby from the place it stands at and, where the
 //! log does not continue the standby, the snapshot it is restored from, in
 //! parts on the same stream, then the log from the snapshot's place.

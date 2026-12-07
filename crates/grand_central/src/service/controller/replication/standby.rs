@@ -1,4 +1,4 @@
-//! A replica that does not lead follows (design 5.4): the standby's half of
+//! A replica that does not lead follows (design 10.1): the standby's half of
 //! the replication scope. It applies the batches of `Replicate` and, where
 //! the leader's log does not continue its own, is restored from the
 //! leader's snapshot, which arrives in parts on the same stream.
@@ -756,10 +756,11 @@ impl Standby {
     /// applied nothing is said once, by its reason, and waits longer a
     /// stream ([`backoff`]); the lease naming another holder ends the wait,
     /// and the stream wherever it stands, the leader's answer not waited
-    /// for. A replica that has held the lease is synced again at the first
-    /// frame of the leader it follows next, and so is one whose lease
-    /// names another leader, or the same one under another term: the sync
-    /// is with one leader's term ([`LagWriter::forget`]).
+    /// for. A replica that has held the lease is synced again at the next
+    /// frame at the head ([`Lag`]) of the leader it follows then, and so
+    /// is one whose lease names another leader, or the same one under
+    /// another term: the sync is with one leader's term
+    /// ([`LagWriter::forget`]).
     ///
     /// A lease that names nobody under a stream's own term ends no stream
     /// that stands: its leader does ([`Self::turned`]).
@@ -783,7 +784,8 @@ impl Standby {
             } else {
                 // A term names one leader. A frame applied under another
                 // says nothing of the one the lease names now: this
-                // replica reads not synced until that leader's first.
+                // replica reads not synced until that leader's next frame
+                // at the head, as `Lag` reads one.
                 if followed.replace(leader.term) != Some(leader.term) {
                     self.lag.forget();
                 }
