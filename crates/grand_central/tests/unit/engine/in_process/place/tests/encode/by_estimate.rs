@@ -3,7 +3,8 @@
 //! is taken over the prefill list of the request's three, once a call, for
 //! a request that states an item and for one that states none. A decode
 //! decided again on the placement takes none: it states the count its
-//! request's first call took.
+//! request's first call took. A canary of the binding the estimate names
+//! is asked of the request, and its decode decided again follows it.
 
 use std::cell::Cell;
 
@@ -209,6 +210,68 @@ fn an_encode_requests_decode_decided_again_states_the_estimate_its_first_call_to
             loaded.decrement_load();
         }
     }
+}
+
+/// A canary on an `epd` binding stands beside a match by the estimate, in
+/// a host of the placing calls: an encode request is asked the canary of
+/// the binding its estimate names. Here the first binding's canary takes
+/// every request of its binding and names the decode profile `next-decode`,
+/// which takes the first decode its binding's label keeps. That decode
+/// holds a request, so the binding's own decode profile takes the second,
+/// and so does the stock binding's.
+///
+/// A request first placed while no prefill held its prompt is the first
+/// binding's, and so its canary's: the placement names `next-decode` and
+/// the first decode. Its own prefill's events store the prompt behind the
+/// send. Its decode decided again states the count of its first call, so
+/// it finds that binding again and follows its pair: the canary's profile
+/// takes the first decode again. A request first placed on a held prompt
+/// is the stock binding's, which names no canary, at both calls.
+#[test]
+fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
+    let mut document = cold_prompts_document();
+    let mut next = document.profiles["decode"].clone();
+    next.pick = "passthrough".into();
+    document.profiles.insert("next-decode".to_owned(), next);
+    let canary = r#"{ "profiles": { "decode": "next-decode" }, "percent": 100 }"#;
+    document.bindings[0].canary = serde_json::from_str(canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let (engine, index) = over_an_index(&document);
+    let three = named::gold_lists([&[true], &[true, true], &[true]]);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let (prefill, loaded) = (three.workers[0][0].as_ref(), &three.workers[1][0]);
+    let held: Vec<u32> = (10_000..11_600).collect();
+    prompt_entry::stores(engine, &index, prefill, &held);
+    let unheld: Vec<u32> = (0..1_600).collect();
+    loaded.increment_load();
+    // A prompt, whether its prefill's events store it behind the send,
+    // then the label and the decode of both calls.
+    for (tokens, learned, label, decode) in [
+        (&unheld, true, "next-decode", 0),
+        (&held, false, "decode", 1),
+    ] {
+        let mut request = asked(three.lists(said), Some(items), tokens);
+        request.decode_again = true;
+        let mut placement = engine.place(&request).expect("a placement");
+        let shown = |placement: &Placement<'_>| {
+            let (_, decode, _) = three.places(placement);
+            (placement.decode_profile, decode)
+        };
+        assert_eq!(shown(&placement), (Some(label), decode), "{label}");
+        placement.sent(Side::Prefill);
+        if learned {
+            prompt_entry::stores(engine, &index, prefill, tokens);
+        }
+        assert_eq!(placement.decode_again(&request), Ok(()), "{label}");
+        assert_eq!(shown(&placement), (Some(label), decode), "{label}, again");
+    }
+    loaded.decrement_load();
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
 /// An encode request that names its profile goes by one estimate: the one

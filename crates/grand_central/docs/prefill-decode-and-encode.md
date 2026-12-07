@@ -185,4 +185,3 @@ To see the spec your own flags build, run the gateway with `--print-policy-spec`
 ## Limits
 
 - A sessions rule places no encode item.
-- A canary on an `epd` binding is refused in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes): its prompt size, tenant, priority or a header.

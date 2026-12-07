@@ -947,9 +947,9 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// document that matches by a fact of the request, as a refusal prints it
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block that differs ([`check_pairs_alike`]). Each names
-/// the plan the binding states. A canary has a word under the `epd` plan
-/// alone: a binding of the `pd-pair` plan takes one. A routing key has
-/// none: a binding of either plan takes one under a host that keys a
+/// the plan the binding states. A canary has none: a binding of either
+/// plan takes one, under a host that takes a pair's canary. A routing key
+/// has none: a binding of either plan takes one under a host that keys a
 /// request by the request's own binding. A shadow has none: a binding of
 /// either plan names one by side, and a side's shadow has the two words
 /// of what its profile may not read. A profile a request names has none:
@@ -963,7 +963,6 @@ struct UnderAPlan {
     ring_rule: &'static str,
     shadow_holders: &'static str,
     shadow_ring: &'static str,
-    canary: Option<&'static str>,
     overload: &'static str,
 }
 
@@ -974,7 +973,6 @@ impl UnderAPlan {
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
         shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
-        canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
@@ -983,7 +981,6 @@ impl UnderAPlan {
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
         shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
-        canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
     };
 
@@ -1090,12 +1087,10 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
-/// pair's canary it is taken too: the document held for a name writes no
-/// canary on its binding, so no canary draws a request that names another
-/// profile, and those bindings may name a decode profile each there too
-/// ([`check_pairs_alike`]). A binding of the `epd` plan shares a
-/// request with no binding that names a canary: an `epd` binding's own
-/// is refused, below.
+/// canary it is taken too, under either plan: the document held for a
+/// name writes no canary on its binding, so no canary draws a request
+/// that names another profile, and those bindings may name a decode
+/// profile each there too ([`check_pairs_alike`]).
 ///
 /// A routing key is taken on a binding of either plan too, under a host
 /// that keys by the request's binding. Each of a pair's calls reads the
@@ -1121,16 +1116,16 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// fact: the host's word is said of each request, a pair's and an encode
 /// request's too.
 ///
-/// A canary is taken on a `pd-pair` binding. The pair's first decision
-/// asks the canary of the request's own binding, and a decode decided
-/// again follows what the pair says. Its own request may find another
-/// binding than that first decision did: the pair then runs the decode
-/// profile of that binding's canary, and its own where it names none
-/// ([`check_pairs_alike`]). An `epd` binding's canary stands refused, by
-/// the canary's path and in words that name its plan: no encode
-/// request's pair is decided under one beside such a match yet. Under a
-/// host that takes no pair's canary the canary's own check refuses it
-/// first ([`canary_lacks`]).
+/// A canary is taken on a binding of either plan. The pair's first
+/// decision asks the canary of the request's own binding, and a decode
+/// decided again follows what the pair says. Its own request may find
+/// another binding than that first decision did: the pair then runs the
+/// decode profile of that binding's canary, and its own where it names
+/// none ([`check_pairs_alike`]). An `epd` binding's canary is its pair's:
+/// an encode request's pass decides its pair by the pair's own decision,
+/// and asks the canary of the request's own binding for the profile of
+/// its encode side too. Under a host that takes no pair's canary the
+/// canary's own check refuses it ([`canary_lacks`]).
 fn note_beside_request_match(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -1241,16 +1236,12 @@ fn note_beside_request_match(
         }
     }
     // A canary's side that reads the ring is refused by the side's own
-    // path, ahead of the canary's.
+    // path. The canary itself is taken, under either plan.
     for (side, profile) in b.canary.iter().flat_map(|canary| &canary.profiles) {
         if rings(profile) {
             let path = at.sub("canary").sub("profiles").field(side);
             deferred.note(path, under.ring);
         }
-    }
-    // The `epd` plan's alone: a pair's binding takes a canary.
-    if let Some(lacks) = under.canary.filter(|_| b.canary.is_some()) {
-        deferred.note(at.field("canary"), lacks);
     }
 }
 
@@ -1472,9 +1463,9 @@ fn check_holders_alike(
 /// profile of the canary that took the pair. The label of such a pair is
 /// asked of its request where two of those bindings name a profile each
 /// for it (`BesideAPair::canary_decodes_apart`, `Engine::canary_decode`).
-/// A binding of the `epd` plan names no canary in a document that comes
-/// here: its canary is refused beside a request match, ahead of this
-/// ([`note_beside_request_match`]).
+/// A binding of the `epd` plan names a canary there as a pair's does: its
+/// canary is its pair's, and the canaries of two such bindings may name an
+/// encode profile each too.
 ///
 /// A field that differs is refused by its path on the later binding, with
 /// the place of the earlier one. `specs` are the document's bindings,

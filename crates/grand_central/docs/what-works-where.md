@@ -52,6 +52,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants` and by a header, over gRPC. By `percent`: not yet proved | Yes | Yes |
 | A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: yes on a `single` and a `pd-pair` binding | Yes | `stating_tenants` |
 | A canary on a `pd-pair` or `epd` binding | Yes | Yes by `percent`, by `tenants` and by a header, over gRPC, at the pair's first decision. A later decode and an encode side's own canary profile: not yet proved | Yes | `following_first_decisions` |
+| A canary on an `epd` binding, in a spec with a match on the request | Not yet proved | Not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes. With a load limit: `stating_priorities` |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
@@ -86,7 +87,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 ## Not built in any program
 
-- A canary on an `epd` binding, in a spec with a match on the request.
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
 - A band's queue order other than `fifo` and `first-fit`: the spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.

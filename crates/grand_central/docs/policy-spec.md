@@ -1321,11 +1321,11 @@ Both pick their decode by `decode`.
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block.
 
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in `routing_key`, and `pd-pair` bindings in their canaries.
+- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions`, in `routing_key` and in their canaries.
   No fact of a request chooses an `overload` block yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
-  The canaries of two such `pd-pair` bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
+  The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
 
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
   Where no binding takes that request, the first binding that names the model decides it.
@@ -1366,13 +1366,12 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
-A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
+A `pd-pair` or an `epd` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels
 
@@ -2407,15 +2406,15 @@ A request is the canary's by what it states, the same at every decision:
   That is not a random share.
 
 **Beside a match on the request.**
-A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on a `single` binding and on a `pd-pair` binding:
+A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on a binding of each plan:
 
-- A `pd-pair` binding of such a spec names a canary where its host takes a pair's canary: see "On a pair" below.
+- A `pd-pair` or an `epd` binding of such a spec names a canary where its host takes a pair's canary: see "On a pair" below.
   Each binding's canary takes its own pairs at their first decision.
 
 - A pair's later decode follows its pair, and its own request may find another binding.
   A pair a canary took is decided there by that binding's canary, and by its own decode profile where it names none.
 
-- The canaries of the `pd-pair` bindings that can take one model's requests may name a decode profile each.
+- The canaries of the `pd-pair` or `epd` bindings that can take one model's requests may name a decode profile each.
   A canary that leaves its decode side out names its binding's own.
 
 - A later call that states the facts of the pair's first decision finds that decision's binding.
@@ -2429,8 +2428,8 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 
 - The canaries differ freely in their profiles and in what they take.
 
-- An `epd` binding of such a spec names no canary yet.
-  The validator refuses it at `canary`.
+- An `epd` binding's canary is its pair's, so an encode request is asked the canary of the binding it takes.
+  Such canaries may name an encode profile each: it places each item of a request that its own canary takes.
 
 - The first binding whose match holds takes the request.
   Then that binding's canary takes the request or leaves it.
@@ -2611,7 +2610,6 @@ The validator refuses each of these by its own path:
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
-| `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |

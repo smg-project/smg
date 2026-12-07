@@ -182,10 +182,11 @@ fn a_models_epd_bindings_list_labels_of_their_own() {
 /// What this build lacks on an `epd` binding beside a match on the request
 /// is refused by its path, in words that name the `epd` plan: a side whose
 /// profile reads who holds a prompt, the encode side among them. An `epd`
-/// binding that lets a request name its profile is taken there. An `epd`
-/// binding matches by a tenant or a priority band as a pair's binding and
-/// a binding of one profile do: taken under a host that states the fact,
-/// and refused by the field's own name under one that does not.
+/// binding that lets a request name its profile is taken there, beside a
+/// canary too. An `epd` binding matches by a tenant or a priority band as
+/// a pair's binding and a binding of one profile do: taken under a host
+/// that states the fact, and refused by the field's own name under one
+/// that does not.
 #[test]
 fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
     // A tenant and a band are the request's own on an `epd` binding too,
@@ -263,9 +264,11 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
         let plain = rest(profiles, allowed);
         assert!(document(&plain).validate_in(&naming, &[]).is_ok());
 
-        // A pair's canary refuses the word on no binding of either plan.
-        // No request of an `epd` binding can be taken by a binding that
-        // names a canary: here the canary is another model's.
+        // A canary refuses the word on no binding of either plan: a pair's
+        // canary of another model, and an `epd` binding's own, on the
+        // binding that says the word and on the one beside it. The
+        // document held for a name writes no canary on its binding, so no
+        // canary draws a request that names another profile.
         let follows = StageRegistry::builtin()
             .naming_profiles()
             .following_first_decisions();
@@ -279,6 +282,17 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
             let validated = document(&beside).validate_in(&follows, &[]);
             assert!(validated.is_ok(), "{beside}: {:?}", validated.err());
         }
+        let own = r#","canary":{"profiles":{"prefill":"first"},"percent":5}"#;
+        let both = format!("{allowed}{own}");
+        for bindings in [
+            format!("{{{SIZED},{EPD}{both}}},{}", rest(profiles, "")),
+            format!("{{{SIZED},{EPD}}},{}", rest(profiles, &both)),
+            format!("{{{SIZED},{EPD}{allowed}}},{}", rest(profiles, own)),
+            format!("{{{SIZED},{EPD}{own}}},{}", rest(profiles, allowed)),
+        ] {
+            let validated = document(&bindings).validate_in(&follows, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        }
     }
 }
 
@@ -290,18 +304,10 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// holds the model's `epd` bindings to one key, as it holds a pair's: it
 /// refuses a rule one of them states alone, by the later binding's rule
 /// and with the place of the earlier one, and takes the rule both state.
-///
-/// An `epd` binding's canary stays refused beside a match, by the
-/// canary's path and in words that name the plan: a host
-/// that hands a later decode its pair's first decision takes it in a
-/// document that asks nothing. A host that does not say that word refuses
-/// the canary by its own word, beside a match and beside none.
 #[test]
-fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refused() {
+fn an_epd_bindings_sessions_rule_stands_beside_a_match_on_the_request() {
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const SESSIONS: &str = r#","sessions":{"sticky_header":"x-tier"}"#;
-    const CANARY: &str =
-        "a canary on a binding of the epd plan in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
@@ -344,22 +350,82 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
+}
 
-    // The canary. A host that hands a later decode its first decision
-    // takes it beside no match, and refuses it beside one.
+/// An `epd` binding's canary stands beside a match on the request, as a
+/// pair's does, under a host that hands a later decode its pair's first
+/// decision: on the binding that asks, on one behind it, and on both. An
+/// encode request's pass asks the canary of the binding its request takes.
+/// The canary names a profile for any of its three sides, and the canaries
+/// of a model's `epd` bindings may name a decode profile each and an
+/// encode profile each. It takes its requests by a share, by a header, or
+/// by tenants under a host that states a request's tenant. A host that
+/// does not say the word of a later decode refuses the canary by its own
+/// word, beside a match and beside none.
+#[test]
+fn an_epd_bindings_canary_stands_beside_a_match_on_the_request() {
+    let stock = StageRegistry::builtin();
     let says = StageRegistry::builtin().following_first_decisions();
     let two = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
+    // The two bindings: the one that asks, then the one that asks nothing,
+    // each with `more` of its fields.
+    let stated = |asks: &str, behind: &str| {
+        let asks = format!(r#"{{{SIZED},"plan":"epd","profiles":{two}{asks}}}"#);
+        format!("{asks},{}", rest(two, behind))
+    };
+    let taken = |bindings: &str, catalog: &StageRegistry| {
+        let mut document = document(bindings);
+        document.view.headers = vec!["x-canary".to_owned()];
+        let validated = document.validate_in(catalog, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+    };
     let canary = r#","canary":{"profiles":{"decode":"third"},"percent":5}"#;
     let sided = rest(two, canary);
-    let asks = format!(r#"{{{SIZED},"plan":"epd","profiles":{two}}}"#);
-    let beside = format!("{asks},{sided}");
-    assert!(document(&sided).validate_in(&says, &[]).is_ok(), "{sided}");
-    assert_eq!(
-        lacks(refusal(&beside, &says)),
-        ("bindings[1].canary".to_owned(), CANARY),
-        "{beside}"
-    );
-    // The stock catalog does not say the word.
+    let beside = stated("", canary);
+    for bindings in [
+        &sided,
+        &beside,
+        &stated(canary, ""),
+        &stated(canary, canary),
+    ] {
+        taken(bindings, &says);
+    }
+    // A profile for each side, and for the three. Then two canaries that
+    // name a decode profile each, and two that name an encode profile each.
+    let siding = |sides: &str| format!(r#","canary":{{"profiles":{sides},"percent":5}}"#);
+    for (asks, behind) in [
+        (r#"{"encode":"third"}"#, ""),
+        (r#"{"prefill":"third"}"#, ""),
+        (
+            r#"{"encode":"third","prefill":"third","decode":"third"}"#,
+            "",
+        ),
+        (r#"{"decode":"third"}"#, r#"{"decode":"first"}"#),
+        (r#"{"encode":"third"}"#, r#"{"encode":"second"}"#),
+    ] {
+        let behind = Some(behind).filter(|sides| !sides.is_empty());
+        let behind = behind.map(siding).unwrap_or_default();
+        taken(&stated(&siding(asks), &behind), &says);
+        taken(&stated(&behind, &siding(asks)), &says);
+    }
+    // By a header, and by tenants under a host that states them: a host
+    // that states none refuses the list by its own path.
+    let by_header = r#","canary":{"profiles":{"decode":"third"},"header":{"name":"x-canary"}}"#;
+    let by_tenants = r#","canary":{"profiles":{"decode":"third"},"tenants":["acme"]}"#;
+    let states = StageRegistry::builtin()
+        .following_first_decisions()
+        .stating_tenants();
+    for (asks, behind) in [(by_header, ""), ("", by_header)] {
+        taken(&stated(asks, behind), &says);
+    }
+    for (asks, behind, at) in [(by_tenants, "", 0), ("", by_tenants, 1)] {
+        let bindings = stated(asks, behind);
+        taken(&bindings, &states);
+        let path = format!("bindings[{at}].canary.tenants");
+        let unstated = (path, "a canary by tenants");
+        assert_eq!(lacks(refusal(&bindings, &says)), unstated, "{bindings}");
+    }
+    // The stock catalog does not say the word of a later decode.
     for (bindings, path) in [
         (&sided, "bindings[0].canary"),
         (&beside, "bindings[1].canary"),

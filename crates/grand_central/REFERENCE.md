@@ -294,7 +294,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.
   The stock controller says it of itself, over every catalog: its file of leases keeps whether the canary took a pair, and the pair's decode call follows that word.
-  A `canary` on an `epd` binding in a document that matches on a fact of the request, in any host: the validator refuses it by its path.
   A `canary` by `tenants` under a host that states no request's tenant.
   An SMG gateway states it.
   A `canary` on a `single` binding is decided in a host's own process and through the stock controller, by `percent`, by `tenants` or by `header`.
@@ -303,7 +302,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under `epd` that pair is an encode request's.
   The canary may name a profile for the encode side too (`canary.profiles.encode`): it places each item of a request the canary takes, and the binding's own encode profile places every other request's items.
   A canary stands beside a `shadow` on its binding.
-  A canary stands in a document that matches on a fact of the request, on a `single` binding and on a `pd-pair` binding.
+  A canary stands in a document that matches on a fact of the request, on a binding of each plan: a request is asked the canary of the binding it takes.
 
 - A canary profile that would read cached-block rows of its own.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
