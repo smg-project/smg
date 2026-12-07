@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 14] {
+fn endless_schemas() -> [(&'static str, Value); 15] {
     let link = endless_link();
     [
         (
@@ -1734,6 +1734,11 @@ fn endless_schemas() -> [(&'static str, Value); 14] {
         (
             "a self cycle split over the allOf branches of a schema with no type",
             json!({"allOf": [{"type": "object", "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
+        ),
+        (
+            "the same split where the branch names the object type as a list of one",
+            json!({"allOf": [{"type": ["object"], "properties": {"next": {"$ref": "#"}}},
                              {"required": ["next"]}]}),
         ),
     ]
@@ -1841,6 +1846,11 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                        "loose": {"allOf": [
                            {"properties": {"next": {"$ref": "#/properties/loose"}}},
                            {"required": ["next"]}]}}}),
+        ),
+        (
+            "a self cycle split over allOf branches whose type list also names null",
+            json!({"allOf": [{"type": ["object", "null"], "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
         ),
         (
             "a required type list of object and array whose array may be empty",

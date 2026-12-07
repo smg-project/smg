@@ -384,24 +384,23 @@ impl<'a> SchemaGraph<'a> {
         let Some(object) = schema.as_object() else {
             return node;
         };
-        let mut kinds: Vec<&str> = match object.get("type") {
-            Some(Value::String(kind)) => vec![kind.as_str()],
-            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
-            _ if object.contains_key("properties") || object.contains_key("required") => {
+        let kinds = match named_kinds(object) {
+            Some(kinds) => kinds,
+            None if object.contains_key("properties") || object.contains_key("required") => {
                 vec!["object"]
             }
-            _ if object.contains_key("items") || object.contains_key("minItems") => vec!["array"],
-            _ => Vec::new(),
+            None if object.contains_key("items") || object.contains_key("minItems") => {
+                vec!["array"]
+            }
+            None => Vec::new(),
         };
-        kinds.sort_unstable();
-        kinds.dedup();
         let all_of = object.get("allOf").and_then(Value::as_array);
         let items = object.get("items").filter(|items| !items.is_array());
         let min_items = object.get("minItems").and_then(Value::as_u64);
         let items_needed = min_items.is_some_and(|min| min > 0);
         let object_branch = || {
-            let mut branches = all_of.into_iter().flatten();
-            branches.any(|branch| branch.get("type").and_then(Value::as_str) == Some("object"))
+            let mut branches = all_of.into_iter().flatten().filter_map(Value::as_object);
+            branches.any(|branch| named_kinds(branch).is_some_and(|kinds| kinds == ["object"]))
         };
         if kinds == ["object"] || (kinds.is_empty() && object_branch()) {
             let properties = object.get("properties").and_then(Value::as_object);
@@ -549,6 +548,19 @@ impl<'a> SchemaGraph<'a> {
         }
         true
     }
+}
+
+/// The kinds the `type` of `schema` names, sorted and each once: the one of a
+/// string, the strings of a list; `None` where it names none that way.
+fn named_kinds(schema: &Map<String, Value>) -> Option<Vec<&str>> {
+    let mut kinds: Vec<&str> = match schema.get("type")? {
+        Value::String(kind) => vec![kind.as_str()],
+        Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    kinds.sort_unstable();
+    kinds.dedup();
+    Some(kinds)
 }
 
 fn approx_eq(a: f32, b: f32) -> bool {
