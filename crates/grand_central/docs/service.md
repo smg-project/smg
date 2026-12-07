@@ -1070,6 +1070,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - The held watch then gets `SnapshotRequired`, and its watcher asks for the new list.
 
+- The leader looks at its list from its first take of the lead, with or without a watcher.
+  A list that was proven before a gateway returns holds no watch: that gateway's watch gets `SnapshotRequired` at once.
+
 - From the first watch it holds so, the leader answers each `Decide` request `Busy` with an unspecified reason, until the list is proven.
   A request that arrives ahead of that watch is decided as ever: a leader that holds no row for its model sheds it `NoEndpoints`.
 
