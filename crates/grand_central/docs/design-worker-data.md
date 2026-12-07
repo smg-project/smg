@@ -424,7 +424,7 @@ Where the model's index holds a block, a side reads the index and the hash table
 
 **A controller keeps a tree of its own [built].**
 Its worker host keeps one token tree a model (`SentTrees`) and lends the model's tree to its engine for a single request.
-No token id crosses the contract between a gateway and a controller, `contracts/grand_central.proto` (section 11), so the tree is keyed by block hashes.
+No token id crosses the contract between a gateway and a controller, `crates/grand_central/contracts/grand_central.proto` (section 11), so the tree is keyed by block hashes.
 A frame of token blocks names its entry by the block hashes it carries, as deep as the decision reads them.
 Each block stands as its hash.
 The tree's page is two ids, the hash's two halves, and a block is one page, whatever its size.

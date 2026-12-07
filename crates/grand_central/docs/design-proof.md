@@ -93,7 +93,7 @@ Five things follow, and they are the first work of section 16.
    With a lent ring a request's place is the host's to state, so these 16 test the host's recipe.
    In the crate they stay on the crate's own ring with its own hashes, which a caller that lends no ring still runs: 15 hold classic's shares, as on main, and one is held apart.
 
-   A gateway runs that ring for some requests, among them a shadow profile whose live profile reads the ring too, by another hash rule: such a shadow is lent no ring (`Engine::unlent`).
+   A gateway runs that ring for some requests, among them a shadow profile whose live profile reads the ring too, at another place: such a shadow is lent no ring (`Engine::unlent`).
    A single binding's shadow beside a live profile that reads no ring is lent it, and stated its own place.
    So is a pair side's shadow where neither live side reads a ring: two that cut a request by two head rules are each stated the places of their own heads.
 
