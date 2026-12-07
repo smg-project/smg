@@ -52,7 +52,10 @@ use llm_multimodal::{
             Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
             NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
-        transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
+        transforms::{
+            resize_bicubic_pil, resize_bicubic_torch_aa_rgb, resize_bilinear_pil,
+            resize_lanczos_pil,
+        },
         VideoClipOptions, VisionPreProcessor,
     },
     MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
@@ -1076,6 +1079,40 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
         "a step3 view of {rows} rows took {} allocations: the resize allocates its weights \
          an output row or column at a time",
         count.calls
+    );
+}
+
+/// A torch-style resize that changes both axes holds its width-pass rows a band of
+/// output rows at a time, on every target: twice the rows of a narrow image resized
+/// wider and shorter add fewer bytes than the width pass of the added rows would hold.
+#[test]
+fn a_torch_resize_holds_its_width_pass_a_band_at_a_time() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let (in_w, out_w, out_h) = (1u32, 48u32, 1_000u32);
+    let bytes = |in_h: u32| {
+        let data: Vec<u8> = (0..in_h as usize * 3).map(|i| (i % 251) as u8).collect();
+        let resize =
+            || resize_bicubic_torch_aa_rgb(&data, in_w, in_h, out_w, out_h).expect("resize");
+        // The first call fills what the thread keeps; the second is counted.
+        drop(resize());
+        let (image, count) = counted(resize);
+        assert_eq!(image.dimensions(), (out_w, out_h));
+        count.bytes
+    };
+    let (rows, more) = (20_000u32, 40_000u32);
+    let (short, tall) = (bytes(rows), bytes(more));
+    // The height taps of each output row grow with the rows; the width-pass rows of
+    // the added rows are not held at once.
+    let added = (more - rows) as usize * out_w as usize * 3;
+    assert!(
+        tall < short + added,
+        "a {in_w}x{more} -> {out_w}x{out_h} torch resize allocated {tall} bytes: {short} at \
+         {rows} rows and at least the width pass of the added rows ({added})"
     );
 }
 

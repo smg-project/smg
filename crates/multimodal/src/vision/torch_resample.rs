@@ -22,7 +22,7 @@
 
 use super::{
     execution,
-    transforms::{FixedKernel, KernelQuantization, PilResizeFilter},
+    transforms::{FixedKernel, KernelQuantization, PilResizeFilter, PIL_BAND_BYTES},
 };
 
 /// One resample axis in the layout the passes read: per output index the
@@ -197,8 +197,18 @@ fn resize_rgb_with(
         (true, false) => horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path),
         (false, true) => vertical_pass(data, out_w, out_h, &height_axis(), path),
         (true, true) => {
-            let mid = horizontal_pass(data, in_w, in_h, out_w, &width_axis(), path);
-            vertical_pass(&mid, out_w, out_h, &height_axis(), path)
+            let (width, height) = (width_axis(), height_axis());
+            let passes = BandedPasses {
+                src: data,
+                in_w,
+                in_h,
+                out_w,
+                width: &width,
+                height: &height,
+                band_bytes: PIL_BAND_BYTES,
+                path,
+            };
+            passes.resample(out_h)
         }
     }
 }
@@ -297,7 +307,7 @@ fn vertical_pass(src: &[u8], width: usize, out_h: usize, axis: &Axis, path: Rows
     let mut out = vec![0u8; out_h * row_len];
     let tasks = execution::task_count(out.len(), out_h, 32);
     if tasks <= 1 {
-        vertical_rows(src, row_len, axis, 0, &mut out, path);
+        vertical_rows(src, 0, row_len, axis, 0, &mut out, path);
         return out;
     }
     let band_rows = out_h.div_ceil(tasks);
@@ -309,15 +319,133 @@ fn vertical_pass(src: &[u8], width: usize, out_h: usize, axis: &Axis, path: Rows
             let (band, tail) = rest.split_at_mut(n * row_len);
             rest = tail;
             let start = y0;
-            spawner.spawn(move |_| vertical_rows(src, row_len, axis, start, band, path));
+            spawner.spawn(move |_| vertical_rows(src, 0, row_len, axis, start, band, path));
             y0 += n;
         }
     });
     out
 }
 
-/// Output rows `[y0, y0 + band.len() / row_len)` of the height pass.
-fn vertical_rows(src: &[u8], row_len: usize, axis: &Axis, y0: usize, band: &mut [u8], path: Rows) {
+/// The two passes of a resample that changes both axes, run in bands of
+/// output rows as the Pillow-exact passes of `transforms` run them: a band's
+/// height pass reads the width-pass rows its windows cover, which the width
+/// pass wrote just before into a buffer of about `band_bytes` (one output
+/// row's windows at least); the rows the next band shares with it are kept,
+/// not resampled again. Every output byte is the same two sums as over a
+/// whole intermediate image, so the bytes are the same.
+struct BandedPasses<'a> {
+    src: &'a [u8],
+    in_w: usize,
+    in_h: usize,
+    out_w: usize,
+    width: &'a Axis,
+    height: &'a Axis,
+    band_bytes: usize,
+    path: Rows,
+}
+
+impl BandedPasses<'_> {
+    /// The most width-pass rows a band holds: its budget's, or the longest
+    /// window's where one row passes the budget, within the source.
+    fn band_rows(&self) -> usize {
+        let window = self.height.bounds.iter().map(|&(_, taps)| taps).max();
+        let budget = self.band_bytes / (self.out_w * 3);
+        window.unwrap_or(0).max(budget).min(self.in_h)
+    }
+
+    /// The `out_h` output rows, banded across the pool, each task with a
+    /// buffer of its own.
+    fn resample(&self, out_h: usize) -> Vec<u8> {
+        let row_len = self.out_w * 3;
+        let mut out = vec![0u8; out_h * row_len];
+        let tasks = execution::task_count(out.len(), out_h, 32);
+        if tasks <= 1 {
+            self.rows(0, &mut out);
+            return out;
+        }
+        let band_rows = out_h.div_ceil(tasks);
+        execution::scope(|spawner| {
+            let mut rest = out.as_mut_slice();
+            let mut y0 = 0;
+            while y0 < out_h {
+                let n = band_rows.min(out_h - y0);
+                let (band, tail) = rest.split_at_mut(n * row_len);
+                rest = tail;
+                let start = y0;
+                spawner.spawn(move |_| self.rows(start, band));
+                y0 += n;
+            }
+        });
+        out
+    }
+
+    /// Output rows `[y0, y0 + out.len() / (out_w * 3))`, a band at a time.
+    fn rows(&self, y0: usize, mut out: &mut [u8]) {
+        let row_len = self.out_w * 3;
+        // The width-pass rows `mid` holds: source rows `[mid_start, mid_end)`.
+        // Sized once for the most a band holds, so it never grows.
+        let mut mid = Vec::with_capacity(self.band_rows() * row_len);
+        let (mut mid_start, mut mid_end) = (0, 0);
+        let mut y = y0;
+        let end = y0 + out.len() / row_len;
+        while y < end {
+            // The band `[y, y1)`: as many output rows as keep their windows'
+            // source rows within the budget, the first row whatever its
+            // window takes.
+            let (start, n) = self.height.bounds[y];
+            let mut stop = start + n;
+            let mut y1 = y + 1;
+            while y1 < end {
+                let (next_start, next_n) = self.height.bounds[y1];
+                let next_stop = stop.max(next_start + next_n);
+                if (next_stop - start) * row_len > self.band_bytes {
+                    break;
+                }
+                stop = next_stop;
+                y1 += 1;
+            }
+            // The rows already in `mid` move to its front (windows start in
+            // order, so the band starts at or after the buffer's rows) and the
+            // width pass fills in the rest.
+            let kept = mid_end.clamp(start, stop);
+            if kept > start {
+                mid.copy_within(
+                    (start - mid_start) * row_len..(kept - mid_start) * row_len,
+                    0,
+                );
+            }
+            mid.resize((stop - start) * row_len, 0);
+            if kept < stop {
+                horizontal_rows(
+                    self.src,
+                    self.in_w,
+                    self.out_w,
+                    self.width,
+                    kept,
+                    &mut mid[(kept - start) * row_len..],
+                    self.path,
+                );
+            }
+            (mid_start, mid_end) = (start, stop);
+            let (band, rest) = out.split_at_mut((y1 - y) * row_len);
+            vertical_rows(&mid, mid_start, row_len, self.height, y, band, self.path);
+            out = rest;
+            y = y1;
+        }
+    }
+}
+
+/// Output rows `[y0, y0 + band.len() / row_len)` of the height pass, over
+/// `src`'s rows from source row `first` on.
+fn vertical_rows(
+    src: &[u8],
+    first: usize,
+    row_len: usize,
+    axis: &Axis,
+    y0: usize,
+    band: &mut [u8],
+    path: Rows,
+) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = path;
     #[cfg(target_arch = "aarch64")]
@@ -325,7 +453,7 @@ fn vertical_rows(src: &[u8], row_len: usize, axis: &Axis, y0: usize, band: &mut 
         for (i, out_row) in band.chunks_exact_mut(row_len).enumerate() {
             let (start, n) = axis.bounds[y0 + i];
             let taps = &axis.taps[(y0 + i) * axis.stride..(y0 + i) * axis.stride + n];
-            let rows = &src[start * row_len..(start + n) * row_len];
+            let rows = &src[(start - first) * row_len..(start - first + n) * row_len];
             // SAFETY: `vector` holds only when NEON was detected.
             unsafe { neon::vertical_row(rows, taps, axis, out_row) };
         }
@@ -338,7 +466,7 @@ fn vertical_rows(src: &[u8], row_len: usize, axis: &Axis, y0: usize, band: &mut 
         sums.fill(axis.half());
         for (k, &tap) in taps.iter().enumerate() {
             let tap = i32::from(tap);
-            let row = &src[(start + k) * row_len..(start + k + 1) * row_len];
+            let row = &src[(start - first + k) * row_len..(start - first + k + 1) * row_len];
             for (sum, &value) in sums.iter_mut().zip(row) {
                 *sum += i32::from(value) * tap;
             }
@@ -544,6 +672,57 @@ mod tests {
                 &expected,
                 &format!("{in_w}x{in_h} -> {out_w}x{out_h}, the scalar rows"),
             );
+        }
+    }
+
+    /// Both passes a band at a time, on budgets of one output row a band, of a
+    /// few and of the whole image: each band keeps the rows the next one
+    /// shares, and every byte equals the per-sample computation, through the
+    /// rows this host detects and through the scalar loops.
+    #[test]
+    fn a_band_at_a_time_gives_the_bytes_of_one_intermediate_image() {
+        let cases = [
+            (37, 23, 64, 32),
+            (259, 194, 64, 48),
+            (33, 17, 7, 5),
+            (2, 2_000, 48, 100),
+            (2_000, 2, 100, 48),
+        ];
+        for (seed, &(in_w, in_h, out_w, out_h)) in cases.iter().enumerate() {
+            let data = gradient_rgb(in_w, in_h, seed * 7);
+            let expected = per_sample_reference_channels::<3>(
+                &data,
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            for (path, rows) in [(Rows::Detected, "detected"), (Rows::Scalar, "scalar")] {
+                let width = Axis::new(in_w, out_w, PilResizeFilter::Bicubic, Pass::Width, path);
+                let height = Axis::new(in_h, out_h, PilResizeFilter::Bicubic, Pass::Height, path);
+                for band_bytes in [0, out_w * 3 * 9, PIL_BAND_BYTES] {
+                    let passes = BandedPasses {
+                        src: &data,
+                        in_w,
+                        in_h,
+                        out_w,
+                        width: &width,
+                        height: &height,
+                        band_bytes,
+                        path,
+                    };
+                    assert_same_bytes(
+                        &passes.resample(out_h),
+                        &expected,
+                        &format!(
+                            "{in_w}x{in_h} -> {out_w}x{out_h}, bands of {band_bytes} bytes, \
+                             the {rows} rows"
+                        ),
+                    );
+                }
+            }
         }
     }
 

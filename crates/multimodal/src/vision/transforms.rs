@@ -3775,8 +3775,9 @@ fn pil_resample_vertical_into<const C: usize>(
 /// second-level cache between the pass that writes them and the pass that
 /// reads them, in place of an intermediate image of every source row (88 MB
 /// for an 8192x8192 image resized to 3584x3584), which was paged in fresh per
-/// image, written once and read back from memory.
-const PIL_BAND_BYTES: usize = 512 * 1024;
+/// image, written once and read back from memory. The torch passes of
+/// `torch_resample` band on the same budget.
+pub(super) const PIL_BAND_BYTES: usize = 512 * 1024;
 
 /// Source rows the width pass's vector arms take per block; a band's new
 /// rows end on a block so that no band ends in an arm's one-row tail.
