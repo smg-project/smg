@@ -1,7 +1,7 @@
 //! Logging infrastructure with non-blocking I/O for every sink.
 //!
 //! Each formatting layer hands its lines to a dedicated writer thread through
-//! a bounded, lossy channel ([`tracing_appender::non_blocking`](mod@tracing_appender::non_blocking)), so the tokio
+//! a lossy queue of a bounded number of lines (`lossy`), so the tokio
 //! runtime threads that emit the events never wait for the sink. That matters
 //! for stdout as much as for the log file: when stdout is redirected to a
 //! regular file, every `write(2)` is subject to the kernel's dirty-page
@@ -15,6 +15,8 @@
 //! in one write. Nothing but the writer thread waits for the window; a line
 //! is visible a few milliseconds later at most.
 
+mod lossy;
+
 use std::{
     ffi::OsStr,
     io::{self, IsTerminal, Write},
@@ -27,10 +29,7 @@ use std::{
 };
 
 use tracing::{warn, Level};
-use tracing_appender::{
-    non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard},
-    rolling::{RollingFileAppender, Rotation},
-};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_log::{AsLog, LogTracer};
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -40,6 +39,7 @@ use tracing_subscriber::{
     EnvFilter, Layer, Registry,
 };
 
+use self::lossy::{DroppedLines, LossyWriter, WriterGuard};
 use super::{
     log_format::{JsonLine, SpanFields, TextFields, TextLine, UtcSeconds},
     otel_trace::get_otel_layer_at,
@@ -155,12 +155,12 @@ pub struct LogGuard(());
 /// dropped, and the signal its end raises.
 struct Sink {
     name: &'static str,
-    counter: ErrorCounter,
+    counter: DroppedLines,
     /// The count at the last report, for the delta.
     reported: usize,
     /// Raised when the thread has dropped its `Batched`, its last act.
     ended: Arc<Ended>,
-    _guard: WorkerGuard,
+    _guard: WriterGuard,
 }
 
 /// Raised by a writer thread's [`Batched`] when it is dropped, which is the
@@ -244,7 +244,7 @@ const STDERR_WAIT: Duration = Duration::from_millis(100);
 
 /// A sink that takes the writer thread's lines in batches.
 ///
-/// [`tracing_appender`]'s writer thread hands its sink one whole line per
+/// The writer thread ([`lossy`]) hands its sink one whole line per
 /// `write`, drains its queue until the queue is empty and calls `flush`
 /// then. On a steady access-log stream the queue is empty again after every
 /// line, so each line cost one `write(2)` on the sink and, with the thread
@@ -336,7 +336,7 @@ impl<W: Write> Write for Batched<W> {
 /// Move `sink` to its own writer thread held for the process, writing in
 /// batches, and return the writer for a subscriber layer. The thread is
 /// counted among the sinks whose dropped lines the reporter publishes.
-fn install<W: Write + Send + 'static>(sink: W, name: &'static str) -> NonBlocking {
+fn install<W: Write + Send + 'static>(sink: W, name: &'static str) -> LossyWriter {
     let (writer, sink) = start_sink(Batched::new(sink), name);
     let mut sinks = SINKS
         .lock()
@@ -454,13 +454,13 @@ fn close_sinks(sinks: Vec<Sink>) -> bool {
     ended.iter().all(|ended| ended.wait_until(deadline))
 }
 
-/// `batched` on its own writer thread behind a bounded, lossy channel, and
-/// the record of that thread: its guard, its dropped-line counter and the
-/// signal its end raises, for [`close_sinks`].
+/// `batched` on its own writer thread behind a lossy queue of a bounded
+/// number of lines, and the record of that thread: its guard, its
+/// dropped-line counter and the signal its end raises, for [`close_sinks`].
 fn start_sink<W: Write + Send + 'static>(
     batched: Batched<W>,
     name: &'static str,
-) -> (NonBlocking, Sink) {
+) -> (LossyWriter, Sink) {
     let ended = Arc::clone(&batched.ended);
     let (writer, guard) = non_blocking(batched, name);
     let sink = Sink {
@@ -473,7 +473,8 @@ fn start_sink<W: Write + Send + 'static>(
     (writer, sink)
 }
 
-/// Move `sink` to its own thread behind a bounded, lossy channel.
+/// Move `sink` to its own thread behind a lossy queue of a bounded number of
+/// lines.
 ///
 /// Callers never block on the sink: a line is queued for the writer thread, or
 /// counted and dropped when the queue is full. A sink that stalls therefore
@@ -482,11 +483,8 @@ fn start_sink<W: Write + Send + 'static>(
 fn non_blocking<W: Write + Send + 'static>(
     sink: W,
     thread_name: &str,
-) -> (NonBlocking, WorkerGuard) {
-    NonBlockingBuilder::default()
-        .lossy(true)
-        .thread_name(thread_name)
-        .finish(sink)
+) -> (LossyWriter, WriterGuard) {
+    lossy::lossy(sink, thread_name)
 }
 
 #[inline]
