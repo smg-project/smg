@@ -435,6 +435,42 @@ fn auto_calls_include_one_undeclared_name_grammar() {
     );
 }
 
+/// A declared name of 100,000 characters spells its grammar of other names on a thread of
+/// 256 KiB: writing the rules and dropping the trie take the same stack for a name of any length.
+#[test]
+fn a_long_name_spells_its_other_names_on_a_small_stack() {
+    const LENGTH: usize = 100_000;
+    let name = "a".repeat(LENGTH);
+    let text = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || other_names(&[name.as_str()], ">"))
+        .unwrap()
+        .join()
+        .unwrap();
+    // `root`, `t`, and one rule a node of the trie: its root and one a character.
+    assert_eq!(text.lines().count(), LENGTH + 3);
+}
+
+/// Names given out of order, one a prefix of the others, one twice and one with a character the
+/// class escapes, spell the rules of their sorted trie: a node, then the nodes under it, child by
+/// child.
+#[test]
+fn names_out_of_order_spell_the_rules_of_their_sorted_trie() {
+    assert_eq!(
+        other_names(&["ab", "a-c", "a", "ab"], ">"),
+        [
+            "root ::= n0",
+            r#"t ::= [^\f\n\r\t\v\u0020\u00a0<]* ">""#,
+            r#"n0 ::= [^\f\n\r\t\v\u0020\u00a0<a] t | "a" n1"#,
+            r#"n1 ::= [^\f\n\r\t\v\u0020\u00a0<\U0000002db] t | "-" n2 | "b" n4"#,
+            r#"n2 ::= [^\f\n\r\t\v\u0020\u00a0<c] t | "c" n3 | ">""#,
+            r"n3 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+            r"n4 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+        ]
+        .join("\n")
+    );
+}
+
 fn begins(grammar: &Value, out: &mut Vec<String>) {
     match grammar {
         Value::Object(map) => {
