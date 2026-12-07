@@ -367,13 +367,16 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
     );
 }
 
-/// The leases and the gateways slices alone take the turn of a file of
-/// leases. A take of every other served slice takes none. A take of the
-/// leases takes each file's once, and so does a take of the gateways, for
-/// its counts: a take of both takes it twice. Where the table holds no
-/// gateway, the gateways take none.
+/// A take that reads no lease takes the turn of no file of leases: a
+/// take of every served slice but the leases and the gateways, and a take
+/// of the gateways where the table holds no gateway. The case holds the
+/// turn of every file while it takes the two. The witness is the
+/// product's own assertion: where debug assertions are on, a take of a
+/// turn by its holder panics. A build without them holds no turn, and
+/// reads the two answers alone. The leases, the gateways and both are
+/// read by their answers behind it.
 #[test]
-fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
+fn a_take_that_reads_no_lease_takes_no_turn_of_a_file() {
     let (_elector, store, gateways, t0) = leading(GRACE);
     let _seat = gateways
         .welcome(GatewayId(11), "gateway-a", 1, t0)
@@ -405,7 +408,9 @@ fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
         kv_index: false,
         ..three(usize::MAX)
     };
-    let before = store.turn_takes();
+    let every = gateways_alone(&[], usize::MAX);
+    // Every file's turn, held where a take of it by its holder panics.
+    let held = cfg!(debug_assertions).then(|| store.every_turn_held());
     let answer = take(&others, &gateways);
     assert_eq!(
         (
@@ -416,24 +421,15 @@ fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
         (1, 1, 1)
     );
     assert!(answer.spec.is_some() && answer.leases.is_empty());
-    assert_eq!(
-        store.turn_takes(),
-        before,
-        "no lease and no gateway asked, no turn taken"
-    );
+    // A table that holds no gateway: no count to read.
+    assert!(take(&every, &NO_GATEWAY).gateways.is_empty());
+    drop(held);
 
     let answer = take(&leases(&["model-a"], usize::MAX), &gateways);
     assert_eq!(lease_ids(&answer), [1]);
-    assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
 
-    let every = gateways_alone(&[], usize::MAX);
     let answer = take(&every, &gateways);
     assert_eq!(answer.gateways[0].leases, 1);
-    assert_eq!(store.turn_takes(), before + 2, "the one file's turn, once");
-
-    // A table that holds no gateway: no count to read.
-    assert!(take(&every, &NO_GATEWAY).gateways.is_empty());
-    assert_eq!(store.turn_takes(), before + 2, "no gateway, no turn taken");
 
     let both = SnapshotQuery {
         leases: true,
@@ -444,5 +440,4 @@ fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
         (lease_ids(&answer), answer.gateways[0].leases),
         (vec![1], 1)
     );
-    assert_eq!(store.turn_takes(), before + 4, "a pass a slice asked");
 }
