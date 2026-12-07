@@ -1126,11 +1126,8 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
         assert!(said.contains(stated), "{stated}: {said}");
     }
     let engine = engine.expect("the engine started");
-    let again = holding(stock("round_robin"), 2, load_limits(), 8);
-    let said = logged(|| {
-        let applied = engine.apply(validated(&again));
-        applied.expect("a number above the standing");
-    });
+    let again = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
+    let said = logged(|| engine.apply(again).expect("a number above the standing"));
     assert_eq!(warned(&said), 1, "a pushed spec: {said}");
 
     let mut deep = holding(stock("round_robin"), 1, load_limits(), 8);
@@ -1141,6 +1138,19 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
+
+    // The engine's door reads a checked spec as a start reads the one it
+    // takes ([`InProcess::warn_of_start`]): whether an admission's load
+    // limit is sized stands in the checked spec.
+    let sized = holding(stock("round_robin"), 1, load_limits(), 8);
+    let counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
+    let at_door = logged(|| InProcess::warn_of_start(&validated(&sized)));
+    assert!(at_door.contains("by_match=false by_line=true"), "{at_door}");
+    for spec in [&sized, &counted, &deep, &plain] {
+        let at_door = logged(|| InProcess::warn_of_start(&validated(spec)));
+        let at_start = logged(|| _ = hosted(spec));
+        assert_eq!(warned(&at_door), warned(&at_start), "{at_door}");
+    }
 }
 
 /// A spec may hold both readers of the estimate: a binding that matches

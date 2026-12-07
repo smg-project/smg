@@ -33,6 +33,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use tracing::warn;
 
 use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
 use crate::{
@@ -617,7 +618,73 @@ pub(super) const fn rings_of(words: u8) -> bool {
     words & RINGS != 0
 }
 
+/// The read depth, in block hashes, at or under which a document that
+/// reads a request's estimated uncached tokens is warned of at its start
+/// ([`InForce::warn_of_estimate_depth`]): the default of
+/// `view.max_block_hashes`.
+const ESTIMATE_DEPTH_WARNED: usize = 256;
+
 impl InForce {
+    /// One warning at the document's start, where it reads a request's
+    /// estimated uncached tokens and its view reads 256 block hashes of a
+    /// prompt or fewer (`view.max_block_hashes`, written or left to the
+    /// default). Two readers take that estimate: a binding that matches
+    /// by it, and an admission's load limit that sizes a held request by the
+    /// tokens left to prefill (`sent.uncached_tokens`). The warning names
+    /// which of the two the document holds. No hashed source of the
+    /// estimate matches deeper, so what a worker holds of a longer prompt
+    /// past that depth counts as uncached there, and nothing else says
+    /// so. The warning says the depth in blocks: a block's size in tokens
+    /// may be learned only as the engine runs.
+    ///
+    /// The words name the hashed sources alone. A match reads no other.
+    /// A load limit's estimate may come off a tree that its host lends, which
+    /// reads by its own bound, or stand at the whole prompt under a
+    /// profile that reads no holders: the document does not say which
+    /// road its host has, so the warning is said for every such load limit.
+    ///
+    /// [`InProcess::warn_of_start`] says it, once for a document: the documents
+    /// held for its named profiles say nothing.
+    fn warn_of_estimate_depth(spec: &AppliedSpec) {
+        let depth_blocks = spec.max_block_hashes();
+        let engine = spec.engine();
+        let by_match = engine.matches_by_estimate();
+        let by_line = engine.admitted().is_some_and(|admitted| admitted.sized());
+        if (by_match || by_line) && depth_blocks <= ESTIMATE_DEPTH_WARNED {
+            warn!(
+                generation = spec.generation(),
+                depth_blocks,
+                by_match,
+                by_line,
+                "a binding's match or an admission's load limit reads a request's estimated uncached tokens, and a hashed source of that estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached there"
+            );
+        }
+    }
+
+    /// One warning at the document's start, where a binding names no
+    /// source of a routing key and a profile it names scores by a
+    /// `consistent-hash` stage with no `prefix_tokens`
+    /// ([`AppliedSpec::keyless_rings`]). No request of such a binding
+    /// carries a key, and that stage scores every worker 0 for a request
+    /// with none: the ring places nothing for the binding, and nothing
+    /// else says so. The warning names each such binding by its place in
+    /// the document, counted from zero.
+    ///
+    /// [`InProcess::warn_of_start`] says it beside
+    /// [`Self::warn_of_estimate_depth`], once for a document.
+    fn warn_of_keyless_rings(spec: &AppliedSpec) {
+        let places = spec.keyless_rings();
+        if places.is_empty() {
+            return;
+        }
+        let places: Vec<String> = places.iter().map(u32::to_string).collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding names no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
+        );
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -1275,6 +1342,23 @@ impl<'d> Loaded<'_, 'd> {
 }
 
 impl InProcess {
+    /// Warns of `spec` as an engine does where it takes a document: the
+    /// two warnings of a document's start, each said once where the
+    /// document earns it. One is for an estimate of uncached tokens that
+    /// the document's view reads at 256 block hashes or fewer, and one for
+    /// a hash ring that no request of its binding can key.
+    ///
+    /// An engine says them by this function where it starts and where it
+    /// puts a document in force, so a host that runs an engine does not
+    /// call it. It is for a host that checks a document and starts no
+    /// engine, such as a gateway's check of a policy spec. Called behind
+    /// that host's own check, it says what a start would, and a document
+    /// that the host refuses says its refusal alone.
+    pub fn warn_of_start(spec: &AppliedSpec) {
+        InForce::warn_of_estimate_depth(spec);
+        InForce::warn_of_keyless_rings(spec);
+    }
+
     /// Puts `spec` in force on the running engine: the next decision is
     /// made under it. A decision under way ends under the document it
     /// began under, and so does a call that places a request, whose
@@ -1419,6 +1503,7 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        Self::warn_of_start(&next.spec);
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept

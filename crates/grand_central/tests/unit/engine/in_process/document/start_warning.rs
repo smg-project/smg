@@ -1,16 +1,22 @@
 //! The cases of the two warnings a document gets at its start: for a hash
-//! ring that no request of its binding can key, and for an estimate of a
-//! request's uncached tokens that its view reads at 256 block hashes or
-//! fewer. The document's check says each ([`AppliedSpec::validate_in`]), so
-//! a host's start holds each once. The rule of the second has its rows
-//! beside the load limit that reads the estimate.
+//! ring that no request of its binding can key
+//! ([`InForce::warn_of_keyless_rings`]), and for an estimate of a request's
+//! uncached tokens that its view reads at 256 block hashes or fewer
+//! ([`InForce::warn_of_estimate_depth`]). The engine says each where it
+//! takes the document, and a document that is checked and not taken says
+//! none. The rule of the second has its rows beside the load limit that
+//! reads the estimate.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Override, ScoreStage, ShadowSpec},
-    engine::{framework::admission::edges::tests::logged, view::Phase},
+    document::spec::{Bounds, CanarySpec, ConsistentHashParams, ScoreStage, ShadowSpec},
+    engine::{
+        framework::admission::edges::tests::logged,
+        in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
+        view::Phase,
+    },
     stages::registry::StageRegistry,
     store::MemoryStore,
 };
@@ -51,8 +57,7 @@ fn each_warned(said: &str) -> [usize; 2] {
 /// binding carries a key, and the stage scores every worker 0 for a request
 /// with none. The warning names each such binding by its place. A document
 /// put in force is warned of as the first is, and so is one a store
-/// applies: a host checks each document ahead of its taking, and each row
-/// here checks its document as a host does.
+/// applies: a store's engine takes it by the same call.
 ///
 /// Each arm of the rule has its row. A binding of the encode phase alone
 /// counts: under one profile its request stands alone, keyed by the
@@ -159,69 +164,139 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(encode_side)), 0, "an encode side's ring");
 }
 
-/// A host's start says each warning of its document once: the host checks
-/// the document, and its engine takes the checked one and adds none. A
-/// document put in force is checked ahead of its taking as the first is, so
-/// it says each once too.
-#[test]
-fn a_start_says_each_warning_of_its_document_once() {
-    let catalog = estimating();
-    let checked = |number: u64| {
-        let applied = AppliedSpec::validate_in(&both(number), &catalog, &[]);
-        applied.expect("the document validates")
-    };
-    let mut engine = None;
-    let said = logged(|| engine = Some(InProcess::new(checked(1))));
-    assert_eq!(each_warned(&said), [1, 1], "a start: {said}");
-    let engine = engine.expect("the engine started");
-    let said = logged(|| _ = engine.apply(checked(2)));
-    assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
+/// The document of both warnings as a host checks it, under the generation
+/// `number`.
+fn checked(number: u64) -> AppliedSpec {
+    let applied = AppliedSpec::validate_in(&both(number), &estimating(), &[]);
+    applied.expect("the document validates")
 }
 
-/// The check of a document says each warning itself, ahead of any engine,
-/// once for a document that passes. A host that checks a spec and starts
-/// nothing reads them there: a gateway's check of a policy spec prints each
-/// warning its check logs. An engine adds none where it takes a checked
-/// document or puts one in force.
-///
-/// The check under a digest its caller took says each as the plain one
-/// does: a controller's door checks by it. Under a binding that takes a
-/// request's profile name, the documents held for those names add none. A
-/// document the check refuses says its refusal alone.
+/// A host's start says each warning of its document once. The document's
+/// check says none: the engine says both where it takes the checked
+/// document. A document put in force says each once the same way.
 #[test]
-fn the_check_of_a_document_says_each_warning_of_its_start() {
-    let catalog = estimating();
-    let check = |document: &PolicySpec| AppliedSpec::validate_in(document, &catalog, &[]);
-    let mut checked = None;
-    let said = logged(|| checked = check(&both(1)).ok());
-    assert_eq!(each_warned(&said), [1, 1], "each once: {said}");
+fn a_start_says_each_warning_of_its_document_once() {
+    let mut taken = None;
+    let said = logged(|| taken = Some(checked(1)));
+    assert_eq!(each_warned(&said), [0, 0], "the check: {said}");
+    let mut engine = None;
+    let taken = taken.expect("the document validates");
+    let said = logged(|| engine = Some(InProcess::new(taken)));
+    assert_eq!(each_warned(&said), [1, 1], "a start: {said}");
     let of_ring = ["generation=1", "bindings=0"];
     let of_depth = ["depth_blocks=256", "by_match=true", "by_line=false"];
     for stated in ["WARN"].into_iter().chain(of_ring).chain(of_depth) {
         assert!(said.contains(stated), "{stated}: {said}");
     }
-    let mut engine = None;
-    let checked = checked.expect("the document validates");
-    let said = logged(|| engine = Some(InProcess::new(checked)));
-    assert_eq!(each_warned(&said), [0, 0], "an engine adds none: {said}");
     let engine = engine.expect("the engine started");
-    let next = check(&both(2)).expect("the document validates");
-    let said = logged(|| _ = engine.apply(next));
-    assert_eq!(each_warned(&said), [0, 0], "nor put in force: {said}");
+    let said = logged(|| _ = engine.apply(checked(2)));
+    assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
+}
 
-    let document = both(3);
-    let digest = document.digest().expect("the document's digest");
-    let said = logged(|| _ = AppliedSpec::validate_digested(&document, digest, &catalog, &[]));
-    assert_eq!(each_warned(&said), [1, 1], "under a digest: {said}");
-    let naming = estimating().naming_profiles();
-    let mut named = both(4);
-    named.bindings[0].profile_override = Override::Allowed;
-    let mut held = None;
-    let said = logged(|| held = AppliedSpec::validate_in(&named, &naming, &[]).ok());
-    assert!(held.is_some(), "the document validates");
-    assert_eq!(each_warned(&said), [1, 1], "held names add none: {said}");
-    let mut refused = both(5);
-    refused.api_version = "none of this build".into();
-    let said = logged(|| assert!(check(&refused).is_err(), "refused"));
-    assert_eq!(each_warned(&said), [0, 0], "its refusal alone: {said}");
+/// The rows of `said` that hold one of the two warnings, each behind its
+/// clock.
+fn warning_rows(said: &str) -> Vec<&str> {
+    let ours = said.lines().filter(|line| each_warned(line) != [0, 0]);
+    ours.map(|line| line.split_once(" WARN ").map_or(line, |(_, row)| row))
+        .collect()
+}
+
+/// The engine's own door says each warning for a host that checks a
+/// document and starts no engine, once where the document earns it
+/// ([`InProcess::warn_of_start`]). It reads a checked document as a start
+/// reads the one it takes: for each stock preset and for the documents of
+/// these cases, the door's rows are the start's, word for word.
+#[test]
+fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
+    let earned = checked(1);
+    let said = logged(|| InProcess::warn_of_start(&earned));
+    assert_eq!(each_warned(&said), [1, 1], "each once: {said}");
+
+    let (stock, estimating) = (StageRegistry::builtin(), estimating());
+    let preset = |name| PolicySpec::preset(name).expect("a built-in preset");
+    let presets = crate::document::PRESETS.map(preset);
+    let mut keyless = preset("consistent_hashing");
+    keyless.bindings[0].routing_key = None;
+    let both = both(1);
+    let held = presets.iter().chain([&keyless]).map(|held| (held, &stock));
+    let mut rows = 0;
+    for (document, catalog) in held.chain([(&both, &estimating)]) {
+        let checked = AppliedSpec::validate_in(document, catalog, &[]);
+        let checked = checked.expect("the document validates");
+        let at_door = logged(|| InProcess::warn_of_start(&checked));
+        let at_start = logged(|| _ = InProcess::new(checked));
+        assert_eq!(warning_rows(&at_door), warning_rows(&at_start));
+        rows += warning_rows(&at_door).len();
+    }
+    assert_eq!(rows, 3, "the keyless ring's row and the two of both");
+}
+
+/// A spec that a controller pushes says no warning at its pass. A
+/// controller pushes its standing spec at every session: the pass finds the
+/// document that the engine runs, nothing is put in force, and the log holds
+/// neither warning. The pass of a spec that differs says none either: the
+/// engine says each once where it takes that spec.
+#[cfg(feature = "follower")]
+#[test]
+fn a_pushed_spec_says_no_warning_at_its_pass() {
+    use crate::document::operator::{pushed_against, Format};
+
+    let catalog = estimating();
+    let engine = InProcess::new(checked(1));
+    let pass = |document: &PolicySpec| {
+        let bytes = serde_json::to_vec(document).expect("the document as JSON");
+        pushed_against(&engine.spec(), &catalog, &[], &bytes, Format::Json)
+    };
+    let mut passed = None;
+    let said = logged(|| passed = pass(&both(1)).ok());
+    let (next, _) = passed.expect("the pass takes the standing document");
+    assert!(next.is_none(), "the engine runs it already");
+    assert_eq!(each_warned(&said), [0, 0], "the standing spec: {said}");
+
+    let mut other = both(1);
+    other.explain.sample = 1;
+    let mut passed = None;
+    let said = logged(|| passed = pass(&other).ok());
+    let (next, _) = passed.expect("the pass takes a spec that differs");
+    assert_eq!(each_warned(&said), [0, 0], "another spec's pass: {said}");
+    let next = next.expect("a document the engine does not run");
+    let said = logged(|| _ = engine.apply(next));
+    assert_eq!(each_warned(&said), [1, 1], "where it is taken: {said}");
+}
+
+/// A host of policy labels whose every build is the document of both
+/// warnings, under the number asked.
+struct Unchanged;
+
+impl PolicyLabelHost for Unchanged {
+    fn respec(
+        &self,
+        _: &BTreeMap<String, String>,
+        generation: u64,
+        _: Option<(&str, &str)>,
+    ) -> Option<(PolicySpec, AppliedSpec)> {
+        Some((both(generation), checked(generation)))
+    }
+
+    fn before_apply(&self, _: PolicySpec, _: &AppliedSpec) -> Option<PolicySpec> {
+        None
+    }
+
+    fn applied(&self, _: u64, _: usize) {}
+
+    fn stale(&self, _: Option<PolicySpec>, _: &dyn fmt::Display) {}
+}
+
+/// A spec built for a worker's policy label that says what the standing
+/// one says is checked by its host and dropped: nothing is put in force,
+/// and the log holds neither warning.
+#[test]
+fn a_labels_spec_that_says_what_stands_says_no_warning() {
+    let engine = InProcess::new(checked(1));
+    let labels = PolicyLabels::new(Unchanged);
+    let mut put = true;
+    let said = logged(|| put = labels.registered(&engine, "m-a", Some("random")));
+    assert!(!put, "nothing is put in force");
+    assert_eq!(engine.spec().generation(), 1, "the standing one stays");
+    assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
 }

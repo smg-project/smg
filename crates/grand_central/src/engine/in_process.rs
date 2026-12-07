@@ -930,6 +930,7 @@ impl InProcess {
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
+        Self::warn_of_start(&document.spec);
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
