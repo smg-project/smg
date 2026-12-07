@@ -36,6 +36,7 @@ use crate::{
 mod charged;
 mod limited;
 mod reserved;
+mod shared;
 mod signals;
 
 const MODEL: &str = "model-a";
@@ -517,6 +518,7 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
     assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
     assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+    assert_eq!(stands("- (1.0 - share) * sent"), 1, "one arm under a share");
 }
 
 /// A look judges a part beside every part that stands booked, and writes
@@ -982,21 +984,21 @@ fn a_members_sends_stay_in_its_pools_sum_until_they_are_given_back() {
 }
 
 thread_local! {
-    /// What a case runs between the two words of a load limit's sums, at each
-    /// read of them and at each write, and between a send's read of its
-    /// table and its adds: it judges inside a restate, restates inside a
-    /// judgment, or lets a member leave under a send.
+    /// What a case runs between the first two words of a load limit's sums,
+    /// at each read of them and at each write, and between a send's read
+    /// of its table and its adds: it judges inside a restate, restates
+    /// inside a judgment, or lets a member leave under a send.
     static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 /// Runs the case's step, where one is set. The step is taken out while it
 /// runs, so a read or a write of its own runs none.
 ///
-/// Three places of the source call it under the test gate:
-/// `LoadLimitSums::whole`, `LoadLimitSums::restated` and
-/// `Admitted::sent_as`. A case reaches the instant between two words by
-/// those calls alone. A hook that every build kept would cost each
-/// judgment and each send a load and a branch.
+/// Four places of the source call it under the test gate:
+/// `LoadLimitSums::whole`, `LoadLimitSums::whole_and_sent`,
+/// `LoadLimitSums::restated` and `Admitted::sent_as`. A case reaches the
+/// instant between two words by those calls alone. A hook that every
+/// build kept would cost each judgment and each send a load and a branch.
 pub(super) fn run_the_set_step() {
     if let Some(mut step) = BETWEEN.with(RefCell::take) {
         step();
@@ -1004,8 +1006,9 @@ pub(super) fn run_the_set_step() {
     }
 }
 
-/// Runs `step` between the two words of a load limit's sums, at each read
-/// and at each write of them on this thread, until the case takes it back.
+/// Runs `step` between the first two words of a load limit's sums, at each
+/// read and at each write of them on this thread, until the case takes it
+/// back.
 fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
@@ -1166,7 +1169,7 @@ fn a_judgment_that_a_restate_overtakes_reads_the_sums_again() {
     assert_eq!(room.first(), (5.0, 10.0, 1));
     // A worker that holds 9 of its 10 joins between the judgment's two
     // reads, as its restate writes it.
-    let (load_limits, mut joins) = (Arc::clone(&room.load_limits), Some((9.0, 10.0)));
+    let (load_limits, mut joins) = (Arc::clone(&room.load_limits), Some((9.0, 10.0, 0.0)));
     between(move || {
         if let Some(part) = joins.take() {
             load_limits.sums[0].restated(&mut None, Some(part));
@@ -1356,7 +1359,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
     );
     // The worker's part reaches its capacity, as its restate writes it,
     // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,
@@ -1390,7 +1393,7 @@ fn a_request_that_finds_its_pool_emptied_has_no_room_ahead_of_the_latch() {
     );
     // The worker's part leaves the sums, as its restate writes it, and no
     // pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), None);
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::WouldHold)
@@ -1440,7 +1443,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_books_nothing() {
     room.load_limits.unbook(part, FIRST);
     // The worker's part reaches its capacity, as its restate writes it,
     // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,
@@ -1479,8 +1482,8 @@ fn a_request_that_finds_its_pool_emptied_books_nothing() {
     room.load_limits.unbook(part, FIRST);
     // The worker's part leaves both load limits' sums, as its restates write
     // it, and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), None);
-    room.load_limits.sums[1].restated(&mut Some((0.0, 4.0)), None);
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
+    room.load_limits.sums[1].restated(&mut Some((0.0, 4.0, 0.0)), None);
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,

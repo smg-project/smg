@@ -80,6 +80,15 @@
 //! keeps from the profile leaves its load limit as any send does: the
 //! admissions' own count took it, and takes its end.
 //!
+//! **A host's share.** A host books within its share of a load limit's
+//! room ([`LoadLimits::book`]), and the room is the ceiling less what the
+//! reports hold. A worker's part states the host's own sends beside its
+//! report's values, so each load limit keeps the sum of those sends apart
+//! ([`LoadLimitSums::whole_and_sent`]). A restate moves a send from what
+//! the host added since into that sum, and the send stays on the host's
+//! side of the rule: until a report states it, or its request ends. At
+//! the whole `share` the rule reads no such sum.
+//!
 //! **The store that tightens goes first.** A request is judged under no
 //! lock, while a restate writes. Where a change takes two stores of one
 //! load limit, a judgment between them reads the tighter state: more use, less
@@ -98,11 +107,12 @@
 //!   is counted first, and the part leaves behind it.
 //! - *A worker's part is restated*, by a report or by the upkeep. A
 //!   worker joins the sums or leaves them there too, as it turns ready
-//!   or its report grows stale. What the workers hold and their ceiling
-//!   are one pair, written whole ([`LoadLimitSums::whole`]). The sends that
-//!   the new part states leave the pool's sum behind it.
+//!   or its report grows stale. What the workers hold, their ceiling and
+//!   the host's own sends among what they hold are three words, written
+//!   whole ([`LoadLimitSums::whole`]). The sends that the new part states
+//!   leave the pool's sum behind it.
 //! - *A worker leaves its pool*, as its list falls. Its part and its
-//!   capacity leave as that pair, and its sends leave behind them.
+//!   capacity leave as those words, and its sends leave behind them.
 //! - *A worker is replaced, or registers again at its address.* No sum
 //!   moves: the entry keeps its parts until its new object is restated.
 //! - *A load limit crosses, or its pool empties.* The sums move first, and
@@ -268,6 +278,16 @@
 //!   told to the engine that stood behind this step lands in that
 //!   engine's count alone: the use reads low by it until its request
 //!   ends, and that end takes nothing of the next count.
+//! - *A send on the host's side twice.* Between a restate's new part and
+//!   its taking of the pool's sum, the share's rule reads a send in what
+//!   the host added since and in its worker's part: the host's side
+//!   reads high, for that instant.
+//! - *A send that the count lets go with no report*, by its time limit,
+//!   or at its far bound under a count that takes no end, leaves the
+//!   host's side at its worker's next restate and stands on neither
+//!   side of the share's rule. Under a count that takes ends, a send
+//!   that the far bound let go stays in the use and on the host's side
+//!   until its request ends, or as the item on such a send says.
 //!
 //! **An admission's rate limits.** An admission that states rate limits has
 //! them kept here too, apart from its load limits ([`Limited`]): one that
@@ -511,6 +531,11 @@ impl LoadLimitRule {
     /// gives back there what its send put in, the remainder. A term
     /// never reads under zero.
     ///
+    /// The third value is the host's own sends in the first: what the
+    /// counts of sends added over the worker's ranks, as the use has
+    /// them. The share's rule keeps it on the host's side
+    /// ([`LoadLimits::book`]).
+    ///
     /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
         &self,
@@ -520,8 +545,12 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
+        // The host's own sends in the use: the same products, summed
+        // apart. The use is not made of this sum, so no rounding of it
+        // moves the use.
+        let mut sends = 0.0;
         if self.loads {
             let (row, sampled_at_micros) = report?;
             if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
@@ -566,21 +595,25 @@ impl LoadLimitRule {
                 };
                 if whole {
                     self.terms.add_sent(&mut used, counted);
+                    self.terms.add_sent(&mut sends, counted);
                 }
                 if left {
-                    used += counted.tokens as f64 * self.uncached;
+                    let remainder = counted.tokens as f64 * self.uncached;
+                    used += remainder;
+                    sends += remainder;
                 }
             }
         }
         if !self.signals.is_empty() || self.capacity.is_some() {
-            return self.by_signals(used, cells, now_micros);
+            return self.by_signals((used, sends), cells, now_micros);
         }
-        Some((used, self.bound))
+        Some((used, self.bound, sends))
     }
 
     /// [`Self::part`] of a load limit that names a signal, in its sum or as its
-    /// capacity: `used` closed by the signals' terms, and the worker's
-    /// bound. `None` where a signal the load limit names holds no fresh value
+    /// capacity: `used` closed by the signals' terms, the worker's bound,
+    /// and the host's own sends in `used`, which no signal moves. `None`
+    /// where a signal the load limit names holds no fresh value
     /// among `cells`. Fresh is the signal's own maximum age, counted from
     /// the value's own sample: the view's age reaches a report's fields
     /// alone, as in `has-room`. Under a signal's capacity the bound is
@@ -591,10 +624,10 @@ impl LoadLimitRule {
     /// wait for.
     fn by_signals(
         &self,
-        mut used: f64,
+        (mut used, sends): (f64, f64),
         cells: &[SignalCell],
         now_micros: u64,
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
@@ -603,10 +636,10 @@ impl LoadLimitRule {
             used += signal.among(cells, signal.oldest(&facts))? * coefficient;
         }
         let Some(signal) = &self.capacity else {
-            return Some((used, self.bound));
+            return Some((used, self.bound, sends));
         };
         let capacity = signal.among(cells, signal.oldest(&facts))?;
-        (capacity > 0.0).then_some((used, self.bound * capacity))
+        (capacity > 0.0).then_some((used, self.bound * capacity, sends))
     }
 
     /// What `part` adds to the load limit's use.
@@ -620,10 +653,11 @@ impl LoadLimitRule {
 #[derive(Debug)]
 struct LoadLimitSums {
     /// What the counted workers hold, as each one's last restate left it,
-    /// and what they can hold: two `f64`s' bits, kept twice. The lowest
-    /// bit of `turn` names the pair that stands. A restate writes the
-    /// other pair whole and moves `turn` behind it.
-    pairs: [[AtomicU64; 2]; 2],
+    /// what they can hold, and the host's own sends in what they hold
+    /// ([`LoadLimitRule::part`]): three `f64`s' bits, kept twice. The
+    /// lowest bit of `turn` names the three that stand. A restate writes
+    /// the other three whole and moves `turn` behind them.
+    words: [[AtomicU64; 3]; 2],
     turn: AtomicUsize,
     /// The workers the load limit counts.
     workers: AtomicU32,
@@ -641,17 +675,18 @@ impl LoadLimitSums {
     /// the ceiling that stood would pass a request that the pool passes
     /// neither ahead of the removal nor behind it. So a read that a
     /// restate overtakes is taken again. It waits for no restate: while
-    /// one writes, the pair that stood is whole.
+    /// one writes, the words that stood are whole.
     fn whole(&self) -> (f64, f64) {
         loop {
-            // The turn's read acquires the pair written ahead of it. A
+            // The turn's read acquires the words written ahead of it. A
             // word's read that finds a later write acquires the turn that
             // moved ahead of that write, so the turn's second read finds
             // it moved.
             let turn = self.turn.load(Acquire);
-            let [held, ceiling] = &self.pairs[turn & 1];
+            let [held, ceiling, _] = &self.words[turn & 1];
             let held = f64::from_bits(held.load(Acquire));
-            // A case's step runs here, between the reads of the two words.
+            // A case's step runs here, between the reads of the first two
+            // words.
             #[cfg(test)]
             tests::run_the_set_step();
             let ceiling = f64::from_bits(ceiling.load(Acquire));
@@ -661,8 +696,34 @@ impl LoadLimitSums {
         }
     }
 
-    /// Puts `new` in the place of `old`, one worker's part and capacity.
-    fn restated(&self, old: &mut Option<(f64, f64)>, new: Option<(f64, f64)>) {
+    /// [`Self::whole`] with the host's own sends in what the workers hold
+    /// ([`LoadLimitRule::part`]), as one restate left the three: the
+    /// share's rule reads them ([`LoadLimits::book`]). One pass of its
+    /// own, in the order [`Self::whole`] reads by: the turn, the three
+    /// words that stand, the turn again. A restate writes the three that
+    /// do not stand and moves the turn behind them, so a turn that the
+    /// second read finds unmoved names three words of one restate. Where
+    /// the turn moved, the read is made again.
+    fn whole_and_sent(&self) -> (f64, f64, f64) {
+        loop {
+            let turn = self.turn.load(Acquire);
+            let [held, ceiling, sent] = &self.words[turn & 1];
+            let held = f64::from_bits(held.load(Acquire));
+            // A case's step runs here, between the reads of the first two
+            // words.
+            #[cfg(test)]
+            tests::run_the_set_step();
+            let ceiling = f64::from_bits(ceiling.load(Acquire));
+            let sent = f64::from_bits(sent.load(Acquire));
+            if self.turn.load(Acquire) == turn {
+                return (held, ceiling, sent);
+            }
+        }
+    }
+
+    /// Puts `new` in the place of `old`: one worker's part, its capacity
+    /// and the host's own sends in that part.
+    fn restated(&self, old: &mut Option<(f64, f64, f64)>, new: Option<(f64, f64, f64)>) {
         let workers = match (old.is_some(), new.is_some()) {
             (false, true) => {
                 let workers = self.workers.fetch_add(1, Relaxed) + 1;
@@ -681,7 +742,7 @@ impl LoadLimitSums {
         };
         let (was, is) = (old.unwrap_or_default(), new.unwrap_or_default());
         let turn = self.turn.load(Relaxed);
-        let (stands, next) = (&self.pairs[turn & 1], &self.pairs[!turn & 1]);
+        let (stands, next) = (&self.words[turn & 1], &self.words[!turn & 1]);
         // A load limit that counts nobody holds nothing: no rounding is left.
         let sum = |at: usize, change: f64| {
             let sum = f64::from_bits(stands[at].load(Relaxed)) + change;
@@ -689,10 +750,12 @@ impl LoadLimitSums {
             next[at].store(sum.to_bits(), Release);
         };
         sum(0, is.0 - was.0);
-        // A case's step runs here, between the writes of the two words.
+        // A case's step runs here, between the writes of the first two
+        // words.
         #[cfg(test)]
         tests::run_the_set_step();
         sum(1, is.1 - was.1);
+        sum(2, is.2 - was.2);
         self.turn.store(turn.wrapping_add(1), Release);
         *old = new;
     }
@@ -908,7 +971,7 @@ impl LoadLimits {
         let reserves = if hold.entries.reserves() { RESERVES } else { 0 };
         // Each word starts at zero: the bits of `0.0`.
         let sums = rules.iter().map(|_| LoadLimitSums {
-            pairs: Default::default(),
+            words: Default::default(),
             turn: AtomicUsize::new(0),
             workers: AtomicU32::new(0),
             crossed: AtomicU32::new(every),
@@ -982,7 +1045,9 @@ impl LoadLimits {
     /// booked parts are read first. A dispatch counts its send and then
     /// ends its booking ([`Sums::end`]), so a read that finds the booking
     /// gone finds the send: a request reads a part once or twice, and
-    /// never in neither.
+    /// never in neither. A send that a restate took out of here stands in
+    /// its worker's part from there, and the load limit keeps the sum of
+    /// such sends apart ([`LoadLimitSums::whole_and_sent`]).
     fn added(&self, rule: &LoadLimitRule) -> f64 {
         let (since, booked) = (&self.since[rule.pool], &self.booked[rule.pool]);
         let ahead = (booked.requests.load(Acquire), booked.tokens.load(Acquire));
@@ -1144,7 +1209,7 @@ impl LoadLimits {
 
     /// What a member holds of each load limit ahead of its first restate:
     /// nothing, one place a load limit.
-    fn no_parts(&self) -> Vec<Option<(f64, f64)>> {
+    fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
         vec![None; self.rules.len()]
     }
 
@@ -1252,7 +1317,7 @@ struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
-    parts: Vec<Option<(f64, f64)>>,
+    parts: Vec<Option<(f64, f64, f64)>>,
 }
 
 /// A worker object as a count of sends names its first row: its id and its
