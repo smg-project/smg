@@ -475,6 +475,7 @@ No reserve holds such a ticket back: it is tried against each load limit's whole
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
 Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
+Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -532,7 +533,7 @@ admissions:                          # at most 16
           timeout_ms:                # required; the longest that a ticket of the queue waits
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
-          order: fifo                # fifo | first-fit | best-fit; each but fifo needs starvation_threshold_ms
+          order: fifo                # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
 ```
 
 | Field | What it holds | Default |
@@ -583,7 +584,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` or `best-fit` in a queue that ages. | `fifo` |
+| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit` or `tenant-fair` in a queue that ages. | `fifo` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -674,14 +675,33 @@ A queue states what the scheduler keeps for a range of bands:
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
+- Under `order: tenant-fair` a band's tenants take turns in a ring, each with its earliest ticket.
+  The next tenant whose earliest ticket fits takes one turn and goes to the ring's back.
+  A tenant whose earliest ticket does not fit keeps its place.
+
+- A ticket's tenant is its request's, as `match.tenant` reads one.
+  Requests that state no tenant share one line, which takes turns as one tenant.
+  A host that states no tenant refuses the word as not in this build, as it refuses a rate limit by tenant.
+
+- A pass goes down the ring once: it ends at the ring's end, or once 32 tenants gave no turn.
+  A tenant that took a turn stands at the ring's back, where the pass comes to it again.
+
+- Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
+  So a ticket that the pass did not look at can go.
+
+- Such a ticket is one whose tenant stands behind 32 tenants that gave no turn, or one that stands in no line.
+
+- A ticket stands in no line where it was filed while the queue said another order, or ahead of a waiting one behind a controller's change of leader.
+  While such a ticket is the band's earliest, the ring gives no turn.
+
 - No ticket passes one that waited the queue's `starvation_threshold_ms`: past that age the band is `fifo` again.
-  So a queue that says `first-fit` or `best-fit` states a threshold, and the validator refuses one that states none.
+  So a queue that says `first-fit`, `best-fit` or `tenant-fair` states a threshold, and the validator refuses one that states none.
 
 - Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
   A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
 
-- `order` lists `smallest-first` and `tenant-fair` too.
-  The validator refuses each by its name until a build has it.
+- `order` lists `smallest-first` too.
+  The validator refuses it by its name until a build has it.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
@@ -743,6 +763,8 @@ An admission that is on is refused as not in this build in these cases:
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a load limit.
 
 - A limit by `tenant`, under a host that states no tenant.
+
+- A queue's `order: tenant-fair`, under a host that states no tenant.
 
 The specs below write only the words that they need, and each word left out reads its default.
 
@@ -2918,6 +2940,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `count-only`. |
 | `tenants` | An entry, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

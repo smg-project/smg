@@ -343,7 +343,7 @@ fn thirty_two_lost_bookings_end_the_pass() {
     let all = filed(&tickets, &spec, now, [8; 40]);
 
     spec.pool().free.set(8);
-    // The turn's own loop behind the pass loses one booking more.
+    // The turn by arrival behind the pass loses one booking more.
     spec.pool().loses.set(64);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(spec.pool().loses.get(), 64 - 33, "32 of the pass, and one");

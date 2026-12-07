@@ -17,7 +17,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, Room, Stands, Ticket};
+use super::{tenant_fair::Rings, Asked, Room, Stands, Ticket};
 
 /// A waiting ticket's place in its model's order: its band, the higher
 /// first, then its number.
@@ -40,13 +40,45 @@ pub(super) type Asks = (i32, Instant, Duration);
 /// out. Each one is handed the request or the ticket's record. All but
 /// [`Self::leave_first`] come through [`Self::joined`] or [`Self::left`]:
 /// an order that keeps data of its own beside the arrivals turns it in
-/// those two and in [`Self::leave_first`], and it stands in step. The
-/// order keeps none today, so each checks its record in a debug build
-/// and runs nothing else: a ticket pays nothing for them.
+/// those two. Data that must stand in step with the arrivals turns in
+/// [`Self::leave_first`] too: the rings below need not.
+///
+/// The order keeps the rings of `tenant-fair` beside the arrivals, from
+/// the first ticket that joins a line until a pushed document finds no
+/// waiting ticket in them. A ticket filed under an entry that says
+/// `tenant-fair` joins its tenant's line under its filing's own hold of
+/// the lock, out of line ([`Self::join_line`]): the filing of a ticket of
+/// any other order runs no row of the rings. A ticket that leaves by its
+/// key pays one test for them: whether its order keeps rings. Behind that
+/// test it leaves out of line, and its tenant's line with it
+/// ([`Self::leave_in_line`]).
+///
+/// The order's first ticket leaves with no word to the rings
+/// ([`Self::leave_first`]): a turn of any other order pays nothing for
+/// them. So a line may keep, at its front, a ticket whose turn came by
+/// arrival, as the order's first ticket. The rings are no truth of who waits:
+/// the arrivals and the records are. A pass that meets such a ticket at
+/// the front of its line drops it there ([`Self::gone`]). And the rings
+/// hold fewer than twice the tickets that wait: a ticket that would join
+/// a line past that has them drop every ticket that waits no more first,
+/// and a pushed document has them drop those too ([`Self::keep_lined`]).
+///
+/// The record is laid on 32 bytes. The rings' pointer grew it from 24
+/// bytes to 32, and an entry of an admission's map of orders from 40 to
+/// 48: each lookup of an order then found its entry by two instructions
+/// in place of one, in the ask and wherever a ticket leaves, counted
+/// with Callgrind. An entry of 64 bytes is found by one shift.
 #[derive(Debug, Default)]
+#[repr(align(32))]
 pub(super) struct Order {
     /// The tickets by band and arrival.
     arrivals: BTreeSet<Key>,
+    /// The rings of the bands whose entry says `tenant-fair`: those
+    /// bands' tickets by tenant, beside their arrival. None until a
+    /// ticket joins a line. Behind one pointer: laid in the record, the
+    /// rings grew it fivefold, and each lookup of a model's order paid
+    /// three instructions for that, counted with Callgrind.
+    pub(super) tenants: Option<Box<Rings>>,
 }
 
 impl Order {
@@ -79,11 +111,89 @@ impl Order {
         self.arrivals.insert(key);
     }
 
-    /// The ticket of `key` leaves the order: `ticket` is its record.
+    /// The waiting ticket of `key` joins the line of `tenant` in its
+    /// band's ring: the order keeps rings from here. No way into the
+    /// order: the ticket stands in the arrivals already, and a ticket
+    /// that joins no line goes by its arrival.
+    ///
+    /// It joins as its band's last ticket alone. A new leader files an
+    /// older leader's ticket under its own number, ahead of the tickets
+    /// it minted itself, and counts its age from that filing: such a
+    /// ticket waited less than the ones behind it. In a line it would
+    /// stand as the band's earliest ticket that the ring's pass asks its
+    /// age ([`super::File::pass`]), and a tenant would pass a starved
+    /// ticket behind it. It joins none, and the ring gives no turn while
+    /// it is the band's earliest. So every ticket behind a band's
+    /// earliest one that stands in a line waited no longer than it.
+    ///
+    /// Apart from [`Self::join`], which keeps the one call of the
+    /// arrivals' insert: with a second call of it here the compiler laid
+    /// neither in line, and every ticket's filing paid 27 instructions or
+    /// more for that, counted with Callgrind.
+    ///
+    /// The rings hear nothing of a turn by arrival
+    /// ([`Self::leave_first`]), so they may hold tickets that wait no
+    /// more. The ticket that joins waits, and stands in no line yet: of
+    /// the others that wait, each stands in one line at the most. So
+    /// rings that hold twice the waiting tickets less one hold as many
+    /// that wait no more as tickets wait, or more, and drop them first
+    /// ([`Self::keep_lined`]). The rings then hold fewer than twice the
+    /// tickets that wait, behind every filing.
+    pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
+        debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
+        // Filed ahead of a ticket of its band: it joins no line.
+        if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
+            return;
+        }
+        let most = (2 * self.arrivals.len()).saturating_sub(1);
+        let rings = self.tenants.as_deref();
+        if rings.is_some_and(|rings| rings.len() >= most) {
+            self.keep_lined();
+        }
+        let rings = self.tenants.get_or_insert_default();
+        rings.file(key.0 .0, key.1, tenant);
+    }
+
+    /// The rings drop every ticket that waits no more: one that the
+    /// arrivals hold no more.
+    fn keep_lined(&mut self) {
+        let arrivals = &self.arrivals;
+        if let Some(rings) = self.tenants.as_deref_mut() {
+            rings.keep(|band, id| arrivals.contains(&(Reverse(band), id)));
+        }
+    }
+
+    /// The ticket of `key` leaves its tenant's line, where it stands in
+    /// one: it waits no more. A ticket that leaves the order by its key
+    /// comes here ([`Self::leave_in_line`]). So does one that a pass met
+    /// at the front of its line: its turn came as the order's first
+    /// ticket ([`Self::leave_first`]), which tells the rings nothing.
+    pub(super) fn gone(&mut self, key: &Key) {
+        if let Some(rings) = self.tenants.as_deref_mut() {
+            rings.leave(key.0 .0, key.1);
+        }
+    }
+
+    /// The ticket of `key` leaves the order: `ticket` is its record. In
+    /// an order that keeps rings it leaves out of line
+    /// ([`Self::leave_in_line`]).
     #[inline(always)]
     pub(super) fn leave(&mut self, key: &Key, ticket: &Ticket) {
+        if self.tenants.is_some() {
+            return self.leave_in_line(key, ticket);
+        }
         self.arrivals.remove(key);
         Self::left(key, Some(ticket));
+    }
+
+    /// [`Self::leave`] in an order that keeps rings: the ticket leaves
+    /// its tenant's line too ([`Self::gone`]).
+    #[cold]
+    #[inline(never)]
+    fn leave_in_line(&mut self, key: &Key, ticket: &Ticket) {
+        self.arrivals.remove(key);
+        Self::left(key, Some(ticket));
+        self.gone(key);
     }
 
     /// The order's first ticket leaves it: `ticket` is its record, where
@@ -93,8 +203,13 @@ impl Order {
     /// build changed how the compiler lays the loop of a turn, and each
     /// turn paid five instructions, counted with Callgrind. So the record
     /// is checked here, in a debug build alone, as [`Self::left`] checks
-    /// it. An order that keeps data of its own turns it here too, and
-    /// counts a turn again.
+    /// it.
+    ///
+    /// The rings hear nothing of it. One test for them here, in the tail
+    /// of a turn's loop, cost each turn of every order eight
+    /// instructions, counted with Callgrind. A ticket that stood in a
+    /// line stays there until a pass drops it ([`Self::gone`]), or the
+    /// rings drop what waits no more ([`Self::keep_lined`]).
     #[inline(always)]
     pub(super) fn leave_first(&mut self, ticket: Option<&Ticket>) {
         let first = self.arrivals.pop_first();
@@ -107,7 +222,10 @@ impl Order {
     /// Only the tickets that wait still stay, by their records in
     /// `tickets`: the pass of a pushed document, and of the file's close.
     /// Each ticket that goes leaves with its record, where the file holds
-    /// one, as by [`Self::leave`]. Answers how many went.
+    /// one, as by [`Self::leave`]. Answers how many went. The rings keep
+    /// the tickets that wait still ([`Self::keep_lined`]), and rings that
+    /// then hold none go: the order keeps rings again from its next
+    /// ticket that joins a line.
     pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
         let before = self.arrivals.len();
         self.arrivals.retain(|key| {
@@ -118,6 +236,8 @@ impl Order {
             }
             waits
         });
+        self.keep_lined();
+        self.tenants.take_if(|rings| rings.is_empty());
         before - self.arrivals.len()
     }
 
@@ -125,13 +245,6 @@ impl Order {
     #[inline(always)]
     pub(super) fn first(&self) -> Option<&Key> {
         self.arrivals.first()
-    }
-
-    /// The order's last ticket: the latest of its lowest band. Its band
-    /// says whether a band is the order's last, with no search.
-    #[inline(always)]
-    pub(super) fn last(&self) -> Option<&Key> {
-        self.arrivals.last()
     }
 
     /// Whether no ticket waits.
@@ -155,6 +268,10 @@ pub(super) enum Look<'t> {
     Take(Key, &'t mut Ticket),
     /// No ticket by this look: the pass asks again.
     Past,
+    /// The ticket of this key stands in the order's own data and waits no
+    /// more: the pass has the order drop it ([`Order::gone`]), and asks
+    /// again.
+    Gone(Key),
     /// The pass is over.
     End,
 }

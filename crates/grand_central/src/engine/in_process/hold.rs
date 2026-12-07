@@ -999,6 +999,9 @@ fn filed<'m>(
         part,
         pools: booked_on,
         seed: facts.seed,
+        // The tenant's fingerprint, 0 for a request that states none: a
+        // ticket filed under `tenant-fair` joins that tenant's line.
+        tenant: facts.tenant.hash,
         ticket: asker.ticket,
         wait_left: asker.wait_left,
         minted_under: asker.minted_under,
