@@ -1363,15 +1363,9 @@ impl Engine {
                             at,
                             "a request is lent what its own lookup answers"
                         );
-                        #[cfg(all(test, feature = "in-process"))]
-                        super::binding_labels::resolved(true);
                         self.bindings.get(at)?
                     }
-                    None => {
-                        #[cfg(all(test, feature = "in-process"))]
-                        super::binding_labels::resolved(false);
-                        by_model.entry_of(&self.bindings, facts, phase)?
-                    }
+                    None => by_model.entry_of(&self.bindings, facts, phase)?,
                 }
             }
             None => {
@@ -1416,10 +1410,7 @@ impl Engine {
             Some(by_model) => {
                 #[cfg(feature = "in-process")]
                 let lent = if self.holds_labels() {
-                    let lent = self.lent_prefill(facts);
-                    #[cfg(test)]
-                    super::binding_labels::resolved(lent.is_some());
-                    lent
+                    self.lent_prefill(facts)
                 } else {
                     None
                 };

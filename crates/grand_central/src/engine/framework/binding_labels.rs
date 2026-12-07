@@ -280,14 +280,6 @@ impl Engine {
         named.then_some(word.at)
     }
 
-    /// How this thread's decisions found their bindings under a table of
-    /// bindings since a case last asked ([`RESOLVED`]): how many by the
-    /// word lent, and how many by the table's lookup.
-    #[cfg(all(test, feature = "in-process"))]
-    pub(crate) fn resolved_how() -> (u32, u32) {
-        RESOLVED.replace((0, 0))
-    }
-
     /// The mask every request of `model` is held to at `phase`: that of
     /// the binding that takes them all ([`Self::binding`]). `None` where
     /// that binding lists no label, and where no one binding takes the
@@ -421,22 +413,6 @@ impl Drop for Lending {
     fn drop(&mut self) {
         LENT.set(self.was);
     }
-}
-
-#[cfg(all(test, feature = "in-process"))]
-thread_local! {
-    /// How the decisions of this thread found their bindings under a
-    /// table of bindings ([`Engine::resolve_lent`]): how many by the word
-    /// lent, and how many by the table's lookup. A case reads it to tell
-    /// a binding found once from a lookup that ran again.
-    static RESOLVED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// Notes one lookup of a decision for the cases ([`RESOLVED`]).
-#[cfg(all(test, feature = "in-process"))]
-pub(super) fn resolved(by_word: bool) {
-    let (lent, found) = RESOLVED.get();
-    RESOLVED.set((lent + u32::from(by_word), found + u32::from(!by_word)));
 }
 
 /// A debug build refuses a decision under a binding that holds its workers
