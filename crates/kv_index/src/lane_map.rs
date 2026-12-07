@@ -1,14 +1,15 @@
 //! The lane map: one worker's blocks by engine hash, as the event lane that owns the worker
 //! keeps them for the chain index, and the place a block lives ([`BlockRef`]).
 //!
-//! An open-addressing table of 16-byte slots (engine hash, run id, offset) with a one-byte tag
-//! per slot beside them: a keyed home slot, linear probing over the tags (dense, so a probe
-//! run of several slots reads one cache line and touches a slot only when its tag matches), at
-//! most three quarters full so every probe run ends at an empty tag, doubling growth, and
-//! backward-shift deletion so steady churn (an engine storing and evicting at the same rate for
-//! hours) never accumulates tombstones. Removals and insertions come in batches of an event's
-//! blocks: the home slots of the next keys are prefetched a few keys ahead so their cache misses
-//! overlap instead of serialising.
+//! An open-addressing table of 16-byte slots (engine hash, run id, offset) with a one-byte tag per
+//! slot beside them: a keyed home slot, linear probing over the tags (dense, so a probe run of
+//! several slots reads one cache line and touches a slot only when its tag matches), most three
+//! quarters full so every probe run ends at an empty tag, doubling growth, and backward-shift
+//! deletion so steady churn (an engine storing and evicting at the same rate for hours) never
+//! accumulates tombstones. Removals and insertions come in batches of an event's blocks: the home
+//! slots of the next keys are prefetched a few keys ahead so their cache misses overlap instead of
+//! serialising. An optional generation side table (`gens`) stays unallocated (0 heap bytes) unless
+//! an entry is inserted with an explicit run generation (when the external-tier lane is enabled).
 //!
 //! Semantics match a hash map: a key maps to at most one place, `insert` replaces, `remove` of an
 //! absent key is a no-op, iteration yields every entry once. A differential test against a hash
@@ -39,6 +40,8 @@ struct Slot {
     offset: u32,
 }
 
+const _: () = assert!(size_of::<Slot>() == 16);
+
 const EMPTY_SLOT: Slot = Slot {
     key: 0,
     run: EMPTY,
@@ -51,6 +54,9 @@ pub struct ChainBlockMap {
     slots: Box<[Slot]>,
     /// One tag per slot: `VACANT`, or the key's fingerprint.
     tags: Box<[u8]>,
+    /// Optional parallel generation side table (`0` = unknown, `g + 1` = `Some(g)`). Remains empty
+    /// (zero heap allocation) unless an entry is recorded with a generation (external lane active).
+    gens: Box<[u32]>,
     len: usize,
     shift: u32,
     /// Drawn once for each map where it is built and mixed into every key ([`Self::mixed`]),
@@ -63,6 +69,7 @@ impl Default for ChainBlockMap {
         Self {
             slots: Box::default(),
             tags: Box::default(),
+            gens: Box::default(),
             len: 0,
             shift: 64,
             key_xor: keyed::drawn_word(),
@@ -157,6 +164,34 @@ impl ChainBlockMap {
         })
     }
 
+    /// Location of `key` along with the run generation recorded when `ChainIndex` placed it while
+    /// the external lane was enabled (`None` for entries inserted without a generation).
+    pub(crate) fn get_with_generation(&self, key: SequenceHash) -> Option<(BlockRef, Option<u32>)> {
+        self.find(key.0).map(|index| {
+            let slot = &self.slots[index];
+            let generation = self
+                .gens
+                .get(index)
+                .copied()
+                .and_then(|encoded| encoded.checked_sub(1));
+            (
+                BlockRef {
+                    run: slot.run,
+                    offset: slot.offset,
+                },
+                generation,
+            )
+        })
+    }
+
+    /// Lazily allocate the parallel generation side table matching `self.slots.len()`.
+    #[inline]
+    fn ensure_gens(&mut self) {
+        if self.gens.is_empty() && !self.slots.is_empty() {
+            self.gens = vec![0u32; self.slots.len()].into_boxed_slice();
+        }
+    }
+
     /// Room for `additional` more entries under three-quarters load.
     fn reserve(&mut self, additional: usize) {
         let needed = self.len + additional;
@@ -168,10 +203,18 @@ impl ChainBlockMap {
             capacity *= 2;
         }
         let old = std::mem::replace(&mut self.slots, (0..capacity).map(|_| EMPTY_SLOT).collect());
+        let old_gens = if self.gens.is_empty() {
+            Box::default()
+        } else {
+            std::mem::replace(&mut self.gens, vec![0u32; capacity].into_boxed_slice())
+        };
         self.tags = (0..capacity).map(|_| VACANT).collect();
         self.shift = 64 - capacity.trailing_zeros();
         let mask = capacity - 1;
-        for slot in old.iter().filter(|slot| slot.run != EMPTY) {
+        for (old_index, slot) in old.iter().enumerate() {
+            if slot.run == EMPTY {
+                continue;
+            }
             let mixed = self.mixed(slot.key);
             let mut index = self.home(mixed);
             while self.tags[index] != VACANT {
@@ -179,12 +222,28 @@ impl ChainBlockMap {
             }
             self.slots[index] = *slot;
             self.tags[index] = fingerprint(mixed);
+            if !old_gens.is_empty() {
+                self.gens[index] = old_gens[old_index];
+            }
         }
     }
 
     /// Insert or replace; the previous location when the key was present.
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
+        self.insert_with_gen(key, at, None)
+    }
+
+    pub(crate) fn insert_with_gen(
+        &mut self,
+        key: SequenceHash,
+        at: BlockRef,
+        generation: Option<u32>,
+    ) -> Option<BlockRef> {
         self.reserve(1);
+        let encoded = generation.map_or(0, |g| g.saturating_add(1));
+        if generation.is_some() {
+            self.ensure_gens();
+        }
         let mixed = self.mixed(key.0);
         match self.probe_mixed(key.0, mixed) {
             Ok(index) => {
@@ -195,6 +254,9 @@ impl ChainBlockMap {
                 };
                 slot.run = at.run;
                 slot.offset = at.offset;
+                if !self.gens.is_empty() {
+                    self.gens[index] = encoded;
+                }
                 Some(previous)
             }
             Err(empty) => {
@@ -204,6 +266,9 @@ impl ChainBlockMap {
                     offset: at.offset,
                 };
                 self.tags[empty] = fingerprint(mixed);
+                if !self.gens.is_empty() {
+                    self.gens[empty] = encoded;
+                }
                 self.len += 1;
                 None
             }
@@ -225,8 +290,12 @@ impl ChainBlockMap {
             run: self.slots[hole].run,
             offset: self.slots[hole].offset,
         };
+        let has_gens = !self.gens.is_empty();
         self.slots[hole] = EMPTY_SLOT;
         self.tags[hole] = VACANT;
+        if has_gens {
+            self.gens[hole] = 0;
+        }
         self.len -= 1;
         // Backward-shift deletion: pull later entries of the probe run into the hole whenever
         // the hole lies between their home slot and their current slot.
@@ -244,6 +313,10 @@ impl ChainBlockMap {
                 self.tags[hole] = self.tags[next];
                 self.slots[next] = EMPTY_SLOT;
                 self.tags[next] = VACANT;
+                if has_gens {
+                    self.gens[hole] = self.gens[next];
+                    self.gens[next] = 0;
+                }
                 hole = next;
             }
         }
@@ -294,13 +367,29 @@ impl ChainBlockMap {
     /// lane map writes of one store. A key already present moves to its new place and `on_moved`
     /// sees its old and new places (a block the engine stored again at the same place passes
     /// through here unchanged).
+    #[cfg(test)]
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash> + Clone,
         first: BlockRef,
+        on_moved: impl FnMut(BlockRef, BlockRef),
+    ) {
+        self.insert_run_with_gen(keys, first, None, on_moved);
+    }
+
+    pub(crate) fn insert_run_with_gen(
+        &mut self,
+        keys: impl ExactSizeIterator<Item = SequenceHash> + Clone,
+        first: BlockRef,
+        generation: Option<u32>,
         mut on_moved: impl FnMut(BlockRef, BlockRef),
     ) {
         self.reserve(keys.len());
+        let encoded = generation.map_or(0, |g| g.saturating_add(1));
+        if generation.is_some() {
+            self.ensure_gens();
+        }
+        let has_gens = !self.gens.is_empty();
         let mut ring = [0u64; AHEAD];
         let mut ahead = keys.clone();
         for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
@@ -328,6 +417,9 @@ impl ChainBlockMap {
                     }
                     self.slots[slot].run = at.run;
                     self.slots[slot].offset = at.offset;
+                    if has_gens {
+                        self.gens[slot] = encoded;
+                    }
                 }
                 Err(empty) => {
                     self.slots[empty] = Slot {
@@ -336,6 +428,9 @@ impl ChainBlockMap {
                         offset: at.offset,
                     };
                     self.tags[empty] = fingerprint(mixed);
+                    if has_gens {
+                        self.gens[empty] = encoded;
+                    }
                     self.len += 1;
                 }
             }
