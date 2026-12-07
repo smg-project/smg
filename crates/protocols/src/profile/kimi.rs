@@ -267,28 +267,49 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
 /// is refused: a value of such a schema would nest without end, as its
 /// required properties or the items of an array of `minItems` 1 or more lead
 /// back into the recursion. Only that recursion is judged; keywords that
-/// conflict otherwise are left to the engine.
+/// conflict otherwise are left to the engine. The request-level tools and the
+/// tools declared on system and developer messages are judged alike.
 fn validate_strict_tool_schemas(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
-        if tool.function.strict != Some(true) {
-            continue;
-        }
-        let Some(parameters) = &tool.function.parameters else {
-            continue;
+        validate_strict_tool_schema(tool, || format!("tools[{index}]"))?;
+    }
+    for (at, message) in req.messages.iter().enumerate() {
+        let declared = match message {
+            ChatMessage::System { ext, .. } => ext.tools.as_ref().and_then(DeclaredTools::typed),
+            ChatMessage::Developer { ext, .. } => ext.tools.as_ref().and_then(DeclaredTools::typed),
+            _ => None,
         };
-        if !SchemaGraph::read(parameters).every_declared_schema_is_finite() {
-            let field = format!("tools[{index}].function.parameters");
-            let message = format!(
-                "Invalid schema for function '{}' ({field}): a schema it declares recurses \
-                 without end, so no finite value satisfies it",
-                tool.function.name
-            );
-            return Err(invalid_at(field, "invalid_function_parameters", message));
+        for (index, tool) in declared.into_iter().flatten().enumerate() {
+            validate_strict_tool_schema(tool, || format!("messages[{at}].tools[{index}]"))?;
         }
     }
     Ok(())
+}
+
+/// Refuses `tool` when it is strict and its parameters declare a schema no
+/// finite value satisfies; `place` names where the request holds the tool.
+fn validate_strict_tool_schema(
+    tool: &Tool,
+    place: impl FnOnce() -> String,
+) -> Result<(), validator::ValidationError> {
+    if tool.function.strict != Some(true) {
+        return Ok(());
+    }
+    let Some(parameters) = &tool.function.parameters else {
+        return Ok(());
+    };
+    if SchemaGraph::read(parameters).every_declared_schema_is_finite() {
+        return Ok(());
+    }
+    let field = format!("{}.function.parameters", place());
+    let message = format!(
+        "Invalid schema for function '{}' ({field}): a schema it declares recurses without \
+         end, so no finite value satisfies it",
+        tool.function.name
+    );
+    Err(invalid_at(field, "invalid_function_parameters", message))
 }
 
 /// The schemas a tool's parameters declare, each read once: a schema is known
@@ -311,7 +332,8 @@ struct SchemaNode {
     /// The branches of each `anyOf` and `oneOf`: a value holds one of them.
     alternatives: Vec<Vec<usize>>,
     /// Schemas judged in their own right wherever this one is: every property,
-    /// required or not, the items, each `allOf` branch and the `$ref` target.
+    /// required or not, and the items where the type names one kind, each
+    /// `allOf` branch and the `$ref` target.
     /// A branch of an alternative is judged only through the schema that holds
     /// it, which needs one finite branch.
     declares: Vec<usize>,
@@ -347,8 +369,12 @@ impl<'a> SchemaGraph<'a> {
 
     /// What `schema` names. A schema without a `type` takes the one its
     /// keywords name: `properties` or `required` an object, else `items` or
-    /// `minItems` an array. A `type` list leaves a value more than one kind,
-    /// so it needs nothing of its properties or items.
+    /// `minItems` an array. A `type` list of more than one kind leaves a value
+    /// another kind, as an `anyOf` of them would, so its properties and items
+    /// are neither needed nor judged in their own right. The required names
+    /// and the properties of an object and of its `allOf` branches are read
+    /// together; a name required or a property given deeper (an `allOf` inside
+    /// a branch, a branch behind a `$ref`) is not read with them.
     fn node(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> SchemaNode {
         let mut node = SchemaNode::default();
         let Some(object) = schema.as_object() else {
@@ -363,15 +389,24 @@ impl<'a> SchemaGraph<'a> {
             _ if object.contains_key("items") || object.contains_key("minItems") => vec!["array"],
             _ => Vec::new(),
         };
-        let properties = object.get("properties").and_then(Value::as_object);
-        if kinds.contains(&"object") {
+        let all_of = object.get("allOf").and_then(Value::as_array);
+        if kinds == ["object"] {
+            let properties = object.get("properties").and_then(Value::as_object);
             for property in properties.into_iter().flat_map(Map::values) {
                 let id = self.id(property, pending);
                 node.declares.push(id);
             }
-            if kinds == ["object"] {
-                let required = object.get("required").and_then(Value::as_array);
-                for name in required.into_iter().flatten().filter_map(Value::as_str) {
+            let schemas: Vec<&Map<String, Value>> = std::iter::once(object)
+                .chain(all_of.into_iter().flatten().filter_map(Value::as_object))
+                .collect();
+            let required = schemas
+                .iter()
+                .filter_map(|schema| schema.get("required").and_then(Value::as_array))
+                .flatten()
+                .filter_map(Value::as_str);
+            for name in required {
+                for &schema in &schemas {
+                    let properties = schema.get("properties").and_then(Value::as_object);
                     if let Some(property) = properties.and_then(|properties| properties.get(name)) {
                         let id = self.id(property, pending);
                         node.needs.push(id);
@@ -379,17 +414,16 @@ impl<'a> SchemaGraph<'a> {
                 }
             }
         }
-        if kinds.contains(&"array") {
+        if kinds == ["array"] {
             if let Some(items) = object.get("items").filter(|items| !items.is_array()) {
                 let id = self.id(items, pending);
                 node.declares.push(id);
                 let min_items = object.get("minItems").and_then(Value::as_u64);
-                if kinds == ["array"] && min_items.is_some_and(|min| min > 0) {
+                if min_items.is_some_and(|min| min > 0) {
                     node.needs.push(id);
                 }
             }
         }
-        let all_of = object.get("allOf").and_then(Value::as_array);
         for branch in all_of.into_iter().flatten() {
             let id = self.id(branch, pending);
             node.needs.push(id);

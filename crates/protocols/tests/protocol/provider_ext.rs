@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 10] {
+fn endless_schemas() -> [(&'static str, Value); 12] {
     let link = endless_link();
     [
         (
@@ -1712,6 +1712,16 @@ fn endless_schemas() -> [(&'static str, Value); 10] {
             json!({"type": "object", "additionalProperties": {"type": "string"},
                    "properties": {"head": {"$ref": "#/$defs/Link"}}, "required": ["head"],
                    "$defs": {"Link": link}}),
+        ),
+        (
+            "a self cycle an allOf branch requires",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "allOf": [{"required": ["next"]}]}),
+        ),
+        (
+            "a required self cycle an allOf branch gives",
+            json!({"type": "object", "required": ["next"],
+                   "allOf": [{"properties": {"next": {"$ref": "#"}}}]}),
         ),
     ]
 }
@@ -1795,6 +1805,19 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
             json!({"type": "object", "properties": {"value": {
                 "type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}}}),
         ),
+        (
+            "a type list whose object holds an endless property, where null may stand",
+            json!({"type": "object", "properties": {"node": {"type": ["object", "null"],
+                   "properties": {"link": {"$ref": "#/$defs/Link"}}}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "the same choice written as anyOf",
+            json!({"type": "object", "properties": {"node": {"anyOf": [
+                       {"type": "object", "properties": {"link": {"$ref": "#/$defs/Link"}}},
+                       {"type": "null"}]}},
+                   "$defs": {"Link": link}}),
+        ),
     ] {
         let codes = error_codes(&strict_tool_request("kimi-k3", true, &parameters));
         assert!(codes.is_empty(), "{shape}: {codes:?}");
@@ -1810,6 +1833,31 @@ fn only_a_strict_tool_of_k3_has_its_schema_judged_for_recursion() {
             let codes = error_codes(&strict_tool_request(model, true, &parameters));
             assert!(codes.is_empty(), "{shape} on {model}: {codes:?}");
         }
+    }
+}
+
+#[test]
+fn k3_judges_the_strict_tools_of_system_and_developer_messages_alike() {
+    let [(_, parameters), ..] = endless_schemas();
+    for role in ["system", "developer"] {
+        let request = serde_json::from_value::<ChatCompletionRequest>(json!({
+            "model": "kimi-k3",
+            "messages": [
+                {"role": role, "content": "", "tools": [{"type": "function", "function": {
+                    "name": "plan", "strict": true, "parameters": parameters}}]},
+                {"role": "user", "content": "hi"}
+            ]
+        }));
+        let message = request
+            .ok()
+            .and_then(|request| request.validate().err())
+            .map(|errors| errors.to_string());
+        assert!(
+            message.as_deref().is_some_and(|message| {
+                message.contains("messages[0].tools[0].function.parameters")
+            }),
+            "{role}: {message:?}"
+        );
     }
 }
 
