@@ -20,7 +20,14 @@ use crate::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecisionRefused, HeldDecision, HeldDecode},
         framework::{
-            admission::{booked::tests::booked, edges::tests::logged, AdmissionResult, FIRST},
+            admission::{
+                booked::{
+                    tests::{booked, room},
+                    Key,
+                },
+                edges::tests::logged,
+                AdmissionResult, FIRST,
+            },
             Picker, TieBand,
         },
         in_process::{
@@ -331,6 +338,26 @@ fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment()
         "at its ceiling"
     );
     drop((burst, late));
+}
+
+/// A word that ends no booking allocates nothing. Under an engine that
+/// kept no booking yet, an end asks the map of bookings for no entry:
+/// the entry of a key that a map does not hold reserves room for it, and
+/// a map that never kept a booking has none. A lease's number and a
+/// request's seed are both asked.
+#[test]
+fn an_end_that_finds_no_booking_allocates_nothing() {
+    // Two workers of four sends each: the load limit's ceiling is eight.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let admitted = admitted.expect("an admission is on");
+    assert_eq!(room(admitted), 0, "no booking was kept yet");
+    admitted.unbook(Key::Lease(7), FIRST);
+    admitted.unbook(Key::Seed(7), FIRST);
+    assert_eq!(room(admitted), 0, "an end that finds no record");
+    assert_eq!(booked(admitted), 0);
 }
 
 /// A request that its binding's sessions rule places alone and keeps from
