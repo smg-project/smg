@@ -458,3 +458,23 @@ fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
     assert_eq!(bare, counted, "a phase the scorer orders nothing at");
     assert_eq!(bare.2, None);
 }
+
+/// Loads at the top of their type are seated as any others. No load
+/// reads under the value the pass starts its least from, so the first
+/// worker seated holds the least, nothing spills, and each size's owner
+/// leads.
+#[test]
+fn loads_at_the_top_of_their_type_are_seated() {
+    let (scorer, pool) = booked(64, 1.5, &[1, 1, 1]);
+    {
+        let partition = of(&scorer, "m");
+        let mut listed = partition.lock();
+        for member in &mut listed.members {
+            member.load = u64::MAX;
+        }
+    }
+    // An even split of the span over three workers.
+    assert_eq!(led(&scorer, &pool, 100, SECOND), Some(0));
+    assert_eq!(led(&scorer, &pool, 2_000, SECOND), Some(1));
+    assert_eq!(led(&scorer, &pool, 4_000, SECOND), Some(2));
+}
