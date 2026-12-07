@@ -929,12 +929,14 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
 
 /// A fresh run's leader decides nothing while it holds a watch of the run
 /// before. The election's own thread tells the store its first take, over
-/// no row: the list that take leads is unproven. Asks ahead of the first
-/// held watch are decided. A watcher then resumes from a place of the run
-/// before. Its stream is held, and from there each ask is answered `Busy`
-/// with no reason, also in the gap of a held stream that was cut. Once
-/// the fleet's rows have read proven for the settle time the watcher is
-/// told to start again, and the asks are decided as they were.
+/// no row: the list that take leads is unproven. Asks that come ahead of
+/// the fleet find no worker for their model: each is answered `Busy` with
+/// no reason, and no shed leaves. The fleet registers, and asks ahead of
+/// the first held watch are decided. A watcher then resumes from a place
+/// of the run before. Its stream is held, and from there each ask is
+/// answered `Busy` with no reason, also in the gap of a held stream that
+/// was cut. Once the fleet's rows have read proven for the settle time the
+/// watcher is told to start again, and the asks are decided as they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before() {
     use crate::service::proto::worker_event::Event;
@@ -953,14 +955,14 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
     );
     let shared = Arc::new(shared.expect("the decider starts"));
     let mut running = shared.elect(elector, standing).expect("a thread");
-    // The take's report tells the store the take, then its term: the
-    // fleet registers behind both.
+    // The take's report tells the store the take, then its term, and the
+    // fence opens: the document lands behind them, and the fleet registers
+    // behind the first asks.
     let begun = Instant::now();
-    while store.term() == 0 {
-        assert!(begun.elapsed() < Duration::from_secs(5), "no first take");
+    while store.term() == 0 || shared.leading(Instant::now()) != Some(1) {
+        assert!(begun.elapsed() < Duration::from_secs(5), "no first lead");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    bed::fleet(&store, &shared.objects);
     let applied = store.apply(bed::preset("random", 1));
     applied.expect("above the unbound start");
 
@@ -970,6 +972,12 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
         let unspecified = |answer: &&Result<u64, Reason>| **answer == Err(Reason::Unspecified);
         read.iter().filter(unspecified).count()
     };
+    // No row stands yet, so the asks' model has no worker, and the list
+    // may still gain one: no shed leaves.
+    let unserved = bed::burst(&shared.deciders, &sender, &mut answers).await;
+    assert_eq!(busy(&unserved), 16, "{unserved:?}");
+    assert!(bed::sheds(&store).is_empty(), "no shed left");
+    bed::fleet(&store, &shared.objects);
     let ahead = bed::burst(&shared.deciders, &sender, &mut answers).await;
     assert_eq!(picks(&ahead), 16, "{ahead:?}");
 

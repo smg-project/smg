@@ -151,6 +151,36 @@ async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
     (id, decodes, whole)
 }
 
+/// A decode call keeps its answer under an unproven list. Its pair was
+/// picked over that list, and its shed refuses no request. With no decode
+/// left in the list the call is shed for no endpoint under no stage's
+/// name, where a request of its own would be answered `Busy`.
+#[tokio::test]
+async fn a_decode_call_over_no_decode_is_shed_under_an_unproven_list_too() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+    // The election's report tells the store a take over no row, then the
+    // opening of its lead: the fleet registers behind both.
+    journaled.0.lead_taken();
+    journaled.0.lead_opened(Instant::now());
+    let mut bed = bed_over(journaled, Some(later_spec(1, &told)), true, (1, 8), []);
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    ready(store, objects, "d1", MODEL, Role::Decode, WireModes::NONE);
+    let (id, decodes, _) = held(&mut bed).await;
+    assert!(bed.store.list_unproven(bed.script.taken));
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    for decode in decodes {
+        let row = objects.read_row(decode).expect("the decode's row");
+        let removed = objects.remove(store, row.id, row.revision);
+        removed.expect("the store takes the removal");
+    }
+    let answer = bed.ask(call(3, id)).await;
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    assert_eq!(*outcome(&answer), none);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 0);
+    assert!(sheds(&bed.store).is_empty(), "the call refused no request");
+}
+
 /// Files one issued lease of [`GATEWAY`] on `target`, under `id`.
 fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
     let leases: &MemoryStore = store;

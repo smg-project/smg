@@ -179,6 +179,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 
 - `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
+  Ahead of that watch it answers a request for which that list holds no worker.
 
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names.
   The side gets no lease.

@@ -170,6 +170,14 @@
 //! right after the fence and before the budget is read, so the count
 //! holds every text a leader took.
 //!
+//! A leader whose list of workers is unproven answers so too, under none
+//! of these counts. While it holds a watch for the list, every request is
+//! answered so ([`Deciding::judged`]). Ahead of that watch one request is:
+//! the one its decision would shed for want of a worker under no stage's
+//! name ([`over_no_worker`]), since the worker it needs may still
+//! register. Once the list is proven, or at its bound, such a request is
+//! shed.
+//!
 //! A decision that panics costs its own request alone. Its decider frees
 //! the panic's payload under a catch of its own, since a payload's drop
 //! can panic too, takes the next request on new buffers, so that one reads
@@ -218,7 +226,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::Decision,
+        decision::{Decision, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
@@ -1276,8 +1284,25 @@ impl Deciding {
                     // nothing either: its pair stands as it stood, and its
                     // gateway keeps the decode first decided. A pick runs
                     // none of this arm.
+                    //
+                    // No shed for want of a worker leaves under an unproven
+                    // list ([`MemoryStore::list_unproven`]): the replica's
+                    // registrations are still to come, and the worker that
+                    // the request needs may be one of them. A shed would
+                    // say that nobody serves the request, and the list
+                    // does not say so yet. That is no decision, as under a
+                    // watch held for the list ([`Self::judged`]), and the
+                    // request is its gateway's to decide. The proof ends
+                    // it, and so does the bound: a request with no worker
+                    // then is shed. A shed that names a stage leaves, since
+                    // a worker stood in the list for it, and so does a
+                    // decode call's. The word is read behind a shed under
+                    // no stage, and there alone.
                     Ok(None) => {
                         if !matches!(entry, Entry::Decode(_)) {
+                            if over_no_worker(&decision) && store.list_unproven(now) {
+                                return Err(Reason::Unspecified);
+                            }
                             world.front().count_answered(&decision);
                         }
                         Ok((term, decision, None))
@@ -1450,6 +1475,15 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
             Err(Reason::Unspecified)
         }
     }
+}
+
+/// Whether `decision` is a shed under no stage's name ([`NO_STAGE`]): the
+/// engine's answer over a pool that holds no worker for the request, which
+/// it sheds for no endpoint. The request's model has no worker in the
+/// list, or none in the role the request asks, or none that its gateway
+/// dials. A shed that names a stage judged a worker, and is none of these.
+fn over_no_worker(decision: &Decision) -> bool {
+    matches!(decision, Decision::Shed(shed) if shed.emptied_by == NO_STAGE)
 }
 
 /// The path a request takes to its decision.

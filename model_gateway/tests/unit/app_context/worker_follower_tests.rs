@@ -97,6 +97,7 @@ use crate::{
 
 mod limit_count_only;
 mod limit_trued_up;
+mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
@@ -1583,6 +1584,24 @@ fn tell_life(
         .id();
     let revision = holder.read_row(id).expect("the row stands").revision;
     holder.connect_row(store, id, revision);
+}
+
+/// Tells `controller` a worker of another model ahead of its first lead,
+/// so that the list it leads is proven from that lead on: a row that
+/// stands at a replica's first take leaves its list proven. Over no row
+/// that list is unproven, and until it is proven the controller answers
+/// `Busy` to a request that finds no worker, since the worker may still
+/// register. A case that stands on the refusal of such a request asks so
+/// before its controller serves.
+///
+/// The worker is the host-local one of a gateway that is no case's: a
+/// case's gateway lays no object of it, and lists the workers it listed.
+pub(crate) fn proven_from_its_first_lead(controller: &Controller) {
+    let (store, holder) = (controller.store(), controller.workers());
+    let another = Reachability::Gateway(GatewayId(u64::MAX));
+    let reached = (WireModes::default(), another);
+    let url = "http://of-another-gateway.invalid:1";
+    tell_reached(&store, &holder, url, Role::Single, "another-model", reached);
 }
 
 /// The two words a gateway's routes read of the spec in force: whether
@@ -3845,6 +3864,18 @@ impl Apart {
     /// Serves a controller on a thread of its own over the spec `written`,
     /// and waits until it leads.
     pub(crate) async fn serving(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, |_| {}).await
+    }
+
+    /// [`Self::serving`] for a controller whose list of workers is proven
+    /// from its first lead ([`proven_from_its_first_lead`]).
+    pub(crate) async fn serving_proven(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, proven_from_its_first_lead).await
+    }
+
+    /// [`Self::serving`] behind `ahead`, which is handed the controller
+    /// once it is bound, before it serves.
+    async fn serving_behind(written: Vec<u8>, ahead: fn(&Controller)) -> Self {
         let spec = tempfile::NamedTempFile::new().expect("a spec file");
         std::fs::write(spec.path(), written).expect("the spec is written");
         let path = spec.path().to_owned();
@@ -3860,6 +3891,7 @@ impl Apart {
                 let mut controller = Controller::bind(controller_config())
                     .await
                     .expect("the controller binds");
+                ahead(&controller);
                 controller
                     .identity_as_told("gateway")
                     .expect("a listener of the configuration");
@@ -3993,13 +4025,17 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
 ///
 /// The request is not polled while the worker leaves, so it meets its turn
 /// behind the gateway's own removal.
+///
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]). Under an unproven list a pool left
+/// with no worker is answered `Busy`, and its tickets keep waiting.
 #[tokio::test]
 async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     let spec = holding_spec(60_000, false);
     let pushed = spec.digest().expect("the spec's digest");
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&spec).expect("the spec's text");
-    let apart = Apart::serving(written).await;
+    let apart = Apart::serving_proven(written).await;
     let (store, holder) = (&apart.store, &apart.holder);
     let (url, sent) = counting_worker().await;
     tell(store, holder, &url, Role::Single, MODEL);
@@ -4110,7 +4146,9 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
 /// asked. A shed is no decline of an unbound request, which answers 501. A
 /// request whose answer came behind the wait is decided here and answered
 /// by that worker, so the case asks until one is shed, and every 200 is one
-/// request at the worker.
+/// request at the worker. The controller's list is proven from its first
+/// lead ([`proven_from_its_first_lead`]): under an unproven list it would
+/// answer `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_controllers_shed_is_the_requests_answer() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -4118,6 +4156,7 @@ async fn a_controllers_shed_is_the_requests_answer() {
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    proven_from_its_first_lead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");

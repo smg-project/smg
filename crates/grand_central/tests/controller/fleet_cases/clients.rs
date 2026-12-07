@@ -529,7 +529,10 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
 /// model's requests alone, so an ask for the fleet's model is declined
 /// under `binding`: a host answers that no retry changes it. A shed under
 /// no name the handle keeps still reads `controller`: here a request for
-/// the model that spec binds, which no worker of the fleet serves.
+/// the model that spec binds, which no worker of the fleet serves. The
+/// controller sheds that request once its list of workers is proven. Until
+/// then it leaves the request to its host, since the worker may still
+/// register, so the case asks until the request is shed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
     use smg_grand_central::{
@@ -549,14 +552,18 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
       "profiles": { "work": { "filter": ["healthy"], "pick": "round-robin" } },
       "bindings": [{ "match": { "model": "another-model" }, "profile": "work" }]
     }"#;
+    /// How long the case asks for the unserved model's shed: far more than
+    /// the time a list of workers takes to settle.
+    const SETTLES: Duration = Duration::from_secs(30);
     /// The reason and the name of the shed one ask for `model` is answered,
-    /// which names the worker `named` where it names one.
-    async fn shed(
+    /// which names the worker `named` where it names one, or why the
+    /// controller left the ask to its host.
+    async fn asked(
         link: &Link,
         id: &str,
         model: &'static str,
         named: Option<Option<u32>>,
-    ) -> (Why, &'static str) {
+    ) -> Result<(Why, &'static str), DecisionUnavailable> {
         let asked = Request::of(id.as_bytes(), {
             let mut facts = RequestFacts::default();
             facts.model = model;
@@ -567,11 +574,21 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
         let held = Box::pin(DecisionGuard::<&InProcess>::asked_naming(
             link, &asked, named, started, ROOM,
         ))
-        .await;
-        match held.expect("the controller's decision").decision() {
-            Decided::Shed(shed) => (shed.reason, shed.emptied_by),
+        .await?;
+        match held.decision() {
+            Decided::Shed(shed) => Ok((shed.reason, shed.emptied_by)),
             other => panic!("{id} is answered {other:?}"),
         }
+    }
+    /// [`asked`] for an ask that the controller decides.
+    async fn shed(
+        link: &Link,
+        id: &str,
+        model: &'static str,
+        named: Option<Option<u32>>,
+    ) -> (Why, &'static str) {
+        let decided = asked(link, id, model, named).await;
+        decided.expect("the controller's decision")
     }
 
     let case = async {
@@ -590,7 +607,23 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
             .expect("the spec that binds another model");
         let unbound = shed(&link, "unbound", MODEL, None).await;
         assert_eq!(unbound, (Why::PolicyDeclined, BINDING));
-        let unserved = shed(&link, "unserved", UNSERVED, None).await;
+        // The fleet's list is unproven until its rows have settled. Until
+        // then an ask for a model that no worker serves is left to its
+        // host, `Busy` with no reason: the case asks until it is shed.
+        let began = Instant::now();
+        let unserved = loop {
+            let id = format!("unserved-{}", began.elapsed().as_millis());
+            match asked(&link, &id, UNSERVED, None).await {
+                Ok(shed) => break shed,
+                Err(DecisionUnavailable::Busy(told))
+                    if told.reason() == busy::Reason::Unspecified =>
+                {
+                    assert!(began.elapsed() < SETTLES, "the list is proven by now");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(other) => panic!("{id} is answered {other:?}"),
+            }
+        };
         assert_eq!(unserved, (Why::NoEndpoints, "controller"));
         assert!(link.stands());
         drop(link);
