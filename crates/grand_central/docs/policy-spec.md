@@ -617,9 +617,9 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process, and under a controller for single requests: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
+- A budget of one kind of token runs in a host's own process, and under a controller for single requests and pairs: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
 
-- A controller refuses such a budget in an admission that is on and that a `pd-pair` or an `epd` binding names.
+- A controller refuses such a budget in an admission that is on and that an `epd` binding names.
 
 - A binding names an admission of the section: `admission: NAME`.
 

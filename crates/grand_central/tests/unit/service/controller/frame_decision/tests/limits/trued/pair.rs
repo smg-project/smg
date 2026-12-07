@@ -29,13 +29,13 @@ fn pair_bed_of(spec: &PolicySpec) -> Bed {
 
 /// [`pair_bed_of`] the pair plan's spec of generation 1 whose admission
 /// holds no request and states `limits`.
-fn pair_bed(limits: &Value) -> Bed {
+pub(super) fn pair_bed(limits: &Value) -> Bed {
     pair_bed_of(&limiting(true, 1, 1.0, limits))
 }
 
 /// The `n`th pair's frame of `size` tokens at its prefill, which sends its
 /// decode `later` where the case says so.
-fn pair_asking(n: u8, size: u32, later: bool) -> proto::DecideRequest {
+pub(super) fn pair_asking(n: u8, size: u32, later: bool) -> proto::DecideRequest {
     let mut frame = sized(at_prefill(n, WireModes::HTTP, None), size, 0);
     frame.decode_later = later;
     frame
@@ -58,7 +58,7 @@ fn chosen(store: &MemoryStore) -> usize {
 }
 
 /// Says the dispatch of `side` of the pair's `lease` through `hand`.
-fn side_sent(store: &MemoryStore, hand: &Hand, lease: &Lease, side: proto::Side) {
+pub(super) fn side_sent(store: &MemoryStore, hand: &Hand, lease: &Lease, side: proto::Side) {
     let frame = sent(lease, side, 0);
     lifecycle::dispatched(store, hand, &frame, Instant::now()).expect("the frame reads");
 }
@@ -66,7 +66,7 @@ fn side_sent(store: &MemoryStore, hand: &Hand, lease: &Lease, side: proto::Side)
 /// Says a good end of `side` of the pair's `lease` through `hand`, from
 /// the worker `served`: it states `counts`, the tokens of its prompt and
 /// of its answer.
-fn side_ended(
+pub(super) fn side_ended(
     store: &MemoryStore,
     hand: &Hand,
     (lease, side): (&Lease, proto::Side),
@@ -333,7 +333,7 @@ fn held_pair(n: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
 /// A pair's `frame` decided and filed under term 1, as a deciding thread
 /// does both under one load of the world: the decision, and for a pick the
 /// prefill side's lease with the worker of its decode.
-fn asked_pair(
+pub(super) fn asked_pair(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
 ) -> (Decision, Option<(Lease, WorkerId)>) {

@@ -84,13 +84,6 @@ const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host tha
 const KIND_ON_EPD_BY_FRAMES: &str =
     "a rate limit's budget of one kind of token, in an admission that a binding of the plan `epd` names, under a host whose requests are made of frames";
 
-/// What this build lacks under a host whose requests are made of frames,
-/// for an admission that a binding of the plan `pd-pair` names: such a
-/// host trues a pair up at its decode's end, and no case of it runs a
-/// kind's budget through that end yet.
-const KIND_ON_A_PAIR_BY_FRAMES: &str =
-    "a rate limit's budget of one kind of token, in an admission that a binding of the plan `pd-pair` names, under a host whose requests are made of frames";
-
 /// What a word of the hold that has no default is held to in an admission
 /// with no load limit: such an admission holds no request.
 const HOLD_WORD_WITH_NO_LOAD_LIMIT: &str =
@@ -136,9 +129,9 @@ pub(super) struct Host {
     /// load limit of such a host takes the name of the load limit's own
     /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]).
     pub(super) sizes_by_estimate: bool,
-    /// Whether the host's requests are made of frames: the limits of such
-    /// a host are proved to correct a kind at a single request's end, and
-    /// not yet at a pair's.
+    /// Whether the host's requests are made of frames: such a host trues
+    /// up a single request and a pair, and no request with an item to
+    /// encode.
     pub(super) asks_by_frames: bool,
 }
 
@@ -192,9 +185,8 @@ pub(super) fn check_admissions(
         // A kind's budget is corrected at each request's end. A host's own
         // process trues up each request. A host of frames trues up no
         // request with an item to encode, which a binding of the plan `epd`
-        // takes: its end corrects no kind there. It trues a pair up at its
-        // decode's end, and no case of it runs a kind's budget through that
-        // end yet. The first such word is named.
+        // takes: its end corrects no kind there, and the first such word is
+        // named.
         let kinds = admission
             .rate_limits
             .iter()
@@ -202,17 +194,10 @@ pub(super) fn check_admissions(
         let unheard = kinds
             .enumerate()
             .find_map(|(index, kind)| Some((index, kind?)));
-        if let Some((index, kind)) = unheard.filter(|_| host.asks_by_frames) {
-            let lacks = if named_by(spec, name, PlanName::Epd) {
-                Some(KIND_ON_EPD_BY_FRAMES)
-            } else {
-                let pairs = named_by(spec, name, PlanName::PdPair);
-                pairs.then_some(KIND_ON_A_PAIR_BY_FRAMES)
-            };
-            if let Some(lacks) = lacks {
-                let path = format!("{}.rate_limits[{index}].{kind}", at.0);
-                deferred.note(path, lacks);
-            }
+        let untrued = || host.asks_by_frames && named_by(spec, name, PlanName::Epd);
+        if let Some((index, kind)) = unheard.filter(|_| untrued()) {
+            let path = format!("{}.rate_limits[{index}].{kind}", at.0);
+            deferred.note(path, KIND_ON_EPD_BY_FRAMES);
         }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
