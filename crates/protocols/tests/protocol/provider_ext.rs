@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 16] {
+fn endless_schemas() -> [(&'static str, Value); 17] {
     let link = endless_link();
     [
         (
@@ -1747,6 +1747,13 @@ fn endless_schemas() -> [(&'static str, Value); 16] {
                    "required": ["expr"], "$defs": {"Expr": {
                        "type": "array", "prefixItems": [{"type": "string"}],
                        "items": {"$ref": "#/$defs/Expr"}, "minItems": 2}}}),
+        ),
+        (
+            "an array of minItems 1 whose first prefix entry is the array again",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"$ref": "#/$defs/Expr"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
         ),
     ]
 }

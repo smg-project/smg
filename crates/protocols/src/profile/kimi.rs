@@ -265,9 +265,9 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
 
 /// A strict tool whose parameters declare a schema no finite value satisfies
 /// is refused: a value of such a schema would nest without end, as its
-/// required properties or the items of an array whose `minItems` exceeds the
-/// length of its `prefixItems` lead back into the recursion. Only that
-/// recursion is judged; keywords that conflict otherwise are left to the
+/// required properties, the `prefixItems` entries before the `minItems` of an
+/// array or its items where `minItems` exceeds the length of `prefixItems`
+/// lead back into the recursion. Only that recursion is judged; keywords that conflict otherwise are left to the
 /// engine. The request-level tools and the tools declared on system and
 /// developer messages are judged alike.
 fn validate_strict_tool_schemas(
@@ -327,9 +327,9 @@ struct SchemaGraph<'a> {
 #[derive(Default)]
 struct SchemaNode {
     /// Schemas every value of this one holds a value of: the required
-    /// properties of an object, the items of an array whose `minItems` exceeds
-    /// the length of its `prefixItems`, each `allOf` branch and the `$ref`
-    /// target.
+    /// properties of an object, the `prefixItems` entries before the
+    /// `minItems` of an array and its items where `minItems` exceeds the
+    /// length of `prefixItems`, each `allOf` branch and the `$ref` target.
     needs: Vec<usize>,
     /// The branches of each `anyOf` and `oneOf`, and the two kinds of a `type`
     /// list of object and array: a value holds one of them.
@@ -399,12 +399,13 @@ impl<'a> SchemaGraph<'a> {
         let all_of = object.get("allOf").and_then(Value::as_array);
         let items = object.get("items").filter(|items| !items.is_array());
         let min_items = object.get("minItems").and_then(Value::as_u64);
-        // Beside `prefixItems`, `items` holds only the elements past the prefix.
-        let prefix = object
-            .get("prefixItems")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+        // Beside `prefixItems`, `items` holds only the elements past the prefix,
+        // and every value holds the prefix entries before `minItems`.
+        let prefix_items = object.get("prefixItems").and_then(Value::as_array);
+        let prefix = prefix_items.map_or(0, Vec::len);
         let items_needed = min_items.is_some_and(|min| min > prefix as u64);
+        let held = usize::try_from(min_items.unwrap_or(0)).unwrap_or(usize::MAX);
+        let prefix_needed = || prefix_items.into_iter().flatten().take(held);
         let object_branch = || {
             let mut branches = all_of.into_iter().flatten().filter_map(Value::as_object);
             branches.any(|branch| named_kinds(branch).is_some_and(|kinds| kinds == ["object"]))
@@ -418,6 +419,10 @@ impl<'a> SchemaGraph<'a> {
             node.needs = self.required_properties(object, all_of, pending);
         }
         if kinds == ["array"] {
+            for entry in prefix_needed() {
+                let id = self.id(entry, pending);
+                node.needs.push(id);
+            }
             if let Some(items) = items {
                 let id = self.id(items, pending);
                 node.declares.push(id);
@@ -429,9 +434,9 @@ impl<'a> SchemaGraph<'a> {
         if kinds == ["array", "object"] {
             let object_needs = self.required_properties(object, all_of, pending);
             let items = items.filter(|_| items_needed);
-            let array_needs = items
-                .map(|items| self.id(items, pending))
-                .into_iter()
+            let array_needs = prefix_needed()
+                .chain(items)
+                .map(|schema| self.id(schema, pending))
                 .collect();
             node.alternatives
                 .push(vec![self.kind(object_needs), self.kind(array_needs)]);
