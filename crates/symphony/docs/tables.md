@@ -296,7 +296,8 @@ What the table says beyond the DSML ones:
   written, then the arguments object alone. The call's close is its own terminal, so the object's
   bytes end at the object and `<｜tool▁call▁end｜>` is wrapping; a new `<｜tool▁call▁begin｜>` before
   the close ends the call that was open and starts the next, and the block's close ends a call
-  still open, as the DSML tables have it.
+  still open, as the DSML tables have it; a marker spelled inside one of the object's strings is
+  that string's text, as the object is still open.
 - **A calls block ends the thought** (`reasoning + calls_open = calls`), as the V4 table reads it;
   the template closes the thought before the block.
 - **The prompt opens or closes the thought.** The template ends the generation prompt with

@@ -278,4 +278,55 @@ mod tests {
             );
         }
     }
+
+    /// A key of the arguments object may spell the calls marker too: it is the key's text.
+    #[test]
+    fn the_calls_marker_inside_an_argument_key_is_that_keys_text() {
+        let first = "{\"[TOOL_CALLS]\": \"here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A string nested in an array or an object of the arguments holds the calls marker as its
+    /// text as well.
+    #[test]
+    fn the_calls_marker_inside_a_nested_argument_string_is_that_strings_text() {
+        let first = "{\"notes\": [\"write [TOOL_CALLS] here\", {\"next\": \"[TOOL_CALLS]\"}]}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
+    }
 }
