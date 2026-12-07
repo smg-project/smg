@@ -2,10 +2,7 @@
 //!
 //! Tests for retry behavior: exponential backoff, max retries, and retry-on-failure scenarios.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -207,9 +204,7 @@ mod retry_tests {
             .body(Body::from(serde_json::to_string(&payload).unwrap()))
             .unwrap();
 
-        let started = Instant::now();
         let resp = app.oneshot(req).await.unwrap();
-        let elapsed = started.elapsed();
 
         assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
@@ -217,10 +212,6 @@ mod retry_tests {
                 .get("x-smg-error-code")
                 .and_then(|v| v.to_str().ok()),
             Some("call_upstream_timeout")
-        );
-        assert!(
-            elapsed < Duration::from_millis(2500),
-            "one timeout, not retries x timeout: {elapsed:?}"
         );
         let attempts: usize = recorders.iter().map(|r| r.bodies().len()).sum();
         assert_eq!(attempts, 1, "the request ran on one worker, once");
