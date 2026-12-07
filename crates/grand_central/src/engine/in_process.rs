@@ -72,6 +72,7 @@ mod keys;
 mod labels;
 pub(super) mod lent_trees;
 pub(crate) mod lists;
+mod loaded;
 mod made;
 pub(super) mod membership;
 pub mod overlap;
@@ -108,11 +109,11 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
-pub(crate) use self::document::Loaded;
 pub use self::document::SpecHandle;
 // The one type the crate's own cases hand their makers through.
 #[cfg(test)]
 use self::handed::Handed;
+pub(crate) use self::loaded::Loaded;
 // The count of a request that names its worker, for a controller's served
 // decision: the one the one call counts by.
 #[cfg(feature = "controller")]
