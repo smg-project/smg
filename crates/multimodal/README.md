@@ -19,8 +19,9 @@ Key capabilities:
 - media from URLs, `data:` URLs, base64 payloads, inline bytes and files (`MediaSource`),
   fetched under size limits, an optional allow-list of hosts and an address policy that
   refuses hosts that are not public
-- image decode for PNG, JPEG, GIF, BMP, ICO, TIFF and WebP; video through `ffmpeg`, or
-  OpenCV behind a feature; audio through an in-process decoder with `ffmpeg` behind it
+- image decode for PNG, JPEG, GIF, BMP, ICO, TIFF, WebP, PNM, QOI and DDS; video through
+  `ffmpeg`, or OpenCV behind a feature; audio through an in-process decoder with `ffmpeg`
+  behind it
 - large buffers kept between requests in a bounded pool, and a preprocessing pool the
   host sizes once at start-up
 
@@ -89,12 +90,12 @@ checkpoints in the reference tensor layout, image and video through
 
 ## Media decoding
 
-- **Images.** PNG, JPEG, GIF, BMP, ICO, TIFF and WebP. A JPEG decodes through
-  libjpeg-turbo and a still WebP through libwebp where the host has the library; both
-  are loaded at runtime and nothing links against them. Without them the pure-Rust
+- **Images.** PNG, JPEG, GIF, BMP, ICO, TIFF, WebP, PNM, QOI and DDS. A JPEG decodes
+  through libjpeg-turbo and a still WebP through libwebp where the host has the library;
+  both are loaded at runtime and nothing links against them. Without them the pure-Rust
   decoders of the `image` crate take the file, and a JPEG's pixels then differ from
-  libjpeg-turbo's by a few levels. AVIF has no decoder here and is refused with a typed
-  error.
+  libjpeg-turbo's by a few levels. AVIF, OpenEXR, Radiance HDR and farbfeld have no
+  decoder here and are refused with a typed error.
 - **Video.** A clip is decoded by the `ffmpeg` executable on the path; with the
   `opencv-video` feature OpenCV is tried first. `SMG_VIDEO_DECODE_BACKEND` (`auto`,
   `opencv`, `ffmpeg`) picks one. Frames are sampled by the family's own rule
