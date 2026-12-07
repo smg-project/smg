@@ -566,7 +566,7 @@ A host that does not say the word is issued no ticket: its controller sheds the 
 A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
 It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
 An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
-That wait ends behind a `Busy` answer's retry time, or one second on where no time was named.
+That wait ends behind a `Busy` answer's retry time, or one second on at the latest where no time was named.
 The wait a host gives an ask sets no pace.
 
 An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
@@ -578,6 +578,12 @@ Its frame states its band's longest wait, and the call still returns at the host
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
 The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+
+Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
+That wait ends one second on at the latest.
+At each grant of credit the link ends one such wait for each credit it then holds, the lowest ticket number first.
+A ticket past that room waits for the next grant.
+A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
 A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.

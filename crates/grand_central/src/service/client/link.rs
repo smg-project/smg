@@ -3,7 +3,7 @@
 //! the same channel in a stream of its own.
 
 use std::{
-    collections::{hash_map::Entry, VecDeque},
+    collections::{hash_map::Entry, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -854,17 +854,25 @@ impl Link {
     pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.shared.state();
         state.unfiled.retain(|(read, _)| *read != id);
-        let early = state.turned.iter().position(|(told, _)| *told == id);
-        if let Some(early) = early {
-            state.turned.swap_remove(early);
-        }
-        let filed = Filed {
-            waiter: Arc::clone(waiter),
-            turned: false,
-        };
-        let before = state.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
+        state.files(id, waiter);
+        state.roomless.remove(&id);
+    }
+
+    /// [`Self::holds`] for a ticket its host minted itself, whose ask
+    /// found the stream with no credit: the waiter is told to ask again
+    /// as soon as the link has room, at the credit its controller grants
+    /// ([`State::has_room`]). Where the stream holds credit by now, its
+    /// grant came between that ask and this call, and the waiter is told
+    /// here. No answer named such a ticket, so the link counted none to
+    /// clear here ([`State::answered`]).
+    pub(crate) fn holds_for_room(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state();
+        state.files(id, waiter);
+        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+            state.roomless.remove(&id);
             waiter.turned();
+        } else {
+            state.roomless.insert(id);
         }
     }
 
@@ -884,7 +892,9 @@ impl Link {
     /// remembers as let go are those of its controller
     /// ([`Self::lets_go`]), and this one takes no place among them.
     pub(crate) fn forgets(&self, id: u64) {
-        self.shared.state().tickets.remove(&id);
+        let mut state = self.shared.state();
+        state.tickets.remove(&id);
+        state.roomless.remove(&id);
     }
 
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
@@ -1034,6 +1044,9 @@ struct State {
     turned: Vec<(u64, Instant)>,
     // The tickets the host let go last, the newest first.
     gone: VecDeque<u64>,
+    // The tickets whose waiters wait for the link's room, by number: the
+    // ask of each found the stream with no credit.
+    roomless: BTreeSet<u64>,
 }
 
 /// A ticket on the link's file: who waits for its turn, and whether a
@@ -1131,6 +1144,44 @@ impl State {
         held.sort_unstable_by_key(|(id, _)| **id);
         for (_, filed) in held {
             filed.turned |= !filed.waiter.turned();
+        }
+        // A waiter that waited for room is told with the rest.
+        self.roomless.clear();
+    }
+
+    /// Files `waiter` for the ticket of number `id` ([`Link::holds`]). A
+    /// turn kept for the ticket is told it, and so is a word told of the
+    /// ticket behind the end of the waiter before.
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+        let early = self.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            self.turned.swap_remove(early);
+        }
+        let filed = Filed {
+            waiter: Arc::clone(waiter),
+            turned: false,
+        };
+        let before = self.tickets.insert(id, filed);
+        if early.is_some() || before.is_some_and(|before| before.turned) {
+            waiter.turned();
+        }
+    }
+
+    /// The stream holds credit again: the waiters that wait for the
+    /// link's room are told to ask again, the lowest number first, one
+    /// for each credit the stream holds ([`Link::holds_for_room`]). A
+    /// waiter told so whose ask finds no credit after all waits for room
+    /// again. One that ended already takes no word and no room: its host
+    /// asks by itself. A waiter past the stream's credit waits for the
+    /// next grant, and asks at its own pause's end at the latest.
+    fn has_room(&mut self) {
+        let mut room = self.open.as_ref().map_or(0, |open| open.credit);
+        while room > 0 {
+            let Some(id) = self.roomless.pop_first() else {
+                return;
+            };
+            let told = |filed: &Filed| filed.waiter.turned();
+            room -= u32::from(self.tickets.get(&id).is_some_and(told));
         }
     }
 

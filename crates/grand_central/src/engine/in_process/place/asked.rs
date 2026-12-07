@@ -100,8 +100,13 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
-            pair::PairLists, tickets, InProcess, Loaded, WorkerLists,
+            document::InForce,
+            encode::EncodeLists,
+            lists::LentList,
+            made::ready_by,
+            pair::PairLists,
+            tickets::{self, Again},
+            InProcess, Loaded, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -610,33 +615,37 @@ fn own<'a>(
 /// and a controller that decides nothing for a time is asked once in
 /// this pause by each request it holds. It is short against a turn's
 /// deadline: a turn whose ask met such a refusal is asked for four times
-/// more before its controller ends it.
+/// more before its controller ends it. A ticket that waits for its link's
+/// room asks at this pause's end at the latest ([`Again::Room`]).
 const ASK_PAUSE: Duration = Duration::from_secs(1);
 
 /// When a request that keeps its ticket asks again, where its ask had no
 /// answer for `cause`. `asks` says whether its host's wait lets it ask.
 /// `None` for a cause no later ask mends: a frame that cannot leave, a
 /// request the call asks of no controller, and a wait of zero, under
-/// which nothing is sent, whether a session stands or none. `Some(None)`
-/// where no session stood for a host whose wait lets it ask: the next
-/// session's start is the word. Else the pause behind which the host
-/// asks: a refusal's retry time where it names one, and [`ASK_PAUSE`]
-/// where it names none or where nothing was sent. An answer that is late
-/// came behind all the wait the ticket had left
-/// ([`InProcess::place_asked`]): that ticket's wait ends it, whatever the
-/// pause.
-fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Option<Duration>> {
+/// which nothing is sent, whether a session stands or none.
+/// [`Again::Session`] where no session stood for a host whose wait lets
+/// it ask: the next session's start is the word. [`Again::Room`] where
+/// the stream held no credit and nothing was sent: the link's room is the
+/// word, and [`ASK_PAUSE`] the latest time. Else the pause behind which
+/// the host asks: a refusal's retry time where it names one, and
+/// [`ASK_PAUSE`] where it names none or where an ask under the id is out
+/// still. An answer that is late came behind all the wait the ticket had
+/// left ([`InProcess::place_asked`]): that ticket's wait ends it,
+/// whatever the pause.
+fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> {
     match cause? {
         // The link names no session ahead of the wait's own test: a host
         // whose wait is zero asks at no later session either.
-        DecisionUnavailable::Ended => asks.then_some(None),
+        DecisionUnavailable::Ended => asks.then_some(Again::Session),
         DecisionUnavailable::Busy(busy) if busy.retry_after_micros > 0 => {
-            Some(Some(Duration::from_micros(busy.retry_after_micros.into())))
+            let named = Duration::from_micros(busy.retry_after_micros.into());
+            Some(Again::Pause(named))
         }
+        DecisionUnavailable::NoCredit => asks.then_some(Again::Room(ASK_PAUSE)),
         DecisionUnavailable::Busy(_)
-        | DecisionUnavailable::NoCredit
         | DecisionUnavailable::Late
-        | DecisionUnavailable::InFlight => asks.then_some(Some(ASK_PAUSE)),
+        | DecisionUnavailable::InFlight => asks.then_some(Again::Pause(ASK_PAUSE)),
         DecisionUnavailable::Unsent(_) => None,
     }
 }
@@ -1989,7 +1998,7 @@ impl<G: Generation> Asked<'_, G> {
                 if let Some(stated) = request.ticket {
                     // Its controller may still hold the ticket the request
                     // states: the request keeps it, and asks again.
-                    let kept = again.and_then(|pause| engine.asked_kept(stated.id, pause));
+                    let kept = again.and_then(|again| engine.asked_kept(stated.id, again));
                     if let Some(kept) = kept {
                         return Err(Unplaced::Held(kept));
                     }
@@ -2005,7 +2014,7 @@ impl<G: Generation> Asked<'_, G> {
                             engine, link, objects, request, &named, minted, tells,
                         );
                     }
-                } else if let Some(pause) = again.filter(|_| engine.holds_own()) {
+                } else if let Some(again) = again.filter(|_| engine.holds_own()) {
                     // Only a controller places a request of a band this
                     // host's own document holds: with no answer the
                     // request waits on a ticket of the host's own, and
@@ -2013,7 +2022,7 @@ impl<G: Generation> Asked<'_, G> {
                     // whose document holds no band so reads one word.
                     // The ticket keeps the request's first ask, where
                     // that ask is out still.
-                    if let Some(held) = engine.asked_own(link, request, pause, first) {
+                    if let Some(held) = engine.asked_own(link, request, again, first) {
                         return Err(held);
                     }
                 }
