@@ -422,7 +422,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **The exception: a send that nothing could read.**
   Under a spec whose stages read no tally, the load limits alone read one.
-  The place that one pick decides then states its send and its end only where its list names a worker of a load limit's pool.
+  The place that one pick decides then states its send and end only where its list names a worker of a load limit's pool.
   [Cost](#cost) counts the saving.
 
 - **A worker that a pool takes later comes without those sends.**

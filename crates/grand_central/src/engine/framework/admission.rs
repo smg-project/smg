@@ -2419,23 +2419,51 @@ impl Admitted {
     /// removed or replaced leaves them, and a snapshot keeps its own ids
     /// alone, as a count of sends forgets such a worker's ranks. A worker
     /// that registers under an id that left is listed again where a pool
-    /// takes it of its next list. Under the restates' lock, as every write
-    /// of the set is. The set's number stands: a worker that leaves turns
+    /// takes it of its next list. Each write of the set is under the
+    /// restates' lock. The set's number stands: a worker that leaves turns
     /// no list's kept no into a yes.
+    ///
+    /// A change that can take no id from the set returns ahead of the
+    /// lock: every other kind of change, a removed or replaced id that no
+    /// pool took (one lookup in the set as it stands) and a snapshot over
+    /// an empty set. A pool that takes such an id behind the lookup lists
+    /// it as it would behind the whole change. A snapshot is tested
+    /// against a sorted copy of its ids: rare, so a sorted copy is cheaper
+    /// than a scan of the snapshot for each listed worker.
     fn unlisted(&self, change: &crate::tracking::Membership<'_>) {
         use crate::tracking::Membership;
-        let stays = |id: &WorkerId| match change {
-            Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => id != gone,
-            Membership::Snapshot(ids) => ids.contains(id),
-            _ => true,
-        };
-        let _kept = self.kept.lock();
-        let listed = self.listed.load_full();
-        if listed.iter().all(stays) {
-            return;
+        match change {
+            Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => {
+                if !self.listed.load().contains(gone) {
+                    return;
+                }
+                let _kept = self.kept.lock();
+                let listed = self.listed.load_full();
+                if listed.contains(gone) {
+                    let mut left = FxHashSet::clone(&listed);
+                    left.remove(gone);
+                    self.listed.store(Arc::new(left));
+                }
+            }
+            Membership::Snapshot(ids) => {
+                if self.listed.load().is_empty() {
+                    return;
+                }
+                let mut sorted: Vec<u64> = ids.iter().map(|id| id.0).collect();
+                sorted.sort_unstable();
+                let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
+                let _kept = self.kept.lock();
+                let listed = self.listed.load_full();
+                if !listed.iter().all(stays) {
+                    let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
+                    self.listed.store(Arc::new(left));
+                }
+            }
+            Membership::Added(_)
+            | Membership::Relabelled(_)
+            | Membership::Resized(_)
+            | Membership::Left { .. } => {}
         }
-        let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
-        self.listed.store(Arc::new(left));
     }
 
     /// Goes on from the counts of `standing`, the engine this one takes
