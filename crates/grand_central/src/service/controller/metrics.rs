@@ -349,18 +349,6 @@ pub(crate) struct Scraped<'a> {
     pub(crate) shadows: Option<&'a MemoryStore>,
 }
 
-/// The store's counts alone, for a case that reads no member outside a
-/// list. No scrape is built so: the gauge is never rendered unread.
-#[cfg(test)]
-impl From<StoreStats> for Scraped<'_> {
-    fn from(store: StoreStats) -> Self {
-        Self {
-            store,
-            ..Self::default()
-        }
-    }
-}
-
 impl Metrics {
     /// A recorder with the series registered and the start time set.
     ///
