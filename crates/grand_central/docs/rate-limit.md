@@ -91,7 +91,7 @@ The three cost a fleet differently, so one number for all of them fits none.
 Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
 A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for each plan's requests with no estimate.
 The gateway's cases run each kind's budget under a controller on a `single` binding, by tenant in `enforce`: a gRPC generation and an HTTP chat.
-A gRPC generation runs it by admission and under `count-only` too.
+A gRPC generation runs the budget of uncached input by admission and under `count-only` too.
 
 | Kind | What it is |
 |---|---|
@@ -783,9 +783,10 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **By count**, under `round_robin`, a count-only limit by admission that states a kind reads 146.9 to 147.1 instructions a request more than the same limit with no kind.
   Under `enforce` it reads 213.0 to 213.1 more.
 
-- **A limit by tenant** reads 150.9 to 151.1 more, and 217.8 to 218.2 under `enforce`.
+- **A limit by tenant that states a kind** reads 150.9 to 151.1 more than one that states none, and 217.8 to 218.2 under `enforce`.
   Those are the counts at 8 and at 64 workers, for either limit.
-  A limit that states no kind pays a test for the other's slot, at its decision and at its end.
+
+- **A limit that states no kind** pays a test for the other's slot, at its decision and at its end.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
   None is taken under a profile that names no holders, nor for a request that states no size.
@@ -807,8 +808,8 @@ The table stays for the decisions that cite it, and the rows under it are the de
   By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, at 8 and at 64 workers.
 
 - **The same reading is 3.7 allocations a request at 8 workers.**
-  The cell is `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`.
-  Its figure is its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
+  Both figures are of the cell `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`.
+  Each is its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
 
 - **Where none is taken**, a request with no size stated reads 146.8 to 167.8 instructions more than under the same limit with no kind.
   That is under `cache_aware` and a count-only limit by admission that states a kind.

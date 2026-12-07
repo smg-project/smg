@@ -1394,7 +1394,7 @@ Log lines come at an edge, and none at a request:
 
 - **With an admission on**, the bar is time, with one caller.
   Under `enforce` a held band's request with room pays under 1 microsecond for the admission.
-  One that takes a ticket pays under 5 for its ticket and its turn together.
+  One that takes a ticket pays under 5 microseconds for its ticket and its turn together.
 
 - **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.
   The `in_process` bench times each by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
