@@ -288,6 +288,27 @@ fn sse_messages_tracker_combines_start_and_delta_and_marks_interrupted() {
 }
 
 #[test]
+fn sse_messages_usage_whose_input_sum_overflows_reads_none() {
+    // A streamed messages input is its own count plus both cache counts: a
+    // sum past a u64 reads no usage, not a saturated count.
+    let max = u64::MAX;
+    for cache in [
+        r#""cache_read_input_tokens":1"#,
+        r#""cache_creation_input_tokens":1"#,
+    ] {
+        let start = format!(
+            r#"{{"type":"message_start","message":{{"usage":{{"input_tokens":{max},"output_tokens":1,{cache}}}}}}}"#
+        );
+        let stream = format!(
+            "event: message_start\ndata: {start}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let mut tracker = SseUsageTracker::new(MESSAGES_ROUTE);
+        tracker.feed(stream.as_bytes());
+        assert_eq!(tracker.finish_clean(), UsageOutcome::Unreported, "{stream}");
+    }
+}
+
+#[test]
 fn sse_tracker_skips_oversized_event_and_parses_later_usage() {
     let huge = format!(
         "data: {{\"text\":\"{}\"}}\n\n",
