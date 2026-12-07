@@ -97,7 +97,7 @@ error: the argument '--policy <POLICY>' cannot be used with '--policy-spec <FILE
 
 Some facts about the file:
 
-- The gateway reads it once, at the start; an edit needs a restart, and a restart empties the kept decisions.
+- A gateway that runs alone watches the file: an edit takes force with no restart, and [Edit the file while the gateway runs](#edit-the-file-while-the-gateway-runs) has the rules.
 - A relative path is read from the folder you start the gateway in.
 - A file with the extension `json`, in any letter case, is read as JSON, and any other name as YAML.
 - The start prints `Policy: spec policy.yaml` as soon as it has read the command line.
@@ -129,8 +129,76 @@ For example, a spec that holds requests is refused beside `--priority-scheduler-
 
 The check reads the files that a start reads while it builds its configuration, such as the listener's certificate.
 It does not read a file that a start opens later, such as the controller's root certificate of `--grand-central-ca-cert-path`: a pass says nothing of such a file.
-It prints none of the warnings that a start logs.
+
+A start takes a spec that has no binding for some of the requests that it serves: it says so in one warning, and answers each such request 501.
+The check prints that warning on stderr as a `WARNING:` row, in the start's own words, and still exits 0.
+Under `--enable-igw`, a spec that binds single requests alone passes with this row, which names the [plans](glossary.md#how-a-decision-works) that the spec lacks:
+
+```text
+WARNING: Grand Central: the policy spec in force binds no plan for the requests that need these plans: pd-pair, epd. Each such request is answered 501 no_policy_plan_for_model
+```
+
+Each such row is the word `WARNING:`, then the warning's message and its fields, such as `name=value`, as a line of a start's text log ends.
+It holds no time, no level and no source file, and a warning is one row: a line break in it is spelled out.
+
+The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
+A line at the error level is a `WARNING:` row too.
+A start's warning outside that check is not printed, but for the two below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
+
+A start says two warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
+The other is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
+A spec that a start would refuse prints its `Error:` line alone.
+
+## Edit the file while the gateway runs
+
+A gateway that runs alone watches its spec file, and an edit takes force with no restart.
+The gateway looks at the file once a second, and reads it once it has stood still for one look.
+So an edit takes force about two seconds after the file is written, and a file caught half written is not read.
+A file that a mounted volume swaps, such as a ConfigMap's, is read at the swap.
+
+The start says that the file is watched, and each edit that takes force is one log line:
+
+```text
+the policy spec file is watched: an edit takes force with no restart path=policy.yaml
+an edit of the policy spec file is in force generation=2
+```
+
+`generation` is the number that the gateway now runs the spec under, and `smg_policy_spec_generation` shows it too.
+Each edit takes the next number, whatever `generation` line the file writes.
+
+The gateway checks an edit as a start checks the file, and logs the warnings that a start logs for it.
+So `--check-policy-spec` on your start line tells you beforehand whether a start would take the edited file.
+An edit must pass that check, and it must also leave the words listed below as they are.
+An edit that the check refuses changes nothing: the spec in force stays, and one warning gives the reason.
+
+```text
+an edit of the policy spec file is refused: the spec in force stays rejected=not a policy spec in yaml: did not find expected node content at line 3 column 1, while parsing a flow node
+```
+
+`smg_policy_spec_apply_total{result="rejected"}` counts such an edit once, not once a second.
+A file that cannot be read is refused the same way, and so is one that changes at five looks in a row.
+
+An edit keeps what the gateway holds of its work:
+
+- A decision under way ends under the spec that it began under.
+- A session keeps its worker.
+- The record of the prompts sent to each worker stays, unless the edit changes how that record is kept.
+- A profile whose name and text the edit leaves alone keeps its state: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules.
+- A request that waits in an admission's queue waits on.
+
+An edit empties the kept decisions, as a restart does.
+
+Two words of a spec take a restart, because the gateway reads them at its start alone: `plans.pd-pair.pairing`, and a binding's `overload.enabled`.
+An edit that turns either one is refused, and the warning names them.
+
+An edit cannot turn on `explain.sample` or `issue_session_id` while the spec in force has neither.
+A gateway that runs alone writes a request's own id only where it started under one of the two.
+Such an edit is refused, and the warning names the words: restart the gateway to turn one on.
+
+A gateway under a controller does not watch its file.
+It starts with the file's spec, and runs the controller's spec from the first push on.
 
 ## Check it, restart it, turn it off
 
@@ -145,8 +213,8 @@ At the stop signal the gateway fails `/readiness`, and still takes new connectio
 Requests in flight then get the rest of `--shutdown-grace-period-secs` to finish: 180 seconds by default, counted from the signal.
 A request that the spec holds in a queue is refused at once: a 503 with the code `server_shutting_down`.
 
-A fleet of gateways with no controller takes a new spec one restart at a time, in any order.
-Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last restart.
+A fleet of gateways with no controller takes a new spec one file at a time, in any order.
+Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last file is written.
 
 To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
 Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.

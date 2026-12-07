@@ -95,8 +95,10 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
+mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
@@ -1585,6 +1587,24 @@ fn tell_life(
     holder.connect_row(store, id, revision);
 }
 
+/// Tells `controller` a worker of another model ahead of its first lead,
+/// so that the list it leads is proven from that lead on: a row that
+/// stands at a replica's first take leaves its list proven. Over no row
+/// that list is unproven, and until it is proven the controller answers
+/// `Busy` to a request that finds no worker, since the worker may still
+/// register. A case that stands on the refusal of such a request asks so
+/// before its controller serves.
+///
+/// The worker is the host-local one of a gateway that is no case's: a
+/// case's gateway lays no object of it, and lists the workers it listed.
+pub(crate) fn proven_from_its_first_lead(controller: &Controller) {
+    let (store, holder) = (controller.store(), controller.workers());
+    let another = Reachability::Gateway(GatewayId(u64::MAX));
+    let reached = (WireModes::default(), another);
+    let url = "http://of-another-gateway.invalid:1";
+    tell_reached(&store, &holder, url, Role::Single, "another-model", reached);
+}
+
 /// The two words a gateway's routes read of the spec in force: whether
 /// they shed, and how strictly they pair.
 fn words(app: &AppContext) -> (bool, PdPairingMode) {
@@ -1929,6 +1949,20 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     served.expect("the controller stops clean");
 }
 
+/// A new folder for a case's lease file and its spec, removed with the
+/// value. A lease file's write returns once the file and its folder are
+/// synced, and a busy filesystem holds such a sync past the renew
+/// deadline: the run that elects over it then leads nobody for a time,
+/// and a case that holds how soon a watch opens reads the filesystem's
+/// speed. The folder stands in memory where the host has a place for one
+/// (`/dev/shm`), where a sync waits on nothing. A host with none gets a
+/// folder under the temp folder.
+fn lease_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("a temp dir")
+}
+
 /// A controller of the stock shape ([`controller_config`]) whose lease is
 /// the file `lease`, which another replica can take, on the spec file
 /// `spec`. Its gateway and control listeners take a caller's name as told.
@@ -2088,7 +2122,7 @@ pub(crate) fn dispatched_whole(sides: usize) -> impl Fn(&[LeaseRow]) -> Option<u
 /// lets every other one end and asks again.
 #[tokio::test]
 async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2215,7 +2249,7 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
 /// request ends in its answer, and both objects read no request.
 #[tokio::test]
 async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_anew() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2309,11 +2343,27 @@ async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_an
 struct Stamped(Arc<std::sync::Mutex<Vec<(Instant, String)>>>);
 
 impl Stamped {
+    /// The first line that `says` holds of, `from` on, with the instant of
+    /// its write.
+    fn line(&self, from: Instant, says: impl Fn(&str) -> bool) -> Option<(Instant, String)> {
+        let lines = self.0.lock().expect("the lines");
+        let held = |(at, line): &&(Instant, String)| *at >= from && says(line);
+        lines.iter().find(held).cloned()
+    }
+
     /// When the first line that holds `words` was written, `from` on.
     fn at(&self, words: &str, from: Instant) -> Option<Instant> {
+        self.line(from, |line| line.contains(words))
+            .map(|(at, _)| at)
+    }
+
+    /// When the last line that holds `words` was written, `from` on and
+    /// ahead of `to`.
+    fn last(&self, words: &str, from: Instant, to: Instant) -> Option<Instant> {
         let lines = self.0.lock().expect("the lines");
-        let held = |(at, line): &&(Instant, String)| *at >= from && line.contains(words);
-        lines.iter().find(held).map(|(at, _)| *at)
+        let held =
+            |(at, line): &&(Instant, String)| *at >= from && *at < to && line.contains(words);
+        lines.iter().rev().find(held).map(|(at, _)| *at)
     }
 }
 
@@ -2338,6 +2388,35 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
     }
 }
 
+/// A run that a starved runner kept from a bound of the host's clock says
+/// so: one line, with the run's own event that told the runner. The line
+/// goes to the standard error by its handle: the test harness keeps what a
+/// passing case prints by the print macros, and this line is the only
+/// trace of a run that held no such bound.
+fn excused(case: &str, why: &str) {
+    use std::io::Write as _;
+
+    // Not the print macros: the harness captures those.
+    drop(writeln!(
+        std::io::stderr(),
+        "{case}: a bound is not asserted in this run: {why}"
+    ));
+}
+
+/// The keeper's line that it heard its controller's word to start again:
+/// the watch it held, or the next it opened, lost its place by that word.
+const HEARD: &str = "Lost the controller's worker watch position";
+
+/// The keeper's line that it tries its watch again behind its wait: an open
+/// of the watch failed, or the session under it ended.
+const RETRYING: &str = "Retrying the controller's worker watch";
+
+/// The words of a controller that turns a gateway away because it does not
+/// lead at that instant. A run whose lease renewal lands late leads nobody
+/// from its renew deadline until a renewal lands again, and says so to each
+/// call that reads its fence meanwhile.
+const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
+
 /// A controller that starts anew leads a list of workers nobody has proven.
 /// It holds the watch of a gateway that followed the run before, answers no
 /// request until its list is proven, and then tells that watch to start
@@ -2360,6 +2439,21 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 ///
 /// The case holds how soon the watch opens behind the word, and then one
 /// request that the new run's answer places. It shows no dropped answer.
+///
+/// It holds the gateway's own answer too, under the same bound: from the
+/// keeper's line that it heard the word to the watch it opens behind it. A
+/// gateway that slept its wait breaks that span in every run.
+///
+/// A starved runner breaks the first span with no fault of the gateway's,
+/// and the run's own lines tell it. A new run whose lease renewal lands
+/// late leads nobody for a time: it ends the gateway's watch, or refuses
+/// one, in those words. The keeper says that refusal in a line of its own
+/// and waits its wait by right: the watch the new run opens next is the
+/// keeper's next try, however long behind the word. Such a run says so in
+/// one line and holds the gateway's own answer alone. A refusal counts
+/// where no watch opened between it and the word: a watch that the new run
+/// held at its word hears it at once.
+///
 /// It tells each run the worker under a life that the helper states, the
 /// same in both, where a controller's door numbers a life under its
 /// term. So the worker stands under one record id in both runs, as the
@@ -2367,6 +2461,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
+    // How soon a watch opens behind the word.
+    const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -2378,7 +2475,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
     let _kept = tracing::subscriber::set_default(subscriber);
     let began = Instant::now();
 
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2449,13 +2546,49 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
             let said = || word().is_some();
             until("the new run's word that its list is proven", said).await;
             let told = word().expect("the word's line");
-            let open = || lines.at("watch opened", told);
-            let opened = || open().is_some();
-            until("the watch the new run opens behind its word", opened).await;
-            let span = open().expect("the open's line").duration_since(told);
+            // The gateway hears the word on the watch it holds, or on the
+            // next it opens, and opens one more at once behind it.
+            let hears = || lines.at(HEARD, told);
+            until("the keeper's line that it heard the word", || {
+                hears().is_some()
+            })
+            .await;
+            let heard = hears().expect("the keeper's line");
+            let answer = || lines.at("watch opened", heard);
+            until("the watch the gateway opens behind the word", || {
+                answer().is_some()
+            })
+            .await;
+            let answered = answer().expect("the open's line").duration_since(heard);
+            let opened = lines.at("watch opened", told).expect("the open's line");
+            let span = opened.duration_since(told);
+            // The new run's own refusal behind the last watch it opened
+            // ahead of its word, up to that open: the keeper's line that
+            // it tries its watch again because the run did not lead. The
+            // gateway then held no watch at the word. The watch that
+            // opened is the keeper's next try behind its wait, and the
+            // span holds that wait.
+            let refusal = |line: &str| {
+                line.contains(RETRYING) && NOT_LED.iter().any(|words| line.contains(words))
+            };
+            let held = lines.last("watch opened", stood, told).unwrap_or(stood);
+            let refused = lines.line(held, refusal).filter(|(at, _)| *at <= opened);
+            match refused {
+                Some((_, line)) if span >= AT_ONCE => excused(
+                    CASE,
+                    &format!(
+                        "the new run opened a watch {span:?} behind its word, behind the keeper's wait: it did not lead when the gateway's watch came ({}); the gateway opened its watch {answered:?} behind the word it heard",
+                        line.trim()
+                    ),
+                ),
+                _ => assert!(
+                    span < AT_ONCE,
+                    "the watch opens again at once behind the word: {span:?}"
+                ),
+            }
             assert!(
-                span < Duration::from_millis(2500),
-                "the watch opens again at once behind the word: {span:?}"
+                answered < AT_ONCE,
+                "the gateway opens its watch again at once behind the word it heard: {answered:?}"
             );
             the_controller_places(&app).await;
             stop.send(()).expect("the second run still serves");
@@ -3845,6 +3978,18 @@ impl Apart {
     /// Serves a controller on a thread of its own over the spec `written`,
     /// and waits until it leads.
     pub(crate) async fn serving(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, |_| {}).await
+    }
+
+    /// [`Self::serving`] for a controller whose list of workers is proven
+    /// from its first lead ([`proven_from_its_first_lead`]).
+    pub(crate) async fn serving_proven(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, proven_from_its_first_lead).await
+    }
+
+    /// [`Self::serving`] behind `ahead`, which is handed the controller
+    /// once it is bound, before it serves.
+    async fn serving_behind(written: Vec<u8>, ahead: fn(&Controller)) -> Self {
         let spec = tempfile::NamedTempFile::new().expect("a spec file");
         std::fs::write(spec.path(), written).expect("the spec is written");
         let path = spec.path().to_owned();
@@ -3860,6 +4005,7 @@ impl Apart {
                 let mut controller = Controller::bind(controller_config())
                     .await
                     .expect("the controller binds");
+                ahead(&controller);
                 controller
                     .identity_as_told("gateway")
                     .expect("a listener of the configuration");
@@ -3993,13 +4139,17 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
 ///
 /// The request is not polled while the worker leaves, so it meets its turn
 /// behind the gateway's own removal.
+///
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]). Under an unproven list a pool left
+/// with no worker is answered `Busy`, and its tickets keep waiting.
 #[tokio::test]
 async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     let spec = holding_spec(60_000, false);
     let pushed = spec.digest().expect("the spec's digest");
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&spec).expect("the spec's text");
-    let apart = Apart::serving(written).await;
+    let apart = Apart::serving_proven(written).await;
     let (store, holder) = (&apart.store, &apart.holder);
     let (url, sent) = counting_worker().await;
     tell(store, holder, &url, Role::Single, MODEL);
@@ -4110,7 +4260,9 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
 /// asked. A shed is no decline of an unbound request, which answers 501. A
 /// request whose answer came behind the wait is decided here and answered
 /// by that worker, so the case asks until one is shed, and every 200 is one
-/// request at the worker.
+/// request at the worker. The controller's list is proven from its first
+/// lead ([`proven_from_its_first_lead`]): under an unproven list it would
+/// answer `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_controllers_shed_is_the_requests_answer() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -4118,6 +4270,7 @@ async fn a_controllers_shed_is_the_requests_answer() {
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    proven_from_its_first_lead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");

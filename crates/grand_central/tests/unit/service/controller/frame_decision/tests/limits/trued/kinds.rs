@@ -1,14 +1,16 @@
 //! The cases of a limit that states a kind of token under a served
 //! controller. A frame is charged its whole body as uncached where its
-//! controller decides it, a single request's and a pair's, and its refusal
-//! names the kind with no room. The good end that states the request's
-//! tokens corrects each kind's budget by the three counts of its
-//! `Completed` frame: the end of a single's lease, and the end of a pair's
-//! decode. The controller's page shows the tokens by kind. The cases of a
-//! host that decides in its own process stand with the engine's
+//! controller decides it, a single request's, a pair's and an encode
+//! request's, and its refusal names the kind with no room. The good end
+//! that states the request's tokens corrects each kind's budget by the
+//! three counts of its `Completed` frame: the end of a single's lease, and
+//! the end of a pair's decode, which is an encode request's too. The
+//! controller's page shows the tokens by kind. The cases of a host that
+//! decides in its own process stand with the engine's
 //! (tests/unit/engine/in_process/admitted/limits/kinds.rs).
 
 use super::{
+    encode_request::{asked_encode, encode_asking, encode_bed, filed_encode},
     pair::{asked_pair, pair_asking, pair_bed, side_ended, side_sent},
     *,
 };
@@ -165,13 +167,67 @@ fn a_pairs_limit_by_kind_charges_at_its_ask_and_corrects_at_its_decodes_end() {
     told_once(store, 2, [2, 0, 1], [65, 55, 105]);
 }
 
-/// The catalog a controller serves takes a kind's budget in an admission
-/// of single requests, and in one that a binding of the plan `pd-pair`
-/// names: the good end of a pair's decode corrects each kind there.
+/// An encode request's body is charged to the uncached budget whole where
+/// its controller decides it, as a pair's is, and a body that the budget
+/// has no room for is refused under that amount. The prefill's end
+/// corrects no kind, whatever it states: the same body is refused still.
+/// The good end of the first request's decode states that most of its
+/// prompt came from a cache: the uncached budget gets that part back, and
+/// the same body is decided. A long answer then takes the output's budget
+/// into debt, and the next request is refused under that amount. The
+/// controller's page tells the two decodes' tokens by kind and none of the
+/// prefill's end, and each refusal under its kind.
 #[test]
-fn a_controllers_catalog_takes_a_budget_by_kind_of_singles_and_of_pairs() {
+fn an_encode_requests_limit_by_kind_charges_at_its_ask_and_corrects_at_its_decodes_end() {
+    let bed = encode_bed(&by_kind());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    // The `n`th encode request, of one item and sixty tokens, decided and
+    // filed, and both its sides said sent: its prefill side's lease and
+    // its decode's worker.
+    let out = |n: u8| {
+        let (prefill, decode) = filed_encode(&bed, encode_asking(n, 1, 60, false));
+        let decode = decode.expect("issued with its prefill").booked;
+        side_sent(store, &hand, &prefill, proto::Side::Prefill);
+        side_sent(store, &hand, &prefill, proto::Side::Decode);
+        (prefill, decode)
+    };
+    // The amount that refuses the `n`th encode request, of `size` tokens.
+    let lacks = |n: u8, size: u32| {
+        let (decision, filed) = asked_encode(&bed, encode_asking(n, 1, size, false), 1, &|| ());
+        assert!(matches!(filed, Ok(None)), "a refusal files no lease");
+        lacking(&decision)
+    };
+    let (first, decode) = out(1);
+    // Forty uncached tokens are left: a second body of sixty has none.
+    assert_eq!(lacks(2, 60), Some(LimitAmount::UncachedTokens));
+    let ended = (&first, proto::Side::Prefill);
+    side_ended(store, &hand, ended, first.booked, (60, 0));
+    assert_eq!(lacks(3, 60), Some(LimitAmount::UncachedTokens));
+    // Fifty-five of the first prompt's sixty tokens were cached.
+    decode_ended(store, &hand, &first, decode, (60, 55, 5));
+    let (second, decode) = out(4);
+    // An answer of a hundred tokens: over seventy of debt, on thirty a
+    // minute. This end states no cached part.
+    decode_ended(store, &hand, &second, decode, (60, 0, 100));
+    assert_eq!(lacks(5, 1), Some(LimitAmount::OutputTokens));
+    assert_eq!(kept(store), 0, "each decode's end took its request's word");
+    // Two requests passed. Two were refused under the uncached amount and
+    // one under the output's.
+    told_once(store, 2, [2, 0, 1], [65, 55, 105]);
+}
+
+/// The catalog a controller serves takes a kind's budget in an admission
+/// of single requests, in one that a binding of the plan `pd-pair` names
+/// and in one that a binding of the plan `epd` names. The good end of a
+/// pair's decode corrects each kind there, and an encode request's end is
+/// its pair's.
+#[test]
+fn a_controllers_catalog_takes_a_budget_by_kind_under_each_plan() {
     for pair in [false, true] {
         let taken = judged(&limiting(pair, 1, 1.0, &by_kind()));
         assert!(taken.is_ok(), "of pairs, {pair}: {:?}", taken.err());
     }
+    let taken = judged(&encoding(1, &by_kind()));
+    assert!(taken.is_ok(), "of encode requests: {:?}", taken.err());
 }

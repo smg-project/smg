@@ -1575,6 +1575,24 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let max_poll_interval = Duration::from_millis(2000);
         let poll_backoff = Duration::from_millis(200);
         loop {
+            let state = self
+                .get_status(instance_id)
+                .await
+                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
+            let step_on_its_task = state
+                .step_states
+                .values()
+                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
+            match state.status {
+                WorkflowStatus::Cancelled if step_on_its_task => {}
+                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                    return Ok(state);
+                }
+                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {}
+            }
+            // The status is read before the bound: a run that ended during
+            // the last sleep is answered with its end, not as a timeout.
             if start.elapsed() > timeout_duration {
                 // Only removes already-terminal state; a still-running
                 // workflow stays readable and is reclaimed by the periodic
@@ -1586,28 +1604,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                     label
                 ));
             }
-            let state = self
-                .get_status(instance_id)
-                .await
-                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
-            let step_on_its_task = state
-                .step_states
-                .values()
-                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
-            match state.status {
-                WorkflowStatus::Cancelled if step_on_its_task => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
-                    self.state_store.cleanup_if_terminal(instance_id).await;
-                    return Ok(state);
-                }
-                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-            }
+            tokio::time::sleep(poll_interval).await;
+            poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
         }
     }
 

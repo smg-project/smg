@@ -19,7 +19,7 @@ use crate::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
     },
-    service::controller::{worker_objects::WorkerObjects, Controller},
+    service::controller::{workers::worker_objects::WorkerObjects, Controller},
     store::Signals,
     worker_host::tests::stored_chain,
 };
@@ -1134,6 +1134,8 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 /// refuses a key on such a binding, and a profile that reads a hash ring,
 /// each by the binding's own field. A lower end alone leaves no such
 /// request, and neither does a binding behind it that takes every request.
+/// A target source that the estimate could choose where the whole prompt
+/// finds no binding that names it is refused first, by the source's path.
 ///
 /// A request names its profile on neither of two bindings that share a
 /// request: the later one is refused by the word's path too.
@@ -1201,6 +1203,24 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     // frame states that key at either end.
     let same = format!(r#", {{ "profile": "warm"{keyed} }}"#);
     assert_eq!(checked("", most, keyed, &same), Ok(()));
+
+    // A target source on a binding that states an upper end is refused
+    // first, by the source's own path: a request over that end could carry
+    // a number that no binding reads. One that the binding behind names
+    // too stands. Under a lower end the whole prompt finds the binding, so
+    // a source on the binding behind alone is the one refused.
+    let target = "a target source chosen by a request's estimated uncached tokens";
+    let numbered = concat!(
+        r#", "routing_key": { "sources": ["#,
+        r#"{ "header": "x-session" }, { "header": "x-target", "target": true }] }"#
+    );
+    let source = |at: usize| format!("bindings[{at}].routing_key.sources[1].target");
+    assert_eq!(checked("", most, numbered, ""), told(&source(0), target));
+    assert_eq!(checked("", most, numbered, &same), told(&source(0), target));
+    let alike = format!(r#", {{ "profile": "warm"{numbered} }}"#);
+    assert_eq!(checked("", most, numbered, &alike), Ok(()));
+    assert_eq!(checked("", least, numbered, &alike), Ok(()));
+    assert_eq!(checked("", least, keyed, &alike), told(&source(1), target));
 
     // No request names its profile on the later of two that share one.
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;

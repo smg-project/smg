@@ -322,36 +322,112 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
     }
 }
 
-/// An unreachable probe advances `Init` and `Alive` to `Suspected` and
-/// `Suspected` to `Down`, each one version up, and emits no verdict for a
-/// member already held `Down` or `Leaving`.
+/// A failed probe writes its verdict only over the entry it read: a leave
+/// the table took while the probe ran stands, and an entry that did not
+/// move turns `Suspected` one version past the one read.
+#[tokio::test]
+async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
+    use crate::gossip_service::GossipService;
+
+    // This node's own server takes the verdict the probe broadcasts to
+    // every member it holds `Alive`, this node among them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind this node");
+    let addr = listener.local_addr().expect("the address of this node");
+    let own = NodeState {
+        address: addr.to_string(),
+        ..node("self")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([("self".to_string(), own)])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, "self")
+        .prepare(Some(listener))
+        .await
+        .expect("this node's server");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this node's server answers for the duration of the case"
+    )]
+    let served = tokio::spawn(server.serve(std::future::pending::<()>()));
+    let controller = GossipController::new(
+        Arc::clone(&state),
+        addr,
+        "self",
+        Vec::new(),
+        Dialer::new(None),
+    );
+    let probe = |read: NodeState| {
+        let probed = controller.connect_to_peer(read);
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), probed)
+                .await
+                .expect("the probe ends")
+        }
+    };
+
+    // The round read the member `Alive` at version 1 and its leave came in
+    // while the probe ran; nothing answers at the member's address.
+    let read = node("member");
+    let left = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..read.clone()
+    };
+    state.write().insert("member".to_string(), left.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&left),
+        "a leave taken while the probe ran stands"
+    );
+
+    // The entry the probe read still stands: the verdict lands on it.
+    state.write().insert("member".to_string(), read.clone());
+    assert!(probe(read.clone()).await.is_err(), "the probe fails");
+    assert_eq!(
+        state.read().get("member"),
+        Some(&NodeState {
+            status: NodeStatus::Suspected as i32,
+            version: 2,
+            ..read
+        }),
+        "the entry the probe read turns Suspected one version on"
+    );
+    served.abort();
+}
+
+/// A matching failed probe advances `Init` and `Alive` to `Suspected` and
+/// `Suspected` to `Down`, each one version up, and emits no verdict when the
+/// entry is already `Down` or `Leaving` or has moved since the probe read it.
 #[test]
-fn unreachable_verdict_advances_live_or_suspected_and_skips_down_or_leaving() {
+fn probe_verdict_advances_matching_live_or_suspected_and_skips_stale_down_or_leaving() {
     let with_status = |status: NodeStatus, version: u64| NodeState {
         status: status as i32,
         version,
         ..node("peer-a")
     };
 
-    let from_init = GossipController::unreachable_verdict(&with_status(NodeStatus::Init, 1))
-        .expect("Init advances to Suspected");
+    let init = with_status(NodeStatus::Init, 1);
+    let from_init =
+        GossipController::probe_verdict(&init, &init).expect("Init advances to Suspected");
     assert_eq!(
         (from_init.status, from_init.version),
         (NodeStatus::Suspected as i32, 2),
         "Init should become Suspected at version 2"
     );
 
-    let from_alive = GossipController::unreachable_verdict(&with_status(NodeStatus::Alive, 1))
-        .expect("Alive advances to Suspected");
+    let alive = with_status(NodeStatus::Alive, 1);
+    let from_alive =
+        GossipController::probe_verdict(&alive, &alive).expect("Alive advances to Suspected");
     assert_eq!(
         (from_alive.status, from_alive.version),
         (NodeStatus::Suspected as i32, 2),
         "Alive should become Suspected at version 2"
     );
 
-    let from_suspected =
-        GossipController::unreachable_verdict(&with_status(NodeStatus::Suspected, 2))
-            .expect("Suspected advances to Down");
+    let suspected = with_status(NodeStatus::Suspected, 2);
+    let from_suspected = GossipController::probe_verdict(&suspected, &suspected)
+        .expect("Suspected advances to Down");
     assert_eq!(
         (from_suspected.status, from_suspected.version),
         (NodeStatus::Down as i32, 3),
@@ -359,18 +435,30 @@ fn unreachable_verdict_advances_live_or_suspected_and_skips_down_or_leaving() {
     );
 
     for terminal in [NodeStatus::Down, NodeStatus::Leaving] {
+        let held = with_status(terminal, 2);
         assert_eq!(
-            GossipController::unreachable_verdict(&with_status(terminal, 2)),
+            GossipController::probe_verdict(&held, &held),
             None,
-            "a member already held {terminal:?} must receive no failure verdict"
+            "a member already held {terminal:?} must receive no failure verdict even when probed matches"
         );
     }
+
+    assert_eq!(
+        GossipController::probe_verdict(&with_status(NodeStatus::Alive, 2), &alive),
+        None,
+        "a newer version in the table must suppress the stale probe verdict"
+    );
+    assert_eq!(
+        GossipController::probe_verdict(&with_status(NodeStatus::Suspected, 1), &alive),
+        None,
+        "a changed status in the table must suppress the stale probe verdict"
+    );
 }
 
-/// A failed probe of a peer whose table entry already moved to `Leaving` or
-/// `Down` leaves that entry untouched instead of broadcasting `Suspected` at
-/// a higher version, while a live peer still steps `Alive -> Suspected -> Down`
-/// and stays `Down` on a further failed probe.
+/// A failed probe of a peer whose table entry is `Leaving` or `Down` leaves
+/// that entry untouched instead of broadcasting `Suspected` at a higher
+/// version, while a live peer still steps `Alive -> Suspected -> Down` and
+/// stays `Down` on further failed probes.
 #[tokio::test]
 async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
     use std::net::Ipv4Addr;
@@ -398,7 +486,7 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
         version: 1,
         metadata: HashMap::new(),
     };
-    let peer_snapshot = NodeState {
+    let peer_alive = NodeState {
         name: "peer-a".to_string(),
         address: dead_addr.to_string(),
         status: NodeStatus::Alive as i32,
@@ -407,7 +495,7 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
     };
     let state = Arc::new(RwLock::new(BTreeMap::from([
         ("self".to_string(), self_node),
-        ("peer-a".to_string(), peer_snapshot.clone()),
+        ("peer-a".to_string(), peer_alive.clone()),
     ])));
 
     let prepared = GossipService::new(Arc::clone(&state), self_addr, self_addr, "self")
@@ -441,72 +529,69 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
         Dialer::new(None),
     );
 
-    // A peer that transitioned to Leaving before the failed probe settled stays Leaving.
-    {
-        let mut table = state.write();
-        let entry = table.get_mut("peer-a").unwrap();
-        entry.status = NodeStatus::Leaving as i32;
-        entry.version = 2;
+    // A peer held Leaving stays Leaving whether the probe read Alive or Leaving.
+    let peer_leaving = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..peer_alive.clone()
+    };
+    state
+        .write()
+        .insert("peer-a".to_string(), peer_leaving.clone());
+    for probed in [peer_alive.clone(), peer_leaving] {
+        assert!(
+            controller.connect_to_peer(probed).await.is_err(),
+            "probing a non-listening port while Leaving must fail"
+        );
+        let entry = state.read()["peer-a"].clone();
+        assert_eq!(
+            (entry.status, entry.version),
+            (NodeStatus::Leaving as i32, 2),
+            "failed probe must not overwrite Leaving with Suspected"
+        );
     }
-    assert!(
-        controller
-            .connect_to_peer(peer_snapshot.clone())
-            .await
-            .is_err(),
-        "probing an unbound port must fail"
-    );
-    let entry = state.read()["peer-a"].clone();
-    assert_eq!(
-        (entry.status, entry.version),
-        (NodeStatus::Leaving as i32, 2),
-        "failed probe must not overwrite Leaving with Suspected"
-    );
 
-    // An Alive peer still steps Alive -> Suspected -> Down and does not regress from Down.
-    {
-        let mut table = state.write();
-        let entry = table.get_mut("peer-a").unwrap();
-        entry.status = NodeStatus::Alive as i32;
-        entry.version = 1;
-    }
+    // An Alive peer steps Alive -> Suspected -> Down and never regresses from Down.
+    state
+        .write()
+        .insert("peer-a".to_string(), peer_alive.clone());
     assert!(
         controller
-            .connect_to_peer(peer_snapshot.clone())
+            .connect_to_peer(peer_alive.clone())
             .await
             .is_err(),
         "probing a non-listening port while Alive must fail"
     );
-    let entry = state.read()["peer-a"].clone();
+    let suspected = state.read()["peer-a"].clone();
     assert_eq!(
-        (entry.status, entry.version),
+        (suspected.status, suspected.version),
         (NodeStatus::Suspected as i32, 2),
         "first failed probe should move Alive to Suspected at version 2"
     );
 
     assert!(
-        controller
-            .connect_to_peer(peer_snapshot.clone())
-            .await
-            .is_err(),
+        controller.connect_to_peer(suspected).await.is_err(),
         "probing a non-listening port while Suspected must fail"
     );
-    let entry = state.read()["peer-a"].clone();
+    let down = state.read()["peer-a"].clone();
     assert_eq!(
-        (entry.status, entry.version),
+        (down.status, down.version),
         (NodeStatus::Down as i32, 3),
         "second failed probe should move Suspected to Down at version 3"
     );
 
-    assert!(
-        controller.connect_to_peer(peer_snapshot).await.is_err(),
-        "probing a non-listening port while Down must fail"
-    );
-    let entry = state.read()["peer-a"].clone();
-    assert_eq!(
-        (entry.status, entry.version),
-        (NodeStatus::Down as i32, 3),
-        "a further failed probe must not regress Down back to Suspected"
-    );
+    for probed in [down, peer_alive] {
+        assert!(
+            controller.connect_to_peer(probed).await.is_err(),
+            "probing a non-listening port while Down must fail"
+        );
+        let entry = state.read()["peer-a"].clone();
+        assert_eq!(
+            (entry.status, entry.version),
+            (NodeStatus::Down as i32, 3),
+            "a further failed probe must not regress Down back to Suspected"
+        );
+    }
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;

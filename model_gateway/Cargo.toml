@@ -17,7 +17,7 @@ categories = ["web-programming", "network-programming"]
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
-gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser"]
+gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser", "dep:smg-gateway-api"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]
@@ -112,6 +112,7 @@ smg-wasm = { workspace = true, features = ["storage-hooks"] }
 smg-mesh.workspace = true
 smg-rl.workspace = true
 smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower"] }
+smg-gateway-api = { workspace = true, optional = true }
 smg-grpc-client.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true
@@ -168,6 +169,7 @@ chrono = { workspace = true, features = ["clock"] }
 toml = "1.1"
 
 [dev-dependencies]
+tokio-tungstenite = "0.29.0"
 # Self dev-dependency: turns on `test-util` for this crate's own test targets,
 # and only that. Without `default-features = false` the default set (including
 # the provider routers) would leak into every test target whatever features the

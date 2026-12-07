@@ -56,6 +56,10 @@ pub enum SpecRejected {
     /// The validator refused it.
     #[error(transparent)]
     Invalid(#[from] SpecError),
+    /// Its host's own check refused it, in that check's words: the check a
+    /// host runs of each state of the file it watches (`SpecFileWatch`).
+    #[error("{0}")]
+    Refused(String),
     /// It differs from the standing generation's document and writes that
     /// generation's line.
     #[error(
@@ -200,6 +204,7 @@ impl SpecRejected {
         match self {
             Self::Unreadable(_)
             | Self::TooLarge(_)
+            | Self::Refused(_)
             | Self::Faulted(_)
             | Self::Unpersisted(_)
             | Self::SecondSource

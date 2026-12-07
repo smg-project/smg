@@ -14,7 +14,10 @@
 //!   row that a leader before it registered leaves the list proven: a
 //!   standby holds its leader's rows and their statuses. A later take
 //!   turns nothing, and neither does a later opening: a lead given up and
-//!   taken again keeps the word and its first bound.
+//!   taken again keeps the word and its first bound. While the word
+//!   stands, a request that finds no worker to judge is answered `Busy` in
+//!   place of a shed ([`MemoryStore::list_unproven`]): the worker it needs
+//!   may still register.
 //! - **Holding**, from the first watch the leader holds for the word
 //!   ([`MemoryStore::holds_watch`]): its watcher resumed from a place of
 //!   another history, so it holds a list. From there the leader decides

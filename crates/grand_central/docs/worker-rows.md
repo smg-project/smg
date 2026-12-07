@@ -64,7 +64,9 @@ A host's registration and removal steps write rows at a membership door, `worker
 
 - It reads whether the worker takes images of the object's `supports_vision` label: none where the label says `false`, images under any other value and under no such label.
 
-- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`), and a new row that states none takes no images.
+- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`).
+  A new row whose registration states none is read as a found worker is, by the registration's own `supports_vision` label.
+  A registration that states none over a standing row keeps the row's bit, whatever its labels say.
 
 - A patch of a row's labels moves no word of it.
   The row keeps its bit under a label that says another, until the worker's next registration states the label's word.
@@ -166,6 +168,12 @@ The controller probes its workers while it leads.
 - A new leader counts a row's failed probes from nothing.
   So a row some failed probes into its threshold is given the whole threshold again: two probes more at most under the default policy.
 
+- A new leader reads again the KV transfer engine id of each KV worker: a prefill or a decode worker on gRPC that names a KV connector.
+  A standby reads no engine, so an id the old leader still had to read would stay unread.
+
+- A ready worker's next passed probe makes that read, and its row is written again where the id moved.
+  A read that fails is made again at the next passed probe.
+
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
@@ -177,6 +185,21 @@ The controller probes its workers while it leads.
 | Three times as many more failed in a row | That row fails. |
 | Ten times `failure_threshold`, for a pending row that never became ready | The row fails. |
 
+- A row that this replica's discovery made and that comes back into service is registered again at its source's next pass.
+  Its engine may be another process at the same address: the row's context window, image bit and labels follow what the engine reports then.
+
+- That registration is an `Upsert` job.
+  The same worker is changed in place and keeps its id, its status and its running requests.
+  One with another role, wire or models is the URL's next life.
+  Where the engine reports what the row states, nothing is written.
+
+- That registration reads its engine twice, the second time strictly.
+  Where a call of the strict read fails or the two reads differ, no row is written.
+  The row stands as it was, and the worker's next return into service asks again.
+
+- A row registered over the membership door is not read again: its maker states its facts.
+  A leader that changes before that pass reads nothing, and the worker's next return into service asks again.
+
 - A replica that does not lead moves no row by a probe: its rows keep the status its leader's log tells.
 
 - A row whose policy turns probes off is not probed.
@@ -187,6 +210,15 @@ The controller probes its workers while it leads.
 
 - The controller's own registration of a worker it found sends the signal too, whatever the row's policy.
   Its job dialed the worker and read its models, so the row is ready at the registration's end, and the probes judge it from there.
+
+- A registration of a found worker whose read of the engine came back with nothing reads it again, strictly.
+  Where a call of that read fails, or it reads what the first read did not, nothing is written.
+
+- A new worker then gets no row, and a standing row stays as it was.
+  The source's next pass asks the registration again.
+
+- An engine that has no such call has nothing to confirm: its worker is registered as it was read.
+  A read that got some of the engine's facts is not read again: a call of it that failed leaves a gap, as before.
 
 - That signal goes to a row the registration's write registered, and to a URL's next life.
   A row it left unmoved or changed in place keeps its status.
@@ -270,6 +302,11 @@ A job's earlier steps have refusals of their own.
 - So is one whose `mm_processor` label moves whether the worker processes media by reference, or by which pipeline.
 
 - One that changes the role, the wire or the models is the URL's next life, and the worker takes a new id.
+
+- The next life's object takes the old one's place in the registry, with the requests still running on the worker and its circuit breaker.
+  A breaker that is open goes on trial when the next life turns ready.
+
+- That next life starts pending and is admitted anew: the probes counted for the worker before it are not its own.
 
 - `registration_into_store` takes the object holder for that read.
 

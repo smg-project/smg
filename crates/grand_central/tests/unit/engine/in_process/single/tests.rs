@@ -52,6 +52,7 @@ mod lifecycle;
 mod no_key;
 mod no_key_ruled;
 mod no_ring_key;
+mod refused_holders;
 mod retry;
 mod selection;
 
@@ -2555,7 +2556,11 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
 }
 
 /// What a stage heard of a lease: the word, the worker the lease told
-/// books (the target's own at a dispatch), and the lease's index.
+/// books (the target's own at a dispatch), and the lease's index. A word
+/// of membership states the worker's id and zero. A leave of models other
+/// than the cases' model alone states which it names, a bit a model: the
+/// first for the cases' model, the next two for `model-b` and `model-c`,
+/// the highest for any other name.
 pub(in crate::engine::in_process) type Heard = Arc<Mutex<Vec<(&'static str, WorkerId, u8)>>>;
 
 /// The `random` picker, keeping what it hears of the words it names
@@ -2599,9 +2604,19 @@ impl Lifecycle for Hears {
         let heard = match *change {
             Membership::Added(id) => ("joined", id, 0),
             Membership::Removed(id) => ("left", id, 0),
-            // A leave of the cases' model, and one of any other.
+            // A leave of the cases' model alone, and any other leave of
+            // models, with a bit a model it names.
             Membership::Left { id, models } if models == [MODEL] => ("left a model", id, 0),
-            Membership::Left { id, .. } => ("left another model", id, 0),
+            Membership::Left { id, models } => {
+                let bit = |model: &String| match model.as_str() {
+                    MODEL => 1,
+                    "model-b" => 2,
+                    "model-c" => 4,
+                    _ => 128,
+                };
+                let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
+                ("left models", id, named)
+            }
             // The ids that stand, one word each.
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));

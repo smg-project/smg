@@ -153,7 +153,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
-  A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
+  A document that states one is refused where a binding of it states a shadow whose profile reads who holds a prompt.
+  A target source in a routing key is taken where the key is.
+  It stays refused in a document a binding of which matches by `match.uncached_tokens`, under a host that states the estimate for that binding's plan.
   Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
   That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
@@ -204,8 +206,17 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
   Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
-- A target source in a routing key of such a document, in any host.
-  A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
+- A target source in a routing key of such a document, under a host that reads a key's sources by the model.
+  The engine takes the source where it takes the key: from a host whose stage catalog says `StageRegistry::keying_by_binding`.
+  A request's number is then read off the key of the binding that takes the request, and off no other binding's.
+  A request whose own binding names no target source is placed as one that names no worker, also where another binding of its model names one.
+  Over any other catalog the validator refuses the key by its path, and the source by its own (`bindings[N].routing_key.sources[M].target`).
+
+- A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
+  The engine takes a target source in such a document: the number is read off the key of the binding that the request's whole prompt finds.
+  A request that carries the number takes no estimate, and one that carries none is decided by its one estimate.
+  The validator refuses a source on a binding that the estimate can give a request whose whole prompt finds a binding that does not name the same one, or no binding.
+  It names the source's path, in words that name the estimate.
 
 - A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.
@@ -239,7 +250,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An SMG gateway says both, with its priority scheduler on or off.
 
 - A `sent.` term on a load limit of the encoders' pool.
-  Under a controller, a limit that counts the response's tokens of an `epd` request, and a limit's budget of one kind of token in an admission that an `epd` binding names.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states load limits, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -271,8 +281,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
   The standalone service settles them for each request that it decides, at the end that the request's gateway reports of its lease.
   A pair's is its decode's end, and so is an `epd` request's.
-  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for the single and the `pd-pair` requests that it decides.
-  The standalone service refuses it in an admission that an `epd` binding names: its budgets by kind for an `epd` request are not built yet.
+  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
   A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
@@ -287,7 +296,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.
   The stock controller says it of itself, over every catalog: its file of leases keeps whether the canary took a pair, and the pair's decode call follows that word.
-  A `canary` on an `epd` binding in a document that matches on a fact of the request, in any host: the validator refuses it by its path.
   A `canary` by `tenants` under a host that states no request's tenant.
   An SMG gateway states it.
   A `canary` on a `single` binding is decided in a host's own process and through the stock controller, by `percent`, by `tenants` or by `header`.
@@ -296,10 +304,16 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under `epd` that pair is an encode request's.
   The canary may name a profile for the encode side too (`canary.profiles.encode`): it places each item of a request the canary takes, and the binding's own encode profile places every other request's items.
   A canary stands beside a `shadow` on its binding.
-  A canary stands in a document that matches on a fact of the request, on a `single` binding and on a `pd-pair` binding.
+  A canary stands in a document that matches on a fact of the request, on a binding of each plan: a request is asked the canary of the binding it takes.
+  A `single` binding's canary takes a profile that reads cached blocks behind a profile that reads none, as `cache_aware` behind `least_load`.
+  A request the canary takes is then named the workers that hold its prompt, and every other request is named none.
 
-- A canary profile that would read cached-block rows of its own.
+- A canary profile that reads cached-block rows another way than its binding's profile.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
+
+- A canary profile with cached-block rows of its own, on a side of a `pd-pair` or an `epd` binding.
+  So is one in a document that matches on a fact of the request, and one beside a `shadow`.
+  The validator refuses each by the canary's path.
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
@@ -356,10 +370,11 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
 
-- One slice of the snapshot call, `GetSnapshot`: the plugins' state.
-  The stock controller serves the worker rows, their health, their load reports, the leases in flight, the spec's status, the cache index's summary and the gateways.
-  It also tells where the session keys a call asks are pinned, 128 keys a call at most, and never the whole session table.
-  It refuses a request for the plugins' slice by the slice's name, and a request that names no slice asks for every slice.
+- A plugin's state dump in the snapshot call, `GetSnapshot`.
+  The plugins slice tells each plugin a controller was handed: its name, the digest of its bytes, its instances, its traps, its budget hits, its declines and whether its breaker is open.
+  A row's `state` is empty: a plugin can be asked for no dump yet.
+  A stock program loads no plugin, so the stock controller's slice answers empty.
+  The call tells where the session keys it states are pinned, 128 keys a call at most, and never the whole session table.
   It also refuses a request for identifiers in clear.
 
 - A dry run of an audit.

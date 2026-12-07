@@ -156,9 +156,9 @@ mod remainder;
 mod sent_trees;
 pub(crate) mod steps;
 
-#[cfg(feature = "controller")]
-pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
+#[cfg(feature = "controller")]
+pub(crate) use found::{stated, takes_images};
 pub use health::HealthAdapter;
 pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;

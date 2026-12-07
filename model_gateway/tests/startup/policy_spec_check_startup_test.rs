@@ -2,7 +2,9 @@
 //! the file of `--policy-spec`, and starts nothing. A spec that a start would
 //! take is one line on stdout and a zero exit. One that a start would refuse
 //! is the start's own `Error:` line on stderr and exit 1. A line that the
-//! parser refuses is exit 2, as at a start.
+//! parser refuses is exit 2, as at a start. A warning that a start logs
+//! while it checks the spec is a `WARNING:` row on stderr, in the start's
+//! own words, and changes no exit.
 
 use std::{
     io::{self, Write},
@@ -36,6 +38,47 @@ bindings:
   - match: { model: "*" }
     profile: default
     admission: batch
+"#;
+
+/// A spec that a start's engine warns of twice where it takes it. Its
+/// first binding names no source of a routing key for its hash ring, and
+/// matches by a request's estimated uncached tokens under the view's
+/// default depth.
+const WARNED: &str = r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+  rest:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", uncached_tokens: { min: 4096 } }
+    profile: ring
+  - match: { model: "*" }
+    profile: rest
+"#;
+
+/// A spec with that hash ring that a start refuses behind the spec's own
+/// check: the first binding's shadow would load and never run.
+const WARNED_AND_REFUSED: &str = r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+  rest:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", phase: [prefill] }
+    profile: ring
+    shadow: rest
+  - match: { model: "*" }
+    profile: rest
 "#;
 
 /// The binary's whole answer to `args`.
@@ -109,6 +152,104 @@ fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
             format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
         assert_eq!(text(&answer.stdout), passes);
     }
+}
+
+#[test]
+fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
+    let preset = PolicySpec::preset("round_robin").expect("a preset");
+    let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
+    let file = file_of(&preset).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    // Both ports are held: a start of this line logs its warnings, then
+    // ends at a bind.
+    let (_held, port) = held_port().expect("a held port");
+    let (_held_too, metrics) = held_port().expect("a held port");
+    // A gateway of many routers serves pairs and encode requests too, and
+    // the preset binds single requests alone.
+    let mut start = line(path, &["--enable-igw", "--prometheus-port", &metrics]);
+    start.extend_from_slice(&["--host", "127.0.0.1", "--port", &port]);
+    let mut check = start.clone();
+    check.push("--check-policy-spec");
+    let checked = run(&check).expect("the binary runs");
+    let started = run(&start).expect("the binary runs");
+    let logged = text(&started.stdout);
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr));
+    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
+    assert_eq!(text(&checked.stdout), passes);
+    // One row in the shape of the command line's own warnings: no clock,
+    // no level and no source file stand in it.
+    let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
+               that need these plans: pd-pair, epd. Each such request is answered 501 \
+               no_policy_plan_for_model\n";
+    assert_eq!(text(&checked.stderr), row, "a start logged: {logged}");
+    // A start of the same line logs the same words, and ends at its bind.
+    assert_eq!(started.status.code(), Some(1), "{logged}");
+    let words = row.trim_start_matches("WARNING: ").trim_end();
+    assert!(logged.lines().any(|row| row.ends_with(words)), "{logged}");
+}
+
+/// A start's engine warns of a spec where it takes it: of an estimate read
+/// at the view's default depth, and of a hash ring that no request can key.
+/// The check starts no engine, and says the same two warnings behind its
+/// pass, each one `WARNING:` row. A start of the same line logs each once.
+/// A spec with that ring that the start refuses says its refusal alone.
+#[test]
+fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
+    const OF_DEPTH: &str = "a binding's match or an admission's load limit reads a request's \
+                            estimated uncached tokens";
+    const OF_RING: &str = "a binding names no source of a routing key";
+    let file = file_of(WARNED).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    // Both ports are held: a start of this line logs its warnings, then
+    // ends at a bind.
+    let (_held, port) = held_port().expect("a held port");
+    let (_held_too, metrics) = held_port().expect("a held port");
+    let mut start = line(path, &["--prometheus-port", &metrics]);
+    start.extend_from_slice(&["--host", "127.0.0.1", "--port", &port]);
+    let mut check = start.clone();
+    check.push("--check-policy-spec");
+    let checked = run(&check).expect("the binary runs");
+    let started = run(&start).expect("the binary runs");
+    let logged = text(&started.stdout);
+    let said = text(&checked.stderr);
+    assert_eq!(checked.status.code(), Some(0), "{said}");
+    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
+    assert_eq!(text(&checked.stdout), passes);
+    let rows: Vec<&str> = said.lines().collect();
+    let [of_depth, of_ring] = rows.as_slice() else {
+        panic!(
+            "two rows, not {}: {said}; a start logged: {logged}",
+            rows.len()
+        );
+    };
+    assert!(
+        of_depth.starts_with(&format!("WARNING: {OF_DEPTH}")),
+        "{said}"
+    );
+    let fields = "generation=1 depth_blocks=256 by_match=true by_line=false";
+    assert!(of_depth.ends_with(fields), "{said}");
+    assert!(
+        of_ring.starts_with(&format!("WARNING: {OF_RING}")),
+        "{said}"
+    );
+    assert!(of_ring.ends_with("generation=1 bindings=0"), "{said}");
+    // A start of the same line logs each once, and ends at its bind.
+    assert_eq!(started.status.code(), Some(1), "{logged}");
+    for words in [OF_DEPTH, OF_RING] {
+        let times = logged.lines().filter(|row| row.contains(words)).count();
+        assert_eq!(times, 1, "{words}: {logged}");
+    }
+
+    let refused = file_of(WARNED_AND_REFUSED).expect("a spec file");
+    let refused = refused.path().to_str().expect("a UTF-8 path");
+    let mut check = line(refused, &["--host", "127.0.0.1", "--port", &port]);
+    check.push("--check-policy-spec");
+    let checked = run(&check).expect("the binary runs");
+    let said = text(&checked.stderr);
+    assert_eq!(checked.status.code(), Some(1), "{said}");
+    assert_eq!(text(&checked.stdout), "");
+    assert!(is_the_starts_refusal(&said), "{said}");
+    assert!(said.contains("shadow"), "the shadow's refusal: {said}");
 }
 
 #[test]

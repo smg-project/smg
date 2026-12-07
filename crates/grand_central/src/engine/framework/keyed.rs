@@ -181,6 +181,7 @@ impl Engine {
         let (entry, index, profile) = self.resolve_of(facts, facts.phase)?;
         let Entry {
             binding,
+            holders_by: _,
             sides: _,
             glob: _,
             placing,

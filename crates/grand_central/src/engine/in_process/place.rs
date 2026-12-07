@@ -56,11 +56,13 @@
 //! ([`hold_to_rule`]): those of a single request's list, and those of each
 //! of a pair's two, whatever kept its targets from being sent to, and
 //! where a pair's first decision shed the request as saturated. Under a
-//! picker that takes turns, a single request whose rule refuses a worker
+//! picker that takes turns, or a scorer that orders by its rows, a single
+//! request whose rule refuses a worker
 //! of its list and takes another is held so ahead of its first decision,
-//! but for one exception named there (`ruled`): its
+//! but for one exception named there (`ruled`). Under such a picker its
 //! turn goes among the workers the rule takes, and it takes no turn of
-//! the whole list. The
+//! the whole list. Under such a scorer its figure counts no worker the
+//! rule refuses. The
 //! caller is answered a [`Placement`], which it keeps with the request, or
 //! the reason there is none ([`Unplaced`]).
 //!
@@ -818,7 +820,8 @@ pub(super) fn give_up(
 /// states no rule keeps no places: its later asks are made over its lists
 /// whole. A rule that panics here leaves no lease behind. Out of line: a
 /// request whose first decision takes a target runs none of it. A single
-/// request under a picker that takes turns is held ahead of its first
+/// request under a picker that takes turns, or under a scorer that orders
+/// by its rows, is held ahead of its first
 /// ask ([`hold_ahead`]): where that hold kept places, this one finds them
 /// and asks nothing. Where it kept none and a decision named a worker,
 /// the rule took every worker then, and this hold asks it of the list a
@@ -995,7 +998,8 @@ fn asked_on<'l>(
 /// is asked of its pick. A rule that refuses a worker and takes another
 /// has its places kept in a list of their own, sized once for the list
 /// less the worker refused and filled as the rule answers. `rotation`
-/// says whether the picker that holds is the crate's own rotation
+/// says whether the request is held by the crate's own rotation, and by
+/// no other picker's word or a scorer's
 /// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)):
 /// the call is marked with it ([`Call::held_by_rotation`]). A list of no
 /// worker has none to refuse: its request goes on to a decision.
@@ -1192,7 +1196,7 @@ fn worker_picked<'l>(
 /// call made it: nothing was charged.
 ///
 /// Under a document that takes a word on a lease and keeps no sample
-/// ([`InForce::notes_charged`](super::document::InForce::notes_charged))
+/// ([`FirstAsk::notes_charged`](super::first_ask::FirstAsk::notes_charged))
 /// the pass asks it too, and answers the pick as it answers a pick of no
 /// limit there: its place, or the pick noted with its lease.
 ///
@@ -1380,8 +1384,7 @@ impl InProcess {
     /// worker alone, the first a routing key reaches on its ring, is none
     /// of the three: three follow it. The first is given the request's
     /// whole budget ([`PlaceRequest::budget_micros`]), less the time of a
-    /// rule that a picker that takes turns had asked of the list ahead
-    /// of it, and each later one
+    /// rule asked of the list ahead of it (below), and each later one
     /// what the call has left of it: a request none of whose budget is
     /// left when a decision is due is shed ([`ShedReason::Deadline`],
     /// under `budget`). Once the excluded workers and the tried ones cover
@@ -1389,10 +1392,14 @@ impl InProcess {
     /// an excluded worker again.
     ///
     /// A worker the rule refuses is left out like one that is not ready.
-    /// Under a picker that keeps no order the rule is asked of a
+    /// Under a profile that holds no request to its rule, the rule is
+    /// asked of a
     /// decision's picks first: a request whose first pick it admits pays
     /// one call of it, inside the decision where that stores the prompt
-    /// for a worker. Under a picker that takes turns a single request's
+    /// for a worker. Under a picker that takes turns, or a scorer that
+    /// orders by its rows
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+    /// a single request's
     /// rule is asked of its whole list first, but for the one exception
     /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
     /// first decision
@@ -1423,13 +1430,16 @@ impl InProcess {
     /// decision named and with no side. A pair held to its named prefill
     /// alone is shed under `target-worker` in both, on that list's side
     /// ([`Unplaced::Shed::side`]). Where no prefill of its lists
-    /// pairs with a decode, or the pair states a hard demand, that shed
-    /// answers with its side and the rule is not asked behind it. Behind
-    /// a hard demand a pair's decision is handed the workers that meet
-    /// it, a part of each list, and its shed is not judged by the count
-    /// of a list: it is saturated where the overload veto left a pass
-    /// nobody, and else has no endpoint. A pair that states no hard demand,
-    /// and whose host states no places of the prefills or the decodes
+    /// pairs with a decode, or the request hands three lists and states a
+    /// hard demand, that shed answers with its side and the rule is not
+    /// asked behind it. Behind a hard demand such a request's decision is
+    /// handed the workers that meet it, a part of each list, and its shed
+    /// is not judged by the count of a list: it is saturated where the
+    /// overload veto left a pass nobody, and else has no endpoint. A
+    /// pair's own request that states a hard demand is decided, and its
+    /// rule asked, among the workers that meet the demand: it is held to
+    /// no part. A pair held to no part, whose host states no places of
+    /// the prefills or the decodes
     /// ([`PairLists::prefill_places`](crate::engine::PairLists::prefill_places),
     /// [`PairLists::decode_places`](crate::engine::PairLists::decode_places)),
     /// is answered otherwise in three cases, under a document that sheds

@@ -625,9 +625,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process, and under a controller for single requests and pairs: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
-
-- A controller refuses such a budget in an admission that is on and that an `epd` binding names.
+- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -963,6 +961,9 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
+- A request that carries a number under its binding's target entry takes no estimate.
+  Every decision of its call is matched by its whole prompt.
+
 - A request that an admission holds keeps the depth its estimate read with its ticket: the blocks of its prompt that a worker held.
   The call that places it at its ticket's turn estimates it from that depth, by the model's block size then, and looks no holder up.
 
@@ -977,7 +978,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 - The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
-- A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start.
+- A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
   The warning says the depth in blocks.
 
 - A spec that states the field makes its engine hash every request's prompt whole and look its deepest holder up.
@@ -1125,7 +1126,7 @@ Each refusal names the field's path, its value and the reason.
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
 The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that holds or matches by a band.
+Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
 Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
 The refusal names that field, the setting, its file and the reason.
 
@@ -1185,7 +1186,8 @@ In this build a spec that states one of the five is refused where it also holds 
 | Beside the field | The refusal names |
 |---|---|
 | A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
-| A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
+| A `routing_key` with a target entry, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key.sources[M].target`, behind the key's own refusal |
+| A target entry that a request's `match.uncached_tokens` estimate could choose where its whole prompt would not find it. The host states the estimate. | `bindings[N].routing_key.sources[M].target` |
 | Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
@@ -1322,11 +1324,11 @@ Both pick their decode by `decode`.
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block.
 
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in `routing_key`, and `pd-pair` bindings in their canaries.
+- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions`, in `routing_key` and in their canaries.
   No fact of a request chooses an `overload` block yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
-  The canaries of two such `pd-pair` bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
+  The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
 
 - A decode picked after its prefill runs the decode profile of the binding its call's request takes, under the spec then in force.
   Where no binding takes that request, the first binding that names the model decides it.
@@ -1367,13 +1369,12 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode`, or the same side under `bindings[N].canary` |
-| An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
 Each refusal of two bindings also names the earlier binding, the one the field differs from.
-A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
+A `pd-pair` or an `epd` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels
 
@@ -1999,6 +2000,9 @@ bindings:
   A later call that states the number is refused where the decode's side reads it, and the host sends the decode first named.
   One that leaves the number out is decided again.
 
+- A request that names a profile is judged by that profile.
+  Its sides say which workers the number holds, at a pair's first frame and at its later call.
+
 - A frame that states a later decode and whose decode must take images is declined, with a number that reaches a pair as with none.
 
 **What a source may be.**
@@ -2018,6 +2022,10 @@ bindings:
 - Without it, the rule's own headers are the sources.
 
 - A binding with neither gives its requests no key.
+  A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
+
+- A spec whose binding with neither names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
+  The `encode` side of an `epd` plan is not counted: a ring places an item there by the item's content.
 
 **Beside a match on the request.**
 A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a `routing_key` in a host whose catalog says `StageRegistry::keying_by_binding`:
@@ -2030,8 +2038,29 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - Over any other catalog the validator refuses the block by its path, `bindings[N].routing_key`.
   Such a host reads one key by the model, and this build holds its bindings to that key by their `sessions` rules alone.
 
-- A target entry is refused there in every host, by its path, `bindings[N].routing_key.sources[M].target`.
-  The number is read by the model alone, ahead of the request's facts.
+- A target entry is taken with the block.
+  The number is read off the key of the binding that takes the request, and off no other binding's.
+
+- A request whose own binding names no target entry is placed as one that names no worker, also where another binding of its model names one.
+
+- Under a controller a later decode call is a request of its own.
+  It is held to the number only where the binding that its own facts find names a target entry.
+
+- Where a binding of the spec matches by `match.uncached_tokens`, the number is read off the key of the binding that the request's whole prompt finds.
+
+- A request that carries the number takes no estimate there: each of its decisions is matched by its whole prompt.
+  No limit reads that estimate: a load limit of `sent.uncached_tokens` sizes such a request by its own rule, as it sizes any other.
+
+- A request that carries no number is decided by its one estimate, as under any other spec.
+
+- A target entry stays refused there where a request's estimate could choose its binding and the request's whole prompt would not find it.
+  Such a request could carry a number that nobody reads.
+  The refusal names the entry's path, `bindings[N].routing_key.sources[M].target`.
+
+- Under `min`, each later binding of the same requests names the matching binding's target entry, or none.
+
+- Under `max`, the matching binding names the target entry of each later binding of the same requests, or none.
+  Where no binding takes what a `max` leaves, the matching binding names none.
 
 - A binding under `pd-pair` or `epd` can name the block there too.
   Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.
@@ -2392,15 +2421,15 @@ A request is the canary's by what it states, the same at every decision:
   That is not a random share.
 
 **Beside a match on the request.**
-A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on a `single` binding and on a `pd-pair` binding:
+A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on a binding of each plan:
 
-- A `pd-pair` binding of such a spec names a canary where its host takes a pair's canary: see "On a pair" below.
+- A `pd-pair` or an `epd` binding of such a spec names a canary where its host takes a pair's canary: see "On a pair" below.
   Each binding's canary takes its own pairs at their first decision.
 
 - A pair's later decode follows its pair, and its own request may find another binding.
   A pair a canary took is decided there by that binding's canary, and by its own decode profile where it names none.
 
-- The canaries of the `pd-pair` bindings that can take one model's requests may name a decode profile each.
+- The canaries of the `pd-pair` or `epd` bindings that can take one model's requests may name a decode profile each.
   A canary that leaves its decode side out names its binding's own.
 
 - A later call that states the facts of the pair's first decision finds that decision's binding.
@@ -2414,8 +2443,8 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 
 - The canaries differ freely in their profiles and in what they take.
 
-- An `epd` binding of such a spec names no canary yet.
-  The validator refuses it at `canary`.
+- An `epd` binding's canary is its pair's, so an encode request is asked the canary of the binding it takes.
+  Such canaries may name an encode profile each: it places each item of a request that its own canary takes.
 
 - The first binding whose match holds takes the request.
   Then that binding's canary takes the request or leaves it.
@@ -2437,12 +2466,33 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 - A request the canary leaves is decided as its binding's own profile decides it.
 
 **What a canary profile reads.**
-It decides over what the binding's own profile is handed:
+It decides over what the binding's own profile is handed, with two exceptions on a `single` binding:
 
 - It reads the cached-block rows named for the binding's profile, or none.
-  So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
+  So `least_load` can be a canary behind `cache_aware`.
 
-- On a `single` binding it can read a hash ring by a place of its own.
+- Where both profiles read cached blocks and the canary's would be named other rows, the validator refuses it at `canary.profile`.
+  The refusal says that the profile reads affinity rows another way than its binding's profile.
+
+- The first exception: on a `single` binding it can read cached-block rows of its own behind a profile that reads none.
+  So `cache_aware` can be a canary behind `least_load`, `round_robin` or `random`.
+
+- A request such a canary takes is named the workers that hold its prompt, and its send is recorded for the next request.
+  A request it leaves is decided by the binding's profile: it is named no holder, and nothing is recorded of where its prompt went.
+
+- So under the record of sent prefixes the canary profile learns only of the sends it decided.
+  It learns of every other prompt from the workers' cache events alone.
+
+- A canary by `percent` so reads a colder table than the same profile reads as the binding's own.
+  Read its cache figures as a canary's, not as the figures the profile would have with every request.
+
+- Such a canary stands beside no `shadow`.
+  The validator refuses it at `canary.profile` where its binding names one, and where another binding of the same model keeps the sent-prefix record for its shadow alone.
+
+- Where an SMG gateway lends the place its trees or its placement map, the canary profile's stages say how those are read.
+  A request the canary takes is looked up and stored there, and a request it leaves is neither.
+
+- The second exception: on a `single` binding it can read a hash ring by a place of its own.
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
@@ -2464,7 +2514,7 @@ It decides over what the binding's own profile is handed:
 - A profile with a plugin stage is named no rows.
   Where a stage of it reads cached blocks, it is handed the column whole.
 
-- So beside a profile that is named rows it reads rows of its own, and the validator refuses it.
+- So beside a profile that is named rows it would read them another way, and the validator refuses it.
   A copy of `cache_aware`'s stages with one plugin stage cannot be a canary behind `cache_aware`.
 
 - A canary profile with a plugin stage and no stage that reads cached blocks is taken there.
@@ -2596,9 +2646,11 @@ The validator refuses each of these by its own path:
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
-| `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
-| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
+| `canary.profile` | A profile that reads cached-block rows another way than the binding's profile, as "What a canary profile reads" tells above. |
+| `canary.profiles.<side>` | A profile with cached-block rows of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
+| `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
 | `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
@@ -2614,6 +2666,9 @@ The validator refuses each of these by its own path:
 
 - The engine over worker lists draws and decides a canary.
   `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.
+
+- Where a canary profile alone reads cached blocks, a host that decides by `Engine::decide` names no rows.
+  `Engine::affinity_rows_cap` answers the canary profile's cap there, and the lookup `overlap::decide` names no holder.
 
 - No series has a label for a canary: an SMG gateway counts a canary profile's selections as any other profile's, by [The selection's policy label](metrics.md#the-selections-policy-label).
 

@@ -44,6 +44,17 @@
 //! A single request's cell has no encoders: under this word its run is
 //! `elsewhere`'s own.
 //!
+//! `--admission elsewhere-asked`: `elsewhere`'s document, with the other
+//! model's own list of the run's workers asked once ahead of the run, by
+//! one request of that model ([`pooled`]). The workers then stand in the
+//! admission's pool, as the workers that two models share do, and a load
+//! limit reads each send to them: every request of the run owes its send.
+//! Under `elsewhere` no pool takes a worker of the run's list: where the
+//! document's counts of sends serve its load limits alone, no load limit
+//! reads a send over that list, and a request of the run owes none. The
+//! count beside `elsewhere`'s is what a list whose workers a pool shares
+//! pays for its send. A single request's cell takes the word.
+//!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one load limit that a single
 //! request fills: its ceiling is a request and a half, so the load limit is
@@ -65,6 +76,29 @@
 //! frees the load limit. Such a turn is a pass, two issues, two give-ups
 //! and an order that stops.
 //!
+//! `--admission enforced-mix` has many callers take the tickets of one load
+//! limit, by the clock (`--seconds`, the bench's `threads` file). The
+//! admission holds band 0 under `enforce` by one load limit that holds a
+//! request a caller, and each caller keeps one request between its turns.
+//! Every second turn of a caller ends that request first: its next is
+//! placed where no ticket waits. Every other turn asks the next while the
+//! last stands, finds the load limit full and takes a ticket. The caller
+//! then ends its last request. An end turns no ticket, so the caller wakes
+//! the order by the engine's own event: a second request takes a ticket
+//! behind its own, and the caller gives that one up. It then waits for its
+//! own ticket's turn and is placed again with it. So the run mixes requests
+//! that pass with tickets, give-ups and turns, all in one band.
+//!
+//! `--admission enforced-queue` has every request of such callers take a
+//! ticket. Its load limit holds fewer requests than the callers, or a lone
+//! caller's one (`--room`, one where the run states none), and every turn
+//! of a caller asks the next request while the last stands. Where a caller
+//! asks, the load limit is full or a ticket waits ahead of its request, so
+//! the request takes a ticket. The caller then ends its last request, wakes
+//! the order and waits for its turn, as under `enforced-mix`. So the turns
+//! pass from caller to caller: under `--room 1` one behind another, each
+//! behind the wake of the one caller whose turn came.
+//!
 //! `--bands 1`: the admission of a run that times a ticket lists one entry
 //! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
 //! wait of half a second: each ticket of the run reads its entry's two
@@ -83,6 +117,16 @@
 //! first ticket reads on through that ticket's band. The count beside
 //! `--bands 2` is what the word costs: a look a filing, and under
 //! `enforced-stopped` a pass over the one ticket that waits.
+//!
+//! `--order W`: the admission lists one entry for band 0 that says the
+//! order `W` by its word (`queue_order`) and ages at 400 milliseconds, as
+//! every order but `fifo` asks. Under a run that times one caller's ticket
+//! the entry keeps the cap and the wait of `--bands`, so `--order
+//! first-fit` is the document of `--bands 3`. Under `enforced-queue` it
+//! takes the admission's own cap and wait, which hold a ticket of every
+//! caller: the turns a second beside the same run under another order are
+//! what an order costs a queue with every caller in it. An order that the
+//! validator refuses stops the run in the validator's words.
 //!
 //! `--reserve 1`: the admission holds band 1 too, and lists an entry of
 //! `bands` for it that reserves a quarter of every load limit. Each request
@@ -177,7 +221,7 @@
 
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PolicySpec},
-    engine::{PlaceRequest, Ticket, Unplaced, WorkerLists},
+    engine::{InProcess, PlaceRequest, PublishedList, Ticket, Unplaced, WorkerLists},
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
 };
@@ -185,14 +229,25 @@ use smg_grand_central::{
 use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
-/// (`enforced-issue`), its turn (`enforced-turn`) or an order that stops
-/// at it (`enforced-stopped`).
+/// (`enforced-issue`), its turn (`enforced-turn`), an order that stops
+/// at it (`enforced-stopped`), or the tickets that many callers take of one
+/// load limit: some of their requests (`enforced-mix`) or every one
+/// (`enforced-queue`), by the bench's `threads` file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ticketed {
     No,
     Issue,
     Turn,
     Stopped,
+    Mix,
+    Queue,
+}
+
+impl Ticketed {
+    /// Whether many callers take the tickets, by the clock.
+    pub(super) fn by_many(self) -> bool {
+        matches!(self, Self::Mix | Self::Queue)
+    }
 }
 
 /// What the word `value` of `--admission` times of a ticket.
@@ -201,8 +256,16 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
         "enforced-issue" => Ticketed::Issue,
         "enforced-turn" => Ticketed::Turn,
         "enforced-stopped" => Ticketed::Stopped,
+        "enforced-mix" => Ticketed::Mix,
+        "enforced-queue" => Ticketed::Queue,
         _ => Ticketed::No,
     }
+}
+
+/// The requests that the load limit of a run of `enforced-queue` holds:
+/// what the run states (`--room`), or one.
+pub(super) fn room(run: &Run) -> usize {
+    run.room.max(1)
 }
 
 /// Stops a run that times a ticket anywhere but in a single request's
@@ -210,16 +273,43 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
 /// request's cell, and one that lists an entry of `bands` where it times
-/// no ticket, and one that reserves room where its admission does not hold
-/// the requests' band.
+/// no ticket of one caller, and one that reserves room where its admission
+/// does not hold the requests' band. A run of `enforced-mix` takes any
+/// number of callers, at the one call of a single request's cell and by
+/// the clock (`--seconds`): its load limit holds a request a caller. It
+/// takes no `--limit`: its requests state no tenant, so a limit by tenant
+/// would count none of them, and a refused request is none of its kinds.
+/// So it is with a run of `enforced-queue`, whose load limit holds fewer
+/// requests than the run has callers, or the one caller's one: with room
+/// for every caller the order would empty, and a request would pass. A run
+/// names its order (`--order`) where it times one caller's ticket or every
+/// caller's (`enforced-queue`), and beside no `--bands`: the order's entry
+/// is the one entry of the requests' band.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
         .any(|kind| run.cell.name.starts_with(kind));
-    let fits = !by_its_file && run.callers == 1 && run.entry == "place";
+    let single = !by_its_file && run.entry == "place";
+    let fits = match run.ticketed {
+        Ticketed::No => true,
+        Ticketed::Mix | Ticketed::Queue => single && run.seconds != 0,
+        Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped => single && run.callers == 1,
+    };
     assert!(
-        run.ticketed == Ticketed::No || fits,
-        "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place"
+        fits,
+        "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
+    );
+    assert!(
+        !run.ticketed.by_many() || run.limit.is_none(),
+        "--limit: a request of enforced-mix or enforced-queue states no tenant, and a refused one is none of its kinds"
+    );
+    assert!(
+        run.room == 0 || run.ticketed == Ticketed::Queue,
+        "--room: a run of enforced-queue"
+    );
+    assert!(
+        run.ticketed != Ticketed::Queue || room(run) < run.callers.max(2),
+        "--room: fewer requests than the run has callers, so that every request takes a ticket"
     );
     assert!(
         !run.elsewhere || !run.cell.name.starts_with("pair_"),
@@ -230,8 +320,16 @@ pub(super) fn fits(run: &Run) {
         "--line: a run that times a ticket keeps its load limit of requests"
     );
     assert!(
-        !run.bands || run.ticketed != Ticketed::No,
-        "--bands: a run that times a ticket"
+        !run.bands || !(run.ticketed == Ticketed::No || run.ticketed.by_many()),
+        "--bands: a run that times one caller's ticket"
+    );
+    assert!(
+        run.order.is_none() || !matches!(run.ticketed, Ticketed::No | Ticketed::Mix),
+        "--order: a run that times one caller's ticket, or a run of enforced-queue"
+    );
+    assert!(
+        run.order.is_none() || !run.bands,
+        "--order: its entry is the one entry of the requests' band, beside no --bands"
     );
     assert!(
         run.reserve == 0 || run.admission == Some(true),
@@ -395,6 +493,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         // A run that times a ticket keeps a load limit that one request fills:
         // its ceiling, over the list's workers, is a request and a half.
+        // Under `enforced-mix` it holds one request a caller, and a half,
+        // and under `enforced-queue` the run's room, and a half.
         // Any other run's load limit no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
@@ -402,6 +502,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped => {
                 (1.5 / run.workers as f64).to_string()
             }
+            Ticketed::Mix => ((run.callers as f64 + 0.5) / run.workers as f64).to_string(),
+            Ticketed::Queue => ((room(run) as f64 + 0.5) / run.workers as f64).to_string(),
         };
         let term = run.line.word();
         let load_limit =
@@ -436,6 +538,23 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // requests' band reads the rest. Or that one for the band under
         // it: the requests' band reads the whole.
         let mut entries = Vec::new();
+        // The entry of a run that names its order. It ages, as every order
+        // but `fifo` asks. One caller's keeps the cap and the wait of
+        // `--bands`. The entry of `enforced-queue` takes the admission's
+        // own, which hold a ticket of every caller.
+        let ordered = run.order.as_ref().map(|order| {
+            let own = if run.ticketed.by_many() {
+                ""
+            } else {
+                r#""queue_size":4,"queue_timeout_ms":500,"#
+            };
+            format!(
+                r#"{{"priority":{{"min":0,"max":0}},{own}"starvation_threshold_ms":400,"queue_order":"{order}"}}"#
+            )
+        });
+        if let Some(ordered) = &ordered {
+            entries.push(ordered.as_str());
+        }
         if run.bands {
             entries.push(if run.first_fit {
                 r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400,"queue_order":"first-fit"}"#
@@ -453,8 +572,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if !entries.is_empty() {
             written.push(format!(r#""bands":[{}]"#, entries.join(",")));
         }
+        // The most tickets that wait at once: eight, or where many callers
+        // take them two a caller where that is more, so no ticket of the
+        // run is shed.
+        let waiting = if run.ticketed.by_many() {
+            (2 * run.callers).max(8)
+        } else {
+            8
+        };
         written.push(format!(
-            r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{{"min":1,"max":2}}"#,
+            r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":{waiting},"retry_after_s":{{"min":1,"max":2}}"#,
             load_limits.join(",")
         ));
     }
@@ -555,8 +682,33 @@ pub(super) fn applied(
     applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
 }
 
+/// Under `--admission elsewhere-asked`: the other model's own list of the
+/// run's workers, as `list` publishes it, asked once ahead of the run by a
+/// request of that model. The list's first ask enters its workers in the
+/// admission's pool, so a load limit reads each send to them and every request
+/// of the run owes its send. The run keeps the list to its end: a pool is
+/// the workers of its lists that stand. `None` under any other word.
+pub(super) fn pooled(
+    run: &Run,
+    engine: &'static InProcess,
+    list: impl FnOnce() -> PublishedList,
+) -> Option<PublishedList> {
+    let list = run.pooled.then(list)?;
+    assert!(
+        !run.cell.name.starts_with("encode_"),
+        "--admission elsewhere-asked: a single request's cell"
+    );
+    let request = PlaceRequest::of("another-model", WorkerLists::Single(list.lent()));
+    drop(
+        engine
+            .place(&request)
+            .expect("the other model's request is placed"),
+    );
+    Some(list)
+}
+
 /// One request of the run by the one call, with the ticket it waited on.
-fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
+pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
     let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
     request.prompt.tokens = Some(&place::PROMPT);
     request.prompt.entry = Some(&place::Whole);
@@ -618,10 +770,13 @@ fn stopped(host: &Host) {
     drop(filled);
 }
 
-/// The turn of a run that times a ticket: `None` for every other run.
+/// The turn of a run that times one caller's ticket: `None` for every
+/// other run. The callers of `enforced-mix` and `enforced-queue` keep
+/// requests between their turns, so their turn is their own (the bench's
+/// `threads` file).
 pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     match run.ticketed {
-        Ticketed::No => None,
+        Ticketed::No | Ticketed::Mix | Ticketed::Queue => None,
         Ticketed::Issue => Some(issue),
         Ticketed::Turn => Some(turn),
         Ticketed::Stopped => Some(stopped),
@@ -634,10 +789,13 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(_) if run.ticketed == Ticketed::Stopped => " admission=enforced-stopped",
+        Some(_) if run.ticketed == Ticketed::Mix => " admission=enforced-mix",
+        Some(_) if run.ticketed == Ticketed::Queue => " admission=enforced-queue",
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
         Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
+        Some(false) if run.pooled => " admission=elsewhere-asked",
         Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",
@@ -684,5 +842,13 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
         _ => "",
     };
-    format!("{admission}{bands}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
+    let room = match run.ticketed {
+        Ticketed::Queue => format!(" room={}", room(run)),
+        _ => String::new(),
+    };
+    let order = match &run.order {
+        Some(order) => format!(" order={order}"),
+        None => String::new(),
+    };
+    format!("{admission}{room}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
 }

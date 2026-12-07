@@ -432,7 +432,7 @@ pub(super) fn labelled_charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.charges_labelled && !own.document.leases_or_samples,
+        own.document.first_ask.charges_labelled && !own.document.leases_or_samples,
         "asked under a document that charges a labelled place ahead of its pick"
     );
     labelled_by(own, members, Some(word), |state| state.eligible())
@@ -509,7 +509,7 @@ pub(super) fn charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.picks_charged || own.document.notes_charged,
+        own.document.first_ask.picks_charged || own.document.first_ask.notes_charged,
         "asked under a document one pick decides a charged place of"
     );
     let position = own.pick_ahead(profile, members, |state| state.eligible())?;
@@ -1411,22 +1411,26 @@ fn looked_up(
         || maker.text_key(),
         |target| maker.sends_to(target),
         || late?.hashed_whole(spec),
-        // The test the whole pass asks of a row, for the holders a lent
-        // placement map names: asked of a holder's record as a read of one
-        // worker writes it. A head stands by a holder every filter keeps.
-        // Where none of its named holders is one, the head's word is said
-        // out of line (`refused`). The test is made anew for each head
-        // asked: one more lookup of the request's binding. The form says,
-        // as a constant, whether the request's own profile is asked where
-        // profiles read rows of their own.
-        &|facts, holders| {
+        // The test the whole pass asks of a row, for the holders a naming
+        // names: asked of each holder's record as a read of one worker
+        // writes it, up to the first that every filter keeps. A lent
+        // placement map asks it of each head (`head`), and a naming that
+        // fills its cap asks it of the holders named. A head stands by a
+        // holder every filter keeps. Where none of its named holders is
+        // one, the head's word is said out of line (`refused`). The test
+        // is made anew for each ask: one more lookup of the request's
+        // binding. The form says, as a constant, whether the request's own
+        // profile is asked where profiles read rows of their own.
+        &|facts, holders, head| {
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
             let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
-            if holders.iter().any(|holder| keeps(holder.row)) {
-                return Some(true);
+            let first = holders.iter().position(|holder| keeps(holder.row));
+            if first.is_some() || !head {
+                return Some(first);
             }
-            refused(&test, holders, cx.places, records, workers, live)
+            let stands = refused(&test, holders, cx.places, records, workers, live);
+            stands.map(|kept| kept.then_some(0))
         },
         || now,
         decide,
@@ -1840,7 +1844,7 @@ fn leased_by<const KEPT: bool>(
 ///
 /// Under a document where the counts of sends, with the load limits of an
 /// admission where a binding turns one on, are all that take a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// lease, and that keeps no sample ([`FirstAsk::owes_sends_unadmitted`]),
 /// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
@@ -1861,7 +1865,7 @@ fn leased_by<const KEPT: bool>(
 /// state of it, the two a lease would carry ([`Dated`]): the placement's
 /// send reads them there.
 ///
-/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
+/// [`FirstAsk::owes_sends_unadmitted`]: super::first_ask::FirstAsk
 /// [`Dated`]: super::made::Dated
 #[inline(always)]
 pub(super) fn issued_bare(
@@ -1872,7 +1876,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_unadmitted {
+    if !own.document.first_ask.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     made.dated.keep(now, request.facts.now_micros);

@@ -918,8 +918,9 @@ impl ChainIndex {
 
     /// A run prepared for a store that another lane beat to the slot: back to the slab.
     fn discard_run(&self, run_id: u32, worker: u32, freed: &mut Vec<u32>) {
-        let mut meta = self.slab.run(run_id).meta.lock();
-        clear(self.slab.coverage(run_id), worker);
+        let (run, coverage) = self.slab.run_and_coverage(run_id);
+        let mut meta = run.meta.lock();
+        clear(coverage, worker);
         self.kill(run_id, &mut meta, freed);
     }
 
@@ -989,8 +990,8 @@ impl ChainIndex {
     /// Blocks of a run held by at least one worker: all of them while anybody holds the whole
     /// run, otherwise the longest partial prefix.
     fn held_len(&self, run_id: u32) -> usize {
-        let run = self.slab.run(run_id);
-        if coverage_is_empty(self.slab.coverage(run_id), self.coverage_words()) {
+        let (run, coverage) = self.slab.run_and_coverage(run_id);
+        if coverage_is_empty(coverage, self.coverage_words()) {
             self.arena.partial_max(run.partials.load(Ordering::Relaxed))
         } else {
             run.len()
@@ -1025,8 +1026,7 @@ impl ChainIndex {
     /// gains a partial entry before its bit goes. `false` where a partial entry finds no room in
     /// the arena: the worker then holds nothing of the run.
     fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
-        let run = self.slab.run(run_id);
-        let coverage = self.slab.coverage(run_id);
+        let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
         let was_full = has(coverage, worker);
         let table = run.partials.load(Ordering::Relaxed);
@@ -1151,8 +1151,7 @@ impl ChainIndex {
     /// worker's holdings change in total. `Err(AtCap)`, with the run as it was, where the arena
     /// or the slab is at its end.
     fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
-        let run = self.slab.run(run_id);
-        let coverage = self.slab.coverage(run_id);
+        let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
         let block = run.block.load(Ordering::Relaxed);
@@ -1231,8 +1230,8 @@ impl ChainIndex {
             };
             self.arena.array_retain(block);
             self.arena.array_retain(engine);
-            let suffix = self.slab.run(suffix_id);
-            coverage.copy_into(self.slab.coverage(suffix_id), words);
+            let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
+            coverage.copy_into(suffix_coverage, words);
             for &(_, child, _) in &moved {
                 self.slab
                     .run(child)
@@ -1861,8 +1860,7 @@ impl ChainIndex {
         block_start: usize,
         pending: &mut Vec<Placed>,
     ) -> Result<Option<(u32, u32)>, AtCap> {
-        let run = self.slab.run(run_id);
-        let coverage = self.slab.coverage(run_id);
+        let (run, coverage) = self.slab.run_and_coverage(run_id);
         let head = remaining[0].content_hash.0;
         let children = run.children.load(Ordering::Relaxed);
         if let Some(found) = self

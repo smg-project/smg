@@ -35,10 +35,14 @@
 //!   ahead of its rows and the others inside themselves, and the staged
 //!   pass decides, as it does under the draw's floor and behind a draw
 //!   that keeps nobody.
-//! - **A look at a side's rows that opens no set reads the places' rows**
+//! - **A look at a list's rows that opens no set reads the places' rows**
 //!   ([`rows`]): a pair's list of open decodes, the decodes whose classes
 //!   its all-vetoed rule opens, and what its prefill side's shed says of
-//!   the prefills.
+//!   the prefills. So do the two looks ahead of a pass: whether a row
+//!   carries a veto the all-vetoed rule lifts, and whether every report
+//!   is current under an age limit, where a decision is taken by rank. A
+//!   row at no place opens no pass of that rule and sends no request to
+//!   the whole pass.
 //!
 //! **A pin outside the places.** A sessions rule reads a pin whose worker
 //! is outside the places as it reads a pin whose worker a filter refuses.
@@ -77,10 +81,11 @@ pub(super) const fn stated(cx: &Constraints<'_>) -> bool {
 }
 
 /// The rows the request may take, in the pool's order: every row, or the
-/// rows at the places it is held to. The form of a look at a side's rows
+/// rows at the places it is held to. The form of a look at a list's rows
 /// that opens no set: a pair's list of open decodes, the decodes whose
-/// classes its all-vetoed rule opens, and what its prefill side's shed
-/// says of the prefills.
+/// classes its all-vetoed rule opens, what its prefill side's shed says
+/// of the prefills, and the two looks ahead of a pass, of the all-vetoed
+/// rule's vetoes and of the reports' age.
 pub(super) fn rows<'a>(
     candidates: &'a [Candidate],
     cx: &Constraints<'a>,

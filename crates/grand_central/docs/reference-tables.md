@@ -193,6 +193,8 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
 | The tenant ids that a spec's `tenants` lists | 1,024, and the key `"*"` beside them |
+| The decisions a second through one counter of a rate limit: one tenant's, or the one of a limit `by: admission` | No faster with more threads: a counter stands under one lock |
+| The turns a second out of an engine's holds | One lock keeps the order of an engine's tickets, so their turns are handed out one at a time |
 
 [Limits of the service](guarantees.md#limits-of-the-service) lists the other limits on the controller's calls.
 

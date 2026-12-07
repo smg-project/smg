@@ -40,8 +40,8 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, HealthAnswer, LoadSource,
-        ZmqLink,
+        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
+        HealthAnswer, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -653,6 +653,7 @@ enum Back {
         base_url: String,
         runtime: RuntimeType,
         client: OnceCell<Option<Arc<BackendClient>>>,
+        failed: FailedConnects,
     },
 }
 
@@ -679,6 +680,7 @@ impl Fronted {
             base_url: base_url.to_string(),
             runtime,
             client: OnceCell::new(),
+            failed: FailedConnects::default(),
         };
         Self { front, back }
     }
@@ -702,24 +704,33 @@ impl Fronted {
     /// engine that speaks the wire keeps the client. One that does not is
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
-    /// that fails, or an ask the channel itself ends, is the error: nothing
-    /// is kept, and the next call tries again.
+    /// that fails, or an ask the channel itself ends, is the error, also of
+    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
+    /// the next call tries again.
     async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
         let Back::Made {
             base_url,
             runtime,
             client,
+            failed,
         } = &self.back
         else {
             return Ok(self.standing().flatten());
         };
+        let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
+            if let Some(reason) = failed.since(failed_before) {
+                return Err(reason);
+            }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
-            let stock = connect_stock_grpc(base_url, *runtime).await?;
+            let stock = match connect_stock_grpc(base_url, *runtime).await {
+                Ok(stock) => stock,
+                Err(reason) => return Err(failed.record(reason)),
+            };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
@@ -729,7 +740,7 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::Lost(reason) => Err(reason),
+                Asked::Lost(reason) => Err(failed.record(reason)),
             }
         });
         made.await.cloned()
@@ -1515,6 +1526,55 @@ mod tests {
                 "{refusal}"
             );
             assert!(backend_client_if_initialized(&worker).unwrap().is_none());
+        }
+    }
+
+    /// The first requests that queue behind a connect that fails take its
+    /// failure: one connect between them, where each queued request dialed
+    /// again and waited out a connect of its own. The next request connects
+    /// anew. The listener holds each connection unanswered a while, then
+    /// closes it, so the back's health ask is ended by the channel.
+    #[tokio::test]
+    async fn the_requests_queued_behind_a_failed_connect_take_its_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("grpc://{}", listener.local_addr().unwrap());
+        let accepts = AtomicUsize::new(0);
+        let server = async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(socket);
+            }
+        };
+        let worker = hosted(&url, RuntimeType::TokenSpeed);
+        let refused = |refusal: Option<WorkerError>| {
+            let refusal = refusal.expect("no engine answers").to_string();
+            assert!(
+                refusal.contains("the gateway's client behind the host's connection"),
+                "{refusal}"
+            );
+        };
+        let requests = async {
+            let (first, second, third) = tokio::join!(
+                get_backend_client(&worker),
+                get_backend_client(&worker),
+                get_backend_client(&worker),
+            );
+            for refusal in [first, second, third] {
+                refused(refusal.err());
+            }
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+            refused(get_backend_client(&worker).await.err());
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        };
+
+        tokio::select! {
+            () = server => panic!("the listener serves until the requests end"),
+            () = requests => {}
         }
     }
 

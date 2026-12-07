@@ -82,8 +82,9 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
   The gateway's answer is kept.
   A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3 ([what each call does](service.md#what-each-call-does)), and the session pins they list behind them.
   The link of the reference client (`service/client/link.rs`) lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
-  A hello says whether it and its pages state all its gateway holds (`Hello.resume`), and the reference link says so where its list is whole.
-  Behind one that says so on protocol 3 and counts nothing, a controller releases each dispatched side it still holds of that gateway.
+  A hello says whether it and its pages state all its gateway holds (`Hello.resume`).
+  The reference link says so where its list is whole and no request of its host waits on a ticket.
+  Behind one that says so on protocol 3 and counts nothing, a controller drops each ticket and releases each dispatched side it still holds of that gateway.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
   It says the veto of its own circuit breaker there
 
@@ -98,8 +99,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 
 - `GetSnapshot`, `Explain`: served by the leader;
   `Explain` only for decisions that were sampled.
-  A standby that is synced with its leader's log answers three slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own cache index's summary.
-  It refuses a request that names the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
+  A standby that is synced with its leader's log answers four slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own plugins and cache index's summary.
+  It refuses a request that asks the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
 
 - `StepDown`: served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more.
   A named successor steps first: the wait is for that standby, and its name ends each standby's stream.
@@ -468,7 +469,7 @@ Four steps, each small:
    The store takes a decided change only where the record it was decided over still stands at the revision the keeper read, tested under the membership lock: a write that landed between the two is never written over, and the keeper reads no record behind the refusal.
 
    A first copy is cut from the objects in the keeper's turn, the last part of step 2.
-   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, a key's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
+   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, the same worker's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
 
    A change the store refuses lays nothing new: a refused write reads no record of the store, and a refused removal leaves its object as it stood.
    A record with no object waits for a cut laid whole, and its key's registration through the keeper is refused until then.
@@ -483,6 +484,13 @@ Four steps, each small:
    Once that release returns, the caught unwinding is resumed.
 
    A change that moves a fact the object holds builds the object again: the new object takes the standing one's place under its id, with its running state, as the code that keeps the objects does today for a record that changed.
+
+   A key's next life is laid so too, at a leader's write and at a follower's event.
+   Its object takes the old life's place in the registry, with that object's running state, and its record takes a new id.
+
+   The status that the store's rule hands on is the old life's for the same worker, and pending for another worker's next life or behind a drain.
+   A next life that starts pending starts anew in the registry's own write of the replacement.
+   Under the object's lock its probes are counted anew, and it reads pending unless a drain marks it.
 2. A standby applies the leader's events to its own worker objects **[built]**.
    A call reads the record that stands from the worker objects **[built]**.
    A gateway's watcher hands its watch's events to its own worker objects **[built]**.

@@ -213,10 +213,12 @@ impl<'a> BesideAPair<'a> {
     /// profile, or two that are named alike ([`HoldersNamed`]), or the
     /// validator refuses the document.
     ///
-    /// A canary's profile counts for no model here. The engine takes a
-    /// canary only where its profile decides over the rows named for its
-    /// own binding's profile ([`Engine::decides_a_share`]), so it reads
-    /// the table that profile is named by.
+    /// A canary's profile counts for no model here. Two bindings share a
+    /// request only under a document that matches by a fact of the
+    /// request. The engine takes a canary there only where its profile
+    /// decides over the rows named for its own binding's profile
+    /// ([`Engine::decides_a_share`]), so it reads the table that profile
+    /// is named by.
     ///
     /// A profile that no binding names counts for no model either. A
     /// request that names its profile ([`Engine::allow_override`]) is

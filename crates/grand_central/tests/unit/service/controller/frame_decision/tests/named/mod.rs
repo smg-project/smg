@@ -18,7 +18,7 @@ use super::{
     shed_of, side_member, staged, Shed, GATEWAY, OTHER, PAIRED,
 };
 use crate::{
-    document::spec::PolicySpec,
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, ShedReason},
         framework::Filter,
@@ -376,6 +376,65 @@ fn a_number_is_not_read_under_a_binding_that_names_no_target_source() {
     assert_eq!(named(Some(2)).len(), 4, "the number holds no frame");
     assert_eq!(named(Some(u32::MAX)).len(), 4, "and sheds none");
     assert_eq!(named(None).len(), 4);
+}
+
+/// Under a spec one of whose bindings matches by a fact of the request, a
+/// frame's number is read off the binding its own facts find. A long
+/// prompt's binding names a target source and a short prompt's names none,
+/// and both place by turns. Each long prompt's frame goes to the worker at
+/// its number, and a number past the workers sheds it under
+/// `target-worker`. Sixteen short prompts' frames that name one place
+/// rotate over the list, and a number past the workers sheds none.
+#[test]
+fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
+           "routing_key":{"sources":[{"header":"x-talk"},
+             {"header":"x-smg-target-worker","target":true}]}},
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let store = Arc::new(MemoryStore::new());
+    let spec = spec.expect("the document validates");
+    store.apply(spec).expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let objects = holder(&store);
+    let member = |name: &'static str| {
+        (
+            name,
+            side_member(&store, &objects, name, Role::Single, None),
+        )
+    };
+    let members = ["s0", "s1", "s2", "s3"].map(member);
+    let order = list_order(&objects, Role::Single, &members);
+    let now = Instant::now();
+    // Sixteen frames of `tokens` token ids that name `number`, answered.
+    let sixteen = |tokens: u32, number: u32| -> Vec<Decision> {
+        let turns = (1..=16).map(|n| {
+            let mut frame = naming(frame_for(PAIRED, n, u64::from(n)), number);
+            let facts = frame.facts.as_mut().expect("the frame's facts");
+            facts.prompt_tokens = tokens;
+            served(&store, &objects, frame, GATEWAY, (now, now), None)
+        });
+        turns.collect()
+    };
+    for (place, &worker) in (0..).zip(&order) {
+        let long = sixteen(8, place);
+        let held = long.iter().all(|answer| first(answer) == Some(worker));
+        assert!(held, "a long prompt that names {place}");
+    }
+    let past = sixteen(8, 4);
+    let missed = past.iter().all(|answer| shed_of(answer) == MISSED);
+    assert!(missed, "a long prompt past the workers");
+    let turns = |number: u32| -> BTreeSet<WorkerId> {
+        let picked = |answer: &Decision| first(answer).expect("a pick");
+        sixteen(7, number).iter().map(picked).collect()
+    };
+    assert_eq!(turns(2).len(), 4, "the number holds no short prompt");
+    assert_eq!(turns(u32::MAX).len(), 4, "and sheds none");
 }
 
 /// A frame that stands alone at a side's phase counts over the list of its

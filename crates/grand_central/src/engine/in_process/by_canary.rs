@@ -21,6 +21,21 @@
 //! answered by them here: the canary's whole decision follows the key's
 //! pin itself.
 //!
+//! **Rows of its own.** A canary profile may read who holds a prompt
+//! behind a binding's own profile that reads none
+//! ([`Canary::holds_alone`](crate::engine::framework::Canary::holds_alone)).
+//! The list's table of holders is then read by the canary profile's
+//! words. A request the canary takes is named its holders from it, and its
+//! send is kept for the next. A request the canary leaves is named none,
+//! states no overlap and leaves nothing of where its prompt went: the
+//! binding's own profile reads none of it. Its list keeps, in the shadow's
+//! place, the word of a request that is named its holders by the request
+//! ([`Engine::left_by`]). So it is decided where such a request is
+//! ([`with_shadow::decide`](super::with_shadow::decide)), and this file
+//! holds nothing for it. The canary's profile so learns of the sends it
+//! decided, and of every other prompt from the workers' cache events
+//! alone.
+//!
 //! **What it leaves as it was.** The answer is a live decision's: its
 //! caller issues its lease, its trace names the canary profile, and the
 //! lease's words are told as every lease's are. The prompt is handed on

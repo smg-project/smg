@@ -530,6 +530,10 @@ fn asked_over<'m, const N: usize>(
         let charged = by == Entry::SettlingBeside;
         return asked_beside(own, facts, pools, (late, asker), charged, loads, now);
     }
+    debug_assert!(
+        by != Entry::SettlingBeside,
+        "a controller's entry that charged its request hands an asker's word"
+    );
     // No lease's word would end a booking here.
     match super::super::admitted::unleased(own, facts, pools, late, None, loads, now) {
         Some(refused) => Step::Answer(refused),

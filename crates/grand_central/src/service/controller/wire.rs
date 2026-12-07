@@ -1135,7 +1135,7 @@ const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
 
 /// A redacted snapshot row, with its age at the take's clock.
 pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto::WorkerRow {
-    let mut told = super::worker_wire::row(row);
+    let mut told = super::workers::worker_wire::row(row);
     told.admitted_age_ms = super::replication::age_ms(now, row.admitted_at);
     told
 }

@@ -477,6 +477,30 @@ impl GossipController {
         }
     }
 
+    /// The entry a failed probe of `probed` broadcasts, made from `entry`,
+    /// the member's entry as the table holds it behind the probe:
+    /// `Suspected`, or `Down` where the probe read it `Suspected`, one
+    /// version past the entry the probe read. `None` where `entry` no
+    /// longer stands at the version and status the probe read (a word the
+    /// table took while the probe ran stands, and the next round probes the
+    /// member again while it is still one to probe) or where `entry` is
+    /// already `Down` or `Leaving`, so a failed probe never turns `Down` or
+    /// `Leaving` back into `Suspected`.
+    pub(crate) fn probe_verdict(entry: &NodeState, probed: &NodeState) -> Option<NodeState> {
+        if entry.version != probed.version || entry.status != probed.status {
+            return None;
+        }
+        let next_status = match status_of(entry) {
+            NodeStatus::Init | NodeStatus::Alive => NodeStatus::Suspected,
+            NodeStatus::Suspected => NodeStatus::Down,
+            NodeStatus::Down | NodeStatus::Leaving => return None,
+        };
+        let mut verdict = entry.clone();
+        verdict.status = next_status as i32;
+        verdict.version = verdict.version.saturating_add(1);
+        Some(verdict)
+    }
+
     async fn connect_to_peer(&self, peer: NodeState) -> Result<()> {
         log::debug!("Connecting to peer {} at {}", peer.name, peer.address);
 
@@ -549,7 +573,7 @@ impl GossipController {
                     // Broadcast only the unreachable node's status is enough.
                     if let Some(unreachable_node) = target
                         .remove(&peer_name)
-                        .and_then(|node| Self::unreachable_verdict(&node))
+                        .and_then(|entry| Self::probe_verdict(&entry, &peer))
                     {
                         // Broadcast target nodes should include self.
                         let target_nodes: Vec<NodeState> = target
@@ -592,23 +616,6 @@ impl GossipController {
         log::debug!("Successfully connected to peer {}", peer_addr);
 
         Ok(())
-    }
-
-    /// The failure verdict for an unreachable member: `Alive` (or `Init`)
-    /// becomes `Suspected`, `Suspected` becomes `Down`, each one version up.
-    /// A member already held `Down` or `Leaving` gets no verdict, so a probe
-    /// that failed while a leave or another peer's `Down` verdict landed does
-    /// not turn `Leaving` or `Down` back into `Suspected`.
-    pub(crate) fn unreachable_verdict(node: &NodeState) -> Option<NodeState> {
-        let next_status = match status_of(node) {
-            NodeStatus::Init | NodeStatus::Alive => NodeStatus::Suspected,
-            NodeStatus::Suspected => NodeStatus::Down,
-            NodeStatus::Down | NodeStatus::Leaving => return None,
-        };
-        let mut verdict = node.clone();
-        verdict.status = next_status as i32;
-        verdict.version = verdict.version.saturating_add(1);
-        Some(verdict)
     }
 
     /// Whether `node` is one to probe: another node, neither `Down` nor

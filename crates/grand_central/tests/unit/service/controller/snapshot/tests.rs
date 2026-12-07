@@ -20,26 +20,29 @@ use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, gateway_name, health_row, in_turn, lease_row, records, served, stands, taken, Held,
-    Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS,
-    SESSION_KEYS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, health_row, in_turn, lease_row, plugin_row, plugin_rows, records, stands,
+    taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES,
+    LEASE_ROWS, PLUGINS_BYTES, SESSION_KEYS, SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
-    document::operator::snapshot::without_userinfo,
+    document::{operator::snapshot::without_userinfo, spec::Digest},
     engine::{
         decision::{Target, Targets},
         sticky_sessions::SessionVerdict,
         view::{Session, WorkerId},
     },
+    plugins::shared::Shown,
     service::{
         controller::{
             decide::{Streams, MAX_STREAMS},
             gateways::{tests::leading, Gateways, SpecAnswer},
             policy::generations::{tests::LEAST_LOAD, Format, Generations},
             replication::{election::LeasePlace, tests::journaled_from},
-            watch_workers::{fill_within, PAGE_BYTES},
-            worker_wire,
+            workers::{
+                watch_workers::{fill_within, PAGE_BYTES},
+                worker_wire,
+            },
         },
         proto::{self, snapshot_request::Slice},
     },
@@ -54,6 +57,7 @@ use crate::{
 
 mod health_and_loads;
 mod leases_slice;
+mod plugins_slice;
 mod sessions;
 
 /// The rows slice alone: every model, no limit.
@@ -63,6 +67,7 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     loads: false,
     leases: false,
     spec: false,
+    plugins: false,
     gateways: false,
     kv_index: false,
     sessions: Vec::new(),
@@ -178,8 +183,8 @@ fn url(n: usize) -> String {
 }
 
 /// The slices of the contract, by the contract's own text: a slice
-/// added there fails this until the table holds it, and is then refused
-/// by name until a step serves it.
+/// added there fails this until the table holds it, and the query does
+/// not build until a step says how a request asks it.
 #[test]
 fn the_table_holds_every_slice_of_the_contract_in_its_order() {
     const CONTRACT: &str = include_str!(concat!(
@@ -197,34 +202,47 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
     assert_eq!(table.len(), 9);
 }
 
-/// A slice this build does not serve is refused by its name, alone or
-/// beside a served one, and named once however often it is asked. A
-/// request that names no slice asks for every one, and is refused by the
-/// name of the one not served.
+/// Every slice of the contract is served: a request that names one asks
+/// it and no other, the plugins' among them, alone or beside another and
+/// however often it is named. A request that names no slice asks for
+/// every one, and the sessions' by the keys it states: with none stated
+/// it asks the other eight. Named, the sessions slice keeps its rule, and
+/// a key its rules refuse is refused under no name too.
 #[test]
-fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
-    const SERVED: &str = "it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS";
-    let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved, [Slice::Plugins]);
-    let plugins = format!("slices: this build does not serve SLICE_PLUGINS: {SERVED}");
-    let requests = [
-        naming(&[Slice::Plugins]),
-        naming(&[Slice::Workers, Slice::Plugins]),
-        naming(&[Slice::Plugins, Slice::Spec, Slice::Plugins]),
-    ];
-    for request in requests {
-        let refused = asked(request).expect_err("refused");
-        assert_eq!(
-            (refused.code(), refused.message()),
-            (Code::Unimplemented, plugins.as_str())
-        );
+fn a_request_that_names_no_slice_asks_every_one_and_the_sessions_by_its_keys() {
+    for slice in SLICES {
+        if slice == Slice::Sessions {
+            continue;
+        }
+        let alone = asked(naming(&[slice])).expect("a slice this build serves");
+        for other in SLICES {
+            assert_eq!(alone.asks(other), other == slice, "{slice:?}: {other:?}");
+        }
     }
-    let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
-    assert_eq!(every.code(), Code::Unimplemented);
-    assert_eq!(
-        every.message(),
-        format!("slices: none named is every slice, and this build does not serve SLICE_PLUGINS: {SERVED}")
-    );
+    let twice = naming(&[Slice::Plugins, Slice::Workers, Slice::Plugins]);
+    let twice = asked(twice).expect("the plugins beside the worker rows");
+    assert!(twice.asks(Slice::Plugins) && twice.asks(Slice::Workers));
+    assert!(!twice.asks(Slice::Spec));
+
+    let every = asked(proto::SnapshotRequest::default()).expect("no slice named is every slice");
+    for slice in SLICES {
+        assert_eq!(every.asks(slice), slice != Slice::Sessions, "{slice:?}");
+    }
+    let keyed = proto::SnapshotRequest {
+        session_keys: vec![7, 9],
+        ..proto::SnapshotRequest::default()
+    };
+    let keyed = asked(keyed).expect("the keys stated ask the sessions");
+    assert!(SLICES.into_iter().all(|slice| keyed.asks(slice)));
+
+    let unkeyed = asked(naming(&[Slice::Sessions])).expect_err("refused");
+    assert_eq!(unkeyed.code(), Code::InvalidArgument);
+    let zero = proto::SnapshotRequest {
+        session_keys: vec![0],
+        ..proto::SnapshotRequest::default()
+    };
+    let zero = asked(zero).expect_err("refused");
+    assert_eq!(zero.message(), "session_keys: 0 is no session's value");
 }
 
 /// A number that names no slice is the caller's error, by the field:
@@ -345,9 +363,6 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");
-    request.slices = vec![Slice::Plugins.into()];
-    let refused = asked(request.clone()).expect_err("refused");
-    assert!(refused.message().starts_with("slices: "), "{refused:?}");
     request.slices = vec![Slice::Sessions.into()];
     let refused = asked(request.clone()).expect_err("refused");
     assert!(refused.message().starts_with("models: "), "{refused:?}");
@@ -1050,6 +1065,7 @@ fn three(limit: usize) -> SnapshotQuery {
         loads: true,
         leases: false,
         spec: false,
+        plugins: false,
         gateways: false,
         kv_index: false,
         sessions: Vec::new(),

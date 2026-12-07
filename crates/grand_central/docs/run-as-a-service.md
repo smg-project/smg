@@ -85,7 +85,8 @@ A worker that a call registered is gone until a caller registers it again.
 
 A gateway that was connected before the restart keeps the worker list it had.
 It decides its requests by itself until the controller's new list has settled.
-In the first moments after the restart, the controller can refuse a request for which it has no worker yet.
+A request that waits in a hold keeps waiting until then, or until its own wait ends.
+A request for a model that still has no worker once the list has settled is refused then.
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
@@ -272,9 +273,7 @@ The controller keeps one count for all its gateways together, and charges each r
 A gateway's own engine charges the requests that the gateway decides by itself.
 A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
 
-A budget for one kind of token works there too, for single requests and prefill-decode pairs.
-For an encode request it does not work there yet.
-The controller refuses a spec that sets one in an admission that is on and that an `epd` binding names.
+A budget for one kind of token works there too, for each request that the controller decides.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
@@ -317,7 +316,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Limit one kind of token for an encode request | The controller refuses such a budget in an admission that is on and that an `epd` binding names. A gateway with no controller keeps one. |
 | Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding. It takes the field on a `single` binding. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |

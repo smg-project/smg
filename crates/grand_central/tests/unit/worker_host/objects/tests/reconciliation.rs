@@ -272,8 +272,12 @@ fn a_cut_laid_whole_lays_the_status_of_both_kept_and_replaced_objects() {
     assert_eq!(replica.told(), [("status", id_a)]);
 }
 
+/// A new incarnation of a key is laid in the old object's place. The
+/// address keeps its id in the registry, the new object takes the running
+/// state of the one that stood, and the registry tells one replacement.
+/// The old row's entry leaves, and the new row's stands under that id.
 #[test]
-fn a_new_incarnation_of_a_key_drops_the_old_object_and_builds_one_under_a_new_id() {
+fn a_new_incarnation_of_a_key_is_laid_in_the_old_objects_place_with_its_running_state() {
     let mut replica = Replica::new();
     let old = replica.write(facts(A, 1));
     let (old_id, before) = (replica.id(A), replica.at(A));
@@ -282,21 +286,22 @@ fn a_new_incarnation_of_a_key_drops_the_old_object_and_builds_one_under_a_new_id
     let new = replica.write(facts(A, 2));
     assert_ne!(old, new);
     let new_id = replica.id(A);
-    assert_ne!(old_id, new_id);
-    assert_eq!(replica.at(A).load(), 0, "nothing of the old object runs on");
+    assert_eq!(old_id, new_id, "the registry's id of the address");
+    assert!(!Arc::ptr_eq(&before, &replica.at(A)), "another object");
+    assert_eq!(
+        replica.at(A).load(),
+        1,
+        "what ran on the old object runs on"
+    );
     assert_eq!(replica.objects.len(), 1);
     assert_eq!(replica.objects.object(old), None);
-    assert_eq!(replica.objects.standing(&old_id), None);
     assert_eq!(replica.objects.object(new), Some(new_id.clone()));
     let row = replica
         .objects
         .standing(&new_id)
         .map(|standing| standing.row);
-    assert_eq!(row, Some(new));
-    assert_eq!(
-        replica.told(),
-        [("removed", old_id), ("registered", new_id)]
-    );
+    assert_eq!(row, Some(new), "the id's one row is the new one");
+    assert_eq!(replica.told(), [("replaced", new_id)]);
 }
 
 /// Models another writer of the registry set on a standing object read

@@ -785,7 +785,7 @@ impl EncodeLists<'_> {
             // A request that states none pays one test. A request of the
             // labels' road comes with its demand judged, among the workers
             // its labels left: its sides are a part of their lists where it
-            // states one, as any request's are ([`PairPools::part`]).
+            // states one, as any encode request's are ([`PairPools::part`]).
             let met;
             let mut unmet = None;
             let ([prefill_cx, decode_cx, encode_cx], part) = match held {

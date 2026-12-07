@@ -1135,6 +1135,10 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
 /// holds such a host's bindings to one key by their rules alone. So the
 /// stock catalog refuses the key, by the path of the binding that states
 /// it. It takes the key in a document that states no request field.
+///
+/// A target source of a key that is taken is taken with it. Beside a match
+/// by a request's estimated uncached tokens it has cases of its own
+/// ([`a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it`]).
 #[test]
 fn a_routing_key_beside_a_request_match_is_taken_where_its_host_keys_by_the_binding() {
     const KEY: &str = "a routing key in a document that matches by a fact of the request";
@@ -1169,24 +1173,112 @@ fn a_routing_key_beside_a_request_match_is_taken_where_its_host_keys_by_the_bind
         let over = document(asking).validate_in(&placing, &[]);
         assert!(over.is_ok(), "{:?}", over.err());
     }
-    // A target source stays refused in a key that is taken, by its own
-    // path: the number a request names its worker by is read of the model
-    // alone. The same key validates under a match by the model alone.
+    // A target source is taken with a key that is taken: the number a
+    // request names its worker by is read off the binding that takes the
+    // request. Where the key is refused, its refusal stands ahead of the
+    // source's. The same key validates under a match by the model alone.
     let named = concat!(
         r#"{"profile":"second","routing_key":{"sources":["#,
         r#"{"header":"x-routing-key"},{"header":"x-target","target":true}]}}"#
     );
-    let beside = document(&format!("{sized},{named}")).validate_in(&by_binding, &[]);
+    let beside = format!("{sized},{named}");
+    let over = document(&beside).validate_in(&by_binding, &[]);
+    assert!(over.is_ok(), "{beside}: {:?}", over.err());
     assert_eq!(
-        beside.err(),
+        document(&beside).validate().err(),
         Some(SpecError::NotInBuild {
-            path: "bindings[1].routing_key.sources[1].target".to_owned(),
-            what: "a target source in a document that matches by a fact of the request",
+            path: "bindings[1].routing_key".to_owned(),
+            what: KEY,
         })
     );
     for catalog in [&by_binding, &StageRegistry::builtin()] {
         let alone = document(named).validate_in(catalog, &[]);
         assert!(alone.is_ok(), "{:?}", alone.err());
+    }
+    // A host of the placing calls takes the source beside a match by the
+    // prompt's size too.
+    #[cfg(feature = "in-process")]
+    {
+        let placing = StageRegistry::builtin().asking_by_placing_calls();
+        let sized = document(&beside).validate_in(&placing, &[]);
+        assert!(sized.is_ok(), "{beside}: {:?}", sized.err());
+    }
+}
+
+/// A target source beside a match by a request's estimated uncached
+/// tokens, over a catalog whose host takes the estimate. The number is
+/// read off the key of the binding that a request's whole prompt finds,
+/// and a request that carries it takes no estimate. So the source is taken
+/// where each binding that the estimate can give a request names the
+/// source of the binding that the request's whole prompt finds, or none.
+///
+/// The first binding matches by the estimate, and the second takes what it
+/// leaves. Under a lower end the whole prompt finds the first, and the
+/// estimate may go on to the second: a source on the second alone, or one
+/// of another header there, is refused by its own path. Under an upper end
+/// the estimate may give the first a request whose whole prompt goes on to
+/// the second: a source on the first alone is refused. With both ends
+/// stated each of the two is refused so. Where no binding takes what the
+/// first leaves, a whole prompt over its upper end finds none: its source
+/// is refused too.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin().asking_by_placing_calls();
+    // A key that reads its request's number in `header`.
+    let numbered = |header: &str| {
+        let key = r#"{"header":"x-routing-key"}"#;
+        format!(r#","routing_key":{{"sources":[{key},{{"header":"{header}","target":true}}]}}"#)
+    };
+    let (target, other) = (numbered("x-target"), numbered("x-other"));
+    let (target, other) = (target.as_str(), other.as_str());
+    let plain = r#","routing_key":{"sources":[{"header":"x-routing-key"}]}"#;
+    // The first binding, within `bound`, with the text of its key.
+    let estimated = |bound: &str, key: &str| {
+        let asks = format!(r#"{{"model":"m","uncached_tokens":{{{bound}}}}}"#);
+        format!(r#"{{"match":{asks},"profile":"first"{key}}}"#)
+    };
+    let refused = |at: usize| {
+        Some(SpecError::NotInBuild {
+            path: format!("bindings[{at}].routing_key.sources[1].target"),
+            what: CHOSEN,
+        })
+    };
+    let (lower, upper, both) = (r#""min":8"#, r#""max":8"#, r#""min":4,"max":8"#);
+    for (bound, first, second, lacks) in [
+        // One source on both: whichever the estimate gives the request.
+        (lower, target, target, None),
+        (upper, target, target, None),
+        (both, target, target, None),
+        // A lower end: the whole prompt finds the first.
+        (lower, target, plain, None),
+        (lower, target, "", None),
+        (lower, plain, target, refused(1)),
+        (lower, "", target, refused(1)),
+        (lower, target, other, refused(1)),
+        // An upper end: the whole prompt goes on to the second.
+        (upper, plain, target, None),
+        (upper, "", target, None),
+        (upper, target, plain, refused(0)),
+        (upper, target, "", refused(0)),
+        (upper, target, other, refused(0)),
+        // Both ends: each binding is the estimate's for some request.
+        (both, target, plain, refused(0)),
+        (both, plain, target, refused(1)),
+    ] {
+        let bindings = format!(
+            r#"{},{{"profile":"second"{second}}}"#,
+            estimated(bound, first)
+        );
+        let over = document(&bindings).validate_in(&placing, &[]);
+        assert_eq!(over.err(), lacks, "{bindings}");
+    }
+    // No binding takes what the first leaves.
+    for (bound, lacks) in [(upper, refused(0)), (both, refused(0)), (lower, None)] {
+        let alone = estimated(bound, target);
+        let over = document(&alone).validate_in(&placing, &[]);
+        assert_eq!(over.err(), lacks, "{alone}");
     }
 }
 

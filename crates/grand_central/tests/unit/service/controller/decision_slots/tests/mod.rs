@@ -53,9 +53,8 @@ use crate::{
                 journaled_at,
                 standby::{self, Lag, LagWriter},
             },
-            watch_workers::Feed,
             wire::{self, Checked},
-            worker_objects::WorkerObjects,
+            workers::{watch_workers::Feed, worker_objects::WorkerObjects},
         },
         elector::{Elector, TickOutcome, TERM_CEILING},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
@@ -85,6 +84,7 @@ impl DecisionSlots {
 pub(crate) mod admitted;
 #[path = "deciders/busy.rs"]
 mod busy;
+mod canary_holders;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;

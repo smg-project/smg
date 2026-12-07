@@ -1641,10 +1641,10 @@ def services(documents: list[dict]) -> dict[str, dict]:
 
 
 @needs_helm
-def test_an_admin_host_without_an_admin_port_is_refused_at_render():
-    """A host without the port fails at the gateway's start; the chart refuses
-    it where the values are written."""
-    assert "router.adminPort" in render_error("router.adminHost=0.0.0.0")
+def test_an_admin_host_without_an_admin_port_renders_as_no_host():
+    """A host without the port renders what no host renders: --admin-host goes
+    out only with --admin-port, so the gateway never reads a host alone."""
+    assert render("router.adminHost=0.0.0.0")[0] == render()[0]
 
 
 LISTENER_PORT_KEYS = ("router.port", "router.metrics.port", "router.mesh.port")
@@ -2001,17 +2001,35 @@ def test_admission_config_maps_mount_whole_and_render_their_flags():
             "router.priorityScheduler.configMap.name=smg-scheduler",
             "router.priorityScheduler.enabled",
         ),
-        (
-            "router.tenantRateLimit.configMap.name=smg-rate-limit",
-            "router.tenantRateLimit.enabled",
-        ),
     ],
 )
 def test_admission_config_the_gateway_would_refuse_or_ignore_is_refused_at_render(setting, words):
     """The rate limit enabled without its YAML fails at the gateway's start,
-    and a limits or scheduler table without its flag is ignored with a
-    warning; the chart refuses all three where the values are written."""
+    and a scheduler table without the scheduler is ignored with a warning;
+    the chart refuses both where the values are written."""
     assert words in render_error(setting)
+
+
+@needs_helm
+def test_a_rate_limit_config_map_without_the_flag_renders_its_file_alone():
+    """Values may name the limits ConfigMap ahead of the flag: it is mounted
+    and its file flag renders without --tenant-rate-limit-enabled, which the
+    gateway reads as the limit off."""
+    _, documents = render("router.tenantRateLimit.configMap.name=smg-rate-limit")
+    pod = router_pod(documents)
+    args = pod["spec"]["containers"][0]["args"]
+    assert "--tenant-rate-limit-enabled" not in args
+    assert (
+        args[args.index("--tenant-rate-limit-config") + 1] == "/etc/smg/rate-limit/rate-limit.yaml"
+    )
+    mounts = {m["name"]: m for m in pod["spec"]["containers"][0]["volumeMounts"]}
+    assert mounts["rate-limit"] == {
+        "name": "rate-limit",
+        "mountPath": "/etc/smg/rate-limit",
+        "readOnly": True,
+    }
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert volumes["rate-limit"] == {"name": "rate-limit", "configMap": {"name": "smg-rate-limit"}}
 
 
 @needs_helm

@@ -977,8 +977,8 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
 /// and a free one does not keep the pool from the rule. Under a binding
 /// that sheds both are refused as saturated. Where the one place holds
 /// a decode that is not ready, a decode outside it that is over its
-/// thresholds or doubted takes nothing: the rule looks at every row of
-/// the side and the pair is refused at the place's own stage, under
+/// thresholds or doubted takes nothing: the rule reads the side's
+/// places and the pair is refused at the place's own stage, under
 /// either word. The gateway's classic router counts only the decodes
 /// its request's rule admits when it lifts a decode pool, and pairs
 /// among those

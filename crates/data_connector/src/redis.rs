@@ -21,8 +21,8 @@ use crate::{
     config::RedisConfig,
     context::current_extra_columns,
     core::{
-        make_item_id, ConditionalStore, Conversation, ConversationId, ConversationItem,
-        ConversationItemId, ConversationItemResult, ConversationItemStorage,
+        id_held_by_another_record, make_item_id, ConditionalStore, Conversation, ConversationId,
+        ConversationItem, ConversationItemId, ConversationItemResult, ConversationItemStorage,
         ConversationItemStorageError, ConversationMetadata, ConversationResult,
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
@@ -1268,59 +1268,60 @@ impl RedisResponseStorage {
         Ok(fields)
     }
 
-    /// The writes that go with a stored response besides its hash: one key
-    /// per output item id (with the response's retention) and the hash's
-    /// expiry.
-    fn index_writes(&self, pipe: &mut redis::Pipeline, key: &str, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        let response_id_str = response.id.0.as_str();
-        let retention = self.store.retention_seconds();
-        if !sr.is_skipped("raw_response") {
-            for item_id in output_item_ids(&response.raw_response) {
-                let item_key = self.output_item_key(item_id);
-                match retention {
-                    Some(seconds) => {
-                        pipe.set_ex(item_key, response_id_str, seconds);
-                    }
-                    None => {
-                        pipe.set(item_key, response_id_str);
-                    }
-                }
-            }
-        }
-        if let Some(seconds) = retention {
-            pipe.expire(key, seconds as i64);
-        }
-    }
-
-    /// One run of [`store_if_open_script`] on the hash under `key`, answered
-    /// with the script's verdict: the output-item keys of `raw_response` go
-    /// with the hash as the further keys, then the response id they point
-    /// at, the retention and the hash's `fields`.
-    async fn write_if_open(
+    /// One run of `script` (a script of [`store_script`]) on the hash under
+    /// `key`, answered with the script's verdict: the output-item keys of
+    /// `raw_response` go with the hash as the further keys, and the index of
+    /// the `identifier` entry (its key and score; none: no entry) last; then
+    /// the tenant check (`writer`, the tenant of the write; none: no check),
+    /// the response id they point at, the retention and the hash's `fields`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one run of a store script: its keys and arguments, each named"
+    )]
+    async fn write_record(
         &self,
+        script: &redis::Script,
         conn: &mut Connection,
         key: &str,
         response_id: &str,
         raw_response: &Value,
         fields: &[(&str, String)],
+        writer: Option<Option<&str>>,
+        identifier: Option<(String, f64)>,
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
-        let mut invocation = STORE_IF_OPEN.key(key);
+        let mut invocation = script.key(key);
         if !sr.is_skipped("raw_response") {
             for item_id in output_item_ids(raw_response) {
                 invocation.key(self.output_item_key(item_id));
             }
+        }
+        if let Some((index, _)) = &identifier {
+            invocation.key(index);
         }
         let retention = self
             .store
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
+        let tenant_field = match writer {
+            Some(_) if !sr.is_skipped("tenant") => sr.col("tenant"),
+            _ => "",
+        };
+        let writer = writer
+            .flatten()
+            .map(|tenant| format!("={tenant}"))
+            .unwrap_or_default();
         invocation
             .arg(self.object_field_arg())
+            .arg(tenant_field)
+            .arg(writer)
             .arg(response_id)
             .arg(retention);
+        match identifier {
+            Some((_, score)) => invocation.arg(score),
+            None => invocation.arg(""),
+        };
         for (field, value) in fields {
             invocation.arg(*field).arg(value);
         }
@@ -1334,17 +1335,25 @@ impl RedisResponseStorage {
     /// identifier, if it has one, and the index's expiry (the retention, as
     /// the record's). Nothing when the schema skips the identifier.
     fn index_by_identifier(&self, pipe: &mut redis::Pipeline, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        if sr.is_skipped("safety_identifier") {
-            return;
-        }
-        if let Some(safety) = &response.safety_identifier {
-            let safety_key = self.safety_key(safety);
-            let score = response.created_at.timestamp_millis() as f64;
+        if let Some((safety_key, score)) = self.identifier_entry(response) {
             pipe.zadd(&safety_key, response.id.0.as_str(), score)
                 .ignore();
             self.store.expire_index(pipe, &safety_key);
         }
+    }
+
+    /// The key of the index of the response's safety identifier and the
+    /// score of its entry there (its creation, in milliseconds), if it has
+    /// one. None when the schema skips the identifier.
+    fn identifier_entry(&self, response: &StoredResponse) -> Option<(String, f64)> {
+        if self.store.schema.responses.is_skipped("safety_identifier") {
+            return None;
+        }
+        let safety = response.safety_identifier.as_deref()?;
+        Some((
+            self.safety_key(safety),
+            response.created_at.timestamp_millis() as f64,
+        ))
     }
 
     /// Pushes the expiry of the identifier index forward with the record's,
@@ -1572,17 +1581,25 @@ impl ResponseStorage for RedisResponseStorage {
 
         let mut conn = self.conn().await?;
 
-        // The hash, the keys that go with it and the identifier's index
-        // entry in the one round trip.
-        let mut pipe = redis::pipe();
-        for (field, value) in &fields {
-            pipe.hset(&key, *field, value);
+        // The tenant check, the hash, its output-item keys, the identifier's
+        // index entry and their expiries in the one round trip, as one
+        // script: a hash of another tenant is never written over, and a
+        // stored record never stands without its index entry.
+        let outcome = self
+            .write_record(
+                &STORE,
+                &mut conn,
+                &key,
+                &response_id.0,
+                &response.raw_response,
+                &fields,
+                Some(response.tenant.as_deref()),
+                self.identifier_entry(&response),
+            )
+            .await?;
+        if outcome == "held" {
+            return Err(id_held_by_another_record());
         }
-        self.index_writes(&mut pipe, &key, &response);
-        self.index_by_identifier(&mut pipe, &response);
-        pipe.query_async::<()>(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
 
         Ok(response_id)
     }
@@ -1601,15 +1618,19 @@ impl ResponseStorage for RedisResponseStorage {
         // check and the write, and the record is never stored without the
         // keys that find it, whatever becomes of the connection afterwards.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &response.id.0,
                 &response.raw_response,
                 &fields,
+                Some(response.tenant.as_deref()),
+                None,
             )
             .await?;
         match outcome.as_str() {
+            "held" => Err(id_held_by_another_record()),
             "stored" => {
                 // A repeat of the entry the record's first store made (the
                 // identifier does not change between the writes of one
@@ -1660,12 +1681,15 @@ impl ResponseStorage for RedisResponseStorage {
         // the output-item keys and the expiry follow the object in the same
         // run.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &id.0,
                 &raw_response,
                 &[(sr.col("raw_response"), json_raw_response)],
+                None,
+                None,
             )
             .await?;
         match outcome.as_str() {
@@ -1923,35 +1947,54 @@ fn server_answered(error: &redis::RedisError) -> bool {
     matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
+/// [`store_script`] of [`ResponseStorage::store_response`] as the client runs
+/// it, built once: its text and the hash the server knows it by are the same
+/// at every write.
+static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
+
 /// [`store_if_open_script`] as the client runs it, built once: its text and
 /// the hash the server knows it by are the same at every conditional write.
 static STORE_IF_OPEN: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(&store_if_open_script()));
 
-/// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
-/// the response's hash and `KEYS[2..]` the output-item keys that point at
-/// it; `ARGV[1]` the name of the field holding the stored object (empty when
-/// the schema skips it), `ARGV[2]` the response id (what each output-item
-/// key holds), `ARGV[3]` the retention in seconds (empty: none), `ARGV[4..]`
-/// the hash's fields and values. It writes only while the stored object's
-/// status is not terminal ([`TERMINAL_RESPONSE_STATUSES`]) and answers
-/// `stored`, `closed` or `missing`. A hash that exists without the object
+/// The script of [`ResponseStorage::store_response_if_open`]:
+/// [`store_script`] with the status check.
+fn store_if_open_script() -> String {
+    store_script(true)
+}
+
+/// The script of a response's write: `KEYS[1]` is the response's hash and
+/// `KEYS[2..]` the output-item keys that point at it, then the index of its
+/// safety identifier when it has an entry there; `ARGV[1]` the name of
+/// the field holding the stored object (empty when the schema skips it),
+/// `ARGV[2]` the name of the tenant field (empty: no tenant check), `ARGV[3]`
+/// the tenant of the write after a `=` (empty: none), `ARGV[4]` the response
+/// id (what each output-item key holds), `ARGV[5]` the retention in seconds
+/// (empty: none), `ARGV[6]` the score of its identifier entry, the last key
+/// (empty: no entry, and no such key), `ARGV[7..]` the hash's fields and
+/// values. An existing hash
+/// whose tenant is not the tenant of the write (no tenant is one of its own)
+/// is left as it is and answers `held`. With `check_open`, it writes only
+/// while the stored object's status is not terminal
+/// ([`TERMINAL_RESPONSE_STATUSES`]) and answers `stored`, `closed`, `held` or
+/// `missing`; without, `stored` or `held`. A hash that exists without the object
 /// field, or without a status in it, counts as open, as a row whose object
 /// column is NULL does in the SQL stores; so does every existing hash under
 /// a schema that skips the field, where the SQL stores' update is plain.
-/// Only a hash that is gone is `missing`. The fields, the output-item keys
-/// and the hash's expiry are written in the one run: a record is never
-/// stored without the keys that find it, whatever becomes of the connection
-/// afterwards (a retry finds the record closed and writes nothing more, so
-/// the keys would never come).
-fn store_if_open_script() -> String {
-    let closed = TERMINAL_RESPONSE_STATUSES
-        .iter()
-        .map(|status| format!("status == '{status}'"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!(
-        "
+/// Only a hash that is gone is `missing`. The fields, the output-item keys,
+/// the identifier entry and the expiries are written in the one run: a
+/// record is never stored without the keys that find it, whatever becomes
+/// of the connection afterwards (a retry finds the record closed and writes
+/// nothing more, so the keys would never come).
+fn store_script(check_open: bool) -> String {
+    let open = if check_open {
+        let closed = TERMINAL_RESPONSE_STATUSES
+            .iter()
+            .map(|status| format!("status == '{status}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "
 local raw = nil
 if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end
 if not raw and redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
@@ -1960,12 +2003,28 @@ if raw then
   local ok, doc = pcall(cjson.decode, raw)
   if ok and type(doc) == 'table' and type(doc['status']) == 'string' then status = doc['status'] end
 end
-if {closed} then return 'closed' end
-for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
-for k = 2, #KEYS do
-  if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end
+if {closed} then return 'closed' end"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{open}
+if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
+  local held = redis.call('HGET', KEYS[1], ARGV[2])
+  if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
 end
-if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+local items = #KEYS
+if ARGV[6] ~= '' then items = items - 1 end
+for k = 2, items do
+  if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
+end
+if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
+if ARGV[6] ~= '' then
+  redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])
+  if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end
+end
 return 'stored'
 "
     )

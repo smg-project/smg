@@ -73,6 +73,12 @@ pub mod reasons {
     pub const UNSUPPORTED_ENDPOINT_PICKER: &str = "UnsupportedEndpointPicker";
     /// The parent cannot serve the pool as written.
     pub const NOT_SUPPORTED_BY_PARENT: &str = "NotSupportedByParent";
+    /// A policy conflicts with an older policy targeting the same backend.
+    pub const CONFLICTED: &str = "Conflicted";
+    /// A `BackendTLSPolicy` CA certificate reference could not be resolved.
+    pub const INVALID_CA_CERTIFICATE_REF: &str = "InvalidCACertificateRef";
+    /// No valid CA certificate was resolved for a `BackendTLSPolicy`.
+    pub const NO_VALID_CA_CERTIFICATE: &str = "NoValidCACertificate";
 }
 
 /// A condition at `now` for an object of `generation`.

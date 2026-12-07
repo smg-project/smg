@@ -22,7 +22,7 @@ use crate::{
         spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     },
     service::{
-        controller::{wire, worker_wire},
+        controller::{wire, workers::worker_wire},
         proto,
     },
     stages::registry::StageRegistry,

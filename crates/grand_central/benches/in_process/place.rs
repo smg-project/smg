@@ -304,6 +304,26 @@ pub(super) fn of_tenant(host: &Host, seed: u64) -> Option<u32> {
     Some(0)
 }
 
+/// [`of_tenant`] among as many tenants as `--tenants` states: under one
+/// tenant every request charges one counter. A run under that switch asks
+/// it in [`of_tenant`]'s place, so the turn of every other run divides by
+/// no stated number.
+pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.tenant_hash = (seed % tenants + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        request
+    };
+    let mut answer = host.engine.place(&request);
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
 /// One request by the one call under a limit that refuses it
 /// (`--limit-mode refused`): the model, the list, a prompt of the plain
 /// request's size, and the tenant's fingerprint that [`of_tenant`] states

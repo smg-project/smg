@@ -48,6 +48,8 @@ use crate::{
     },
 };
 
+mod start_warning;
+
 impl InProcess {
     /// The engine with the document in force, for a case that asks a
     /// function of a decision by itself. The document it shows is never

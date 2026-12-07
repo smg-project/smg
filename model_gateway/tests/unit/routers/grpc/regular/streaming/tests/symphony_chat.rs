@@ -2907,7 +2907,8 @@ async fn symphony_reads_the_thought_and_then_the_call_a_json_schema_forces() {
 }
 
 /// A forced call the token limit cut keeps the bytes that arrived, and its stream ends with the
-/// engine's `length`, never `tool_calls`. What a required call's list still held at the cut is
+/// engine's `length`, never `tool_calls`. A cut inside the thought made no call and leaves no
+/// content: the thought is the whole answer. What a required call's list still held at the cut is
 /// no content: behind a whole call the comma after an item and the next item cut before its
 /// arguments began, behind an item's whole arguments the rest of its object (the whitespace an
 /// indented list writes before the closing brace, a name written after the parameters). A list
@@ -2920,6 +2921,10 @@ async fn a_forced_call_cut_short_or_without_parameters_reads_the_same_streamed_a
     let named = json!({"type": "function", "function": {"name": "lookup"}});
     let required = json!("required");
     for (tool_choice, output, engine_finish, arguments, content, finish) in [
+        // The limit cut the thought, before the close, for the function the request names and
+        // for a required call's list.
+        (&named, "plan", "length", vec![], "", "length"),
+        (&required, "plan", "length", vec![], "", "length"),
         // The limit cut the arguments of the function the request names.
         (
             &named,

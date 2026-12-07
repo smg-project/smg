@@ -20,7 +20,7 @@ use crate::{
                 tests::{journaled_from, parts},
                 Replication,
             },
-            worker_objects::{FoundDial, WorkerObjects},
+            workers::worker_objects::{FoundDial, WorkerObjects},
         },
         elector::{ElectionSettings, Elector, TickOutcome},
         proto::grand_central_server::{GrandCentral, GrandCentralServer},

@@ -194,9 +194,7 @@ Not every route of the gateway reads a cached part.
 A gRPC generation states it, and so does an HTTP answer with usage, where the worker writes it.
 An HTTP `/generate` answer and an HTTP pair's answer state none: their whole input counts as uncached.
 
-A controller keeps these budgets for its single requests and pairs: it charges a whole prompt as uncached, and corrects each budget when the gateway reports the request's end.
-One thing is not built yet.
-A controller refuses one of these budgets in an admission that an [`epd`](prefill-decode-and-encode.md#the-three-plans) binding names: its budgets by kind for an encode request are not built yet.
+A controller keeps these budgets for each request that it decides: it charges a whole prompt as uncached, and corrects each budget when the gateway reports the request's end.
 [What works where](what-works-where.md) lists where each feature runs.
 
 ## The order of one decision
@@ -304,7 +302,7 @@ Leave a limit's `mode` out, and that limit only counts:
 `rate_limit` is the limit's place in its list, from 0.
 A request that a `count-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
 When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
-A gateway that runs alone reads its spec once, at its start, so each change needs a restart.
+A gateway that runs alone watches its spec file, so each change takes force about two seconds after the file is written.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
 Under a controller these series stand on the controller's metrics page, and a gateway's page counts only what that gateway decided by itself.
@@ -319,7 +317,6 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.rate_limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, under a controller, where an `epd` binding names the admission. |
 | `admissions.NAME` | An admission that is on, with no load limit and no rate limit. |
 | `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no load limit. |
 | `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s`, `admissions.NAME.bands` | A hold setting that is written, in an admission with no load limit. |

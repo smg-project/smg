@@ -12,6 +12,7 @@ use super::{
 };
 use crate::engine::DecodeRefused;
 
+mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is

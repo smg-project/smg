@@ -58,6 +58,7 @@ mod by_canary;
 mod call;
 mod document;
 pub(super) mod encode;
+mod first_ask;
 mod hold;
 // The word of a charge that waits with a deciding thread, for a
 // controller's filing and its count of a fault.
@@ -410,7 +411,9 @@ enum Second<'a> {
     Shadow(Option<ShadowWord>),
     /// The binding's canary as the document's engine holds it, and its
     /// shadow's word where it names one beside it: the shadow of the
-    /// requests the canary leaves.
+    /// requests the canary leaves. Under a canary whose profile alone
+    /// reads who holds a prompt it is the word of a request that is named
+    /// its holders by the request ([`Engine::left_by`]).
     Canary(&'a Canary, Option<ShadowWord>),
 }
 
@@ -432,7 +435,7 @@ fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
 /// second thing a list's bare word asks of its document ([`bare_stands`]).
 /// The draw of a request under the binding its own facts find asks the
 /// same, once, where the document is put in force
-/// ([`document::InForce::drawn_by_request`]). Under a binding that says
+/// ([`first_ask::FirstAsk::drawn_by_request`]). Under a binding that says
 /// `override: allowed` the answer counts every profile of the document:
 /// a request may name one that no single place names
 /// (`Engine::allow_override`).
@@ -524,6 +527,13 @@ pub(crate) struct PoolMembers {
     /// request of another model than the list's first says the third
     /// ([`Self::alone_other`]).
     unlabelled: AtomicU8,
+    /// Whether a pool that a load limit counts ever took one of this list's
+    /// workers ([`Self::listed`]), in the lowest bit: a yes stands for as
+    /// long as the list does. The bits above it hold the number of the
+    /// admissions' set that a no was read under. Until the list is first
+    /// asked the word is a no under a number that no set reaches
+    /// ([`Self::LISTED_UNASKED`]).
+    listed: AtomicU64,
 }
 
 /// A list's word of the labelled pick that says nothing: a single request
@@ -781,7 +791,7 @@ impl PoolMembers {
     /// [`Self::labelled`] for a labelled place whose request is charged
     /// ahead of its pick, in the limits of its binding's admission. Asked
     /// under a document that names such a place
-    /// ([`InForce::charges_labelled`]), behind a labelled pick that named
+    /// ([`first_ask::FirstAsk::charges_labelled`]), behind a labelled pick that named
     /// nobody ([`place::labelled_made`]).
     fn labelled_charged(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
         let find = || Self::labelled_found(spec, model);
@@ -849,7 +859,7 @@ impl PoolMembers {
     /// to state, as the list's bare word asks ([`bare_stands`]). Found
     /// once a list, for the model of the first request that asks, as
     /// [`Self::alone`] is. Asked under a document that names such a place
-    /// ([`InForce::draws_charged`]), behind a bare word that named no
+    /// ([`first_ask::FirstAsk::draws_charged`]), behind a bare word that named no
     /// profile (`place::drawn_ahead`).
     fn drawn_charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
         let find = || {
@@ -891,12 +901,21 @@ impl PoolMembers {
     /// whose bindings names a shadow there ([`Engine::SHADOW_BY_REQUEST`]):
     /// each request of it asks the canary and the shadow of its own
     /// binding, found once.
+    ///
+    /// Under a binding whose canary profile alone reads who holds a
+    /// prompt, the first of those words stands in the place of the
+    /// canary's shadow ([`Engine::left_by`]). A request the canary leaves
+    /// is so decided by its own word, where a shadowed one is: the
+    /// binding's own profile reads no holder, and the request is named
+    /// none.
     fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
         let find = || {
             let engine = spec.engine();
             let at = engine.binding_position(model, phase);
             match at.and_then(|at| engine.canary_at(at)) {
-                Some(canary) => Second::Canary(canary, at.and_then(|at| engine.shadow_at(at))),
+                Some(canary) => {
+                    Second::Canary(canary, at.and_then(|at| engine.left_by(canary, at)))
+                }
                 None => Second::Shadow(engine.list_word_at(at, model, phase)),
             }
         };
@@ -929,7 +948,7 @@ impl InProcess {
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
-        document.warn_of_estimate_depth();
+        Self::warn_of_start(&document.spec);
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
@@ -1111,9 +1130,34 @@ impl InProcess {
     /// asked what it takes: the placement owes its send so only where a
     /// count alone took a lease's word when it was decided
     /// ([`lease_events::sent_of_host`]).
-    pub(crate) fn sent(&self, sent: RankSend) {
+    ///
+    /// `send` states the send. It is handed first what the send's end
+    /// states of that document ([`InForce::ends_unleased`]), which the
+    /// placement keeps for its end ([`Self::sent_ended`]): the document is
+    /// read once for both words.
+    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) {
         let document = self.in_force();
+        let sent = send(document.ends_unleased);
         self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
+    }
+
+    /// The end of a send that no lease states: the request of a placement
+    /// that owed its send ended, by its end's word or with its placement
+    /// ([`Placement::ended`](crate::tracking::Placement::ended)). `ends` is
+    /// what the placement's send took of the document that counted it
+    /// ([`Self::sent`]). Where that document still stands, each of its
+    /// counts of sends is told the end, as each is told the end of a
+    /// lease's send ([`lease_events::sent_ended_of_host`]), under the
+    /// catch of a word ([`Self::word_caught`]). A send that an earlier
+    /// document counted ends nothing, and counts to its worker's next
+    /// report: a count reckons an end by a generation, and such a
+    /// placement keeps none.
+    pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
+        let document = self.in_force();
+        if document.ends_unleased != ends {
+            return;
+        }
+        self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
     }
 
     /// A dispatch that no lease states: the send of a placement that
@@ -1570,6 +1614,7 @@ impl InProcess {
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
+            listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
         }
     }
 }
@@ -1941,7 +1986,7 @@ impl Loaded<'_, '_> {
     /// decision, and a key that holds no pin costs no clock read.
     ///
     /// It is asked under a document that names such a place and asks a key
-    /// first, and under no other ([`InForce::follows_settled`]): such a
+    /// first, and under no other ([`first_ask::FirstAsk::follows_settled`]): such a
     /// document keeps no sample, and nothing of it beside its session
     /// table takes a word of a lease. `None` where the key's pin does not
     /// stand so, and at any other place. Nothing is written then, and the
@@ -1956,7 +2001,10 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
     ) -> Option<(AlonePick, Followed)> {
         let document = self.document;
-        debug_assert!(document.follows_settled, "a document that follows a pin");
+        debug_assert!(
+            document.first_ask.follows_settled,
+            "a document that follows a pin"
+        );
         let spec = &document.spec;
         let (word, at, kept) = members.alone_for_key(spec, model);
         let (profile, AloneAsks::SessionKey) = word? else {
@@ -2703,9 +2751,12 @@ impl Loaded<'_, '_> {
     /// Under a binding that names a canary, the canary's profile decides
     /// the requests it takes ([`by_canary::decide`]). Under one that
     /// names both, the shadow decides behind the requests the canary
-    /// leaves and behind none the canary decides. A document that names
-    /// neither pays one test: its path holds nothing else of a shadow or a
-    /// canary.
+    /// leaves and behind none the canary decides. Where the canary's
+    /// profile alone reads who holds a prompt, a request the canary leaves
+    /// is named no holder: the list's word says so in the shadow's place
+    /// ([`PoolMembers::second`]), and the shadow's road decides it. A
+    /// document that names neither pays one test: its path holds nothing
+    /// else of a shadow or a canary.
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
@@ -2939,7 +2990,7 @@ impl Loaded<'_, '_> {
     ///
     /// Under a document that matches by a fact of the request, `facts`
     /// state what a match reads of the request beside the bare facts
-    /// ([`document::InForce::drawn_by_request`]), and `profile` is the one
+    /// ([`first_ask::FirstAsk::drawn_by_request`]), and `profile` is the one
     /// of the binding they find. The decision that answers where the draw
     /// is not asked finds the same binding by them.
     ///
@@ -3144,13 +3195,13 @@ impl Loaded<'_, '_> {
                     // pick of no limit does: the place where nobody
                     // takes a word of it, and else noted, below.
                     single::Ahead::Charged => {
-                        if let Some(made) = late.filter(|_| self.document.picks_charged) {
+                        if let Some(made) = late.filter(|_| self.document.first_ask.picks_charged) {
                             let charged = place::charged_made(self, made, members, whole);
                             if let Some(answer) = charged {
                                 return Ok(answer);
                             }
                         }
-                        match late.filter(|_| self.document.notes_charged) {
+                        match late.filter(|_| self.document.first_ask.notes_charged) {
                             Some(made) => match place::charged_made(self, made, members, whole) {
                                 Some(Some(pick)) => Some((pick, members, plain)),
                                 // The limit's shed, written into `whole`.
@@ -3179,7 +3230,9 @@ impl Loaded<'_, '_> {
                         // No labelled pick. A labelled place under a limit
                         // is charged ahead of its pick, out of line: one
                         // test more, under a document that names one.
-                        if let Some(made) = late.filter(|_| self.document.charges_labelled) {
+                        if let Some(made) =
+                            late.filter(|_| self.document.first_ask.charges_labelled)
+                        {
                             let charged = place::labelled_made(self, made, plain, members, whole);
                             if let Some(answer) = charged {
                                 return Ok(answer);
@@ -3245,7 +3298,7 @@ impl Loaded<'_, '_> {
             // on the pick's one read of its worker as above: that call's
             // placement owes its send. A host's own maker holds no
             // placement, and its pick is noted.
-            if document.owes_sends_unadmitted && late.is_some() {
+            if document.first_ask.owes_sends_unadmitted && late.is_some() {
                 return Ok(Some(pick));
             }
             picked = Some((pick, members, plain));

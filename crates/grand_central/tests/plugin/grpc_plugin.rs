@@ -10,8 +10,9 @@
 //!
 //! One module a subject holds the cases, each a file under `grpc_plugin_cases/`:
 //! `connection.rs`, `stages.rs`, `budgets.rs`, `stream.rs`, `lifecycle.rs`,
-//! `exposure.rs`, `measurement.rs` and `named.rs` (a plugin a document
-//! names). This file holds what they share: the
+//! `exposure.rs`, `measurement.rs`, `named.rs` (a plugin a document names)
+//! and `snapshot.rs` (the plugins a served controller tells an operator).
+//! This file holds what they share: the
 //! loads, the profiles and the decisions over the served plugin, and a timed
 //! case's witness of a held runner.
 #![expect(
@@ -26,7 +27,7 @@ mod support {
     #[cfg(feature = "wasm")]
     #[expect(
         dead_code,
-        reason = "the one case over both kinds loads one guest; the others are the WebAssembly binary's"
+        reason = "the cases over both kinds load guests of a few modes; the others are the WebAssembly binary's"
     )]
     pub mod wasm_guest;
 }
@@ -68,6 +69,8 @@ mod lifecycle;
 mod measurement;
 #[path = "grpc_plugin_cases/named.rs"]
 mod named;
+#[path = "grpc_plugin_cases/snapshot.rs"]
+mod snapshot;
 #[path = "grpc_plugin_cases/stages.rs"]
 mod stages;
 #[path = "grpc_plugin_cases/stream.rs"]
@@ -185,11 +188,11 @@ impl Wakes {
     }
 }
 
-/// The loads of the one WebAssembly guest a case makes at most.
+/// The loads a case makes of one WebAssembly guest at most.
 #[cfg(feature = "wasm")]
 const GUEST_LOADS: u32 = 10;
 
-/// Loads the WebAssembly guest of the case over both kinds. Nothing watches
+/// Loads a WebAssembly guest of a case over both kinds. Nothing watches
 /// an `init`: the host ends it at its frame on the wall clock, so a runner
 /// that holds the loading thread ends an `init` that did nothing. The load
 /// claims nothing of that time, so it is made again whenever the host ended

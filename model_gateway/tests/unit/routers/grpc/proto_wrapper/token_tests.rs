@@ -3,11 +3,12 @@
 //! passes, by the rules a request's usage is made by, and adds them
 //! through the handle on its request's end. A limit of tokens settles by
 //! the counts that end states: the file's last cases hold it for a
-//! request that a single route's own placement step placed.
+//! request that a single route's own placement step placed, under a
+//! budget of every token and under a budget of one kind of them.
 
 use std::sync::Arc;
 
-use axum::http::{header::RETRY_AFTER, StatusCode};
+use axum::{http::header::RETRY_AFTER, response::Response};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_grpc_client::{
@@ -26,15 +27,12 @@ use crate::{
     routers::{
         common::{
             placement::{
-                hold::limited_spec,
-                select_single, single_failure,
+                hold::{amount_with_no_room, limited_spec, placed_or_limited},
                 tests::{engine_on, heard_pair, heard_request, Heard, MODEL},
-                Placed, PlacementFailure, PlacementInputs, RequestEnd, SharedEnd, Stated,
-                POLICY_RATE_LIMIT_CODE,
+                Placed, PlacementInputs, RequestEnd, SharedEnd, Stated,
             },
-            snapshot::{RoutingPool, WorkerRegistry},
+            snapshot::WorkerRegistry,
         },
-        error,
         grpc::{
             backend_client::BasicWorkerBuilder,
             common::response_formatting::TokenCounts,
@@ -42,6 +40,8 @@ use crate::{
         },
     },
 };
+
+mod kind_budgets;
 
 /// The terminal frame of the choice at `index`, with its two counts.
 fn completed(index: u32, prompt_tokens: u32, completion_tokens: u32) -> vllm::GenerateComplete {
@@ -539,6 +539,12 @@ async fn a_classic_stream_takes_no_layer_and_its_handle_adds_nothing() {
 /// document under one limit of its one admission, in `enforce`: `budget`
 /// tokens a minute.
 fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
+    limited_in("tokens_per_minute", budget)
+}
+
+/// [`limited`] by the field `unit` of a limit: `budget` a minute of every
+/// token, or of the one kind of token that the field names.
+fn limited_in(unit: &str, budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     let worker = BasicWorkerBuilder::new("grpc://w:30000")
         .model(ModelCard::new(MODEL))
         .worker_type(WorkerType::Regular)
@@ -556,7 +562,7 @@ fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = serde_json::json!([
-        { "by": "admission", "tokens_per_minute": budget, "mode": "enforce" }
+        { "by": "admission", unit: budget, "mode": "enforce" }
     ]);
     let spec = AppliedSpec::validate(&limited_spec(document, limits));
     engine_on(&policies, spec.expect("a valid document"));
@@ -564,28 +570,27 @@ fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
 }
 
 /// What a single route's placement step makes of one request of `gateway`
-/// whose body states `tokens`: its placement, or the seconds that the
-/// limit's own 429 sends as its `Retry-After`.
-fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
+/// whose body states `tokens`: its placement, or the limit's own 429, read
+/// for its status and its code ([`placed_or_limited`]).
+fn placed_or_refused(
+    gateway: &(WorkerRegistry, PolicyRegistry),
+    tokens: u32,
+) -> Result<Placed, Box<Response>> {
     let (registry, policies) = gateway;
-    let pool = RoutingPool::GrpcPipelineRegular;
     let inputs = PlacementInputs::default();
-    let stated = || Stated::nothing().sized(tokens);
-    match select_single(registry, policies, MODEL, pool, None, inputs, stated) {
-        Ok(placed) => Ok(placed),
-        Err(miss) => {
-            let verdict = single_failure(registry, MODEL, pool, None, miss);
-            let PlacementFailure::Refused(answer) = verdict else {
-                panic!("{verdict:?}");
-            };
-            assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
-            let code = error::extract_error_code_from_response(&answer);
-            assert_eq!(code, POLICY_RATE_LIMIT_CODE);
-            let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
-            let secs = hint.to_str().expect("a number").parse::<u16>();
-            Err(secs.expect("whole seconds"))
-        }
-    }
+    placed_or_limited(registry, policies, inputs, || {
+        Stated::nothing().sized(tokens)
+    })
+}
+
+/// [`placed_or_refused`], with the seconds that the limit's 429 sends as
+/// its `Retry-After`.
+fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
+    placed_or_refused(gateway, tokens).map_err(|answer| {
+        let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
+        let secs = hint.to_str().expect("a number").parse::<u16>();
+        secs.expect("whole seconds")
+    })
 }
 
 /// The answer of `placed` as its route reads it. The worker's stream
@@ -652,4 +657,83 @@ async fn an_answer_under_its_stated_size_passes_a_request_that_was_refused() {
     assert!(asked(&gateway, 4).is_ok(), "three of eight are spent");
     assert!(asked(&gateway, 1).is_ok(), "seven of eight are spent");
     assert!(asked(&gateway, 1).is_err(), "eight of eight are spent");
+}
+
+/// [`answered`] on a clean end whose `Complete` says that `cached` tokens
+/// of the prompt came from the engine's cache.
+async fn answered_from_cache(placed: Placed, counts: (u32, u32), cached: u32) {
+    assert!(placed.tells_end(), "a budget of one kind takes the end");
+    let guard = placed.guard(None);
+    let frames = vec![frame(&hit(0, counts.0, counts.1, cached))];
+    read_through(RequestEnd::of(&guard), frames, "0").await;
+    drop(guard);
+}
+
+/// The amount that the limit's 429 names as the one with no room, where a
+/// request of `gateway` whose body states `tokens` is refused ([`asked`]
+/// reads the same refusal for its hint).
+async fn refused_for(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> String {
+    let Err(answer) = placed_or_refused(gateway, tokens) else {
+        panic!("the budget has room for {tokens}");
+    };
+    amount_with_no_room(*answer).await
+}
+
+/// A gateway alone keeps a budget of uncached input by the part of a
+/// prompt that the engine computed. The limit takes eight uncached tokens a
+/// minute. A request that states eight is charged them whole: its profile
+/// reads no holder, so no part of it is estimated as cached. A request of
+/// four is then answered the limit's 429, which names the uncached tokens.
+/// The first request's answer states a prompt of eight, six of them from
+/// the engine's cache. The stream's clean end states that part, and the
+/// limit gives the six back: two are spent. So the request of four passes,
+/// a request of two passes behind it, and a request of one is refused:
+/// eight are spent again.
+///
+/// An answer that states no cached part keeps the prompt whole on the
+/// budget: a request of one is refused.
+#[tokio::test]
+async fn a_cached_part_gives_a_budget_of_uncached_input_back() {
+    let gateway = limited_in("uncached_tokens_per_minute", 8);
+    let first = asked(&gateway, 8).expect("the budget has room for eight");
+    assert_eq!(refused_for(&gateway, 4).await, "uncached_tokens");
+    answered_from_cache(first, (8, 1), 6).await;
+    assert!(asked(&gateway, 4).is_ok(), "two of eight are spent");
+    assert!(asked(&gateway, 2).is_ok(), "six of eight are spent");
+    assert!(asked(&gateway, 1).is_err(), "eight of eight are spent");
+
+    let gateway = limited_in("uncached_tokens_per_minute", 8);
+    let first = asked(&gateway, 8).expect("the budget has room for eight");
+    answered_from_cache(first, (8, 1), 0).await;
+    assert_eq!(refused_for(&gateway, 1).await, "uncached_tokens");
+}
+
+/// A gateway alone takes a prompt's cached part from a budget of cached
+/// input, and an answer's output from a budget of output. Each limit takes
+/// eight tokens of its kind a minute and charges a request's ask nothing:
+/// the profile reads no holder, so no cached part is estimated. An answer
+/// whose engine took ten tokens of the prompt from its cache leaves the
+/// budget of cached input two in debt, and an answer of ten tokens leaves
+/// the budget of output so. The next request is answered the limit's 429,
+/// which names the kind in debt. Behind an answer that states no cached
+/// part, and behind an answer of one token, the next request passes.
+#[tokio::test]
+async fn a_cached_part_and_an_output_each_take_the_budget_of_their_kind() {
+    let gateway = limited_in("cached_tokens_per_minute", 8);
+    let first = asked(&gateway, 12).expect("the ask is charged nothing");
+    answered_from_cache(first, (12, 1), 10).await;
+    assert_eq!(refused_for(&gateway, 4).await, "cached_tokens");
+    let gateway = limited_in("cached_tokens_per_minute", 8);
+    let first = asked(&gateway, 12).expect("the ask is charged nothing");
+    answered_from_cache(first, (12, 1), 0).await;
+    assert!(asked(&gateway, 4).is_ok(), "no token came from a cache");
+
+    let gateway = limited_in("output_tokens_per_minute", 8);
+    let first = asked(&gateway, 4).expect("the ask is charged nothing");
+    answered(first, (4, 10), "0").await;
+    assert_eq!(refused_for(&gateway, 4).await, "output_tokens");
+    let gateway = limited_in("output_tokens_per_minute", 8);
+    let first = asked(&gateway, 4).expect("the ask is charged nothing");
+    answered(first, (4, 1), "0").await;
+    assert!(asked(&gateway, 4).is_ok(), "one of eight is spent");
 }

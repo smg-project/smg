@@ -6272,7 +6272,8 @@ mod tests {
             app_context::{
                 worker_follower_tests::{
                     binding_the_tenant_alone, controller_config, gateway_following, link,
-                    tell_over, until, until_one_waits, Apart, MODEL, PUSHED,
+                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart, MODEL,
+                    PUSHED,
                 },
                 AppContext,
             },
@@ -6765,11 +6766,14 @@ mod tests {
         /// worker, so the case asks until one is shed, a thousand requests
         /// at most. A stage that asked nobody would decide each request in
         /// no time, and a loop with no end would never hand the turn back
-        /// to the clock that bounds it.
+        /// to the clock that bounds it. The controller's list is proven
+        /// from its first lead: under an unproven list it would answer
+        /// `Busy`, and shed nothing for want of a worker.
         #[tokio::test]
         async fn a_controllers_shed_is_a_grpc_single_requests_answer() {
             const OWN: &str = "grpc://127.0.0.1:8392";
             let (controller, _spec) = controller_with_a_spec().await;
+            proven_from_its_first_lead(&controller);
             let address = controller
                 .addresses()
                 .of(Scope::Gateway)
@@ -7474,10 +7478,13 @@ mod tests {
         /// asked, and the prefill admission keeps no claim. A pair whose
         /// answer came behind the wait is decided here and takes those
         /// two, so the case asks until one is shed, a thousand pairs at
-        /// most.
+        /// most. The controller's list is proven from its first lead:
+        /// under an unproven list it would answer `Busy`, and shed nothing
+        /// for want of a worker.
         #[tokio::test]
         async fn a_controllers_shed_is_a_grpc_pairs_answer() {
             let (controller, _spec) = controller_with_a_pair_spec().await;
+            proven_from_its_first_lead(&controller);
             let address = controller
                 .addresses()
                 .of(Scope::Gateway)

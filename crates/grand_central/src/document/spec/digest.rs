@@ -165,6 +165,17 @@ impl fmt::Debug for Digest {
     }
 }
 
+impl Digest {
+    /// SHA-256 over `bytes` as they stand, written as a document's digest
+    /// is: what an operator reads of the component a plugin was loaded
+    /// from. Built where a controller's snapshot can tell it: with the
+    /// WebAssembly kind, and for the snapshot's own cases.
+    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
 /// What a serializer writes, fed to a hash: the canonical bytes are never
 /// held whole.
 struct HashWriter<'a>(&'a mut Sha256);

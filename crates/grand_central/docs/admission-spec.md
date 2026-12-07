@@ -177,6 +177,10 @@ A request in band 0 or above is placed as before.
 - **The copy is told each later send and each end.**
   The old tally hands on those that a request still decided under the spec before tells it, so the load limit reads on across the push.
 
+- **With no lease, a send's end is told only while the spec in force at that send stands.**
+  Once a push has replaced that spec, its placement tells no end.
+  The send then counts until a report states the work, or to its time limit.
+
 - **A raised delay finds sends already let go.**
   Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
   The tally that goes on keeps none of them, and neither does a copy.
@@ -229,7 +233,7 @@ A request in band 0 or above is placed as before.
 - **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
 
 - **A send decided ahead of such a push and sent behind it** reads as ended from its send on, where it holds a lease.
-  With no lease it counts from its send until a report states the work.
+  With no lease it counts from its send to its request's end, as a send decided behind the push does.
 
 - **The count that `sent.uncached_tokens` reads goes on across a push under its own settings alone**: its floor, its delay and its time limit.
   It credits a send's remainder, so no tally of whole sends goes on in its place.

@@ -2348,7 +2348,15 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 consecutive_decode_errors = self.consecutive_decode_errors,
                 "engine output undecodable repeatedly; failing all in-flight requests"
             );
-            self.fail_all(error);
+            // The requests in flight get a fixed text: the decode error names
+            // what the last message held, which belongs to the log alone.
+            self.fail_all(Error::Decode {
+                target_type: "engine output",
+                message: format!(
+                    "{} consecutive output messages undecodable",
+                    self.consecutive_decode_errors
+                ),
+            });
             return ControlFlow::Break(());
         }
         warn!(%error, "ignoring undecodable engine output");

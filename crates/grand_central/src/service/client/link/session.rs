@@ -15,7 +15,7 @@
 //! [`Link`]: super::Link
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
     pin::pin,
@@ -44,7 +44,7 @@ use tonic::Status;
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
     states_demand, DecisionUnavailable, Open, State, Waiting, DECIDE_ENDED, ENTRY_MAX, LINE,
-    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TURNS, WINDOW_GRAIN,
+    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::view::WorkerId,
@@ -59,6 +59,7 @@ use crate::{
         },
         protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
     },
+    tracking::lease::LeaseId,
 };
 
 #[derive(Debug)]
@@ -104,6 +105,21 @@ fn micros(length: Duration) -> u32 {
     u32::try_from(length.as_micros()).unwrap_or(u32::MAX)
 }
 
+/// The ticket of `decision` and the longest wait it states, where the
+/// decision is a queue under a number a controller mints: never 0, and
+/// never under the bit of a host's own ids.
+fn queued_under(decision: &Decision) -> Option<(u64, Duration)> {
+    match &decision.outcome {
+        Some(decision::Outcome::Queue(queue))
+            if queue.ticket != 0 && queue.ticket & LeaseId::OWN == 0 =>
+        {
+            let wait = Duration::from_micros(queue.max_wait_micros.into());
+            Some((queue.ticket, wait))
+        }
+        _ => None,
+    }
+}
+
 /// A report as its session says it after a wait in the line. A completion
 /// that waited past the grace period goes as an expired release: its lease
 /// ends, and the controller reads no outcome as one of the instant it
@@ -147,8 +163,11 @@ impl Shared {
                 paged: false,
                 unpaged: false,
                 tickets: FxHashMap::default(),
+                unfiled: VecDeque::new(),
+                unfiled_until: None,
                 turned: Vec::new(),
                 gone: VecDeque::new(),
+                roomless: BTreeSet::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -398,10 +417,13 @@ impl Shared {
     /// last page of all says so.
     ///
     /// The hello says whether it and its pages state all the link holds
-    /// (`Hello.resume`, the last word of [`State::listed`]). Behind one
-    /// that says so and counts nothing, its controller releases each
-    /// dispatched side it still holds of the gateway, those of an earlier
-    /// process under the gateway's name among them.
+    /// (`Hello.resume`, the last word of [`State::listed`]): it says so
+    /// only where no request of the host has a ticket either. None waits
+    /// on one, and none was handed a queue that it has not placed. Behind
+    /// one that says so and counts nothing, its controller releases each
+    /// dispatched side it still holds of the gateway and drops each of
+    /// the gateway's tickets, those of an earlier process under the
+    /// gateway's name among them.
     ///
     /// Each side and each pin states the key of its worker, where the
     /// link's keys hold it ([`Keys`]): read under the keys' own lock,
@@ -881,6 +903,9 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
+                // The link has room: a request that waits for it asks
+                // again.
+                state.has_room();
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {
@@ -911,6 +936,14 @@ impl Shared {
             }
             Answer::Busy(_) => None,
         };
+        // A queue bears no lease, and its ticket is its asker's from here
+        // all the same: read ahead of the hand-over, entered behind it. A
+        // hello made ahead of the asker's own word of the ticket counts it
+        // so, and does not say that the link holds nothing.
+        let queued = match &answer {
+            Answer::Decision(decision, _) => queued_under(decision),
+            Answer::Busy(_) => None,
+        };
         let waiting = open.pending.get_mut(id);
         // An asker that left ahead of this answer kept its id for it.
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
@@ -923,6 +956,10 @@ impl Shared {
         }
         if let (Some((lease, own, decode)), None) = (held, &undelivered) {
             state.enter(lease, own, decode);
+        }
+        if let (Some((ticket, wait)), None) = (queued, &undelivered) {
+            let now = Instant::now();
+            state.answered(ticket, now + wait + TICKET_KEPT, now);
         }
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
@@ -979,6 +1016,7 @@ impl Shared {
     pub(super) fn lets_go(&self, id: u64) {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
+        state.unfiled.retain(|(read, _)| *read != id);
         state.turned.retain(|(told, _)| *told != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);

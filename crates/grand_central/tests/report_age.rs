@@ -253,9 +253,10 @@ fn prefix_affinity_ignores_stale_reports_in_the_kv_gate() {
         affinity_rows
     });
     named.affinity = &[];
+    // Named, the one holder among three rows is said as by the column.
     assert_eq!(
         stage.score_front(&named, &rows, &kept, &kept, &mut front).1,
-        ScoreFront::Unsaid
+        ScoreFront::At(1)
     );
     assert_eq!(front, stale.as_slice());
     rows[0].load = None;

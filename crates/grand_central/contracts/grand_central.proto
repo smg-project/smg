@@ -234,7 +234,9 @@ message Hello {
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
   // The gateway says it where this Hello and its pages state all that it
-  // holds: nothing is cut out of the list. A Hello with pages is restored
+  // holds: nothing is cut out of the list, and no request of the gateway
+  // waits on a ticket. A Hello counts no ticket, so a gateway that holds
+  // one says no such word. A Hello with pages is restored
   // whole whatever it says: what the pages list is restored, and of the
   // gateway's single leases the controller holds that they omit, each
   // that was dispatched is released (the inverse rule, design 4.3). One
@@ -244,14 +246,17 @@ message Hello {
   // alone: a gateway that says it lists each pair it holds. Where neither
   // is so, a pair's lease stays. A Hello with no page that says it on
   // protocol 3, and counts neither a lease nor a pin, restores nothing
-  // and releases each dispatched side of the gateway on file, a pair's
-  // sides too: the gateway holds none of them. A Hello with no page that
-  // does not say it restores and releases nothing: a gateway of a build
-  // before this meaning sends it so, and so does one whose list is cut
-  // short. Neither does one on an older protocol, which counts no lease.
+  // and lets go what the controller holds of the gateway. It drops each
+  // ticket of the gateway, and then releases each dispatched side of the
+  // gateway on file, a pair's sides too: the gateway holds none of them,
+  // as a process that started again under its name holds none. A Hello
+  // with no page that does not say it restores and releases nothing, and
+  // the gateway's tickets stay: a gateway of a build before this meaning
+  // sends it so, and so does one whose list is cut short, or that holds
+  // a ticket. Neither does one on an older protocol, which counts no lease.
   // A controller of an older build reads the word on a Hello with no page
-  // alone, and one older still reads no such word. The vetoes are no
-  // page's: `vetoes` below lists them whole.
+  // alone, and one older still reads no such word. Neither drops a ticket
+  // at it. The vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
@@ -1542,8 +1547,10 @@ message WorkerSpec {
   // present is the row's, whole: an empty one states none. Unset keeps the
   // row's.
   DemandFacts demand_facts = 15;
-  // Whether the worker takes images. Unset keeps the row's, and a new row
-  // that states none takes no images.
+  // Whether the worker takes images. Unset keeps the row's. A new row that
+  // states none takes them by its `supports_vision` label, as a worker the
+  // controller's discovery found does: none where the label says `false`,
+  // images under any other value and under no such label.
   optional bool vision = 16;
   // The worker's end of the encode handoff. A block that is present is the
   // row's, whole: an empty one states no end. Unset keeps the row's.
@@ -1593,13 +1600,13 @@ message DeregisterWorkerRequest {
 // are fingerprinted, plugin state dumps hash identifiers. A standby is
 // restored on its Replicate stream (ReplicationSnapshot), never by this call.
 //
-// A standby that is synced with its leader's log answers three slices:
+// A standby that is synced with its leader's log answers four slices:
 // SLICE_WORKERS and SLICE_SPEC, its leader's as the log told them, and
-// SLICE_KV_INDEX, its own. A request that names SLICE_HEALTH, SLICE_LOADS,
-// SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS is refused whole,
-// UNAVAILABLE with the NotLeader that names the leader: the five are the
-// leader's own state, which no entry of the log carries. A standby that is
-// not synced refuses every request so.
+// SLICE_PLUGINS and SLICE_KV_INDEX, its own. A request that asks
+// SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS
+// is refused whole, UNAVAILABLE with the NotLeader that names the leader:
+// the five are the leader's own state, which no entry of the log carries. A
+// standby that is not synced refuses every request so.
 message SnapshotRequest {
   enum Slice {
     SLICE_UNSPECIFIED = 0;
@@ -1618,23 +1625,27 @@ message SnapshotRequest {
     SLICE_KV_INDEX = 9;
     SLICE_GATEWAYS = 10;
   }
-  // Empty for every slice.
+  // Empty for every slice. SLICE_SESSIONS is then asked by the keys stated
+  // (`session_keys`), and not asked where none is stated. A replica that
+  // refuses a slice by its name refuses an empty list the same way:
+  // SLICE_SPEC with no spec source, and a standby's five.
   repeated Slice slices = 1;
   repeated string models = 2;
   // Admin only in the control scope: identifiers in clear.
   bool plain_identifiers = 3;
   // Rows per slice at most; 0 sets no limit. A slice's rows are bounded by
   // the bytes of a page as well, whatever is asked. `truncated` says when
-  // either bound left a row out. The leases and the gateways keep bounds
-  // of their own (LeaseRow, GatewayRow).
+  // either bound left a row out. The leases, the gateways and the plugins
+  // keep bounds of their own (LeaseRow, GatewayRow, PluginState).
   uint32 limit = 4;
   // The sessions asked of SLICE_SESSIONS: each a session's value, as
   // Pin.key and SessionRow.key tell it. 128 at most, and no key of 0. The
   // slice tells where the keys asked are pinned (SessionRow), and never
-  // the table: asked with no key it is refused, INVALID_ARGUMENT by this
-  // field, and so are keys stated with the slice not asked. A key asked
-  // twice is told once. A controller that knows no such field refuses
-  // SLICE_SESSIONS by the slice's name.
+  // the table: named with no key it is refused, INVALID_ARGUMENT by this
+  // field, and so are keys stated beside other slices' names. With no
+  // slice named, the keys stated ask it. A key asked twice is told once. A
+  // controller that knows no such field refuses SLICE_SESSIONS by the
+  // slice's name.
   repeated fixed64 session_keys = 5 [packed = true];
 }
 
@@ -1807,15 +1818,37 @@ message SpecStatus {
   string source = 6;
 }
 
-// A bounded, redacted dump per plugin instance.
+// A plugin of the replica that answers, as SLICE_PLUGINS tells it: a row a
+// plugin its host handed it, in the order of the hand-over. `limit` keeps
+// the first of that order, and 128 KiB bound the rows whatever is asked.
+// `models` names no plugin: the slice tells every plugin whatever models
+// are asked. Each replica's own state, a standby's too: the counts are of
+// the decisions the replica made itself. The stock controller is handed no
+// plugin, so its slice is empty.
 message PluginState {
+  // The name the plugin was loaded under, in clear.
   string plugin = 1;
+  // SHA-256 of the bytes the host handed at the load, written as
+  // SpecStatus.digest is. Empty for a gRPC plugin: the replica holds no
+  // bytes of it.
   string digest = 2;
+  // What stands of the plugin now. A WebAssembly plugin: its instances. A
+  // gRPC plugin: the streams its threads hold, open or not.
   uint32 instances = 3;
+  // Calls that trapped. Zero for a gRPC plugin.
   uint64 traps = 4;
+  // The budget hits the plugin's breaker counts: a decision whose budget
+  // was gone on arrival, and a call or a frame that ran out under the
+  // plugin's own bound. A budget the decision's other stages spent is not
+  // counted.
   uint64 budget_hits = 5;
+  // Stages the plugin declined. A gRPC plugin's Busy counts here, by the
+  // stages it declines, and is no budget hit.
   uint64 declines = 6;
+  // Whether the plugin's breaker is open at the snapshot.
   bool breaker_open = 7;
+  // Empty in this build, with `state_truncated` false: a plugin can be
+  // asked for no dump yet.
   bytes state = 8;
   bool state_truncated = 9;
 }

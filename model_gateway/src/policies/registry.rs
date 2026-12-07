@@ -1159,7 +1159,12 @@ impl PolicyRegistry {
     /// binding's own, and a binding that sheds loses the routes' re-check
     /// of the chosen worker alone.
     ///
-    /// Only a gateway under a controller calls it.
+    /// A gateway under a controller calls it, and a gateway alone for each
+    /// edit of the spec file it watches that the start's own check takes
+    /// (`AppContextBuilder::with_spec_watch`). That check refuses a
+    /// document whose bindings differ on the shed word, so no route steers
+    /// there, and beside a supplied spec no label applies one: the watch is
+    /// that engine's one applier.
     pub(crate) fn put_pushed(
         &self,
         engine: &InProcess,

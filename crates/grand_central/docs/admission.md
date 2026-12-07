@@ -417,8 +417,36 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **The engine's own sends.**
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
-  The tally takes every send a profile hears of, whichever profile decided it.
+  The tally takes every send a profile hears of, whichever profile decided it, but one.
   So a load limit counts a request from its send on.
+
+- **The exception: a send that nothing could read.**
+  Under a spec whose stages read no tally, the load limits alone read one.
+  The place that one pick decides then states its send and its end only where its list names a worker of a load limit's pool.
+  [Cost](#cost) counts the saving.
+
+- **A worker that a pool takes later comes without those sends.**
+  A pool takes a worker at the next request of its admission that this engine decides.
+  That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
+
+- **The load limit reads that worker low by each such send.**
+  Under `enforce` it can pass its ceiling by as many, or admit a held band's request by them.
+
+- **It reads low until the request ends**, or until a report sampled at or after the send states it.
+  `sent_ttl_ms` has no part: such a spec can write none.
+
+- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end.
+  Where an end takes nothing, it lasts until that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
+
+- **A stage that a later spec brings reads its tally without them too.**
+  It moves picks until each such worker's next report, and passes no load limit's ceiling.
+
+- **Under a controller the gateway's own load limit judges only what its own engine decides.**
+  It counts no send that its controller placed, and no report reaches it.
+
+- **A missed send reads low there until its request ends.**
+  Against a load limit that counted it, it lasts as long where that end is told.
+  Where an end takes nothing, it lasts until the worker's own change, or until the tally's far bound lets the send go.
 
 - **A send leaves a load limit at its request's end**, where its host tells that end.
   The load limit reads the tally less the ended sends, from its worker's next restate on: a second at most.
@@ -430,10 +458,16 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **An end takes a send only from a tally that counted it.**
   Under a controller a request can end with no dispatch told, and a tally that counts a send at its dispatch holds none of that request.
 
-- **A place that holds no lease states its send, and no end.**
+- **A place that holds no lease states its send and its end.**
   [Cost](#cost) says which place holds none.
-  Its send counts until a report states the work.
-  An SMG gateway tells the end of each request that holds a lease, where its load guard goes.
+  Its placement tells that end where its host says it, or where the host lets the placement go.
+  So its send leaves a load limit at its request's end.
+
+- **Such a placement tells its end while the spec in force at its send stands.**
+  A send made under a spec with no load limit tells no end, and neither does one whose spec a push has replaced since.
+  That send counts as one whose end takes nothing.
+
+- **An SMG gateway tells each request's end where its load guard goes**, under a lease or with none.
 
 - **A gateway under a controller reads no worker's load.**
   There a send whose end takes nothing stays on its load limit until `sent_ttl_ms`, where the profile sets one, or its worker's next membership change.
@@ -996,12 +1030,15 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
   An older gateway's door reads that shed under `controller`, and the gateway answers by the pool's state, as today: 503 `no_available_workers`, or the overload shed's 503.
 
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
+  It drops them sooner at a `Hello` that sends no page and says it states all its gateway holds.
+  A gateway says so only where it holds no ticket.
 
 - The controller releases a gateway's leases there too, and a dispatched lease that the pages of the gateway's `Hello` do not list.
   No `Completed` frame follows such a release, so a lease that it finds dispatched ends its send there.
   The load limit reads that end as any other.
 
 - The release at a `Hello` that sends no page and says it states all its gateway holds ends a send in the same way.
+  The gateway's tickets go ahead of that release, so a send's room goes to a request that waits.
 
 - A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
 
@@ -1062,8 +1099,15 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
   It asks when its next session stands, and behind a `Busy` answer's retry time.
 
-- Where a session stands and no time is named, it asks once a second.
+- Where a session stands and no time is named, it asks once a second, or sooner by the rule below.
   That is the pace under the library's controller, whose `Busy` names no time yet.
+
+- A request that waits on the gateway's own ticket asks sooner where its ask could not be sent: the link had no credit.
+  It asks again as soon as the link has room, and a second on at the latest.
+
+- At each grant of credit the link tells one such request for each credit it then holds, the lowest ticket number first.
+  A request past that room waits for the next grant.
+  A ticket that a controller issued keeps the second: its controller tells its turn.
 
 - An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   A first ask that cannot leave takes no ticket, and that engine decides it too.
@@ -1351,8 +1395,9 @@ Log lines come at an edge, and none at a request:
 | A worker's load figures lag behind its work. | A report sampled behind a send ends its count and may not state it: the load limit reads low until one does. [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above the lag keeps it counted. |
 | `sent_report_delay_ms` is longer than a worker's lag. | A send counts on beside the report that states it. The load limit reads high by each until a report sampled past the delay, and holds requests that fit. |
 | A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
-| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller releases each dispatched lease of the process before, and each ends its send. |
+| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller drops the tickets of the process before, then releases each of its dispatched leases, and each ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
+| A worker enters a load limit's pool with sends that nothing counted. | The load limit reads it low by them until their requests end or a report states them. Under `enforce` it can pass its ceiling by as many. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. A `starvation_threshold_ms` in the band's entry lets its first ticket go ahead. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
@@ -1389,6 +1434,13 @@ Log lines come at an edge, and none at a request:
   Of the six `in_process` cells, `least_load` pays 3.0 instructions more a decision and `bucket` 6.0, by the placing call.
   The table under this list names every cell that pays, and a later change takes them back.
 
+- **With an admission on**, the bar is time, with one caller.
+  Under `enforce` a held band's request with room pays under 1 microsecond for the admission.
+  One that takes a ticket pays under 5 microseconds for its ticket and its turn together.
+
+- **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.
+  The `in_process` bench times each by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
+
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
 
@@ -1406,18 +1458,28 @@ Log lines come at an edge, and none at a request:
   Such a spec turns on an admission under `enforce`, or one under `count-only` at a `share` under 1.
 
 - **That road's price.**
-  A single request outside the held bands pays 57.7 to 67.0 instructions more than under `count-only` at the whole `share`, and a pair 207.9 to 233.6.
+  Under `count-only` at a `share` under 1, a single request outside the held bands pays 110.8 to 112.0 instructions more than at the whole `share`.
+  A pair pays 194.2 to 209.1.
 
 - **A model with no admission** in such a spec pays that too where its request holds a lease: the test is the spec's.
   A later change takes it back for a lease whose request booked nothing.
 
 - **Beside a load limit that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
-  Its placement states its send itself, and each count of sends and the load limits take it by its worker.
-  The call picks that place ahead of the request's maker where the request of every other single place of the spec is built.
-  `round_robin` then reads 1484.8 to 1487.3 instructions a decision, where the pick inside a decision read 1684.9 to 1687.3 and a lease 2472.0 to 2473.1.
-  With no admission in the spec it reads 500.0: the send's count stands, and a later change takes it.
+  Its placement states its send and its end, and each count of sends and the load limits take both.
 
-- **A decision made with no request built** holds no lease there either: `power_of_two` reads 3916.4 to 3949.3, where a lease read 4398.5 to 4430.4.
+- **The call picks that place ahead of the request's maker** where the request of every other single place of the spec is built.
+  `round_robin` then read 1757.1 to 1764.9 instructions a decision, where a lease read 2472.0 to 2473.1.
+
+- **Telling its end costs such a request 261.4 to 269.0 instructions**, under `round_robin`, `random`, `passthrough` and `power_of_two`.
+  The pick inside a decision read 1684.9 to 1687.3 under `round_robin`, and told no end.
+
+- **Where the load limits alone read the tallies**, that placement states no send and no end over a list that names no worker of a load limit's pool.
+  `round_robin` then reads 528.9 to 529.2, against 508.0 to 508.2 with no admission.
+
+- **Over a list that names one** it states both: `round_robin` then reads 1809.1 to 1816.6.
+  The test of the list's word costs a request that states a route's rule 6.5 to 8.7 instructions there.
+
+- **A decision made with no request built** holds no lease there either: `power_of_two` reads 4114.0 to 4149.7, where a lease read 4398.5 to 4430.4.
   A request the call builds keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.
 
 - **A request of the admission's own model** reads 20.4 to 30.0 fewer beside such a place.
@@ -1428,8 +1490,12 @@ Log lines come at an edge, and none at a request:
   Under `count-only` at the whole `share` it books nothing: [Count-only](#count-only) says what follows from that.
 
 - **What a held band's request pays**, counted.
-  Under `count-only` at the whole `share`: 101.4 to 111.8 instructions more than a request outside the held bands, and a pair 158.5 to 177.8.
-  With its booking kept: 549.7 to 563.4 more than that, and a pair 1096.9 to 1153.9.
+  Under `count-only` at the whole `share`: 110.7 to 111.8 instructions more than a request outside the held bands, and a pair 158.1 to 173.0.
+  With its booking kept under `enforce`: 630.8 to 632.0 more than that, and a pair 1010.6 to 1013.5.
+
+- **At a `share` under 1 a booking reads the host's own sends in what the workers hold**: about seven instructions a booking.
+  Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
+  At the whole `share` it reads none.
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
@@ -1483,13 +1549,13 @@ Log lines come at an edge, and none at a request:
 - **With no admission on, none of this costs**: 27 of the 28 cells read level by their ranges, and the other stands within 0.1 of main.
 
 - **A band's own queue, as built.**
-  A request under an entry pays 76.4 instructions more at its ticket's issue than one under none, and 152.7 across its turn.
+  A request under an entry pays 76.4 instructions more at its ticket's issue than one under none, and 155.9 across its turn.
   It walks its entry's waiting tickets, `queue_size` of them at most, once the admission holds that many.
   No cell counts that walk.
 
 - **A band's reserve, as built.**
   Under a spec that states `reserved_share`, a held band's request pays 52.0 to 69.6 instructions more where it passes.
-  It pays 99.9 to 104.0 more at a ticket's issue, and 271.1 to 278.5 across its turn.
+  It pays 99.9 to 104.0 more at a ticket's issue, and 308.0 across its turn by `round_robin` at 64 workers.
 
 - **A band above every reserve pays it too**: the price is the judge out of line and the band's level.
   The multiply of a band under a reserve adds 1.8 to 2.6 where it passes, 4.0 to 4.1 at a ticket's issue and 5.0 to 7.4 across its turn.
@@ -1506,13 +1572,14 @@ Log lines come at an edge, and none at a request:
   Its issue reads level, at 4,109.8, and no cell counts a starved turn.
 
 - **A spec whose entries do not age pays on a held request's road alone**: 35.0 instructions more across a turn with no entry, and 36.2 with one.
-  A ticket's issue reads 21.0 more, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
   An open gate and main's six cells read level.
 
+- **Under such a spec a ticket's issue reads 21.0 more**, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
+
 - **`first-fit`, as built.**
-  A look reads 115 instructions.
-  Under an entry that says the word, a ticket's issue pays 189 instructions more than under one that ages, and its turn 531.
-  An order that stops at a full load limit pays 1,520 more: three looks, and the pass's own 460.
+  A look reads 114 instructions.
+  Under the word, a ticket's issue pays 193.5 instructions more than under an entry that ages, and its turn 532.
+  An order that stops at a full load limit pays 1,536 more: three looks, and the pass's own 466.
 
 - **A spec without the word reads level**: between 2.3 instructions fewer and 2.0 more.
   A turn under an entry that ages pays 3 in the pass of the starved tickets, and a filing reads 1 fewer.
@@ -1659,6 +1726,11 @@ A cell that moved is of the two together:
 `round_robin`, `random` and `passthrough` read level.
 So do five pairs by `decide_at`: `pair_passthrough`, `pair_random`, `pair_round_robin`, `pair_power_of_two_requests` and `pair_consistent_hashing_no_key`.
 By the placing call the drawn pairs read 3.4 to 12.2 more.
+
+The piece that has a placement with no lease tell its end moved two cells with no admission on, by the placing call.
+`least_load` and `power_of_two` read 7.0 more, 0.25 percent at most.
+A placement that owes a send there pays 4 at its release, 2 at its end's word and 1 at its send.
+`round_robin`, `random`, `passthrough` and `bucket` read level.
 
 The cells to count, head against parent:
 

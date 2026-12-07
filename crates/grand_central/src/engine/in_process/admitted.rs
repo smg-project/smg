@@ -226,6 +226,65 @@ pub(super) fn encoders_asked_over(
 }
 
 impl PoolMembers {
+    /// Whether a pool that a load limit counts ever took one of this list's
+    /// workers
+    /// ([`Admitted::lists_one`](crate::engine::framework::admission::Admitted::lists_one)):
+    /// whether a send over the list can move a load limit. Asked under a
+    /// document whose counts of sends serve load limits alone
+    /// ([`FirstAsk::sends_serve_load_limits`](super::first_ask::FirstAsk::sends_serve_load_limits)),
+    /// where a place over a list that answers no owes no send.
+    ///
+    /// The answer is kept on the list. A yes stands for as long as the list
+    /// does, at one load of the list's word: a place that owes its send
+    /// reads no more of the question. A worker that leaves the admissions'
+    /// set leaves its host's next list, and until then the list that names
+    /// it owes a send no load limit reads, as every such place did. A no is
+    /// kept beside the number of the admissions' set it was read under, and
+    /// holds while that number stands ([`Self::listed_since`]).
+    #[inline]
+    pub(super) fn listed(&self, own: Loaded<'_, '_>) -> bool {
+        let word = self.listed.load(Relaxed);
+        word & 1 != 0 || self.listed_since(own, word)
+    }
+
+    /// The word of a list that was never asked ([`Self::listed`]): a no
+    /// under a number that the set of no admission reaches.
+    pub(super) const LISTED_UNASKED: u64 = u64::MAX << 1;
+
+    /// [`Self::listed`] for a list whose kept answer `word` is a no: the
+    /// no stands where the number of the admissions' set is the one it was
+    /// read under, at one load of that number. A list whose number moved,
+    /// and one that was never asked, is read again, out of line
+    /// ([`Self::listed_anew`]). A document with no admission answers yes:
+    /// the place owes its send, as it did.
+    #[inline]
+    fn listed_since(&self, own: Loaded<'_, '_>, word: u64) -> bool {
+        let Some(admitted) = own.document.spec.engine().admitted() else {
+            return true;
+        };
+        let born = admitted.listed_born();
+        word >> 1 != born && self.listed_anew(own, born)
+    }
+
+    /// [`Self::listed`] where the admissions' set moved behind the list's
+    /// kept no, or the list was never asked: the list's ids are asked of
+    /// the set, and the answer is kept, a no under `born`, the number read
+    /// ahead of the set. A set that moves between the two reads is read
+    /// again at the list's next ask: a no never stands under a number later
+    /// than its set's.
+    #[cold]
+    #[inline(never)]
+    fn listed_anew(&self, own: Loaded<'_, '_>, born: u64) -> bool {
+        let spec = &own.document.spec;
+        let Some(admitted) = spec.engine().admitted() else {
+            return true;
+        };
+        let listed = admitted.lists_one(self.records(spec, &own.clock).ids());
+        let word = born << 1 | u64::from(listed);
+        self.listed.store(word, Relaxed);
+        listed
+    }
+
     /// The load limits of the admission that the bindings of `model` at
     /// `phase` name, where it is on, and whether each of those bindings
     /// names it
@@ -510,16 +569,17 @@ pub(super) fn held_by<'m>(
 /// a controller decides is the one such pair that keeps its word
 /// ([`pair_unleased_keeping`]): its host files the lease.
 ///
-/// Out of line and cold: a pair of a document that turns no admission on
-/// runs none of it.
+/// In line at its one caller, the step that judges a pair ahead of its
+/// entry's decision ([`super::pair::decided`]). That step stands out of
+/// line and cold: a pair of a document that turns no admission on runs
+/// none of it.
 ///
 /// # Errors
 ///
 /// The shed of a pair that a limit in `enforce` refuses ([`charge`]): the
 /// pair is not judged, and its entry answers the shed in the place of its
 /// decision.
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
@@ -572,14 +632,14 @@ pub(super) fn pair<'m>(
 /// it at the first alone: a decision that a placing call makes again
 /// takes the word made again. The judge is asked at the first ask alone.
 ///
-/// Out of line: a document that states no limit of tokens calls it
-/// nowhere.
+/// In line at its one caller, as [`pair`] is: a document that states no
+/// limit of tokens calls it nowhere.
 ///
 /// # Errors
 ///
 /// The shed of a pair that a limit in `enforce` refuses: the pair is not
 /// judged, and its road answers the shed in the place of its decision.
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
@@ -970,7 +1030,8 @@ impl Owed<'_> {
 /// ([`Engine::profile_reads_affinity`]): its decision names them. A
 /// request that was charged before owes nothing and takes the word made
 /// again: a retry, a later ask of its call and a ticket's turn. Those
-/// tests stand first, so a request is charged once whatever its estimate.
+/// tests stand ahead of the look, so a request is charged once whatever
+/// its estimate.
 ///
 /// **The look.** An estimate costs the naming of the prompt. So the
 /// limits that enforce are looked at first ([`limits::lacks_ahead`]).
@@ -1033,9 +1094,12 @@ pub(super) fn charge_looking<'d>(
     // A retry and a call's later ask owe no charge: each takes the word
     // that any list makes it, by that list's one rule ([`charge_at`]). An
     // estimate stands in the first word alone: where that word ended
-    // untrued, its part went back to the uncached budget.
-    let first = facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| first && body_tokens != 0 && reads()) else {
+    // untrued, its part went back to the uncached budget. The size and the
+    // profile are tested ahead of the first ask: a request that states no
+    // size, or whose profile names no holder, is tested for its first ask
+    // once, by the rule it is handed to.
+    let first = || facts.attempt == 0 && first_ask(late);
+    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);

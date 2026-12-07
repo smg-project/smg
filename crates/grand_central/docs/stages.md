@@ -135,6 +135,23 @@ A fraction's range includes its ends unless its line says otherwise.
 
 `least-requests`, `fewest-sessions` and `session-affinity` take a weight and nothing else.
 
+### A request that states a route's rule
+
+A host can state a rule with a request: which workers the request may be sent to.
+Six scorers compare a worker with the others they are handed.
+`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+`least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
+`least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+
+Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
+So the mean, and the least cost, count no worker the request cannot be sent to.
+The `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets are such profiles.
+The engine asks the rule of every worker of the list first.
+It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
+
+Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
+Neither is a request under `bucket`, which places a prefill.
+
 ### `least-load`
 
 - The wait is estimated from queued and running token work, the drain rate and active KV pressure.
@@ -346,11 +363,29 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
+- A worker that an update takes off a model keeps its place and its size range under that model.
+  Its sizes go to the worker below it meanwhile, else to the one above.
+  When it serves the model again, it takes its range back and no other range moves.
+
+- The next worker that joins settles the kept places.
+  A worker that is back by then keeps its place, and any other loses it: the sizes are split evenly among the workers left.
+
+- A model whose last worker left keeps its booked sizes, and its next workers' ranges are cut from them.
+
 | Parameter | Default | Bound |
 |---|---|---|
 | `abs_threshold` | 64 tokens | 0 to 4,294,967,295. |
 | `rel_threshold` | 1.5 | Finite, 1 or above. |
 | `adjust_interval_s` | 5 | Above zero. The booking window and the adjustment cadence. |
+
+**Limits.**
+The stage keeps the booked sizes of at most 64 models that have no worker.
+Past that, the model that lost its workers first starts again from an even split.
+
+**Differences from the gateway's built-in `bucket`.**
+A worker that lost its place and serves its model again is listed at once, behind the others, and the sizes are split evenly again.
+The built-in policy gives such a worker no size range until another worker registers.
+The built-in policy keeps every model's booked sizes for as long as the gateway runs.
 
 ### `consistent-hash`
 
@@ -616,6 +651,10 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   Where neither list is longer than the sample, both join the draw.
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
+
+- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+  A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
+  Those that pass are named, a sample at most.
 
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 

@@ -2966,6 +2966,107 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_posts_run_that_completes_after_the_waits_last_read_keeps_its_worker() {
+    use axum::routing::get;
+    use http::StatusCode;
+    use tokio::sync::watch;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        routers::common::snapshot::WorkerRegistry,
+        workflow::{
+            steps::local::test_support::{json_router, serve_router},
+            WorkflowEngines,
+        },
+    };
+
+    // The health probe answers once the gate opens.
+    let (open, gate) = watch::channel(false);
+    let health = move || {
+        let mut gate = gate.clone();
+        async move {
+            let _ = gate.wait_for(|opened| *opened).await;
+            (StatusCode::OK, axum::Json(serde_json::json!({})))
+        }
+    };
+    let router = json_router(vec![
+        (
+            "/get_server_info",
+            StatusCode::OK,
+            serde_json::json!({"model_path": "org/model"}),
+        ),
+        (
+            "/v1/models",
+            StatusCode::OK,
+            serde_json::json!({"data": [{"id": "served"}]}),
+        ),
+    ])
+    .route("/health", get(health));
+    let url = serve_router(router).await;
+    // A startup timeout of 21 seconds: the job waits 51, which falls
+    // between the wait's reads at seconds 50 and 52. The health step's
+    // attempts run from second 0, 23 and 46, each to its bound.
+    let router_config = RouterConfig {
+        worker_startup_timeout_secs: 21,
+        worker_startup_check_interval_secs: 2,
+        worker_startup_delay_secs: 0,
+        ..RouterConfig::default()
+    };
+    let context =
+        app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()), None);
+    assert!(
+        context
+            .workflow_engines
+            .set(WorkflowEngines::new(&router_config))
+            .is_ok(),
+        "the engines are set once"
+    );
+    let mut spec = WorkerSpec::new(url.as_str());
+    spec.health.timeout_secs = Some(30);
+    spec.http_pool.connect_timeout_secs = Some(30);
+    let job = Job::AddWorker {
+        asker: WorkerJobAsker::Api,
+        config: Box::new(spec),
+        registration_mode: WorkerRegistrationMode::CreateOnly,
+    };
+
+    let marks = DashSet::new();
+    let (job_end, ()) = tokio::join!(execute_job(&job, &context, &marks, None), async {
+        tokio::time::sleep(Duration::from_millis(50_500)).await;
+        open.send_replace(true);
+        // Yielding keeps the paused clock still while the loopback calls
+        // of the third attempt end: the run completes at second 50.5.
+        let engine = &workflow_engines(&context)
+            .expect("set above")
+            .worker_registration;
+        for _ in 0..1_000_000 {
+            let runs = engine
+                .state_store()
+                .list_all()
+                .await
+                .expect("the store lists its states");
+            if runs
+                .first()
+                .is_some_and(|run| run.status == WorkflowStatus::Completed)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the run did not complete while the clock stood");
+    });
+    assert!(
+        job_end.is_ok(),
+        "a POST whose run completed before its deadline: {job_end:?}"
+    );
+    assert_eq!(
+        standing_at(&context, &url).len(),
+        1,
+        "the worker the run registered stands"
+    );
+}
+
 /// What `a_delete_setting` builds: the context, its queue and registry,
 /// the worker under the URL and that worker's id.
 type DeleteSetting = (

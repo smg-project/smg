@@ -12,6 +12,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
     secrets::process_env,
@@ -28,6 +29,7 @@ use crate::{
         AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
         DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
+    observability::log_format::TextFields,
     secrets::SecretFiles,
     server::{self, posture::SecretSources, Extensions, ServerConfig, DEFAULT_SHUTDOWN_GRACE_SECS},
     version,
@@ -831,9 +833,10 @@ struct RoutingArgs {
     /// priority scheduler's flags, the tenant header's and the overload
     /// thresholds. A spec that a start would take is one line on stdout and
     /// exit 0. One that a start would refuse is the start's own error line
-    /// on stderr and exit 1. Nothing is started: no listener, no worker and
-    /// no dial of a controller. Needs --policy-spec, and is refused beside
-    /// --print-policy-spec
+    /// on stderr and exit 1. A warning that a start logs while it checks
+    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
+    /// started: no listener, no worker and no dial of a controller. Needs
+    /// --policy-spec, and is refused beside --print-policy-spec
     #[arg(
         long,
         default_value_t = false,
@@ -1510,6 +1513,10 @@ struct ServingArgs {
     /// no bound
     #[arg(long, default_value_t = 0, help_heading = "Request Handling")]
     max_connections: usize,
+
+    /// Enable authenticated GET upgrades on /v1/responses for store:false sessions
+    #[arg(long, help_heading = "Request Handling")]
+    enable_responses_websocket: bool,
 
     /// Most client connections the admin listener (--admin-port) holds open
     /// at once, the bound --max-connections puts on the data listener: a
@@ -2244,6 +2251,28 @@ fn refused_print(refusal: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
+/// check, so this one writes to `out` each warning that a start logs while
+/// it checks the spec: an event at the warning level or above. A warning is
+/// one row in the shape of the command line's own warnings: the word
+/// `WARNING:`, then the event's message and its fields as a line of a
+/// start's text log ends, `message name=value`. The fields are written by
+/// that log's own format ([`TextFields`]), which spells out a line break,
+/// so a warning stays one row. The word stands where the format writes its
+/// clock, so a row holds no time. It holds no level, source or colour.
+fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
+    let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
+    tracing_subscriber::fmt()
+        .with_writer(out)
+        .with_max_level(tracing::Level::WARN)
+        .with_timer(word)
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .fmt_fields(TextFields)
+        .finish()
+}
+
 /// The start-up sequence: parse, resolve the secrets' sources, announce,
 /// configure, serve. The version flags are answered first, before clap sees
 /// the line. `--print-policy-spec` is answered right after the parse, ahead
@@ -2256,6 +2285,9 @@ fn refused_print(refusal: &str) -> ExitCode {
 /// reads the spec's file, and the spec is checked as a start checks it
 /// ([`server::policy_spec_checked`]). A spec that passes is one line on
 /// stdout. A refusal is the error return, so its line is a start's own.
+/// A warning that a start logs in that check is a `WARNING:` row on
+/// stderr ([`warning_rows`]): its subscriber stands from that call to the
+/// answer, and the configuration's build runs ahead of it.
 #[expect(
     clippy::print_stdout,
     reason = "the answers of the version flags and of the two policy spec switches"
@@ -2283,8 +2315,10 @@ pub(super) fn main_from_args(
     }
     cli_args.resolve_secret_sources(&process_env)?;
     if cli_args.routing.check_policy_spec {
-        let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
-        server::policy_spec_checked(&cli_args.configure(prefill, encode)?, extensions)?;
+        let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
+        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+        server::policy_spec_checked(&config, extensions)?;
         let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
         println!("Grand Central: the policy spec {file} passes this gateway's checks");
         return Ok(ExitCode::SUCCESS);
@@ -3789,6 +3823,17 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.max_connections, 0);
+    }
+
+    #[test]
+    fn responses_websocket_requires_the_cli_flag() {
+        let config = |flags: &[&str]| {
+            cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .unwrap()
+        };
+        assert!(!config(&[]).enable_responses_websocket);
+        assert!(config(&["--enable-responses-websocket"]).enable_responses_websocket);
     }
 
     /// `--admin-max-connections` is the admin listener's own bound and must
@@ -6335,3 +6380,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/warning_rows_tests.rs"]
+mod warning_rows_tests;

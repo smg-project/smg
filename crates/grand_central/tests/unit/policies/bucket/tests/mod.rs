@@ -15,6 +15,7 @@ mod bookings;
 mod cuts;
 mod dispatches;
 mod fences;
+mod kept;
 mod membership;
 mod placement;
 mod retirement;
@@ -141,14 +142,51 @@ fn of(scorer: &Bucket, model: &str) -> Partition {
     )
 }
 
-/// The ranges of model `m`: each as its member, its lower and its upper
-/// end.
-fn ranges(scorer: &Bucket) -> Vec<(u32, u32, u32)> {
-    of(scorer, "m")
-        .lock()
-        .ranges
+/// The workers `model`'s partition keeps a place for, in the listing's
+/// order.
+fn kept_of(scorer: &Bucket, model: &str) -> Vec<WorkerId> {
+    let partition = of(scorer, model);
+    let pool = partition.lock();
+    assert!(
+        pool.away.windows(2).all(|pair| pair[0] < pair[1]),
+        "the kept places ascend: {:?}",
+        pool.away
+    );
+    pool.members[pool.shown()..]
         .iter()
-        .map(|range| (range.member, range.lower, range.upper))
+        .map(|member| member.id)
+        .collect()
+}
+
+/// How many partitions the workers' index names under `id`: where a
+/// booking of that worker lands.
+fn listed_under(scorer: &Bucket, id: WorkerId) -> usize {
+    scorer.listed.load().get(&id).map_or(0, Vec::len)
+}
+
+/// The members of a partition in the listing's order, a kept place where
+/// its worker was listed.
+fn in_order(pool: &Pool) -> Vec<usize> {
+    Pool::in_order(&pool.away, pool.members.len())
+        .map(|member| member as usize)
+        .collect()
+}
+
+/// The ranges of model `m`: each as its member's place in the listing's
+/// order, its lower and its upper end.
+fn ranges(scorer: &Bucket) -> Vec<(u32, u32, u32)> {
+    let partition = of(scorer, "m");
+    let pool = partition.lock();
+    let order = in_order(&pool);
+    pool.ranges
+        .iter()
+        .map(|range| {
+            let place = order
+                .iter()
+                .position(|&member| member == range.member as usize)
+                .expect("a range names a member");
+            (place as u32, range.lower, range.upper)
+        })
         .collect()
 }
 
@@ -158,7 +196,10 @@ fn loads(scorer: &Bucket) -> (Vec<u64>, u64) {
     let partition = of(scorer, "m");
     let pool = partition.lock();
     (
-        pool.members.iter().map(|member| member.load).collect(),
+        in_order(&pool)
+            .into_iter()
+            .map(|member| pool.members[member].load)
+            .collect(),
         pool.total,
     )
 }

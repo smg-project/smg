@@ -39,6 +39,8 @@ use std::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+#[cfg(feature = "controller")]
+use crate::plugins::shared::Shown;
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
@@ -427,6 +429,11 @@ pub struct StageRegistry {
     /// The plugins the host loaded and handed over, by the name each was
     /// loaded under ([`Self::plugin`]).
     plugins: Vec<(&'static str, PluginHolder)>,
+    /// The same plugins behind [`Any`](std::any::Any), in the order the
+    /// host handed them over: what each shows an operator is read off them
+    /// ([`Self::plugins_shown`]).
+    #[cfg(feature = "controller")]
+    loaded: Vec<(&'static str, Arc<dyn std::any::Any + Send + Sync>)>,
     /// Whether the host states each request's tenant
     /// ([`Self::stating_tenants`]).
     states_tenants: bool,
@@ -568,6 +575,8 @@ impl StageRegistry {
                 ("best-with-temperature", Build::Typed),
             ],
             plugins: Vec::new(),
+            #[cfg(feature = "controller")]
+            loaded: Vec::new(),
             states_tenants: false,
             states_priorities: false,
             lends_rings: false,
@@ -1422,6 +1431,8 @@ impl StageRegistry {
     pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
         let name = plugin.name();
         self.free(name)?;
+        #[cfg(feature = "controller")]
+        self.loaded.push((name, Arc::<P>::clone(plugin)));
         let plugin = Arc::clone(plugin);
         let hold = move || -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
@@ -1455,6 +1466,17 @@ impl StageRegistry {
     /// The plugins' names, in the order the host handed them over.
     pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.plugins.iter().map(|(name, _)| *name)
+    }
+
+    /// The plugins in the order the host handed them over, each by its
+    /// name with what it shows an operator
+    /// ([`plugins::shown`](crate::plugins::shown)): nothing of a plugin
+    /// whose kind that read does not try.
+    #[cfg(feature = "controller")]
+    pub(crate) fn plugins_shown(&self) -> impl Iterator<Item = (&'static str, Option<Shown>)> + '_ {
+        self.loaded
+            .iter()
+            .map(|(name, plugin)| (*name, crate::plugins::shown(&**plugin)))
     }
 
     /// One build's hold on the plugin held under `name`, if one is.

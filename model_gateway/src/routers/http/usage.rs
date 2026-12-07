@@ -804,6 +804,10 @@ pub(crate) struct SseUsageTracker {
     skip_event: bool,
     /// The previous chunk ended on CR: a leading LF completes that CRLF.
     after_cr: bool,
+    /// The scan of the open event's data on `/generate` once it passes the
+    /// bound ([`FrameScan`]), beside `skip_event`. Boxed: a stream that never
+    /// passes the bound keeps a pointer for it, not the scan's state.
+    frame: Option<Box<FrameScan>>,
     latest: Option<ReportedUsage>,
     messages: MessagesStreamState,
 }
@@ -883,6 +887,7 @@ impl SseUsageTracker {
             skip_line: false,
             skip_event: false,
             after_cr: false,
+            frame: None,
             latest: None,
             messages: MessagesStreamState::default(),
         }
@@ -916,7 +921,15 @@ impl SseUsageTracker {
                 self.push_line_bytes(line);
                 self.finish_line()
             } else if line.len() > MAX_SSE_USAGE_EVENT_BYTES {
-                pending = None;
+                let before = pending.take().unwrap_or(&self.event_data);
+                let payload = Self::data_payload(line);
+                Self::pass_bound(
+                    self.route,
+                    &mut self.frame,
+                    self.skip_event,
+                    before,
+                    payload,
+                );
                 self.skip_event = true;
                 self.event_data.clear();
                 None
@@ -961,15 +974,66 @@ impl SseUsageTracker {
     }
 
     fn push_line_bytes(&mut self, bytes: &[u8]) {
-        if self.skip_line || bytes.is_empty() {
+        if self.skip_line {
+            // A `data:` line past the bound goes on to the frame's scan.
+            if let Some(frame) = self.frame.as_mut() {
+                frame.feed(bytes);
+            }
+            return;
+        }
+        if bytes.is_empty() {
             return;
         }
         if self.line_buf.len().saturating_add(bytes.len()) > MAX_SSE_USAGE_EVENT_BYTES {
+            // Enough of the line to tell a `data:` line and its payload.
+            let head = b"data: ".len().saturating_sub(self.line_buf.len());
+            let (head, rest) = bytes.split_at(head.min(bytes.len()));
+            self.line_buf.extend_from_slice(head);
+            let payload = Self::data_payload(&self.line_buf);
+            Self::pass_bound(
+                self.route,
+                &mut self.frame,
+                self.skip_event,
+                &self.event_data,
+                payload,
+            );
+            if let Some(frame) = self.frame.as_mut() {
+                frame.feed(rest);
+            }
             self.line_buf.clear();
             self.skip_line = true;
             return;
         }
         self.line_buf.extend_from_slice(bytes);
+    }
+
+    /// The payload of a `data:` line, `None` for a line of another field.
+    fn data_payload(line: &[u8]) -> Option<&[u8]> {
+        let after_colon = line.strip_prefix(b"data:")?;
+        Some(after_colon.strip_prefix(b" ").unwrap_or(after_colon))
+    }
+
+    /// A line of the open event passes the bound, and the event is not
+    /// kept. On `/generate` a `data:` line's `payload` goes on to the
+    /// frame's scan instead, behind the event's data so far (`before`):
+    /// the event is then read as it passes ([`FrameScan`]).
+    fn pass_bound(
+        route: &str,
+        frame: &mut Option<Box<FrameScan>>,
+        skip_event: bool,
+        before: &[u8],
+        payload: Option<&[u8]>,
+    ) {
+        match (frame.as_mut(), payload) {
+            (Some(scan), Some(payload)) => {
+                scan.feed(b"\n");
+                scan.feed(payload);
+            }
+            (None, Some(payload)) if !skip_event && route == GENERATE_ROUTE => {
+                *frame = Some(Box::new(FrameScan::new(before, payload)));
+            }
+            _ => *frame = None,
+        }
     }
 
     /// The end of a line that began in an earlier chunk. `Some` where the
@@ -985,11 +1049,14 @@ impl SseUsageTracker {
         let mut event = None;
         if line.is_empty() {
             event = Some(self.flush_event(None));
-        } else if !self.skip_event {
-            if let Some(after_colon) = line.strip_prefix(b"data:") {
-                let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
-                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
-            }
+        } else if let Some(payload) = Self::data_payload(line) {
+            Self::join_data(
+                self.route,
+                &mut self.event_data,
+                &mut self.skip_event,
+                &mut self.frame,
+                payload,
+            );
         }
         self.line_buf.clear();
         event
@@ -1007,28 +1074,47 @@ impl SseUsageTracker {
         if line.is_empty() {
             return Some(self.flush_event(pending.take()));
         }
-        if !self.skip_event {
-            if let Some(after_colon) = line.strip_prefix(b"data:") {
-                let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
-                if pending.is_none() && self.event_data.is_empty() {
-                    if !payload.is_empty() {
-                        *pending = Some(payload);
-                    }
-                    return None;
+        if let Some(payload) = Self::data_payload(line) {
+            if !self.skip_event && pending.is_none() && self.event_data.is_empty() {
+                if !payload.is_empty() {
+                    *pending = Some(payload);
                 }
-                if let Some(first) = pending.take() {
-                    self.event_data.extend_from_slice(first);
-                }
-                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
+                return None;
             }
+            if let Some(first) = pending.take() {
+                self.event_data.extend_from_slice(first);
+            }
+            Self::join_data(
+                self.route,
+                &mut self.event_data,
+                &mut self.skip_event,
+                &mut self.frame,
+                payload,
+            );
         }
         None
     }
 
     /// Append one `data:` payload to the open event, its lines joined by LF.
-    fn join_data(event_data: &mut Vec<u8>, skip_event: &mut bool, payload: &[u8]) {
+    /// Data that passes the bound is not kept ([`Self::pass_bound`]).
+    fn join_data(
+        route: &str,
+        event_data: &mut Vec<u8>,
+        skip_event: &mut bool,
+        frame: &mut Option<Box<FrameScan>>,
+        payload: &[u8],
+    ) {
+        if let Some(scan) = frame.as_mut() {
+            scan.feed(b"\n");
+            scan.feed(payload);
+            return;
+        }
+        if *skip_event {
+            return;
+        }
         let extra = usize::from(!event_data.is_empty()) + payload.len();
         if event_data.len().saturating_add(extra) > MAX_SSE_USAGE_EVENT_BYTES {
+            Self::pass_bound(route, frame, false, event_data, Some(payload));
             event_data.clear();
             *skip_event = true;
         } else {
@@ -1047,6 +1133,11 @@ impl SseUsageTracker {
         if self.skip_event {
             self.skip_event = false;
             self.event_data.clear();
+            if let Some((placed, prompt, completion)) =
+                self.frame.take().and_then(|scan| scan.end())
+            {
+                Self::sample_ended(&mut self.latest, placed, prompt, completion);
+            }
             return false;
         }
         let data = lent.unwrap_or(&self.event_data);
@@ -1226,14 +1317,256 @@ impl SseUsageTracker {
         if meta_info.finish_reason.is_none() {
             return;
         }
-        let alone = index.is_none() && latest.is_none();
+        let (prompt, completion) = (meta_info.prompt_tokens, meta_info.completion_tokens);
+        Self::sample_ended(latest, index.is_some(), prompt, completion);
+    }
+
+    /// A sample ended, by its last frame: whether the frame names its place,
+    /// and the frame's two counts ([`Self::generate_frame`]).
+    fn sample_ended(
+        latest: &mut Option<ReportedUsage>,
+        placed: bool,
+        prompt: u64,
+        completion: u64,
+    ) {
+        let alone = !placed && latest.is_none();
         let outputs = latest.map_or(0, |ended| ended.output_tokens);
         *latest = Some(ReportedUsage {
-            input_tokens: if alone { meta_info.prompt_tokens } else { 0 },
-            output_tokens: outputs.saturating_add(meta_info.completion_tokens),
+            input_tokens: if alone { prompt } else { 0 },
+            output_tokens: outputs.saturating_add(completion),
             cached_tokens: None,
             cache_write_tokens: None,
         });
+    }
+}
+
+/// The keys a [`FrameScan`] reads, a bit each: the frame's `index` and
+/// `meta_info`, and in `meta_info` its finish reason and its two counts.
+const INDEX: u8 = 1;
+const META_INFO: u8 = 1 << 1;
+const FINISH_REASON: u8 = 1 << 2;
+const PROMPT_TOKENS: u8 = 1 << 3;
+const COMPLETION_TOKENS: u8 = 1 << 4;
+
+/// Reads a `/generate` frame whose data passes the bound as its bytes pass,
+/// and keeps none of them: the frame's `index` and its `meta_info`'s
+/// `finish_reason`, `prompt_tokens` and `completion_tokens`, the values
+/// [`SseUsageTracker::generate_frame`] reads of a frame under the bound.
+/// Every other value is passed over by its strings and its brackets. It
+/// checks no JSON grammar, so it reads as that parse does for a well-formed
+/// frame alone: a malformed frame may state counts where that parse states
+/// none. A frame that is not an object, that repeats a key it reads, that
+/// writes any key of its own or of its `meta_info` with an escape (which
+/// that parse decodes), or whose count is no whole number states nothing.
+#[derive(Default)]
+struct FrameScan {
+    /// Open brackets: the frame's own is 1, a value of one of its keys 2.
+    depth: u32,
+    /// The bracket open at depth 2 is the frame's `meta_info`.
+    meta: bool,
+    in_string: bool,
+    escaped: bool,
+    /// The open string is a key where keys are read: depth 1, or 2 in
+    /// `meta_info`.
+    key_string: bool,
+    /// The first bytes of the open or last string: `usize::MAX` long where
+    /// it is longer than the room or holds an escape.
+    head: [u8; 17],
+    head_len: usize,
+    /// Where keys are read, the next string is a key.
+    expect_key: bool,
+    /// Behind a key where keys are read: its value begins at the next byte
+    /// that is not blank.
+    colon: bool,
+    /// The read key of the value behind `colon`, or of the count being read.
+    key: u8,
+    /// The digits of a count so far.
+    count: Option<u64>,
+    /// The read keys met so far.
+    seen: u8,
+    placed: bool,
+    finished: bool,
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    /// How many bytes of `:null` follow a string `finish_reason`, plus one:
+    /// [`SseUsageTracker::generate_frame`] reads a frame whose bytes hold
+    /// `"finish_reason":null` as a running one.
+    tail: usize,
+    broken: bool,
+    /// The frame's object closed.
+    closed: bool,
+}
+
+impl FrameScan {
+    /// The scan of an event whose data passes the bound with `payload`,
+    /// behind the event's data so far, `before`.
+    fn new(before: &[u8], payload: &[u8]) -> Self {
+        let mut scan = Self::default();
+        scan.feed(before);
+        if !before.is_empty() {
+            scan.feed(b"\n");
+        }
+        scan.feed(payload);
+        scan
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if self.broken {
+                return;
+            }
+            if !self.in_string {
+                self.byte(byte);
+                bytes = rest;
+            } else if self.escaped {
+                self.escaped = false;
+                bytes = rest;
+            } else {
+                // A string is passed over to its next quote or backslash.
+                let end = memchr::memchr2(b'"', b'\\', bytes).unwrap_or(bytes.len());
+                self.note(&bytes[..end]);
+                match bytes.get(end) {
+                    Some(b'\\') => {
+                        self.escaped = true;
+                        self.head_len = usize::MAX;
+                        self.broken |= self.key_string;
+                    }
+                    Some(_) => {
+                        self.in_string = false;
+                        self.string_end();
+                    }
+                    None => {}
+                }
+                bytes = bytes.get(end + 1..).unwrap_or_default();
+            }
+        }
+    }
+
+    /// Notes a run of the open string's bytes in its head.
+    fn note(&mut self, run: &[u8]) {
+        let len = self.head_len;
+        match self.head.get_mut(len..len.saturating_add(run.len())) {
+            Some(room) => {
+                room.copy_from_slice(run);
+                self.head_len += run.len();
+            }
+            None => self.head_len = usize::MAX,
+        }
+    }
+
+    /// The open string closed: a key where keys are read names what its
+    /// value is read for.
+    fn string_end(&mut self) {
+        let head = self.head.get(..self.head_len).unwrap_or_default();
+        if head == b"finish_reason" {
+            self.tail = 1;
+        }
+        if !std::mem::take(&mut self.key_string) {
+            return;
+        }
+        self.expect_key = false;
+        self.key = match (self.depth, head) {
+            (1, b"index") => INDEX,
+            (1, b"meta_info") => META_INFO,
+            (2, b"finish_reason") => FINISH_REASON,
+            (2, b"prompt_tokens") => PROMPT_TOKENS,
+            (2, b"completion_tokens") => COMPLETION_TOKENS,
+            _ => 0,
+        };
+        self.broken |= (self.seen & self.key) != 0;
+        self.seen |= self.key;
+    }
+
+    /// One byte outside the frame's strings.
+    fn byte(&mut self, byte: u8) {
+        if self.tail > 0 {
+            self.tail = match b":null".get(self.tail - 1) {
+                Some(&next) if next == byte => self.tail + 1,
+                _ => 0,
+            };
+            self.broken |= self.tail > b":null".len();
+        }
+        if let Some(count) = self.count {
+            if byte.is_ascii_digit() {
+                // A whole number has no leading zero.
+                self.count = count
+                    .checked_mul(10)
+                    .and_then(|tens| tens.checked_add(u64::from(byte - b'0')))
+                    .filter(|_| count > 0);
+                self.broken |= self.count.is_none();
+                return;
+            }
+            self.count = None;
+            if self.key == PROMPT_TOKENS {
+                self.prompt = Some(count);
+            } else {
+                self.completion = Some(count);
+            }
+            self.key = 0;
+            self.broken |= matches!(byte, b'.' | b'e' | b'E');
+        }
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            return;
+        }
+        if self.depth == 0 {
+            // The frame is one object, and only blanks follow it.
+            self.broken |= byte != b'{' || self.closed;
+            self.depth = 1;
+            self.expect_key = true;
+            return;
+        }
+        let reads = self.depth == 1 || (self.depth == 2 && self.meta);
+        if std::mem::take(&mut self.colon) {
+            self.begin(byte);
+        }
+        match byte {
+            b'"' => {
+                self.in_string = true;
+                self.head_len = 0;
+                self.key_string = reads && self.expect_key;
+            }
+            b'{' | b'[' => {
+                self.depth = self.depth.saturating_add(1);
+                self.broken |= self.depth == u32::MAX;
+                self.expect_key = self.depth == 2 && self.meta;
+            }
+            b'}' | b']' => {
+                self.meta &= self.depth != 2;
+                self.depth -= 1;
+                self.closed = self.depth == 0;
+            }
+            b',' => self.expect_key = reads,
+            b':' => self.colon = reads,
+            _ => {}
+        }
+    }
+
+    /// The first byte of the value of a key where keys are read.
+    fn begin(&mut self, byte: u8) {
+        match self.key {
+            INDEX => self.placed = byte != b'n',
+            FINISH_REASON => self.finished = byte != b'n',
+            META_INFO => {
+                self.meta = byte == b'{';
+                self.broken |= !self.meta;
+            }
+            PROMPT_TOKENS | COMPLETION_TOKENS => {
+                self.count = byte.is_ascii_digit().then(|| u64::from(byte - b'0'));
+                self.broken |= self.count.is_none();
+                return;
+            }
+            _ => {}
+        }
+        self.key = 0;
+    }
+
+    /// The sample the frame ended, by [`SseUsageTracker::sample_ended`]'s
+    /// words, where the frame ends one.
+    fn end(&self) -> Option<(bool, u64, u64)> {
+        if self.broken || !self.closed || !self.finished {
+            return None;
+        }
+        Some((self.placed, self.prompt?, self.completion?))
     }
 }
 

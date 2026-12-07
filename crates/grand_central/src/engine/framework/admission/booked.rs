@@ -37,7 +37,7 @@
 //! tokens keeps none, and its bookings stand as they did.
 
 use std::{
-    collections::hash_map::Entry,
+    collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
             AtomicI64,
@@ -1002,6 +1002,29 @@ impl Standing {
             }
         }
     }
+
+    /// The booking kept under `key`, as the entry that can take it out:
+    /// one find serves the word that reads the record and ends it
+    /// ([`Admitted::unbook`], [`Admitted::left`]). `None` where the key
+    /// keeps none.
+    ///
+    /// A map that keeps no booking is asked for no entry. The entry of a
+    /// key that the map does not hold reserves room for it, and a map
+    /// that never kept a booking has none: the test keeps a word that
+    /// ends nothing from that allocation. Under a map that keeps
+    /// bookings such an entry may grow the map as the next booking would
+    /// have: a word that finds no record there is a release behind its
+    /// dispatch, or a second end of one pool.
+    #[inline(always)]
+    fn record_of(&mut self, key: Key) -> Option<OccupiedEntry<'_, Key, Booking>> {
+        if self.booked.is_empty() {
+            return None;
+        }
+        match self.booked.entry(key) {
+            Entry::Occupied(record) => Some(record),
+            Entry::Vacant(_) => None,
+        }
+    }
 }
 
 /// What stands under one engine until the words of each request's lease
@@ -1090,18 +1113,23 @@ impl Admitted {
     /// the part to stand again ([`Self::books_again`]). Every other word
     /// ends that wait, and a record with no pool left goes with it. The
     /// prefill's last word always comes, so no record outlives its pair.
+    ///
+    /// The record is found once ([`Standing::record_of`]): the entry that
+    /// reads it takes it out. Read by one find and removed by a second,
+    /// the end of a booking hashed its key and probed the map twice.
     fn end(&self, key: Key, pools: u8, released: bool) {
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
+        let Some(mut record) = kept.record_of(key) else {
             return;
         };
+        let booking = record.get_mut();
         booking
             .load_limits
             .unbook(booking.part, booking.pools & pools);
         booking.pools &= !pools;
         booking.asked &= released;
         if booking.pools == 0 && !booking.asked {
-            kept.booked.remove(&key);
+            record.remove();
         }
     }
 
@@ -1207,9 +1235,10 @@ impl Admitted {
         // the end of one that leaves. The prefill's end is no release of
         // the decode: a call's wait ends here.
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
+        let Some(mut record) = kept.record_of(key) else {
             return;
         };
+        let booking = record.get_mut();
         booking.asked = false;
         if booking.to_send && booking.pools & DECODES != 0 {
             return;
@@ -1219,7 +1248,7 @@ impl Admitted {
             .unbook(booking.part, booking.pools & DECODES);
         booking.pools &= !DECODES;
         if booking.pools == 0 {
-            kept.booked.remove(&key);
+            record.remove();
         }
     }
 

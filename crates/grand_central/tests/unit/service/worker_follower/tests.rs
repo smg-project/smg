@@ -37,8 +37,8 @@ use crate::{
     service::{
         client::DecisionUnavailable,
         controller::{
-            config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
-            State, PRINCIPAL_ENTRY,
+            config::tests::valid, tls::install_crypto_provider, workers::worker_wire, Controller,
+            Scope, State, PRINCIPAL_ENTRY,
         },
         proto::{
             self, gateway_veto, grand_central_client::GrandCentralClient, worker_event::Event,

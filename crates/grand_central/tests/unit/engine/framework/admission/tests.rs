@@ -1950,3 +1950,34 @@ fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() 
         "under its ceiling the load limit is open at its next list"
     );
 }
+
+/// A worker that leaves its host is among the workers a pool took no more:
+/// the one that is removed, the one that is replaced, and each one that a
+/// snapshot of the standing ids leaves out. The set takes a new number
+/// where a pool takes a worker, and keeps its number where one leaves: a
+/// worker that leaves turns no list's kept no into a yes.
+#[test]
+fn a_worker_that_leaves_is_among_the_workers_a_pool_took_no_more() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 4);
+    let one = |id: &WorkerId| room.admitted.lists_one(&[*id]);
+    let listed = || room.ids.iter().map(one).collect::<Vec<_>>();
+    assert_eq!(listed(), [false; 4], "no pool took a list");
+    let unasked = room.admitted.listed_born();
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(listed(), [true; 4], "the pool's first list");
+    let took = room.admitted.listed_born();
+    assert!(took > unasked, "the pool took four workers");
+    room.admitted.membership(&Membership::Removed(room.ids[0]));
+    let replaced = Membership::Replaced {
+        old: room.ids[1],
+        new: WorkerId(9_001),
+    };
+    room.admitted.membership(&replaced);
+    assert_eq!(listed(), [false, false, true, true]);
+    room.admitted
+        .membership(&Membership::Snapshot(&room.ids[3..]));
+    assert_eq!(listed(), [false, false, false, true], "the one that stands");
+    assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
+}

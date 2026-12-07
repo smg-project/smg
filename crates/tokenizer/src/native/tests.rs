@@ -3964,6 +3964,123 @@ fn a_vocabulary_with_gaps_in_its_ids_keeps_the_whole_piece_lookup() {
     assert_eq!(native.encode(Some(model), "xyz", false), Ok(vec![301]));
 }
 
+/// The first slot of `piece` in a seed table of `slots` slots.
+fn first_slot(piece: &str, slots: usize) -> usize {
+    let key = ShortPieceKey::of(piece.as_bytes()).expect("a short piece");
+    ShortPieceTable::hash_of(key) as usize & (slots - 1)
+}
+
+/// A byte-level BPE whose entries are the 256 byte characters, then "xy"
+/// (its one merge), then `words`, each at the next id, that gives a whole
+/// entry its own id (`ignore_merges`); and its native encoder, seeded.
+fn ignoring_merges(words: &[String]) -> (HfTokenizer, NativeEncoder) {
+    let mut vocab = Vocab::default();
+    for (id, c) in bytes_char().iter().enumerate() {
+        vocab.insert(c.to_string(), id as u32);
+    }
+    for word in std::iter::once("xy").chain(words.iter().map(String::as_str)) {
+        let id = vocab.len() as u32;
+        vocab.insert(word.to_owned(), id);
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, vec![("x".to_owned(), "y".to_owned())])
+        .ignore_merges(true)
+        .build()
+        .expect("bpe");
+    let mut tokenizer = HfTokenizer::new(bpe);
+    tokenizer.with_pre_tokenizer(Some(byte_level(true)));
+    tokenizer.with_decoder(Some(ByteLevelDecoder::default()));
+    let native = seeded(&tokenizer);
+    (tokenizer, native)
+}
+
+#[test]
+fn a_short_entry_the_seed_refuses_keeps_the_whole_piece_lookup() {
+    // Every id of `0..vocab_size` is an entry, but "xyz" comes after
+    // `PROBE_SLOTS - 1` entries with its first slot in the table the seed
+    // grows into: its insert would make a run of `PROBE_SLOTS` taken slots,
+    // so the seed refuses it and does not cover the short entries. The
+    // whole-piece lookup of `ignore_merges` stays on and "xyz" is its own
+    // entry, where the lookup skipped would give the merge's two ids.
+    let slots = ShortPieceTable::slots_for(256 + 1 + PROBE_SLOTS);
+    let home = first_slot("xyz", slots);
+    let mut words: Vec<String> = (0..)
+        .map(|i| letters(5, i))
+        .filter(|word| first_slot(word, slots) == home)
+        .take(PROBE_SLOTS - 1)
+        .collect();
+    words.push("xyz".to_owned());
+    let (tokenizer, native) = ignoring_merges(&words);
+    let xyz = (256 + words.len()) as u32;
+    assert_eq!(native.seed.slots(), slots, "the pass's own table");
+    let mut ids = Vec::new();
+    assert!(!native
+        .seed
+        .ids_into(ShortPieceKey::of(b"xyz").expect("key"), &mut ids));
+    assert_eq!(
+        tokenizer.encode("xyz", false).expect("encode").get_ids(),
+        [xyz]
+    );
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), "xyz", false),
+        Ok(vec![xyz])
+    );
+    assert!(!native.seed_covers_short_entries);
+}
+
+#[test]
+fn a_short_entry_the_fitted_seed_refuses_keeps_the_whole_piece_lookup() {
+    // The entries longer than a key bring the vocabulary to a size that
+    // lets the seed grow to 4,096 slots, where the pass takes every short
+    // entry: two runs of 520 pieces, 2,048 slots apart. The short entries
+    // then fit in 2,048 slots, and the table made anew there stores them in
+    // slot order with both runs on one first slot: the last pieces of the
+    // second would make a run of `PROBE_SLOTS` taken slots and are refused.
+    // The seed holds fewer entries than the pass took, so it does not cover
+    // the short entries, and the last piece is its own entry by the
+    // whole-piece lookup.
+    const RUN: usize = 520;
+    let grown = 4_096;
+    let homes = [100, 100 + grown / 2];
+    let mut runs = [Vec::new(), Vec::new()];
+    for word in (0..).map(|i| letters(5, i)) {
+        let slot = first_slot(&word, grown);
+        let Some(run) = homes.iter().position(|&home| home == slot) else {
+            continue;
+        };
+        if runs[run].len() < RUN {
+            runs[run].push(word);
+        }
+        if runs.iter().all(|run| run.len() == RUN) {
+            break;
+        }
+    }
+    let [mut words, second] = runs;
+    words.extend(second);
+    let last = words.last().expect("pieces").clone();
+    let id = (256 + words.len()) as u32;
+    words.extend((0..240).map(|i| letters(17, i)));
+    let (tokenizer, native) = ignoring_merges(&words);
+    assert_eq!(ShortPieceTable::slots_for(256 + 1 + words.len()), grown);
+    assert_eq!(native.seed.slots(), grown / 2, "the fitted table");
+    let mut ids = Vec::new();
+    assert!(!native
+        .seed
+        .ids_into(ShortPieceKey::of(last.as_bytes()).expect("key"), &mut ids));
+    assert_eq!(
+        tokenizer
+            .encode(last.as_str(), false)
+            .expect("encode")
+            .get_ids(),
+        [id]
+    );
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), &last, false),
+        Ok(vec![id])
+    );
+    assert!(!native.seed_covers_short_entries);
+}
+
 #[test]
 fn a_long_entry_the_merges_do_not_reach_is_its_own_id_under_ignore_merges() {
     // A 20-byte entry the merges never build lies past the seed's keys: the

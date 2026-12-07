@@ -385,6 +385,13 @@ The stock image holds neither command, so the provider cannot start there: run i
   The probes judge the row from there.
   [Probes](worker-rows.md#probes) says which rows the write readies.
 
+- A registration whose read of the engine came back with nothing writes no row where a call of that read failed.
+  The next periodic pass asks it again, `--discovery-check-interval-secs` apart.
+  An engine that has no such call is registered as it was read.
+
+- Where that call fails for good, the worker is never registered and serves nothing.
+  Each pass's registration job fails, and the log says so at WARN with the worker's address and `no row is written`.
+
 - A removal marks the row draining, waits the worker's drain window and takes the row out.
 
 - A replica that does not lead runs no pass.
@@ -489,7 +496,7 @@ The stock image holds neither command, so the provider cannot start there: run i
 - `--router-selector` and `--model-alias` stay with the gateway.
 
 [What is not built yet](../REFERENCE.md#what-is-not-built-yet) lists what discovery does not do yet.
-[Discovery flags](../src/service/controller/discovery/flags.rs)
+[Discovery flags](../src/service/controller/workers/discovery/flags.rs)
 
 ## A gateway that calls the service
 
@@ -845,7 +852,7 @@ There is no bundled operator CLI.
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC` and `SLICE_KV_INDEX`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
@@ -1109,7 +1116,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A list that was proven before a gateway returns holds no watch: that gateway's watch gets `SnapshotRequired` at once.
 
 - From the first watch it holds so, the leader answers each `Decide` request `Busy` with an unspecified reason, until the list is proven.
-  A request that arrives ahead of that watch is decided as ever: a leader that holds no row for its model sheds it `NoEndpoints`.
+  A request that arrives ahead of that watch is decided as ever, or answered `Busy` too where the list holds no worker for it.
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
@@ -1166,8 +1173,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A decision made behind an acknowledged registration, drain or removal reads the fleet that call left.
 
 **`GetSnapshot`.**
-Name the slices explicitly.
-Empty requests ask for all nine and are refused.
+Name the slices, or name none for all nine.
+A request that names none is told the session keys it states, and no session row where it states none.
+A controller with no spec source refuses such a request for its spec slice, and a standby for its leader's own slices.
 The spec slice includes retained generations with a store.
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
@@ -1235,14 +1243,16 @@ The spec slice includes retained generations with a store.
 
 - The health, the loads, the sessions' pins, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
 
-- A standby answers three slices while its `Leader` answer says `synced`: the worker rows, the spec's status and the cache index's summary.
+- A standby answers four slices while its `Leader` answer says `synced`: the worker rows, the spec's status, the plugins and the cache index's summary.
   The header names the standby, and its term is the one the standby's log follows.
 
 - A standby's rows and spec status are its leader's, as the log told them: they trail the leader's by the events the standby has not applied yet.
-  Its summary is of its own index.
+  Its plugins are the ones it was handed itself, and its summary is of its own index.
 
-- A standby refuses a request that names the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
+- A standby refuses a request that asks the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
   It answers no slice beside a refused one: ask the leader for the slices it refuses.
+
+- A request that names no slice asks those slices too, so a standby refuses it: name the four it answers.
 
 - A standby that is not synced refuses every snapshot as it refuses a watch: `UNAVAILABLE`, with the leader it knows.
 
@@ -1252,8 +1262,9 @@ The spec slice includes retained generations with a store.
 - A session's value is made of the key, the model's name and the phase.
   The plugin contract states the formula above its `Identity` message.
 
-- The slice asked with no key is refused by `session_keys`, and so are keys stated with the slice not asked.
+- The slice named with no key is refused by `session_keys`, and so are keys stated beside other slices' names.
   A key of 0 and a 129th key are refused too.
+  With no slice named, the keys stated ask the slice.
 
 - A key tells one row for each pin a decision at the call finds: its preferred worker first, its failover behind it.
   A key the controller does not hold tells none, and neither does one past its end.
@@ -1272,6 +1283,24 @@ The spec slice includes retained generations with a store.
   The read renews no key's idle time and makes no key.
 
 - The pins are the ones this replica's own decisions made, and the ones it restored from a gateway's pages: no entry of the log carries a pin.
+
+- The plugins slice tells a row for each plugin the replica's catalog was handed.
+  The rows come in the order the host handed the plugins over, and a cut keeps the first: `limit` rows, and 128 KiB whatever is asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A WebAssembly plugin's `instances` are the ones that stand now, and a gRPC plugin's are the streams its threads hold, open or not.
+  A gRPC plugin's `digest` is empty and its `traps` are 0: the replica holds no bytes of it, and no call of it traps.
+
+- `budget_hits` are the ones the plugin's breaker counts: a decision whose budget was gone on arrival, and a call or a frame that ran out under the plugin's own bound.
+  A gRPC plugin's Busy counts among `declines`, by the stages it declines.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- The plugins are each replica's own, a standby's too, and the counts are of the decisions that replica made.
+  Reading them takes no lock and holds no decision.
+  Models name no plugin: the slice tells every plugin whatever models are asked.
 
 - The cache index's summary is five counts and no row.
   It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
@@ -1374,6 +1403,10 @@ The spec slice includes retained generations with a store.
 
 - A principal holds four streams.
   The stream ends `ABORTED` when the replica stops leading.
+
+- A new leader's first frames hold no load report: its load monitor starts when it takes the lead.
+  Each reads 0 in `median_report_age_ms`, `queued` and `headroom`, as a full pool's fresh report may.
+  Reports return with the monitor's first poll: its polls are `--load-monitor-interval` apart, 10 seconds by default.
 
 **`Replicate`.**
 Automatic following uses the advertised leader host and the same fixed replication port on each replica.
@@ -1847,7 +1880,13 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
 
-- One change that tells a worker's next life still ends the old object first: a model of one worker stands with none between that worker's two writes of the registry.
+- One change that tells a worker's next life lays its object so too: the registry replaces the standing object and removes nothing.
+
+- A next life's circuit breaker passes on with the running state, where its settings are the same.
+  A breaker that is open goes on trial when the next life turns ready.
+
+- A next life that starts pending reads pending in the replacement that the registry tells, with its probes counted anew, and no status is told ahead of it.
+  Another worker's next life starts so, and one behind a drain.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 
@@ -1960,9 +1999,11 @@ Its lease stays on file.
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 
-- A watch that fails while the session stands opens again on that session, behind the same wait.
-  For the watch that wait doubles up to five seconds, inside the 30 seconds too.
+- A watch that fails while the session stands opens again on that session, behind the wait a dial takes then: cut at one second inside the 30 seconds.
   The asks the session carries go on.
+
+- Those 30 seconds start once more at each word of the controller that it no longer leads, however short the watch stood.
+  A leader whose lease renewal lands late ends each watch so and leads again with its next: the keeper asks once a second, then less often.
 
 - A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.
   A second such word in a row waits, as does every other watch that ends before it tells an event at a place.

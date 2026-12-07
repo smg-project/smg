@@ -155,6 +155,8 @@ A supplied spec's record carries none.
 - Any other worker is a miss of the request's blocks.
 
 - Past the profile's sample the holders named are a draw.
+  A draw full of holders that the decision's own pass refuses is read past once.
+  Four samples more of the other holders are asked, and those that pass stand, a sample of them at most.
 
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
@@ -263,6 +265,20 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new.
   A dispatch told while an apply is under way can miss a tally that apply builds new.
+
+**A spec file that a host watches.**
+
+- A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
+
+- The watch is the one a controller keeps of its own file.
+  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+
+- Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
+  A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
+
+- A file that is not put in force is one warning and one count under `smg_policy_spec_apply_total{result="rejected"}`, and the spec in force stays.
+
+- The watch ends where its value is dropped.
 
 ## Worker objects
 
@@ -564,7 +580,7 @@ A host that does not say the word is issued no ticket: its controller sheds the 
 A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
 It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
 An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
-That wait ends behind a `Busy` answer's retry time, or one second on where no time was named.
+That wait ends behind a `Busy` answer's retry time, or one second on at the latest where no time was named.
 The wait a host gives an ask sets no pace.
 
 An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
@@ -576,6 +592,12 @@ Its frame states its band's longest wait, and the call still returns at the host
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
 The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+
+Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
+That wait ends one second on at the latest.
+At each grant of credit the link ends one such wait for each credit it then holds, the lowest ticket number first.
+A ticket past that room waits for the next grant.
+A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
 A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.

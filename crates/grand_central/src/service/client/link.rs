@@ -3,7 +3,7 @@
 //! the same channel in a stream of its own.
 
 use std::{
-    collections::{hash_map::Entry, VecDeque},
+    collections::{hash_map::Entry, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -101,8 +101,17 @@ const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
 
 /// The turns a link keeps of tickets nobody waits on yet, at most
 /// ([`State::turn`]), and the tickets it remembers that it let go
-/// ([`Link::lets_go`]).
+/// ([`Link::lets_go`]). As many tickets it names that their askers were
+/// handed and no waiter is filed under yet ([`State::answered`]).
 const TURNS: usize = 1_024;
+
+/// How long behind a ticket's longest wait a link counts a ticket that no
+/// waiter is filed under ([`State::answered`]): as long as its controller
+/// can hold it. A controller ends a ticket that nobody takes up one
+/// dispatch deadline behind that wait, and a turn told by then one more
+/// behind the turn, each at a pass a second. Three cover both and the
+/// passes.
+const TICKET_KEPT: Duration = Duration::from_secs(3 * DISPATCH_TTL.as_secs());
 
 /// The workers one generation of the keys of those that left holds at most
 /// ([`Keys`]): as many keys as a store files as gone.
@@ -839,19 +848,31 @@ impl Link {
     /// other stream, or the waiter before this one had ended. So is the
     /// word of a session that stood while that waiter had ended. A waiter
     /// filed again under its number takes the place of the one before.
+    ///
+    /// The link has counted the ticket since it read the answer
+    /// ([`State::answered`]). The waiter stands for it from here.
     pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.shared.state();
-        let early = state.turned.iter().position(|(told, _)| *told == id);
-        if let Some(early) = early {
-            state.turned.swap_remove(early);
-        }
-        let filed = Filed {
-            waiter: Arc::clone(waiter),
-            turned: false,
-        };
-        let before = state.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
+        state.unfiled.retain(|(read, _)| *read != id);
+        state.files(id, waiter);
+        state.roomless.remove(&id);
+    }
+
+    /// [`Self::holds`] for a ticket its host minted itself, whose ask
+    /// found the stream with no credit: the waiter is told to ask again
+    /// as soon as the link has room, at the credit its controller grants
+    /// ([`State::has_room`]). Where the stream holds credit by now, its
+    /// grant came between that ask and this call, and the waiter is told
+    /// here. No answer named such a ticket, so the link counted none to
+    /// clear here ([`State::answered`]).
+    pub(crate) fn holds_for_room(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state();
+        state.files(id, waiter);
+        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+            state.roomless.remove(&id);
             waiter.turned();
+        } else {
+            state.roomless.insert(id);
         }
     }
 
@@ -871,7 +892,9 @@ impl Link {
     /// remembers as let go are those of its controller
     /// ([`Self::lets_go`]), and this one takes no place among them.
     pub(crate) fn forgets(&self, id: u64) {
-        self.shared.state().tickets.remove(&id);
+        let mut state = self.shared.state();
+        state.tickets.remove(&id);
+        state.roomless.remove(&id);
     }
 
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
@@ -1008,11 +1031,22 @@ struct State {
     // Who waits for the turn of each ticket the controller's answers
     // queued this host's requests under, by the ticket's number.
     tickets: FxHashMap<u64, Filed>,
+    // The tickets of the queues that askers of this host were handed and
+    // that no waiter is filed under yet, in the order their answers were
+    // read, each with the instant behind which its controller holds it
+    // no more ([`State::answered`]): [`TURNS`] of them at most.
+    unfiled: VecDeque<(u64, Instant)>,
+    // The latest of those instants of the tickets that left that list
+    // for a newer one, while it is ahead.
+    unfiled_until: Option<Instant>,
     // The turns told of tickets nobody waits on yet, each with the
     // instant it was told.
     turned: Vec<(u64, Instant)>,
     // The tickets the host let go last, the newest first.
     gone: VecDeque<u64>,
+    // The tickets whose waiters wait for the link's room, by number: the
+    // ask of each found the stream with no credit.
+    roomless: BTreeSet<u64>,
 }
 
 /// A ticket on the link's file: who waits for its turn, and whether a
@@ -1111,6 +1145,79 @@ impl State {
         for (_, filed) in held {
             filed.turned |= !filed.waiter.turned();
         }
+        // A waiter that waited for room is told with the rest.
+        self.roomless.clear();
+    }
+
+    /// Files `waiter` for the ticket of number `id` ([`Link::holds`]). A
+    /// turn kept for the ticket is told it, and so is a word told of the
+    /// ticket behind the end of the waiter before.
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+        let early = self.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            self.turned.swap_remove(early);
+        }
+        let filed = Filed {
+            waiter: Arc::clone(waiter),
+            turned: false,
+        };
+        let before = self.tickets.insert(id, filed);
+        if early.is_some() || before.is_some_and(|before| before.turned) {
+            waiter.turned();
+        }
+    }
+
+    /// The stream holds credit again: the waiters that wait for the
+    /// link's room are told to ask again, the lowest number first, one
+    /// for each credit the stream holds ([`Link::holds_for_room`]). A
+    /// waiter told so whose ask finds no credit after all waits for room
+    /// again. One that ended already takes no word and no room: its host
+    /// asks by itself. A waiter past the stream's credit waits for the
+    /// next grant, and asks at its own pause's end at the latest.
+    fn has_room(&mut self) {
+        let mut room = self.open.as_ref().map_or(0, |open| open.credit);
+        while room > 0 {
+            let Some(id) = self.roomless.pop_first() else {
+                return;
+            };
+            let told = |filed: &Filed| filed.waiter.turned();
+            room -= u32::from(self.tickets.get(&id).is_some_and(told));
+        }
+    }
+
+    /// An asker of this host was handed a queue under the ticket of number
+    /// `id`: a request of the host has that ticket from here, though no
+    /// waiter is filed under it yet. A hello made while the entry stands
+    /// does not say that it states all the link holds ([`Self::listed`]):
+    /// said there, the word would have its controller drop the ticket.
+    ///
+    /// The entry leaves where the asker files a waiter under the ticket
+    /// ([`Link::holds`]) or lets it go ([`Link::lets_go`]). It stands no
+    /// longer than `until`, which its reader sets [`TICKET_KEPT`] behind
+    /// the end of the ticket's longest wait as the answer stated it. A
+    /// turn told inside that wait stands at the controller behind it, so
+    /// no entry ends while its controller can hold the ticket. A host
+    /// that reads its answers off the link itself says neither word, and
+    /// its entry ends there. An entry whose time has ended leaves at the
+    /// next queue read so, the oldest first, and at the next hello. A
+    /// ticket that a waiter is filed under is its request's already,
+    /// which asked again with it, and gets no entry.
+    ///
+    /// The list names [`TURNS`] tickets at most. Past that the oldest
+    /// leaves for the new one, and its `until` stays: a hello says no
+    /// word until then, as that ticket may be its request's still.
+    fn answered(&mut self, id: u64, until: Instant, now: Instant) {
+        while self.unfiled.front().is_some_and(|(_, end)| *end <= now) {
+            self.unfiled.pop_front();
+        }
+        if self.tickets.contains_key(&id) {
+            return;
+        }
+        if self.unfiled.len() == TURNS {
+            let oldest = self.unfiled.pop_front().map(|(_, end)| end);
+            self.unfiled_until = self.unfiled_until.max(oldest);
+        }
+        self.unfiled.push_back((id, until));
     }
 
     /// Whether the session `session` is seated or stands.
@@ -1266,11 +1373,17 @@ impl State {
     /// the controller free the sides it left out, and so would pages that
     /// list pins alone.
     ///
-    /// The last word says whether the list is whole: it states all the
-    /// link holds, which may be nothing. The hello says that word
+    /// The last word says whether the hello states all the link holds,
+    /// which may be nothing: its list is whole, and no request of the
+    /// host has a ticket. A request has one from the read of the queue
+    /// that names it ([`Self::answered`]), and waits on it once its
+    /// waiter is filed ([`Link::holds`]). The hello says that word
     /// (`Hello.resume`), and a controller that reads it on a hello which
-    /// counts nothing releases what it holds of the gateway. A list cut
-    /// short for one of the three reasons is not whole.
+    /// counts nothing lets go what it holds of the gateway: its
+    /// dispatched sides and its tickets. A list cut short for one of the
+    /// three reasons is not whole. A hello counts no ticket, so a link
+    /// that holds one says no word, whatever it lists: its controller
+    /// then keeps the gateway's tickets, as a live request's place asks.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
@@ -1289,7 +1402,11 @@ impl State {
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
-        (leases, pins, whole)
+        self.unfiled.retain(|(_, end)| *end > now);
+        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
+        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        let no_ticket = self.tickets.is_empty() && none_unfiled;
+        (leases, pins, whole && no_ticket)
     }
 }
 
