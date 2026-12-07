@@ -6752,7 +6752,11 @@ mod tests {
     async fn pause_freezes_the_engine_until_resume() {
         let engine = live();
         engine.pause();
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight when the
+        // silence is read after its first token.
+        let dispatched = Instant::now();
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
                 .await
@@ -6781,11 +6785,15 @@ mod tests {
         assert!(matches!(event, GenEvent::Token { .. }));
         assert!(!engine.fault_status().paused);
         tokio::task::yield_now().await;
+        // A pass after the resume stamped the silence: it reads at least the
+        // paused time under the time since the dispatch, however late the
+        // test thread reads it.
+        let silence = engine
+            .output_silence()
+            .expect("the request is still in flight");
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_millis(150)),
-            "a pass ran"
+            silence + Duration::from_millis(150) <= dispatched.elapsed(),
+            "a pass ran: {silence:?}"
         );
     }
 
@@ -6967,7 +6975,9 @@ mod tests {
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
         assert_eq!(engine.output_silence(), None, "nothing in flight");
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight at the read.
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a token")
@@ -6975,10 +6985,8 @@ mod tests {
         assert!(matches!(first, GenEvent::Token { .. }));
         tokio::task::yield_now().await;
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_secs(1)),
-            "a running engine is never silent for long"
+            engine.output_silence().is_some(),
+            "the request is still in flight"
         );
         while let Some(event) = rx.recv().await {
             if matches!(event, GenEvent::Done { .. }) {
