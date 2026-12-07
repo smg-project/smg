@@ -2309,11 +2309,18 @@ async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_an
 struct Stamped(Arc<std::sync::Mutex<Vec<(Instant, String)>>>);
 
 impl Stamped {
+    /// The first line that `says` holds of, `from` on, with the instant of
+    /// its write.
+    fn line(&self, from: Instant, says: impl Fn(&str) -> bool) -> Option<(Instant, String)> {
+        let lines = self.0.lock().expect("the lines");
+        let held = |(at, line): &&(Instant, String)| *at >= from && says(line);
+        lines.iter().find(held).cloned()
+    }
+
     /// When the first line that holds `words` was written, `from` on.
     fn at(&self, words: &str, from: Instant) -> Option<Instant> {
-        let lines = self.0.lock().expect("the lines");
-        let held = |(at, line): &&(Instant, String)| *at >= from && line.contains(words);
-        lines.iter().find(held).map(|(at, _)| *at)
+        self.line(from, |line| line.contains(words))
+            .map(|(at, _)| at)
     }
 }
 
@@ -2338,6 +2345,35 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
     }
 }
 
+/// A run that a starved runner kept from a bound of the host's clock says
+/// so: one line, with the run's own event that told the runner. The line
+/// goes to the standard error by its handle: the test harness keeps what a
+/// passing case prints by the print macros, and this line is the only
+/// trace of a run that held no such bound.
+fn excused(case: &str, why: &str) {
+    use std::io::Write as _;
+
+    // Not the print macros: the harness captures those.
+    drop(writeln!(
+        std::io::stderr(),
+        "{case}: a bound is not asserted in this run: {why}"
+    ));
+}
+
+/// The keeper's line that it heard its controller's word to start again:
+/// the watch it held, or the next it opened, lost its place by that word.
+const HEARD: &str = "Lost the controller's worker watch position";
+
+/// The keeper's line that it tries its watch again behind its wait: an open
+/// of the watch failed, or the session under it ended.
+const RETRYING: &str = "Retrying the controller's worker watch";
+
+/// The words of a controller that turns a gateway away because it does not
+/// lead at that instant. A run whose lease renewal lands late leads nobody
+/// from its renew deadline until a renewal lands again, and says so to each
+/// call that reads its fence meanwhile.
+const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
+
 /// A controller that starts anew leads a list of workers nobody has proven.
 /// It holds the watch of a gateway that followed the run before, answers no
 /// request until its list is proven, and then tells that watch to start
@@ -2360,6 +2396,18 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 ///
 /// The case holds how soon the watch opens behind the word, and then one
 /// request that the new run's answer places. It shows no dropped answer.
+///
+/// It holds the gateway's own answer too, under the same bound: from the
+/// keeper's line that it heard the word to the watch it opens behind it. A
+/// gateway that slept its wait breaks that span in every run.
+///
+/// A starved runner breaks the first span with no fault of the gateway's,
+/// and the run's own lines tell it. A new run whose lease renewal lands
+/// late leads nobody for a time: it ends the gateway's watch, or refuses
+/// one, in those words. The keeper says that refusal in a line of its own
+/// and waits its wait by right: the watch the new run opens next is the
+/// keeper's next try, however long behind the word. Such a run says so in
+/// one line and holds the gateway's own answer alone.
 /// It tells each run the worker under a life that the helper states, the
 /// same in both, where a controller's door numbers a life under its
 /// term. So the worker stands under one record id in both runs, as the
@@ -2367,6 +2415,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
+    // How soon a watch opens behind the word.
+    const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -2449,13 +2500,46 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
             let said = || word().is_some();
             until("the new run's word that its list is proven", said).await;
             let told = word().expect("the word's line");
-            let open = || lines.at("watch opened", told);
-            let opened = || open().is_some();
-            until("the watch the new run opens behind its word", opened).await;
-            let span = open().expect("the open's line").duration_since(told);
+            // The gateway hears the word on the watch it holds, or on the
+            // next it opens, and opens one more at once behind it.
+            let hears = || lines.at(HEARD, told);
+            until("the keeper's line that it heard the word", || {
+                hears().is_some()
+            })
+            .await;
+            let heard = hears().expect("the keeper's line");
+            let answer = || lines.at("watch opened", heard);
+            until("the watch the gateway opens behind the word", || {
+                answer().is_some()
+            })
+            .await;
+            let answered = answer().expect("the open's line").duration_since(heard);
+            let opened = lines.at("watch opened", told).expect("the open's line");
+            let span = opened.duration_since(told);
+            // The new run's own refusal, from its row to that open: the
+            // keeper's line that it tries its watch again because the run
+            // did not lead. The watch that opened is then the keeper's
+            // next try behind its wait, and the span holds that wait.
+            let refusal = |line: &str| {
+                line.contains(RETRYING) && NOT_LED.iter().any(|words| line.contains(words))
+            };
+            let refused = lines.line(stood, refusal).filter(|(at, _)| *at <= opened);
+            match refused {
+                Some((_, line)) if span >= AT_ONCE => excused(
+                    CASE,
+                    &format!(
+                        "the new run opened a watch {span:?} behind its word, behind the keeper's wait: it did not lead when the gateway's watch came ({}); the gateway opened its watch {answered:?} behind the word it heard",
+                        line.trim()
+                    ),
+                ),
+                _ => assert!(
+                    span < AT_ONCE,
+                    "the watch opens again at once behind the word: {span:?}"
+                ),
+            }
             assert!(
-                span < Duration::from_millis(2500),
-                "the watch opens again at once behind the word: {span:?}"
+                answered < AT_ONCE,
+                "the gateway opens its watch again at once behind the word it heard: {answered:?}"
             );
             the_controller_places(&app).await;
             stop.send(()).expect("the second run still serves");
