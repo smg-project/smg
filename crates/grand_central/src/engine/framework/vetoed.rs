@@ -349,7 +349,9 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 /// its host lifted none does, and that tier ends there. The liveness veto
 /// is lifted next, under either word of the binding, where the doubt alone
 /// refuses a row ([`doubted_alone`], [`mask_doubts`]) and the health stage
-/// stood in the pass that ended empty. That pass reads the rows with no
+/// stood in the pass that ended empty. Each tier's test reads the rows the
+/// request may take ([`places::rows`]): a row at no place of a request
+/// held to places opens no pass. That pass reads the rows with no
 /// doubt ([`undoubted`]) and is otherwise as the pass before it: a steering
 /// binding has the overload veto lifted there too, a binding that sheds
 /// keeps it. So under a binding that sheds a doubted worker under its
@@ -393,12 +395,12 @@ pub(super) fn emptied(
     // where it leaves nobody, its own stage stands.
     let mut ended = emptied_by;
     // A pool with no row over its thresholds gains nobody when the overload
-    // veto is lifted: that tier is one look at the whole set.
+    // veto is lifted: that tier is one look at the rows the request may
+    // take ([`places::rows`]). Each pass of the rule opens its set with the
+    // places a request is held to, so a row at no place gains it nobody.
     if steers
         && veto_ran(profile, NotOverloaded.name(), emptied_by)
-        && candidates
-            .iter()
-            .any(|row| !NotOverloaded.keep(facts, row, cx))
+        && places::rows(candidates, cx).any(|row| !NotOverloaded.keep(facts, row, cx))
     {
         let pass = lifted_cx(cx, true, false);
         // On a retry a chosen prefill's partners keep to the ones the
@@ -436,9 +438,10 @@ pub(super) fn emptied(
     // the tier opens for a row the doubt alone refuses. A doubt on a row a
     // harder veto refuses too gains nobody when it is lifted. Nor does a
     // row a hold of the host stands on, whichever doubt it carries: it
-    // stays masked, and both tests pass it by.
-    let own = candidates
-        .iter()
+    // stays masked, and both tests pass it by. Nor does a row at no place
+    // of a request held to places: both tests read the rows the request
+    // may take.
+    let own = places::rows(candidates, cx)
         .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
     // The two lengths answer for the rows only where every held row is a
     // row of the mask, named once: a host that fills the constraints
@@ -634,13 +637,18 @@ const fn doubted_alone(health: Health) -> bool {
         .routable_ignoring_overload()
 }
 
-/// Whether the host's mask alone refuses a row: a row of the mask no hold
-/// stands on whose own bits refuse nothing. Both lists are in order, so a
-/// held row is found by a search. Asked only of a pool the rule was put
-/// to, and only where the mask is longer than the held list.
+/// Whether the host's mask alone refuses a row the request may take: a row
+/// of the mask no hold stands on whose own bits refuse nothing, at one of
+/// the places where the request is held to any. The lists are in order,
+/// so a held row and a place are each found by a search. Asked only of a
+/// pool the rule was put to, and only where the mask is longer than the
+/// held list.
 fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     cx.stalled.iter().any(|&at| {
         cx.held.binary_search(&at).is_err()
+            && cx
+                .places
+                .is_none_or(|places| places.binary_search(&at).is_ok())
             && candidates
                 .get(at as usize)
                 .is_some_and(|row| row.health.routable_ignoring_overload())
