@@ -454,7 +454,7 @@ impl Engine {
         // decision. The pair's default alone writes it again, by the tier
         // it paired in ([`vetoed::paired`]): each side's shadow reads there
         // whether the default made the pair ([`Self::shadow_side`]).
-        scratch.single.lifted = LiftedVeto::None;
+        scratch.single.no_lift();
         // A prefill profile that weighs load against affinity runs with the
         // overload veto lifted ([`Self::weighing_lift`]): its run, the
         // admission limit's tests and the count of its routable prefills
@@ -1133,7 +1133,7 @@ impl Engine {
             profiles: [prefill_index, decode_index],
         } = drawn;
         scratch.shed_over = None;
-        scratch.single.lifted = LiftedVeto::None;
+        scratch.single.no_lift();
         // One copy of the request's facts serves both sides, each behind
         // the other: the prefill side's fields are written over it here,
         // and the decode side's behind the prefills' run. A copy for each
