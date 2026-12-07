@@ -916,8 +916,9 @@ what the engine says; the file replays later with no engine behind it.
   the vLLM wire `grammar_from_first_token` (with a constraint) and
   `chat_template_kwargs_json` (as `chat_template_kwargs`, the value it
   parses to, so its spelling moves no key; text that does not parse keys as
-  itself, under its own name), on the SGLang wire `require_reasoning`. A
-  request that states none of these keeps the key it has on every wire. The
+  itself, under its own name), on the SGLang wire `require_reasoning` (with
+  a constraint). A request that states none of these keeps the key it has
+  on every wire. The
   lines of one key are served in turn, in file order, and from the first
   again; a frame carries the tokens of the recorded cut, and the completion
   the count the line states. On another wire than the line's
@@ -979,7 +980,8 @@ what the engine says; the file replays later with no engine behind it.
   that stands in no key: `logprob_start_len` and `custom_params` (two wires
   carry them), the adapter `lora_id` (one wire carries it), and every other
   field one wire alone carries but the three the key sentence above names:
-  a request that sets one of those replays on the wire that recorded it.
+  a request whose key one of those changes replays on the wire that
+  recorded it.
   A media item that states neither a hash nor a reference is one constant
   in the key on the vLLM and TokenSpeed wires. A media item is keyed as its wire
   names it (a reference, a hash),

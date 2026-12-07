@@ -93,7 +93,9 @@ fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
 /// keeps what this returns. This wire carries no seed. The reasoning switch
 /// (`require_reasoning`), by which the engine counts reasoning tokens and
 /// holds a grammar back until the reasoning ends, is part of it only where
-/// the request sets it, so a request that does not keeps its key.
+/// the request sets it beside a constraint, as the vLLM wire keys a
+/// constraint started at the first token: a replay serves no reasoning
+/// count, so a request with no constraint keeps its key either way.
 pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
     use sg::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -167,7 +169,7 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
         }),
     }));
     if let Some(fields) = asked.as_object_mut() {
-        if request.require_reasoning {
+        if request.require_reasoning && params.constraint.is_some() {
             fields.insert("require_reasoning".to_string(), serde_json::json!(true));
         }
     }
@@ -2283,21 +2285,33 @@ mod tests {
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
     }
 
-    /// The reasoning switch is part of what a request asks: it keys apart
-    /// from the request that leaves it off, and that request does not state
-    /// it, as a line recorded before it was read does not.
+    /// The reasoning switch is part of what a request asks beside a
+    /// constraint: there it keys apart from the request that leaves it off,
+    /// and that request does not state it, as a line recorded before it was
+    /// read does not; with no constraint the switch leaves the key alone.
     #[test]
     fn the_reasoning_switch_keys_apart() {
-        let plain = request("r", &[1, 2, 3], false);
-        let mut reasoning = plain.clone();
-        reasoning.require_reasoning = true;
+        let reasoning = |mut req: sg::GenerateRequest| {
+            req.require_reasoning = true;
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(sg::sampling_params::Constraint::Regex("a+".into()));
+        }
         assert_ne!(
-            asked(&reasoning),
+            asked(&reasoning(plain.clone())),
             asked(&plain),
             "the reasoning switch keys apart"
         );
         let off = asked(&plain);
         assert!(off.get("require_reasoning").is_none(), "{off}");
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(
+            asked(&reasoning(free.clone())),
+            asked(&free),
+            "with no constraint the switch keys as one"
+        );
     }
 
     /// A prepared control as a gateway writes it for the pair of `id`: one
