@@ -70,7 +70,15 @@ fn host_stating(
 ) -> (Arc<MemoryStore>, Arc<Jobs>) {
     let (store, objects, door) = door(leads);
     let dial = ClientTls::default();
-    let jobs = Jobs::swept(&objects, door, overload, timing, &dial, kept);
+    let jobs = Jobs::swept(
+        &objects,
+        door,
+        overload,
+        timing,
+        &dial,
+        Arc::default(),
+        kept,
+    );
     let jobs = jobs.expect("the two definitions");
     (store, jobs)
 }
@@ -298,45 +306,81 @@ async fn a_registration_behind_a_lost_lead_writes_nothing() {
     assert_eq!(store.epoch(), written);
 }
 
-/// No asker of a controller sends an update or a labels refresh. A queue
-/// that is sent one answers that it runs none, and writes nothing.
+/// No asker of a controller sends an update: a queue that is sent one
+/// answers that it runs none, and writes nothing. The probe loop sends a
+/// labels refresh where a worker comes into service. The queue takes it
+/// and writes nothing: it owes the address of a row this replica's
+/// discovery made, and none where another maker's row stands or no row.
+/// The registration that follows writes nothing where the engine reports
+/// what the row states.
 #[tokio::test]
-async fn an_update_and_a_labels_refresh_are_refused() {
+async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address() {
     const URL: &str = "http://worker:8000";
-    let (store, _jobs, queue) = queue(true);
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    // A row the control door's maker states, at another address.
+    let stated = WorkerFacts {
+        key: URL.to_owned(),
+        engine: URL.to_owned(),
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let laid = jobs.objects.upsert(&store, stated, Registrant::Control);
+    assert!(laid.is_some(), "the stated row");
     let written = store.epoch();
     let asker = WorkerJobAsker::Health;
-    for (job, kind) in [
-        (
-            WorkerJob::Update {
-                url: URL.to_owned(),
-                update: Box::new(WorkerUpdateRequest {
-                    priority: Some(1),
-                    cost: None,
-                    labels: None,
-                    api_key: None,
-                    health: None,
-                }),
-                asker: asker.clone(),
-            },
-            WorkerJob::UPDATE_TYPE,
-        ),
-        (
-            WorkerJob::RefreshLabels {
-                url: URL.to_owned(),
-                asker: asker.clone(),
-            },
-            WorkerJob::REFRESH_LABELS_TYPE,
-        ),
-    ] {
-        let refused = queue.submit_and_wait(job, WAIT).await;
-        let said = format!("a controller's queue runs no {kind} job");
-        assert!(
-            matches!(&refused, Err(JobOutcomeError::Failed(why)) if why.contains(&said)),
-            "{refused:?}"
-        );
+
+    let update = WorkerJob::Update {
+        url: URL.to_owned(),
+        update: Box::new(WorkerUpdateRequest {
+            priority: Some(1),
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        }),
+        asker: asker.clone(),
+    };
+    let refused = queue.submit_and_wait(update, WAIT).await;
+    let said = format!(
+        "a controller's queue runs no {} job",
+        WorkerJob::UPDATE_TYPE
+    );
+    assert!(
+        matches!(&refused, Err(JobOutcomeError::Failed(why)) if why.contains(&said)),
+        "{refused:?}"
+    );
+
+    let refresh = |url: &str| WorkerJob::RefreshLabels {
+        url: url.to_owned(),
+        asker: asker.clone(),
+    };
+    for address in [URL, "http://nobody:8000"] {
+        let taken = queue.submit_and_wait(refresh(address), WAIT).await;
+        assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     }
-    assert_eq!(store.epoch(), written);
+    assert!(
+        jobs.owed.take_free(|_| false).is_empty(),
+        "no row of the discovery stands there"
+    );
+    let taken = queue.submit_and_wait(refresh(&url), WAIT).await;
+    assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
+    assert_eq!(
+        jobs.owed.take_free(|_| false).len(),
+        1,
+        "the found worker's address is owed"
+    );
+    assert_eq!(store.epoch(), written, "a refresh writes nothing");
+    // The pass that does not list the worker registers it again. Its
+    // engine reports what the row states, and nothing is written.
+    let again = queue.submit_and_wait(found(&url), WAIT).await;
+    assert!(again.is_ok(), "the registration again: {again:?}");
+    assert_eq!(store.epoch(), written, "the same facts write nothing");
 }
 
 /// A registration's settings state two things of the controller's start:
@@ -631,4 +675,143 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
         assert_eq!(row.facts.models, ["served"], "{url}");
         assert_eq!(row.facts.http_version, answered, "{url}");
     }
+}
+
+/// A registration that a pass asks behind a return confirms what it read
+/// of its engine. The engine fails its model info. The
+/// line's own read leaves that gap, and would write the worker as another
+/// one, under no model of its own and with no label. The strict read ends
+/// the job instead, and nothing is written. The row has its id, its life,
+/// its revision and its ready status. The object is the one that stood,
+/// with its three running requests and its open breaker. The registry is
+/// told nothing, so no decision finds the worker gone. Once the engine
+/// serves its cards again, a registration again writes nothing: the engine
+/// reports what the row states.
+#[tokio::test]
+async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standing_row() {
+    use mock_worker::overrides::InfoAnswer;
+    use smg_worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+
+    /// The requests the case counts as running on the worker.
+    const RUNNING: usize = 3;
+
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    let stood = jobs.objects.read_row_under(&url).expect("the row");
+    let object = jobs.registry.get_by_url(&url).expect("the object");
+    let id = jobs.registry.get_id_by_url(&url);
+    for _ in 0..RUNNING {
+        object.increment_load();
+    }
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        object.record_circuit_breaker_outcome(false);
+    }
+    let mut events = jobs.registry.subscribe_events();
+    let written = store.epoch();
+    // A pass leaves the owed worker out and asks its registration.
+    assert!(jobs.owed.owe(&url));
+    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+
+    let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
+    let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
+    engine.set_model_info(InfoAnswer::Failing);
+    let again = queue.submit_and_wait(found(&url), WAIT).await;
+    let ended = matches!(
+        &again,
+        Err(JobOutcomeError::Failed(why))
+            if why.contains(super::ROW_KEPT) && why.contains(super::UNREAD)
+    );
+    assert!(ended, "the job ends by the strict read: {again:?}");
+    assert!(!jobs.owed.answer(&url), "the registration took the answer");
+    let row = jobs.objects.read_row_under(&url).expect("the row stands");
+    assert_eq!(
+        (row.id, row.facts.incarnation, row.revision, row.status),
+        (
+            stood.id,
+            stood.facts.incarnation,
+            stood.revision,
+            stood.status
+        ),
+        "the row as it stood"
+    );
+    assert_eq!(row.status, WorkerStatus::Ready);
+    assert_eq!(
+        (&row.facts.models, &row.facts.labels),
+        (&stood.facts.models, &stood.facts.labels),
+        "its model and its labels"
+    );
+    assert_eq!(store.epoch(), written, "nothing is written");
+    let now = jobs.registry.get_by_url(&url).expect("the object stands");
+    assert!(Arc::ptr_eq(&object, &now), "the object that stood");
+    assert_eq!(jobs.registry.get_id_by_url(&url), id, "under its id");
+    assert_eq!(
+        (now.load(), now.circuit_breaker_state()),
+        (RUNNING, CircuitState::Open),
+        "its running count and its open breaker"
+    );
+    assert!(events.try_recv().is_err(), "the registry is told nothing");
+
+    engine.set_model_info(InfoAnswer::Served);
+    let again = queue.submit_and_wait(found(&url), WAIT).await;
+    assert!(again.is_ok(), "the registration again: {again:?}");
+    assert_eq!(store.epoch(), written, "the same facts write nothing");
+}
+
+/// An engine that implements no info call fails every strict read. A
+/// registration again that no return asked, as a source's changed spec
+/// asks one, is read once as before: it writes the spec's new label in
+/// place. One that a pass asks behind a return ends with the row as it
+/// stood: nothing says what the engine is now.
+#[tokio::test]
+async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behind_a_return() {
+    use mock_worker::overrides::InfoAnswer;
+
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
+    let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
+    engine.set_model_info(InfoAnswer::Unimplemented);
+    engine.set_server_info(InfoAnswer::Unimplemented);
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    let stood = jobs.objects.read_row_under(&url).expect("the row");
+
+    // A source's changed spec: one label more, and no return asked it.
+    let mut spec = WorkerSpec::new(&url);
+    spec.labels.insert("tier".to_owned(), "gold".to_owned());
+    let changed = WorkerJob::Add {
+        spec: Box::new(spec),
+        mode: WorkerRegistrationMode::Upsert,
+        asker: WorkerJobAsker::Discovery,
+    };
+    queue
+        .submit_and_wait(changed, WAIT)
+        .await
+        .expect("the changed spec");
+    let relabelled = jobs.objects.read_row_under(&url).expect("the row");
+    let tier = relabelled.facts.labels.get("tier").map(String::as_str);
+    assert_eq!(
+        (relabelled.id, tier),
+        (stood.id, Some("gold")),
+        "the spec's label, in place"
+    );
+    let written = store.epoch();
+
+    // Behind a return a pass leaves the worker out and asks its registration.
+    assert!(jobs.owed.owe(&url));
+    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    let again = queue.submit_and_wait(found(&url), WAIT).await;
+    let ended = matches!(
+        &again,
+        Err(JobOutcomeError::Failed(why))
+            if why.contains(super::ROW_KEPT) && why.contains(super::UNREAD)
+    );
+    assert!(ended, "the job ends by the strict read: {again:?}");
+    assert_eq!(store.epoch(), written, "nothing is written");
 }

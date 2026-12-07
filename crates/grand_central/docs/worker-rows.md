@@ -185,6 +185,21 @@ The controller probes its workers while it leads.
 | Three times as many more failed in a row | That row fails. |
 | Ten times `failure_threshold`, for a pending row that never became ready | The row fails. |
 
+- A row that this replica's discovery made and that comes back into service is registered again at its source's next pass.
+  Its engine may be another process at the same address: the row's context window, image bit and labels follow what the engine reports then.
+
+- That registration is an `Upsert` job.
+  The same worker is changed in place and keeps its id, its status and its running requests.
+  One with another role, wire or models is the URL's next life.
+  Where the engine reports what the row states, nothing is written.
+
+- That registration reads its engine twice, the second time strictly.
+  Where a call of the strict read fails or the two reads differ, no row is written.
+  The row stands as it was, and the worker's next return into service asks again.
+
+- A row registered over the membership door is not read again: its maker states its facts.
+  A leader that changes before that pass reads nothing, and the worker's next return into service asks again.
+
 - A replica that does not lead moves no row by a probe: its rows keep the status its leader's log tells.
 
 - A row whose policy turns probes off is not probed.

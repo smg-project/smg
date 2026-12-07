@@ -1066,3 +1066,277 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     assert!(!run.decides_nothing(Instant::now()), "the list is proven");
     Ok(())
 }
+
+/// A found worker that comes back into service states the label its
+/// engine reports then, and keeps what its id keeps. A controller finds
+/// two workers by its file source. One engine says it takes no images and
+/// the other says it takes them, and each row states its engine's word.
+/// The second engine then says it takes no images, fails its health check
+/// and passes it again: it may be another process at the address. The
+/// probe loop asks the discovery's queue, the source's next pass registers
+/// the worker again, and the row states the label its engine reports now.
+///
+/// That pass turns the row in place. Between the return and the read the
+/// case counts three running requests on the worker and opens its breaker,
+/// as a gateway's requests would. Behind the read the row has its id, its
+/// life and its ready status, by one write, and the object laid for it has
+/// the count and the open breaker. The registry is told one replacement
+/// and no removal, and each look in between finds the worker under its id
+/// with a ready row: no decision made during that pass finds it gone.
+///
+/// The case states one thing by its own hand: the second row's checks run
+/// each second, and one check moves the worker. A found row states the
+/// worker crate's defaults.
+#[tokio::test]
+async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
+) -> Result<(), Box<dyn Error>> {
+    use smg_worker::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        registry::event::WorkerEvent,
+        worker::WorkerStatus as ObjectStatus,
+    };
+
+    use crate::store::{HealthPolicy, WorkerStatus};
+
+    /// The requests the case counts as running on the worker.
+    const RUNNING: usize = 3;
+
+    /// What the case saw of the second worker.
+    struct Seen {
+        /// Whether each row took images as its registration read it.
+        read: Option<(bool, bool)>,
+        /// The row under the case's checks, ahead of the outage.
+        stood: Option<WorkerRow>,
+        /// Whether the prober took the worker out.
+        out: bool,
+        /// The breaker as the case's hand left it at the return.
+        opened: Option<CircuitState>,
+        /// Whether the row stated the engine's new label behind the return.
+        follows: bool,
+        /// The looks between the return and the read that found the worker
+        /// gone or its row not ready.
+        missed: usize,
+        /// What the registry told of the worker behind its return.
+        told: Vec<&'static str>,
+        /// The count and the breaker of the object laid behind the read.
+        behind: Option<(usize, CircuitState)>,
+        /// The row behind the read.
+        last: Option<WorkerRow>,
+    }
+
+    /// The port of an engine's address.
+    fn port_of(url: &str) -> u16 {
+        let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
+        port.expect("the engine's port")
+    }
+    /// The engine at `port` reports from now on whether it takes images.
+    fn takes_images(port: u16, takes: bool) {
+        let mut patch = serde_json::Map::new();
+        patch.insert("supports_vision".to_owned(), json!(takes));
+        mock_worker::overrides::for_port(port).patch_info(&patch);
+    }
+
+    let (blind, _blind_stop, _blind_engine) = grpc_engine("served").await;
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    takes_images(port_of(&blind), false);
+    takes_images(port_of(&url), true);
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[blind.as_str(), url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let controller = Controller::bind(config).await?;
+    let (workers, store) = (controller.workers(), controller.store());
+    let registry = Arc::clone(workers.registry());
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let row = |url: &str| workers.read_row_under(url);
+        let ready = |url: &str| row(url).filter(|row| row.status == WorkerStatus::Ready);
+        let labelled = until(SERVED, || ready(&blind)).await;
+        let found = until(SERVED, || ready(&url)).await;
+        let read = labelled
+            .zip(found.as_ref())
+            .map(|(labelled, found)| (labelled.facts.vision, found.facts.vision));
+
+        // The case's own hand: a check each second, and one check moves
+        // the worker. Every other fact is the registration's.
+        let stood = found.and_then(|found| {
+            let mut fast = found.facts;
+            fast.health = HealthPolicy {
+                failure_threshold: 1,
+                success_threshold: 1,
+                check_interval_ms: 1_000,
+                timeout_ms: 1_000,
+                probes: true,
+            };
+            workers.upsert(&store, fast, found.maker)?;
+            row(&url)
+        });
+        let object = registry.get_id_by_url(&url);
+        let engine = mock_worker::overrides::for_port(port_of(&url));
+        takes_images(port_of(&url), false);
+        engine.set_serving(false);
+        let out = until(SERVED, || {
+            row(&url).filter(|row| row.status != WorkerStatus::Ready)
+        })
+        .await
+        .is_some();
+
+        // The return, as the registry tells it: the status of the
+        // promotion, told ahead of the read that the probe loop then asks
+        // for. Between the two, requests run on the worker and its breaker
+        // opens.
+        let mut events = registry.subscribe_events();
+        engine.set_serving(true);
+        let returned = async {
+            loop {
+                match events.recv().await {
+                    Ok(WorkerEvent::StatusChanged {
+                        worker_id,
+                        new_status: ObjectStatus::Ready,
+                        ..
+                    }) if Some(&worker_id) == object.as_ref() => break true,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            }
+        };
+        let back = time::timeout(SERVED, returned).await.unwrap_or(false);
+        let touched = registry.get_by_url(&url).filter(|_| back);
+        let opened = touched.as_ref().map(|worker| {
+            for _ in 0..RUNNING {
+                worker.increment_load();
+            }
+            for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+                worker.record_circuit_breaker_outcome(false);
+            }
+            worker.circuit_breaker_state()
+        });
+
+        // The source's next pass registers the worker again: a pass each
+        // second here, and the registration's dial behind it.
+        let mut missed = 0_usize;
+        let follows = until(Duration::from_secs(10), || {
+            let standing = row(&url);
+            let is_ready = standing
+                .as_ref()
+                .is_some_and(|row| row.status == WorkerStatus::Ready);
+            let stands = object.is_some() && registry.get_id_by_url(&url) == object;
+            missed += usize::from(!(is_ready && stands));
+            standing.filter(|row| !row.facts.vision)
+        })
+        .await
+        .is_some();
+        // The object that the read's write laid in the place of the one
+        // the case's hand touched.
+        let laid = until(WAIT, || {
+            let (touched, now) = (touched.as_ref()?, registry.get_by_url(&url)?);
+            (!Arc::ptr_eq(touched, &now)).then_some(now)
+        })
+        .await;
+        let behind = laid.map(|now| (now.load(), now.circuit_breaker_state()));
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let (name, id) = match event {
+                WorkerEvent::Registered { worker_id, .. } => ("registered", worker_id),
+                WorkerEvent::Replaced { worker_id, .. } => ("replaced", worker_id),
+                WorkerEvent::Removed { worker_id, .. } => ("removed", worker_id),
+                WorkerEvent::StatusChanged { worker_id, .. } => ("status", worker_id),
+            };
+            if Some(&id) == object.as_ref() {
+                told.push(name);
+            }
+        }
+        let last = row(&url);
+        let _ = stop.send(());
+        Seen {
+            read,
+            stood,
+            out,
+            opened,
+            follows,
+            missed,
+            told,
+            behind,
+            last,
+        }
+    };
+    let (served, seen) = tokio::join!(serve, passes);
+    served?;
+    assert_eq!(
+        seen.read,
+        Some((false, true)),
+        "a registration reads the label its engine reports"
+    );
+    let stood = seen.stood.expect("the case's health checks were laid");
+    assert!(seen.out, "the prober took the worker out");
+    assert_eq!(
+        seen.opened,
+        Some(CircuitState::Open),
+        "the worker came back into service, and the case opened its breaker"
+    );
+    let last = seen.last.expect("the row stands");
+    assert!(
+        seen.follows,
+        "back in service the row still takes images: status={:?} revision={} supports_vision={:?}",
+        last.status,
+        last.revision,
+        last.facts.labels.get("supports_vision")
+    );
+    // The return's pass turned the row in place by one write: the same id
+    // and the same life, so what is kept by the id stands.
+    assert_eq!(
+        (last.id, last.facts.incarnation, last.revision),
+        (stood.id, stood.facts.incarnation, stood.revision + 1),
+        "the same life, by one write"
+    );
+    assert_eq!(last.status, WorkerStatus::Ready, "its status stands");
+    assert_eq!(
+        seen.missed, 0,
+        "looks that found the worker gone or its row not ready"
+    );
+    assert_eq!(seen.told, ["replaced"], "one replacement, and no removal");
+    assert_eq!(
+        seen.behind,
+        Some((RUNNING, CircuitState::Open)),
+        "the object laid behind the read: its running count and its breaker"
+    );
+    Ok(())
+}
+
+/// A refresh job holds the address it owes until it ends, and a pass asks
+/// no registration of an address that a job holds. A pass in that window
+/// lists the worker as it stands, and the address stays owed. The pass
+/// behind the job's end leaves the worker out and asks its registration
+/// again, an upsert by the source's spec, once.
+#[tokio::test]
+async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), Box<dyn Error>> {
+    use smg_worker::jobs::WorkerRegistrationMode::Upsert;
+
+    let mut bed = Bed::new()?;
+    bed.file.publish(&[WORKER])?;
+    assert!(bed.install_queue());
+    bed.take()?;
+    bed.run();
+    let Some(Queued::Add { spec, .. }) = bed.wait_for_job(0).await else {
+        panic!("the first pass asked no registration");
+    };
+    let labels = spec.labels.into_iter().collect();
+    bed.row(WORKER, labels).expect("the found worker's row");
+    assert!(bed.stays_at(1).await, "a registered worker was asked again");
+
+    // The refresh job owes the address, and holds it until it ends.
+    bed.jobs.hold_for_another_job(WORKER);
+    assert!(bed.host.owed().owe(WORKER));
+    assert!(bed.stays_at(1).await, "a pass in the window asked a job");
+    bed.jobs.release(WORKER);
+    let Some(Queued::Add { spec, mode, .. }) = bed.wait_for_job(1).await else {
+        panic!("the pass behind the job's end asked no registration");
+    };
+    assert_eq!((spec.url.as_str(), mode), (WORKER, Upsert));
+    assert!(bed.stays_at(2).await, "the address was owed to one pass");
+    bed.stop().await
+}

@@ -14,6 +14,7 @@ use smg_worker::{
         manager::{WorkerManager, WorkerManagerConfig},
         port::{HealthSink, ProbeAnswer},
     },
+    jobs::WorkerJobs,
     registry::{WorkerId as ObjectId, WorkerRegistry},
     settings::UnhealthyRemovalScope,
     worker::{ConnectionMode, HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
@@ -116,6 +117,10 @@ impl HealthSink for Counted {
 /// arms each row that carries a verdict by the row's own grid
 /// ([`first_due`]), which every replica holds, and probes at once a row
 /// whose point found no loop.
+///
+/// The loop asks the replica's discovery queue for a label refresh where a
+/// worker comes into service ([`Self::asking`]). It asks for no removal:
+/// the configuration turns those off.
 pub(crate) struct Prober {
     workers: Arc<WorkerObjects>,
     fence: Arc<Fence>,
@@ -124,6 +129,9 @@ pub(crate) struct Prober {
     config: WorkerManagerConfig,
     /// The probes that completed here, through every term.
     counts: Arc<ProbeCounts>,
+    /// The queue of the replica's discovery, where it has one: each
+    /// term's loop asks it for a label refresh.
+    jobs: Option<Arc<dyn WorkerJobs>>,
 }
 
 impl Prober {
@@ -142,7 +150,24 @@ impl Prober {
                 remove_unhealthy: UnhealthyRemovalScope::Disabled,
             },
             counts: Arc::default(),
+            jobs: None,
         }
+    }
+
+    /// The prober whose loops ask `jobs`, the queue of the replica's
+    /// discovery, for a label refresh where a worker comes into service.
+    /// A worker that answers its probes again may be another engine
+    /// process at its address, and the queue has the worker's source
+    /// register it again. A replica with no discovery found no worker, and
+    /// its loops ask nothing.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "discovery"),
+        expect(dead_code, reason = "the queue of a discovery alone is asked")
+    )]
+    pub(crate) fn asking(mut self, jobs: Arc<dyn WorkerJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// The reader of the probes that completed on this replica, for the
@@ -239,7 +264,8 @@ impl Prober {
             let interval = worker.metadata().health_config.check_interval_secs;
             first_due(now, served?, row.admitted_at, Duration::from_secs(interval))
         };
-        WorkerManager::start_with_sink_due(registry, sink, self.config.clone(), None, due)
+        let jobs = self.jobs.clone();
+        WorkerManager::start_with_sink_due(registry, sink, self.config.clone(), jobs, due)
     }
 
     /// The sink of `term`'s loop: the term's adapter behind the count.
