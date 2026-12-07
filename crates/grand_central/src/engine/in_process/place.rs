@@ -1647,8 +1647,11 @@ impl InProcess {
     /// rule is asked of no list there. It books its decode with
     /// its prefill, as a pair's own does. Under a binding whose decode
     /// side alone is such a ring, a request the pass is laid for that
-    /// names a worker is shed under `target-worker` for the decode's
-    /// side: an encode request's decision counts no number.
+    /// names a worker goes to the decode at its number, behind the
+    /// prefill its profile picks: its decision counts the number among
+    /// the decodes its encode pass admits. A number that reaches none of
+    /// them sheds the request under `target-worker` for the decode's
+    /// side, and so does every number under a binding that lists labels.
     ///
     /// Declined by name ([`ShedReason::PolicyDeclined`]): a request that
     /// carries encode items over other lists than an encode request's

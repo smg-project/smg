@@ -1700,9 +1700,10 @@ pub struct Scratch {
 /// The list a decision shed its request over, by the decision's own word
 /// ([`Scratch::shed_over`]). A decision says one of its shed as
 /// saturated, under a binding that sheds a list wholly over its
-/// thresholds, and under no other. An encode decision says its encoders
-/// of one shed with no endpoint too ([`Self::Encoders`]). A shed's trace
-/// does not say it: a pair's shed made over its decodes carries the
+/// thresholds, and under no other. An encode decision says a list of two
+/// sheds with no endpoint too, both under the places' name: its encoders
+/// ([`Self::Encoders`]), and its decodes ([`Self::Decodes`]). A shed's
+/// trace does not say it: a pair's shed made over its decodes carries the
 /// prefill's trace, as one made over its prefills does.
 ///
 /// A pair's decision that sheds behind its prefill side's shed is
@@ -1724,8 +1725,9 @@ pub(crate) enum ShedOver {
     /// Or the places their host states for them hold the request off
     /// every encoder that takes it: that shed has no endpoint, under the
     /// places' name. A side of the pair that its own places hold off is
-    /// shed under that name too, with no word, so a call that holds the
-    /// pair to places tells the two sheds by this one.
+    /// shed under that name too: the prefills' side with no word, and the
+    /// decodes' with its own ([`Self::Decodes`]). So a call that holds
+    /// the pair to places tells the encoders' shed by this word.
     Encoders,
     /// A pair's prefills: of the prefills at the request's places that
     /// pair with a decode of the pool none stands as it is, its limit
@@ -1737,6 +1739,15 @@ pub(crate) enum ShedOver {
     /// pool and stands: the whole decode list at the request's places is
     /// wholly over its thresholds, a decode that pairs with no prefill
     /// too.
+    ///
+    /// Or, of an encode decision ([`Engine::decide_encode_pair`]), the
+    /// decodes its encode pass admits, where the places stated for the
+    /// decode's side hold the request off every one of them: that shed
+    /// has no endpoint, under the places' name, and names no side. A call
+    /// that lent the decision the decodes its request's number counts
+    /// reads the word there, and no other call does: every other reader
+    /// asks it behind a shed as saturated alone. The pass's refusal of
+    /// the prefills' places says no word.
     Decodes,
 }
 
@@ -2645,7 +2656,9 @@ impl Scratch {
     /// begins and writes it where it makes such a shed, so the word is
     /// that decision's alone: `None` behind its every other answer. An
     /// encode decision's word of the pair's two lists is its pair's
-    /// decision's. A caller reads the word behind a decision's shed as
+    /// decision's, but one: its own pass says the decodes where it
+    /// refuses the places stated for them ([`ShedOver::Decodes`]). A
+    /// caller reads the word behind a decision's shed as
     /// saturated, behind an encode decision's shed under the places'
     /// name, and behind nothing else: a request that is answered ahead
     /// of both decisions leaves the word of the one before.

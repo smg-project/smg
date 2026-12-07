@@ -1494,9 +1494,13 @@ fn decide_sides(
 /// ([`named_worker::held_encode_answer`]). Any other shed of it with no
 /// endpoint, or for workers over their thresholds, is the pair's shed
 /// under `target-worker`. Where the decode's side alone reads the number
-/// the frame is shed under `target-worker`, for the decode's side, and
-/// the engine is asked nothing: an encode request's decision counts no
-/// number. A host's own process that states no rule of its route answers
+/// its one decision is lent the decodes the gateway can be sent to and is
+/// stated the number, as a pair's frame's is. It counts the number among
+/// the lent decodes its encode pass admits, behind the prefill it picks,
+/// and its answer stands as it is, but one: the pass's refusal of the
+/// lent decodes is the pair's shed under `target-worker`, for the
+/// decode's side ([`named_worker::decode_alone_answer`]). A host's own
+/// process that states no rule of its route answers
 /// each the same way for a frame that states no later decode
 /// ([`InProcess::place`](crate::engine::in_process::InProcess::place)).
 ///
@@ -1570,13 +1574,6 @@ fn decide_named_pair(
         let (seed, generation) = (frame.seed(), spec.generation());
         shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation).of_side(side)
     };
-    // The decode's side alone, for a frame the encode pass is laid for: an
-    // encode request's decision counts no number, so the frame is that
-    // side's miss whatever its demand leaves of either list. It leaves
-    // ahead of the count's reads of the records.
-    if !sides[0] && three.is_some() {
-        return Ok((missed(PairSide::Decode), None));
-    }
     // The places of each side the gateway may take whose worker meets the
     // frame's hard demands, where a demand leaves a worker out: the count
     // reads those. Items with a key leave the media's parts to their
@@ -1624,23 +1621,39 @@ fn decide_named_pair(
             let named = (Some(number), decode_named);
             named_worker::reached_pair(&pair, counted, named, None, steers)
         }
-        // The decode's side alone, for a pair's frame: a pair that reads
-        // the number on neither side left above, and so did a frame the
-        // encode pass is laid for.
+        // The decode's side alone: a pair that reads the number on neither
+        // side left above. The decision is lent the decodes the count
+        // reads and is stated the number, a pair's and an encode
+        // request's alike.
         [false, _] => {
             let lifts = || match taken {
                 None => spec.engine().lifts_prefills(model),
                 Some(at) => spec.engine().lifts_prefills_at(at),
             };
             let Some(decodes) = named_worker::opened(&pair, counted, None, lifts) else {
-                return front.decide_without_lease_beside(&maker, Some(&asker), now, Some(room));
+                return decided(front, &maker, three, &asker, now, room);
             };
             let lent = PairLists {
                 decode_places: Some(&decodes),
                 ..pair
             };
-            let maker = maker.over(WorkerLists::Pair(lent)).naming_decode();
-            return front.decide_without_lease_beside(&maker, Some(&asker), now, Some(room));
+            let lists = match &three {
+                Some(three) => WorkerLists::Encode(EncodeLists {
+                    pair: lent,
+                    ..three.lists
+                }),
+                None => WorkerLists::Pair(lent),
+            };
+            let maker = maker.over(lists).naming_decode();
+            // A pair's answer stands as it is. An encode request's does
+            // too, but its pass's refusal of the lent decodes, which is
+            // the target's miss.
+            let answer: fn(Decision) -> Decision = match three {
+                Some(_) => named_worker::decode_alone_answer,
+                None => |decision| decision,
+            };
+            let (decision, said) = decided(front, &maker, three, &asker, now, room)?;
+            return Ok((answer(decision), said));
         }
     };
     match reached {
@@ -1687,10 +1700,11 @@ struct Three<'a, 'p> {
 /// `maker` is made over, with no lease: a pair's, and with `three` an
 /// encode request's, by the engine's entry for its three lists. Each is
 /// stated `asker` and lent `room`, as the decision of a frame that names
-/// no worker is.
-fn decided(
+/// no worker is. `NAMES` is the maker's word of the decode's number
+/// ([`FrameRequest::naming_decode`]).
+fn decided<const NAMES: bool>(
     front: Loaded<'_, '_>,
-    maker: &FrameRequest<'_>,
+    maker: &FrameRequest<'_, false, NAMES>,
     three: Option<Three<'_, '_>>,
     asker: &Asker,
     now: Instant,

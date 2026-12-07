@@ -1716,12 +1716,17 @@ pub struct Constraints<'a> {
     /// that reaches a decode the labels leave out is shed under
     /// `target-worker` too.
     ///
+    /// An encode request's decision counts the number so too, among the
+    /// decodes its encode pass admits. Its door takes no labels' road with
+    /// a number: under a binding that lists labels such a request is shed
+    /// under `target-worker`, for the decode's side.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
     /// stands beside places: a pair's decision that states one beside none
-    /// is declined under `target-worker`, and so is an encode request's
-    /// that states one at all. And the host states a number only where a
+    /// is declined under `target-worker`, and so is an encode request's.
+    /// And the host states a number only where a
     /// prefill the request can be sent to pairs with one of those decodes:
     /// where none does, that selection reads no header and answers as for
     /// a pair that names no worker.
@@ -1733,8 +1738,9 @@ pub struct Constraints<'a> {
     /// lent decodes alone: a host that states a number as above meets it
     /// only where the fleet changes between its read and the decision's.
     /// `None`: the request names no decode so. No frame carries the field:
-    /// a controller states it for a pair's frame whose decode side alone
-    /// reads the number the frame names its worker by.
+    /// a controller states it for a pair's frame, and for an encode
+    /// request's, whose decode side alone reads the number the frame names
+    /// its worker by.
     pub target_worker: Option<u32>,
     /// Whether a decode's number counts ([`Self::target_worker`]) more
     /// places than the side may take: the places the decision's scratch

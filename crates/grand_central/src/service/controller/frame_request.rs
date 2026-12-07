@@ -218,7 +218,9 @@ impl<'a> FrameRequest<'a> {
     /// (`DecideRequest.named_worker`), as a pair's decision counts it
     /// ([`Constraints::target_worker`]): the frame of a pair whose decode
     /// side alone reads the number, behind the prefill that decision
-    /// picks. The number stands beside the decodes it counts, which the
+    /// picks, and an encode request's frame under such a pair, whose
+    /// decision counts it among the decodes its encode pass admits. The
+    /// number stands beside the decodes it counts, which the
     /// maker's caller states as the decode side's places
     /// ([`Self::over`]). What the one call states of its own pair there,
     /// in a host's own process

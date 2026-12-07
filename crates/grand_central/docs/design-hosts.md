@@ -791,7 +791,7 @@ Classic reads no header there: it answers as for a pair that names no worker, an
 So does the engine, whose default pairs over the caller's own places.
 A prefill over its thresholds alone opens the pair too where its profile weighs load itself and its binding steers, as classic lifts the veto for such a policy with its shedding off.
 
-A decision that states a number beside no places of its decode side is declined under `target-worker`, and so is an encode request's that states one.
+A decision that states a number beside no places of its decode side is declined under `target-worker`, a pair's and an encode request's alike.
 A controller's served decision is lent the same decodes and stated the number its pair's frame carries (section 10.1).
 
 **[built]** An encode request can name its worker too: the number names its pair's workers, on each side that reads it, and no encoder.
@@ -842,9 +842,13 @@ A pair held on its prefill alone asks again as any pair's does.
 Behind its first ask given up, a rule the request states is asked of the place the prefill is held to.
 A rule that refuses the prefill there sheds the request under `target-worker`, whatever that ask was given up for.
 
-One part of it is **[planned]**: holding an encode request to a decode it names on that side alone.
-Where the decode's side alone is the plain hash ring, an encode request the pass is laid for that names a worker is shed under `target-worker`, for the decode's side.
-Until that part is built, an encode request's decision counts no number.
+**[built]** Where the decode's side alone is the plain hash ring, an encode request the pass is laid for is held to the decode it names as a pair is.
+Its call lends the places of the decodes that can be sent to and states the number to each of its decisions, and a request with no prefill that opens its pair is placed as one that names no worker.
+A decision counts the number among the lent decodes that its encode pass admits, over the partners of the prefill it picks: a decode that takes no images takes no number of a request held to them.
+Classic's stage keeps such a request off those decodes ahead of its pair selection's count (`eligible` in `worker_selection.rs`).
+A number that reaches none of the decodes the pass admits sheds the request under `target-worker`, for the decode's side, as a number past the list does.
+Under a binding that lists labels such a request is shed under `target-worker` for the decode's side, whatever its number: counting it among the lent decodes there is **[planned]**.
+Any other answer of the call stands as it is, as for a pair named on its decode alone, and so does what the call answers for its encoders.
 
 A controller's served decision holds an encode request's frame by the same count (section 10.1).
 

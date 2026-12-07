@@ -197,7 +197,8 @@ request ──> route (HTTP or gRPC, any family)
   The engine's first ask then places nobody where classic places the request, or places it where classic refuses it.
   Behind such a miss the number is counted once more, as classic counts it (below).
 
-  Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it.
+  Where the decode's side alone runs consistent hashing, the engine's first ask counts the decode's number itself, behind the prefill its profile picks (section 8.2).
+  It counts among the decodes the route's rules take and its encode pass admits, as classic counts among the open partners its filter takes.
   A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below.
   For the first ask the gateway's whole rule for a request that names its worker is **[planned]**: behind a miss the stage states it (below).
 
