@@ -518,8 +518,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - An ask that states a ticket of the service waits for its answer as long as that ticket has left.
 
-- The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band.
-  The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
+- The ask states the caller's tenant under a spec that reads one, and the band under one that reads a band.
+  The tenant crosses as the fingerprint of its tenant id, never as the id's text, and a controller compares `match.tenant` by it ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
+
+- A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant` of an admission that is on.
+  It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
 
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
