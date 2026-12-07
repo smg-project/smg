@@ -26,7 +26,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions},
+    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions, Required},
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -214,13 +214,14 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
         .and_then(Value::as_array)
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let required = Required::from(required);
     let definitions = Definitions::of(parameters);
     let pairs: Vec<(Grammar, bool)> = properties
         .iter()
         .map(|(key, schema)| {
             (
                 argument(key, schema, definitions, values, keys),
-                required.contains(&key.as_str()),
+                required.holds(key),
             )
         })
         .collect();
@@ -1052,5 +1053,33 @@ mod tests {
                 {"type": "const_string", "value": "'C:\\\\\\\\'"},
             ]})
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let tools = |required: Vec<&str>| {
+            [tool(
+                "f",
+                value!({"type": "object", "properties": {
+                    "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"},
+                }, "required": required}),
+            )]
+        };
+        let grammar = |tools: &[Tool]| {
+            formats::olmo3()
+                .grammar(tools, true, false)
+                .expect("a grammar")
+                .payload()
+        };
+        let comparisons =
+            || super::super::schema::REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = grammar(&tools(vec!["a"; 64]));
+        let compared = comparisons();
+        let once = grammar(&tools(vec!["a"]));
+        assert!(compared >= 3, "every property is looked up");
+        assert_eq!(compared, comparisons(), "one comparison a property");
+        assert_eq!(repeated, once);
     }
 }
