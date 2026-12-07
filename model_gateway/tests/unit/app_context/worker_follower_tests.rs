@@ -1930,6 +1930,20 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     served.expect("the controller stops clean");
 }
 
+/// A new folder for a case's lease file and its spec, removed with the
+/// value. A lease file's write returns once the file and its folder are
+/// synced, and a busy filesystem holds such a sync past the renew
+/// deadline: the run that elects over it then leads nobody for a time,
+/// and a case that holds how soon a watch opens reads the filesystem's
+/// speed. The folder stands in memory where the host has a place for one
+/// (`/dev/shm`), where a sync waits on nothing. A host with none gets a
+/// folder under the temp folder.
+fn lease_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("a temp dir")
+}
+
 /// A controller of the stock shape ([`controller_config`]) whose lease is
 /// the file `lease`, which another replica can take, on the spec file
 /// `spec`. Its gateway and control listeners take a caller's name as told.
@@ -2089,7 +2103,7 @@ pub(crate) fn dispatched_whole(sides: usize) -> impl Fn(&[LeaseRow]) -> Option<u
 /// lets every other one end and asks again.
 #[tokio::test]
 async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2216,7 +2230,7 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
 /// request ends in its answer, and both objects read no request.
 #[tokio::test]
 async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_anew() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2323,6 +2337,15 @@ impl Stamped {
         self.line(from, |line| line.contains(words))
             .map(|(at, _)| at)
     }
+
+    /// When the last line that holds `words` was written, `from` on and
+    /// ahead of `to`.
+    fn last(&self, words: &str, from: Instant, to: Instant) -> Option<Instant> {
+        let lines = self.0.lock().expect("the lines");
+        let held =
+            |(at, line): &&(Instant, String)| *at >= from && *at < to && line.contains(words);
+        lines.iter().rev().find(held).map(|(at, _)| *at)
+    }
 }
 
 impl std::io::Write for Stamped {
@@ -2408,7 +2431,10 @@ const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
 /// one, in those words. The keeper says that refusal in a line of its own
 /// and waits its wait by right: the watch the new run opens next is the
 /// keeper's next try, however long behind the word. Such a run says so in
-/// one line and holds the gateway's own answer alone.
+/// one line and holds the gateway's own answer alone. A refusal counts
+/// where no watch opened between it and the word: a watch that the new run
+/// held at its word hears it at once.
+///
 /// It tells each run the worker under a life that the helper states, the
 /// same in both, where a controller's door numbers a life under its
 /// term. So the worker stands under one record id in both runs, as the
@@ -2430,7 +2456,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
     let _kept = tracing::subscriber::set_default(subscriber);
     let began = Instant::now();
 
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2517,14 +2543,17 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
             let answered = answer().expect("the open's line").duration_since(heard);
             let opened = lines.at("watch opened", told).expect("the open's line");
             let span = opened.duration_since(told);
-            // The new run's own refusal, from its row to that open: the
-            // keeper's line that it tries its watch again because the run
-            // did not lead. The watch that opened is then the keeper's
-            // next try behind its wait, and the span holds that wait.
+            // The new run's own refusal behind the last watch it opened
+            // ahead of its word, up to that open: the keeper's line that
+            // it tries its watch again because the run did not lead. The
+            // gateway then held no watch at the word. The watch that
+            // opened is the keeper's next try behind its wait, and the
+            // span holds that wait.
             let refusal = |line: &str| {
                 line.contains(RETRYING) && NOT_LED.iter().any(|words| line.contains(words))
             };
-            let refused = lines.line(stood, refusal).filter(|(at, _)| *at <= opened);
+            let held = lines.last("watch opened", stood, told).unwrap_or(stood);
+            let refused = lines.line(held, refusal).filter(|(at, _)| *at <= opened);
             match refused {
                 Some((_, line)) if span >= AT_ONCE => excused(
                     CASE,
