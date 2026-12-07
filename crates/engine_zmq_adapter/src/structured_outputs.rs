@@ -9,8 +9,7 @@
 use std::borrow::Cow;
 
 use engine_zmq_client::protocol::vllm::structured_outputs::{
-    xgrammar_unsupported_feature_in_schema_text, xgrammar_unsupported_feature_in_structural_tag,
-    StructuredOutputBackend, XgrammarUnsupportedFeature,
+    xgrammar_refusal_in_text, StructuredOutputBackend, XgrammarRefusal, XgrammarUnsupportedFeature,
 };
 
 /// The engine's grammar backend, as it bears on what is refused before the
@@ -321,11 +320,17 @@ pub(crate) fn answer_schema_in_place_of_tag(
 /// and the engine answers off the schema with a 200, which is why an engine's
 /// own frontend refuses it under an xgrammar backend (a 400); a backend that
 /// enforces such a schema itself takes the constraint
-/// as is, and so does one this adapter does not know. The caller sends the
+/// as is, and so does one this adapter does not know. Under xgrammar a schema
+/// whose bounds leave no value is refused the same way, in either place: a
+/// `minimum` above a `maximum` (the exclusive forms counted) on an integer or
+/// a number, a `minItems` above a `maxItems` on an array; xgrammar's converter
+/// throws on such a schema at grammar compile, which the engine answers as
+/// its own failure. The caller sends the
 /// refusal as [`smg_grpc_client::constraint_refused_status`], whose trailer a
 /// router answers as the request's 400. The message names the
 /// constraint's source and why the engine cannot enforce it; for a feature
-/// xgrammar drops it names the keyword, where it stands and, in a tag, the
+/// xgrammar drops it names the keyword, for bounds the pair with its values,
+/// where it stands and, in a tag, the
 /// tags around it by their `begin` (a call's `begin` can carry the tool's
 /// name).
 pub fn refuse_unenforceable_constraint(
@@ -365,13 +370,18 @@ pub fn refuse_unenforceable_constraint(
     if !support.backend.is_xgrammar() {
         return Ok(());
     }
-    let feature = match constraint {
-        ConstraintRef::JsonSchema(schema) => xgrammar_unsupported_feature_in_schema_text(schema),
-        ConstraintRef::StructuralTag(tag) => xgrammar_unsupported_feature_in_structural_tag(tag),
+    let refusal = match constraint {
+        ConstraintRef::JsonSchema(schema) => xgrammar_refusal_in_text(schema, false),
+        ConstraintRef::StructuralTag(tag) => xgrammar_refusal_in_text(tag, true),
         _ => None,
     };
-    match feature {
-        Some(feature) => Err(xgrammar_cannot_enforce(source, &feature)),
+    match refusal {
+        Some(XgrammarRefusal::Unsupported(feature)) => {
+            Err(xgrammar_cannot_enforce(source, &feature))
+        }
+        Some(XgrammarRefusal::ConflictingBounds(bounds)) => {
+            Err(xgrammar_cannot_compile(source, &bounds))
+        }
         None => Ok(()),
     }
 }
@@ -388,6 +398,29 @@ fn guidance_reads_structural_tag(tag: &str) -> bool {
 /// The refusal of a schema feature xgrammar drops: the source, the keyword,
 /// its place and the tags around it.
 fn xgrammar_cannot_enforce(source: &str, feature: &XgrammarUnsupportedFeature) -> String {
+    let (place, around) = place_and_tags(feature);
+    format!(
+        "{source} uses `{}` at {place}{around}, a JSON-schema feature not supported by xgrammar, \
+         the structured-output backend this engine runs: xgrammar would drop it and answer off \
+         the schema",
+        feature.keyword
+    )
+}
+
+/// The refusal of bounds that leave no value: the source, the pair with its
+/// values, its place and the tags around it.
+fn xgrammar_cannot_compile(source: &str, bounds: &XgrammarUnsupportedFeature) -> String {
+    let (place, around) = place_and_tags(bounds);
+    format!(
+        "{source} sets {} at {place}{around}, bounds that leave no value: xgrammar, the \
+         structured-output backend this engine runs, refuses such a schema at grammar compile",
+        bounds.keyword
+    )
+}
+
+/// Where a hit stands (its pointer, or the root) and the tags around it by
+/// their `begin`, as the refusals print them.
+fn place_and_tags(feature: &XgrammarUnsupportedFeature) -> (Cow<'static, str>, String) {
     let place = if feature.pointer.is_empty() {
         Cow::Borrowed("its root")
     } else {
@@ -404,12 +437,7 @@ fn xgrammar_cannot_enforce(source: &str, feature: &XgrammarUnsupportedFeature) -
             format!(" (inside the tags that begin {})", begins.join(" then "))
         }
     };
-    format!(
-        "{source} uses `{}` at {place}{around}, a JSON-schema feature not supported by xgrammar, \
-         the structured-output backend this engine runs: xgrammar would drop it and answer off \
-         the schema",
-        feature.keyword
-    )
+    (place, around)
 }
 
 /// `text` for an error message: its control characters (a tag's `begin`
@@ -674,6 +702,77 @@ mod tests {
                     refuse_unenforceable_constraint(Some(constraint), support),
                     Ok(()),
                     "{backend:?}: {constraint:?}"
+                );
+            }
+        }
+    }
+
+    /// Bounds that leave no value, which xgrammar throws on at grammar
+    /// compile, are refused as the caller's error under xgrammar alone, as a
+    /// JSON answer's schema and inside a call's tag; bounds that meet go to
+    /// the engine, and so does every such schema under another backend.
+    #[test]
+    fn bounds_xgrammar_cannot_compile_are_refused_under_xgrammar_alone() {
+        const MINIMUM: &str =
+            r#"{"type":"object","properties":{"a":{"type":"integer","minimum":10,"maximum":2}}}"#;
+        const ITEMS: &str = r#"{"type":"object","properties":{"a":{"type":"array","minItems":10,"maxItems":2,"items":{"type":"string"}}}}"#;
+        let tag = |schema: &str| {
+            format!(
+                r#"{{"format":{{"type":"triggered_tags","triggers":["<call>"],"tags":[{{"begin":"<call>f","content":{{"type":"json_schema","json_schema":{schema}}},"end":"</call>"}}]}}}}"#
+            )
+        };
+        for backend in [Auto, Pinned(StructuredOutputBackend::Xgrammar)] {
+            let support = StructuredOutputsSupport::from(backend);
+            for (schema, pair) in [
+                (MINIMUM, "minimum 10 above maximum 2"),
+                (ITEMS, "minItems 10 above maxItems 2"),
+            ] {
+                let refused = refuse_unenforceable_constraint(
+                    Some(ConstraintRef::JsonSchema(schema)),
+                    support,
+                )
+                .expect_err("refused");
+                assert!(
+                    refused.contains(&format!("sets {pair} at `/properties/a`, bounds")),
+                    "{backend:?}: {refused}"
+                );
+                let tag = tag(schema);
+                let refused = refuse_unenforceable_constraint(
+                    Some(ConstraintRef::StructuralTag(&tag)),
+                    support,
+                )
+                .expect_err("refused");
+                assert!(
+                    refused.contains(&format!(
+                        "sets {pair} at `/format/tags/0/content/json_schema/properties/a` \
+                         (inside the tag that begins `<call>f`)"
+                    )),
+                    "{backend:?}: {refused}"
+                );
+            }
+            let meeting = r#"{"type":"integer","minimum":2,"maximum":2}"#;
+            assert_eq!(
+                refuse_unenforceable_constraint(Some(ConstraintRef::JsonSchema(meeting)), support),
+                Ok(()),
+                "{backend:?}"
+            );
+        }
+        for schema in [MINIMUM, ITEMS] {
+            let support = StructuredOutputsSupport::from(Pinned(StructuredOutputBackend::Guidance));
+            assert_eq!(
+                refuse_unenforceable_constraint(Some(ConstraintRef::JsonSchema(schema)), support),
+                Ok(())
+            );
+            let support = StructuredOutputsSupport::from(Other);
+            let tag = tag(schema);
+            for constraint in [
+                ConstraintRef::JsonSchema(schema),
+                ConstraintRef::StructuralTag(&tag),
+            ] {
+                assert_eq!(
+                    refuse_unenforceable_constraint(Some(constraint), support),
+                    Ok(()),
+                    "{constraint:?}"
                 );
             }
         }

@@ -839,7 +839,10 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; every kind of constraint on an engine with
+a forced tool call's structural tag; bounds that leave no value (a `minimum`
+above its `maximum`, `minItems` above `maxItems`) wherever xgrammar is the
+backend, in either place, as its converter throws on them at compile; every kind
+of constraint on an engine with
 no grammar backend; a kind the backend does not compile; a structural tag
 without top-level `structures` and `triggers` where guidance is the backend
 (`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
@@ -859,7 +862,8 @@ servicers off their engine's `--grammar-backend` (see their sections); a
 backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
-JSON-schema feature xgrammar drops, the keyword and where it stands). Behind
+JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
+that leave no value, the pair with its values and where it stands). Behind
 the servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
@@ -1235,7 +1239,8 @@ the key is absent until it has). The Rust servicer refuses a constraint that
 backend cannot enforce before the scheduler, as the vLLM servicer does: every
 kind under `none` (the scheduler itself would admit the request and abort it
 with a 400 that its slim wire reports as a bare `abort`, an empty answer to the
-caller), and a JSON-schema feature xgrammar drops under `xgrammar`; with no key
+caller), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
@@ -1371,7 +1376,8 @@ answer's schema goes to it as that schema), a structural tag without
 top-level `structures` and `triggers` under `llguidance`, which reads a tag by
 those two keys alone (so it serves no tool call the gateway constrains by a
 tag, nor the JSON answers and the caller's own tags the vLLM section above
-names), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+names), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
