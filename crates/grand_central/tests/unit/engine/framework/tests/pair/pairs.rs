@@ -1409,8 +1409,16 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
-        let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
-        let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        // A writer says whether its host admits the row's place: each
+        // row here states its own bit.
+        let mut write_left = |fixed: &Candidate, row: &mut Candidate| {
+            *row = *fixed;
+            row.has_capacity
+        };
+        let mut write_right = |fixed: &Candidate, row: &mut Candidate| {
+            *row = *fixed;
+            row.has_room
+        };
         engine.decide_pair_drawn(
             drawn,
             facts,
