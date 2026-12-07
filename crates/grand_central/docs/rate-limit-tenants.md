@@ -15,9 +15,9 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 1. An admission lists up to four limits, and a binding names the admission.
 2. Each limit is a budget for a minute: a count of requests, a count of tokens, or both.
 3. A limit counts for each tenant, or for the admission as a whole.
-4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry of it is not charged again.
+4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry is not charged again, and [a controller's late answer](#several-gateways) is an exception.
 5. A request over an enforced budget is refused at once, with the time after which a retry can pass.
-6. Under `count-only`, the default mode, the limit counts what it would refuse, and refuses nothing.
+6. Under `count-only`, the default of a limit's own `mode`, the limit counts what it would refuse, and refuses nothing.
 
 ## A rate limit and a load limit
 
@@ -67,6 +67,7 @@ An admission may have rate limits alone, as here, or rate limits together with l
 `enabled` switches both on.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
+Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
 
 ## One tenant's own budget
@@ -186,6 +187,7 @@ The three kinds cost a fleet differently, so each can have a number of its own:
 Size the uncached budget for whole prompts: a prompt that no worker holds is charged whole, and so is every prompt with no estimate.
 A charge over `uncached_tokens_per_minute` times the admission's `share` is refused each time, with no time to retry.
 Size the cached budget for the part of a whole prompt that a worker can hold: a held part over `cached_tokens_per_minute` times the `share` is refused each time too.
+A controller reads no `share`: there each bound is the whole amount.
 Until their ends correct it, the requests in flight hold what they were charged on each budget.
 
 Not every route of the gateway reads a cached part.
@@ -246,7 +248,7 @@ A request meets the two in this order:
 | | The gateway's limiter | A limit in a spec |
 |---|---|---|
 | Where it counts | In each gateway's memory, so N gateways give a tenant about N times its limit. | In Grand Central: in each gateway, or once in the service that several gateways ask, for each request that it is asked. |
-| A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Corrected to input and output at the end, never for a streamed HTTP answer. | The body's own size, by the same estimate where a gateway states it. The answer's tokens are added when the request ends. |
+| A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Corrected to input and output at the end, never for a streamed HTTP answer. | The body's own size, by the same estimate where a gateway states it. The answer's tokens are added at an end that states them. |
 | Its keys | A tenant, and at most one rule for the request's model in that tenant's policy. | A tenant, or an admission. |
 | Its numbers | A file of its own, `--tenant-rate-limit-config`. | The policy spec. |
 | Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
@@ -266,7 +268,9 @@ The gateway trusts a tenant header only where it runs with `--trust-tenant-heade
 `--tenant-header-name` names that header, and its default is `x-smg-tenant-id`.
 A caller that shows no API key, and no tenant header that the gateway is set to trust, is known by its address.
 So such callers behind one proxy share one budget under a limit `by: tenant`.
-No series and no log entry names a tenant.
+
+No series names a tenant, and no log entry of Grand Central does.
+The gateway's access log names each request's tenant where `--access-log-fields` lists `tenant`.
 
 ## Several gateways
 
@@ -281,9 +285,14 @@ It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
+Under a controller the spec is the controller's: its `--spec-file`, or an `ApplyPolicySpec` call, and each gateway runs what the controller sends.
+Give every gateway the same tenant keys and the same trust of the tenant header: the controller counts a caller by the tenant id that its gateway states.
+A request can be charged twice there: by the controller, and by its gateway where the controller's answer comes behind the gateway's 5 ms wait.
+A controller's validator refuses `enforce` where an amount times `share` is under 1 too, though it counts the whole amount.
+
 ## Try a limit first in `count-only`
 
-Leave `mode` out, and each limit only counts:
+Leave a limit's `mode` out, and that limit only counts:
 
 | Series | What it shows |
 |---|---|
@@ -296,6 +305,10 @@ A request that a `count-only` limit would refuse still charges every other limit
 When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
 A gateway that runs alone reads its spec once, at its start, so each change needs a restart.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
+
+Under a controller these series stand on the controller's metrics page, and a gateway's page counts only what that gateway decided by itself.
+No row names a tenant.
+To watch one tenant, give it an admission of its own, as [One tenant's own budget](#one-tenants-own-budget) does: that admission's rows are then that tenant's.
 
 ## What the spec refuses
 
