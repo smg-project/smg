@@ -156,7 +156,15 @@ pub fn add_request_capacity(prompt_tokens: usize) -> usize {
         .saturating_add(ADD_REQUEST_ROOM)
 }
 
+/// The longest payload the value fallback of a decode error renders. A longer
+/// one is named by its length alone, so the error text of a refused message
+/// stays small whatever the size of the message.
+const VALUE_FALLBACK_MAX_BYTES: usize = 512;
+
 fn decode_value_preview(bytes: &[u8]) -> String {
+    if bytes.len() > VALUE_FALLBACK_MAX_BYTES {
+        return format!("<{} bytes, not rendered>", bytes.len());
+    }
     match decode_value(bytes) {
         Ok(value) => format!("{value}"),
         Err(error) => format!("<value decode failed: {error}>"),
@@ -222,6 +230,23 @@ mod tests {
         assert!(
             rendered.contains("READY"),
             "missing value fallback: {rendered}"
+        );
+    }
+
+    #[test]
+    fn the_value_fallback_names_a_long_payload_by_its_length() {
+        let mut payload = vec![0xdd];
+        payload.extend_from_slice(&(1u32 << 20).to_be_bytes());
+        payload.resize(payload.len() + (1 << 20), 0xc0);
+        let rendered = decode_msgpack::<u64>(&payload).unwrap_err().to_string();
+        assert!(
+            rendered.len() < 1024,
+            "the error text holds {} characters",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains(&format!("<{} bytes, not rendered>", payload.len())),
+            "missing payload length: {rendered}"
         );
     }
 
