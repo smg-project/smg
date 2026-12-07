@@ -65,6 +65,19 @@
 //! frees the load limit. Such a turn is a pass, two issues, two give-ups
 //! and an order that stops.
 //!
+//! `--admission enforced-mix` has many callers take the tickets of one load
+//! limit, by the clock (`--seconds`, the bench's `threads` file). The
+//! admission holds band 0 under `enforce` by one load limit that holds a
+//! request a caller, and each caller keeps one request between its turns.
+//! Every second turn of a caller ends that request first: its next is
+//! placed where no ticket waits. Every other turn asks the next while the
+//! last stands, finds the load limit full and takes a ticket. The caller
+//! then ends its last request. An end turns no ticket, so the caller wakes
+//! the order by the engine's own event: a second request takes a ticket
+//! behind its own, and the caller gives that one up. It then waits for its
+//! own ticket's turn and is placed again with it. So the run mixes requests
+//! that pass with tickets, give-ups and turns, all in one band.
+//!
 //! `--bands 1`: the admission of a run that times a ticket lists one entry
 //! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
 //! wait of half a second: each ticket of the run reads its entry's two
@@ -185,14 +198,16 @@ use smg_grand_central::{
 use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
-/// (`enforced-issue`), its turn (`enforced-turn`) or an order that stops
-/// at it (`enforced-stopped`).
+/// (`enforced-issue`), its turn (`enforced-turn`), an order that stops
+/// at it (`enforced-stopped`), or the tickets that many callers take of one
+/// load limit (`enforced-mix`, the bench's `threads` file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ticketed {
     No,
     Issue,
     Turn,
     Stopped,
+    Mix,
 }
 
 /// What the word `value` of `--admission` times of a ticket.
@@ -201,6 +216,7 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
         "enforced-issue" => Ticketed::Issue,
         "enforced-turn" => Ticketed::Turn,
         "enforced-stopped" => Ticketed::Stopped,
+        "enforced-mix" => Ticketed::Mix,
         _ => Ticketed::No,
     }
 }
@@ -210,16 +226,23 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
 /// request's cell, and one that lists an entry of `bands` where it times
-/// no ticket, and one that reserves room where its admission does not hold
-/// the requests' band.
+/// no ticket of one caller, and one that reserves room where its admission
+/// does not hold the requests' band. A run of `enforced-mix` takes any
+/// number of callers, at the one call of a single request's cell and by
+/// the clock (`--seconds`): its load limit holds a request a caller.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
         .any(|kind| run.cell.name.starts_with(kind));
-    let fits = !by_its_file && run.callers == 1 && run.entry == "place";
+    let single = !by_its_file && run.entry == "place";
+    let fits = match run.ticketed {
+        Ticketed::No => true,
+        Ticketed::Mix => single && run.seconds != 0,
+        Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped => single && run.callers == 1,
+    };
     assert!(
-        run.ticketed == Ticketed::No || fits,
-        "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place"
+        fits,
+        "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place; enforced-mix: such a cell and entry, under --seconds"
     );
     assert!(
         !run.elsewhere || !run.cell.name.starts_with("pair_"),
@@ -230,8 +253,8 @@ pub(super) fn fits(run: &Run) {
         "--line: a run that times a ticket keeps its load limit of requests"
     );
     assert!(
-        !run.bands || run.ticketed != Ticketed::No,
-        "--bands: a run that times a ticket"
+        !run.bands || !matches!(run.ticketed, Ticketed::No | Ticketed::Mix),
+        "--bands: a run that times one caller's ticket"
     );
     assert!(
         run.reserve == 0 || run.admission == Some(true),
@@ -395,6 +418,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         // A run that times a ticket keeps a load limit that one request fills:
         // its ceiling, over the list's workers, is a request and a half.
+        // Under `enforced-mix` it holds one request a caller, and a half.
         // Any other run's load limit no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
@@ -402,6 +426,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped => {
                 (1.5 / run.workers as f64).to_string()
             }
+            Ticketed::Mix => ((run.callers as f64 + 0.5) / run.workers as f64).to_string(),
         };
         let term = run.line.word();
         let load_limit =
@@ -453,8 +478,14 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if !entries.is_empty() {
             written.push(format!(r#""bands":[{}]"#, entries.join(",")));
         }
+        // The most tickets that wait at once: eight, or under `enforced-mix`
+        // two a caller where that is more, so no ticket of the run is shed.
+        let waiting = match run.ticketed {
+            Ticketed::Mix => (2 * run.callers).max(8),
+            _ => 8,
+        };
         written.push(format!(
-            r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{{"min":1,"max":2}}"#,
+            r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":{waiting},"retry_after_s":{{"min":1,"max":2}}"#,
             load_limits.join(",")
         ));
     }
@@ -556,7 +587,7 @@ pub(super) fn applied(
 }
 
 /// One request of the run by the one call, with the ticket it waited on.
-fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
+pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
     let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
     request.prompt.tokens = Some(&place::PROMPT);
     request.prompt.entry = Some(&place::Whole);
@@ -618,10 +649,12 @@ fn stopped(host: &Host) {
     drop(filled);
 }
 
-/// The turn of a run that times a ticket: `None` for every other run.
+/// The turn of a run that times one caller's ticket: `None` for every
+/// other run. The callers of `enforced-mix` keep requests between their
+/// turns, so their turn is their own (the bench's `threads` file).
 pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     match run.ticketed {
-        Ticketed::No => None,
+        Ticketed::No | Ticketed::Mix => None,
         Ticketed::Issue => Some(issue),
         Ticketed::Turn => Some(turn),
         Ticketed::Stopped => Some(stopped),
@@ -634,6 +667,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(_) if run.ticketed == Ticketed::Stopped => " admission=enforced-stopped",
+        Some(_) if run.ticketed == Ticketed::Mix => " admission=enforced-mix",
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
