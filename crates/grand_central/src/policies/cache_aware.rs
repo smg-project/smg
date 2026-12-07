@@ -1127,6 +1127,13 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         !self.gates.kv_configured()
     }
 
+    /// Yes: the spill gate holds a holder against the mean of the requests
+    /// in flight of the rows handed, and a configured KV gate reads the
+    /// hottest and the coldest of them.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     /// Yes where the stage draws under a temperature or decays under a
     /// decay: each weighs every holder of the request, as the classic
     /// policy reads each holder under its selection temperature and under
@@ -1737,6 +1744,13 @@ impl Scorer for WarmupSlice {
     /// warms) comes from the host's feed, never from the rows handed.
     fn row_wise(&self) -> bool {
         !self.gates.kv_configured()
+    }
+
+    /// Yes: the spill gate holds a warming worker against the mean of the
+    /// requests in flight of the rows handed, and a configured KV gate
+    /// reads the hottest and the coldest of them.
+    fn orders_by_its_rows(&self) -> bool {
+        true
     }
 
     /// The row that takes the request scores alone, or every row alike.

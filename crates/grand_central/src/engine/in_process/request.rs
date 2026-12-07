@@ -378,9 +378,10 @@ pub struct PlaceRequest<'a> {
     /// unbounded. A single request's first decision is given all of it,
     /// and each later one what its call has left: the call reads the
     /// clock once ahead of its first decision, for a request that states
-    /// a budget and for no other. Under a picker that takes turns, where
-    /// the call asks the rule of a single request that names no worker
-    /// of its list ahead of that decision ([`Self::admits`]), the clock
+    /// a budget and for no other. Where the call asks the rule of a
+    /// single request that names no worker of its list ahead of that
+    /// decision, under a picker that takes turns or a scorer that orders
+    /// by its rows ([`Self::admits`]), the clock
     /// is read ahead of those calls, and the first decision is given what
     /// they left. A later decision is given the budget less the time
     /// since that read, the time of a pick's rule call among it. The
@@ -478,7 +479,8 @@ pub struct PlaceRequest<'a> {
     pub ring: Option<&'a dyn LentRing>,
     /// The route's own rule for a worker its request may be sent to, and
     /// `None` for a route that has none. It is asked of the workers the
-    /// engine picked: under a picker that keeps no order, a request whose
+    /// engine picked: under a profile that holds no request to its rule
+    /// ahead of a decision (below), a request whose
     /// first pick it admits pays one call of it, and a pair's request one
     /// for each of its two workers. A
     /// request whose decision stores where its prompt went, in a tree or
@@ -514,12 +516,17 @@ pub struct PlaceRequest<'a> {
     /// the list its caller hands.
     ///
     /// Under a profile whose picker takes turns
-    /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), the
-    /// rule of a single request that names no worker is asked of every
+    /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), or
+    /// one of whose scorers orders a single request's rows by a figure it
+    /// takes over them
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+    /// the rule of a single request that names no worker is asked of every
     /// worker of its list ahead of the call's first decision, on the
     /// request's wire or off it, and of its pick behind that. Where it
     /// refuses a worker and takes another, every decision of the call is
-    /// held to the workers it takes: the request's turn goes among them,
+    /// held to the workers it takes: such a scorer's figure counts no
+    /// worker the rule refuses. Under a picker that takes turns the
+    /// request's turn goes among them,
     /// and it takes no turn of the whole list. Where a request with no
     /// rule is one pick, such a request is one pick among those workers
     /// under the crate's own `round-robin`: each of them is read once,
@@ -527,7 +534,8 @@ pub struct PlaceRequest<'a> {
     /// of which publishes its state available, none of them is read
     /// where the rule takes a third of the list's workers or more.
     /// A retry, a request that
-    /// states a demand, and every such request under a host's own picker
+    /// states a demand, every such request under a host's own picker,
+    /// and every request such a scorer holds
     /// are decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked
     /// of the list a second time behind a first decision none of whose
@@ -538,7 +546,7 @@ pub struct PlaceRequest<'a> {
     /// rule. The time those calls take is counted in the request's
     /// budget ([`Self::budget_micros`]). A request of a model whose first
     /// binding asks a fact of the request is not held so, whatever its
-    /// picker: its rule is asked of its picks.
+    /// stages: its rule is asked of its picks.
     ///
     /// Where a picker that may decide a side of its pair takes turns,
     /// the rule of a pair or of an encode request that names no worker

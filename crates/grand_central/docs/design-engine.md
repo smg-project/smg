@@ -660,7 +660,17 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    Where the rule refuses no worker, the request takes the road a request with no rule takes, and the list's turn.
    The rule is asked of its pick all the same.
-   Under a picker that keeps no order the rule is asked of the worker picked.
+
+   A scorer holds a single request the same way where it orders by its rows (`Scorer::orders_by_its_rows`).
+   Such a scorer's order of two rows can turn on a third: it sets a row against a figure it takes over every row it is handed, their mean or their least.
+   The rule is asked of every worker of the list ahead of the first decision, and every decision of the call is made among the workers the rule takes.
+   So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
+   Such a request takes the full path.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
+   So the `cache_aware`, `least_load` and `power_of_two` presets hold such a request.
+
+   Under a profile that holds no request so, the rule is asked of the worker picked.
    Where it refuses that worker, the call decides again among the workers the rule takes.
    Under the crate's own `passthrough`, which picks in the list's order, the call decides no second time there: the rule is asked on of the list in that order, from the worker behind the pick, and the first eligible worker it takes is the request's place.
    A document that keeps a sample of its decisions or takes a word on a lease, a host's own picker and a call that holds places already keep the second decision.
@@ -679,10 +689,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    It costs the evenness of its turns, and a placement where it takes no kept place: that request is shed.
    A build with debug assertions asks both lists again and panics there.
 
-   The picker's word is read by the request's model alone, ahead of the request's facts.
+   The picker's word and the scorers' are read by the request's model alone, ahead of the request's facts.
    For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those pickers takes turns.
    A request that is then decided under pickers that keep no order is decided among its rule's workers all the same.
-   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile, so its rule is asked of its decision's targets under any picker.
+   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile, so its rule is asked of its decision's targets under any picker and any scorer.
    A turn the rule refuses there goes to the next target (section 14).
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.

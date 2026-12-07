@@ -490,6 +490,12 @@ impl Scorer for LeastLoad {
         true
     }
 
+    /// Yes: a row with no report costs the least cost among the rows that
+    /// report, and a report with no rate drains at their mean rate.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,

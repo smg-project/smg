@@ -1166,8 +1166,9 @@ pub(super) fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
 /// instance that asks no rule: this test stands in place of the one its
 /// pick ran, and of the one each ready target of its walk ran. One that
 /// states a rule opens its call out of line ([`ruled`]), under a document
-/// one of whose pickers takes turns
-/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// one of whose profiles holds such a request ahead: its picker takes
+/// turns, or one of its scorers orders by its rows
+/// ([`Engine::some_hold_ahead`](crate::engine::framework::Engine::some_hold_ahead)).
 /// Under any other no call is held ahead, and the request is asked at
 /// once by the instance that asks its rule: of its pick, and of each
 /// ready target of its walk.
@@ -1178,10 +1179,11 @@ pub(super) fn single<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        // Under a document none of whose pickers takes turns no call is
-        // held ahead: one read of the build's mark, and the ask at once.
-        // The rule is asked of the pick there, as behind a hold.
-        if engine.document.spec.engine().some_take_turns() {
+        // Under a document none of whose profiles holds a ruled request
+        // no call is held ahead: one read of the build's mark, and the
+        // ask at once. The rule is asked of the pick there, as behind a
+        // hold.
+        if engine.document.spec.engine().some_hold_ahead() {
             return ruled(engine, request, list, call);
         }
         return ask::<true, false>(engine, request, list, call);
@@ -1191,30 +1193,35 @@ pub(super) fn single<'a>(
 
 /// The first ask of a call for a single request that states a route's
 /// rule ([`PlaceRequest::admits`]): [`ask`], behind the hold of a picker
-/// that takes turns.
+/// that takes turns or of a scorer that orders by its rows.
 ///
 /// Under a profile whose picker takes turns
-/// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), the
-/// rule is asked of every worker of the list ahead of the call's first
+/// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), or one
+/// of whose scorers orders a single request's rows by a figure it takes
+/// over them
+/// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+/// the rule is asked of every worker of the list ahead of the call's first
 /// ask ([`hold_ahead`]). Where it refuses one and takes another, every
-/// ask of the call is held to the workers it takes: the request's turn
+/// ask of the call is held to the workers it takes. Under a picker that
+/// takes turns the request's turn
 /// goes among them, by their own rotation, and it takes no turn of the
 /// whole list. A turn of the list is a request's that may be sent to
 /// every worker of it. The first ask's request is one pick among them
 /// where it is plain but for the hold ([`Made::held`]) and its picker is
 /// the crate's own rotation: the engine's short path reads each of them
 /// once, and makes no whole decision. A later ask, a retry, a request
-/// that states a demand and every request under a host's own picker are
-/// decided whole among them. Where the rule takes every worker, the request
+/// that states a demand, every request under a host's own picker and
+/// every request such a scorer holds are
+/// decided whole among them: the scorer's figure counts no worker the
+/// rule refuses. Where the rule takes every worker, the request
 /// takes the list's turn, as one with no rule does. Where it takes none,
 /// the request is shed there, or left to the decision that refuses it
-/// for a demand no worker meets ([`taken_by_none`]). Under a picker that
-/// keeps no order the rule is asked of a decision's targets in their
-/// order, and of the list where none of them can be sent to
-/// ([`hold_to_rule`]). So it is, whatever its picker, for a request of a
-/// model whose first binding asks a fact of the request: the picker's
-/// word is read by the model alone, and no one profile is such a
-/// model's.
+/// for a demand no worker meets ([`taken_by_none`]). Under a profile
+/// that holds no request so, the rule is asked of a decision's targets in
+/// their order, and of the list where none of them can be sent to
+/// ([`hold_to_rule`]). So it is, whatever its stages, for a request of a
+/// model whose first binding asks a fact of the request: the two words
+/// are read by the model alone, and no one profile is such a model's.
 ///
 /// A call that holds places already keeps them: a request that names its
 /// worker is held to that worker's one place ([`target`]). A request with

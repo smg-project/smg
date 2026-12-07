@@ -137,6 +137,10 @@ The record writer and its tests are 3,354 more.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
   A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
+  Under `least_load`, `power_of_two` and `cache_aware` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
+  A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
+  Cases of the crate hold that, and no sheet's line.
+  Open: a pair's and an encode request's sides under those scorers, the balance `bucket` reads over a prefill's rows, and the bound of a `consistent-hash` stage that sets `bounded_load`.
 
 - `cache_aware` on that engine: a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it.
   A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events.

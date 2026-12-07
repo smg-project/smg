@@ -135,6 +135,23 @@ A fraction's range includes its ends unless its line says otherwise.
 
 `least-requests`, `fewest-sessions` and `session-affinity` take a weight and nothing else.
 
+### A request that states a route's rule
+
+A host can state a rule with a request: which workers the request may be sent to.
+Five scorers compare a worker with the others they are handed.
+`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate.
+`least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
+`least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+
+Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
+So the mean, and the least cost, count no worker the request cannot be sent to.
+The `cache_aware`, `least_load` and `power_of_two` presets are such profiles.
+The engine asks the rule of every worker of the list first.
+It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
+
+Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
+Neither is a request under `bucket`, which places a prefill, nor one under a `consistent-hash` stage that sets `bounded_load`.
+
 ### `least-load`
 
 - The wait is estimated from queued and running token work, the drain rate and active KV pressure.
