@@ -7631,11 +7631,15 @@ name = "smg-gateway-api"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "blake3",
  "futures",
  "http",
  "k8s-openapi",
  "kube",
+ "rcgen",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml",

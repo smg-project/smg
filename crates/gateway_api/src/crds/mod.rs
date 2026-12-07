@@ -8,6 +8,7 @@
 //! is ignored when an object is read. Status types round-trip in full so a
 //! status patch writes back what it read.
 
+mod backend_tls_policy;
 mod common;
 mod gateway;
 mod gateway_class;
@@ -15,6 +16,11 @@ mod http_route;
 mod inference_pool;
 mod reference_grant;
 
+pub use backend_tls_policy::{
+    BackendTLSPolicy, BackendTLSPolicySpec, BackendTLSPolicyValidation, LocalObjectReference,
+    LocalPolicyTargetReferenceWithSectionName, PolicyAncestorStatus, PolicyStatus, SubjectAltName,
+    SubjectAltNameType, WellKnownCACertificatesType,
+};
 pub use common::{
     ParentReference, RouteGroupKind, RouteParentStatus, SecretObjectReference, CORE_GROUP,
     GATEWAY_API_GROUP, INFERENCE_API_GROUP,

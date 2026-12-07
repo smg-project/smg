@@ -58,6 +58,9 @@ impl Fixture {
                 http_routes: vec![obj(ROUTE)],
                 inference_pools: vec![obj(POOL)],
                 reference_grants: Vec::new(),
+                backend_tls_policies: Vec::new(),
+                secrets: Vec::new(),
+                config_maps: Vec::new(),
                 namespace_labels: BTreeMap::new(),
             },
         }
@@ -1239,6 +1242,653 @@ spec:
     );
 }
 
+/// Generate an ephemeral self-signed certificate and private key PEM pair for
+/// TLS compilation tests (avoids checking static private keys into the repo).
+fn test_cert_pair(cn: &str) -> (String, String) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec![cn.to_owned()]).expect("generate test certificate");
+    (certified.cert.pem(), certified.signing_key.serialize_pem())
+}
+
+#[test]
+fn tls_secret_resolution_and_digest_rotation() {
+    use k8s_openapi::api::core::v1::Secret;
+
+    let (test_cert_1, test_key_1) = test_cert_pair("test-1.example.com");
+    let (test_cert_2, test_key_2) = test_cert_pair("test-2.example.com");
+
+    let make_secret = |ns: &str, name: &str, crt: Option<&str>, key: Option<&str>| -> Arc<Secret> {
+        let mut s = Secret::default();
+        s.metadata.namespace = Some(ns.to_owned());
+        s.metadata.name = Some(name.to_owned());
+        let mut data = BTreeMap::new();
+        if let Some(c) = crt {
+            data.insert("tls.crt".to_owned(), c.to_owned());
+        }
+        if let Some(k) = key {
+            data.insert("tls.key".to_owned(), k.to_owned());
+        }
+        s.string_data = Some(data);
+        Arc::new(s)
+    };
+
+    let mut f = Fixture::new();
+    f.config.require_secret_objects = true;
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: server-tls}]}
+  tls:
+    backend:
+      clientCertificateRef: {name: client-tls}")];
+
+    // Missing Secrets fail closed when require_secret_objects is true.
+    let state = f.compile();
+    let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
+    assert_cond(
+        &gw.listeners.as_ref().unwrap()[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CERTIFICATE_REF,
+    );
+    assert_cond(
+        gw.conditions.as_deref().unwrap(),
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CLIENT_CERTIFICATE_REF,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // Malformed Secret (missing tls.key) fails closed even if require_secret_objects is false.
+    f.config.require_secret_objects = false;
+    f.inputs.secrets = vec![make_secret("ml", "server-tls", Some(&test_cert_1), None)];
+    let state = f.compile();
+    assert_cond(
+        &state.status.gateways[&ObjectKey::new("ml", "gw")]
+            .listeners
+            .as_ref()
+            .unwrap()[0]
+            .conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CERTIFICATE_REF,
+    );
+
+    // Valid Secrets resolve PEMs and produce stable BLAKE3 digests that rotate on cert change.
+    f.config.require_secret_objects = true;
+    f.inputs.secrets = vec![
+        make_secret("ml", "server-tls", Some(&test_cert_1), Some(&test_key_1)),
+        make_secret("ml", "client-tls", Some(&test_cert_2), Some(&test_key_2)),
+    ];
+    let state1 = f.compile();
+    let cert1 = state1
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .unwrap();
+    assert_eq!(cert1.cert_pem, test_cert_1.as_bytes());
+    assert_eq!(cert1.key_pem, test_key_1.as_bytes());
+    // Debug formatting redacts private key bytes.
+    assert!(!format!("{cert1:?}").contains(&test_key_1));
+
+    f.inputs.secrets[0] = make_secret("ml", "server-tls", Some(&test_cert_2), Some(&test_key_2));
+    let state2 = f.compile();
+    let cert2 = state2
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .unwrap();
+    assert_ne!(cert1.digest, cert2.digest);
+
+    // Mismatched certificate and private key pair is rejected and leaves the listener unprogrammed.
+    f.inputs.secrets[0] = make_secret("ml", "server-tls", Some(&test_cert_2), Some(&test_key_1));
+    let mismatched = f.compile();
+    assert!(mismatched
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .is_none());
+    assert!(mismatched.routes.listeners().is_empty());
+    assert_cond(
+        &mismatched.status.gateways[&ObjectKey::new("ml", "gw")]
+            .listeners
+            .as_ref()
+            .unwrap()[0]
+            .conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CERTIFICATE_REF,
+    );
+
+    // Non-X.509 base64 bytes inside valid PEM markers are rejected.
+    let fake_pem_cert = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----";
+    f.inputs.secrets[0] = make_secret("ml", "server-tls", Some(fake_pem_cert), Some(&test_key_2));
+    let bogus_der = f.compile();
+    assert!(bogus_der
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .is_none());
+    assert!(bogus_der.routes.listeners().is_empty());
+
+    // Rotating to a malformed private key revokes the certificate and unprograms the listener.
+    f.inputs.secrets[0] = make_secret(
+        "ml",
+        "server-tls",
+        Some(&test_cert_2),
+        Some("not-a-pem-key"),
+    );
+    let state3 = f.compile();
+    assert!(state3
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .is_none());
+    assert!(state3.routes.listeners().is_empty());
+    assert_cond(
+        &state3.status.gateways[&ObjectKey::new("ml", "gw")]
+            .listeners
+            .as_ref()
+            .unwrap()[0]
+            .conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CERTIFICATE_REF,
+    );
+}
+
+#[test]
+fn backend_tls_policy_compiles_ca_sans_and_merges_gateway_client_cert() {
+    use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+
+    let (ca_cert, _) = test_cert_pair("ca.example.com");
+    let (client_cert, client_key) = test_cert_pair("client.example.com");
+
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+  tls:
+    backend:
+      clientCertificateRef: {name: gw-client}")];
+    let mut ca_cm = ConfigMap::default();
+    ca_cm.metadata.namespace = Some("ml".to_owned());
+    ca_cm.metadata.name = Some("pool-ca".to_owned());
+    ca_cm.data = Some(BTreeMap::from([("ca.crt".to_owned(), ca_cert.clone())]));
+    f.inputs.config_maps = vec![Arc::new(ca_cm)];
+
+    let mut client_secret = Secret::default();
+    client_secret.metadata.namespace = Some("ml".to_owned());
+    client_secret.metadata.name = Some("gw-client".to_owned());
+    client_secret.string_data = Some(BTreeMap::from([
+        ("tls.crt".to_owned(), client_cert),
+        ("tls.key".to_owned(), client_key.clone()),
+    ]));
+    f.inputs.secrets = vec![Arc::new(client_secret)];
+
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: llama-tls, namespace: ml, generation: 7}
+spec:
+  targetRefs:
+  - group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama
+  validation:
+    caCertificateRefs:
+    - group: ''
+      kind: ConfigMap
+      name: pool-ca
+    hostname: Llama.ML.Svc.Cluster.Local
+    subjectAltNames:
+    - type: Hostname
+      hostname: Llama.ML.Svc.Cluster.Local
+    - type: URI
+      uri: spiffe://cluster.local/ns/ml/sa/llama")];
+
+    let state = f.compile();
+    let policy_status = &state.status.backend_tls_policies[&ObjectKey::new("ml", "llama-tls")];
+    assert_eq!(policy_status.len(), 1);
+    assert_eq!(policy_status[0].ancestor_ref.name, "gw");
+    assert_cond(
+        &policy_status[0].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &policy_status[0].conditions,
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+
+    let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+    let base = state.backend_tls[&target].as_ref().unwrap();
+    assert_eq!(base.hostname, "llama.ml.svc.cluster.local");
+    assert_eq!(base.ca_certificates, vec![ca_cert.into_bytes()]);
+    assert!(!base.use_well_known_roots);
+    assert_eq!(
+        base.subject_alt_names,
+        vec![
+            CompiledSubjectAltName::Hostname("llama.ml.svc.cluster.local".to_owned()),
+            CompiledSubjectAltName::Uri("spiffe://cluster.local/ns/ml/sa/llama".to_owned()),
+        ]
+    );
+    assert!(base.client_certificate.is_none());
+
+    // Unconfigured target returns Plaintext.
+    let other_target = BackendTlsTargetKey::service("ml", "plaintext-svc", None);
+    assert_eq!(
+        state.backend_tls_for(&ObjectKey::new("ml", "gw"), &other_target),
+        BackendTlsResolution::Plaintext
+    );
+
+    // `backend_tls_for` falls back from section_name to target-wide policy and attaches GEP-3155 client cert.
+    let with_section = BackendTlsTargetKey::inference_pool("ml", "llama", Some("grpc".to_owned()));
+    let BackendTlsResolution::Configured(effective) =
+        state.backend_tls_for(&ObjectKey::new("ml", "gw"), &with_section)
+    else {
+        panic!("expected Configured backend TLS");
+    };
+    assert!(effective.client_certificate.is_some());
+    assert_ne!(effective.digest, base.digest);
+    assert!(!format!("{effective:?}").contains(&client_key));
+    // The merged policy is built once per snapshot and shared by lookups.
+    let BackendTlsResolution::Configured(again) =
+        state.backend_tls_for(&ObjectKey::new("ml", "gw"), &target)
+    else {
+        panic!("expected Configured backend TLS");
+    };
+    assert!(Arc::ptr_eq(&effective, &again));
+
+    // Mutating a certificate's key bytes before passing to `CompiledBackendTls::new`
+    // or `with_client_certificate` recomputes both the embedded cert digest and
+    // top-level policy digest.
+    let mut mutated = effective.client_certificate.clone().unwrap();
+    let old_cert_digest = mutated.digest;
+    let (_, other_key) = test_cert_pair("other.example.com");
+    mutated.key_pem = other_key.into_bytes();
+    let from_new = CompiledBackendTls::new(
+        base.ca_certificates.clone(),
+        base.use_well_known_roots,
+        base.hostname.clone(),
+        base.subject_alt_names.clone(),
+        Some(mutated.clone()),
+    );
+    let from_with = base.with_client_certificate(mutated);
+    assert_ne!(
+        from_new.client_certificate.as_ref().unwrap().digest,
+        old_cert_digest
+    );
+    assert_ne!(from_new.digest, effective.digest);
+    assert_eq!(from_new.digest, from_with.digest);
+    assert_eq!(
+        from_new.client_certificate.as_ref().unwrap().digest,
+        from_with.client_certificate.as_ref().unwrap().digest
+    );
+}
+
+#[test]
+fn client_certificate_merges_are_built_once_per_routed_policy() {
+    use k8s_openapi::api::core::v1::Secret;
+
+    let (client_cert, client_key) = test_cert_pair("client.example.com");
+
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+  tls:
+    backend:
+      clientCertificateRef: {name: gw-client}")];
+    let mut client_secret = Secret::default();
+    client_secret.metadata.namespace = Some("ml".to_owned());
+    client_secret.metadata.name = Some("gw-client".to_owned());
+    client_secret.string_data = Some(BTreeMap::from([
+        ("tls.crt".to_owned(), client_cert),
+        ("tls.key".to_owned(), client_key),
+    ]));
+    f.inputs.secrets = vec![Arc::new(client_secret)];
+    f.inputs.http_routes = vec![obj("
+metadata: {name: chat, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /a}}]
+    backendRefs: [{name: svc-a, port: 443}]
+  - matches: [{path: {value: /b}}]
+    backendRefs: [{name: svc-b, port: 443}]")];
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: shared, namespace: ml}
+spec:
+  targetRefs:
+  - {group: '', kind: Service, name: svc-a}
+  - {group: '', kind: Service, name: svc-b}
+  - {group: '', kind: Service, name: unrouted}
+  validation: {wellKnownCACertificates: System, hostname: backend.local}")];
+    let state = f.compile();
+    let gw = ObjectKey::new("ml", "gw");
+    let configured = |name: &str| match state
+        .backend_tls_for(&gw, &BackendTlsTargetKey::service("ml", name, None))
+    {
+        BackendTlsResolution::Configured(tls) => tls,
+        other => panic!("expected Configured backend TLS for {name}, got {other:?}"),
+    };
+
+    // Routed targets of one policy share one merge.
+    let (a, b) = (configured("svc-a"), configured("svc-b"));
+    assert!(a.client_certificate.is_some());
+    assert!(Arc::ptr_eq(&a, &b));
+    // A target no route of the Gateway uses is not precomputed, but a lookup
+    // still merges the client certificate on demand.
+    let cached = &state.backend_tls_with_client[&gw];
+    assert_eq!(cached.len(), 2);
+    assert!(!cached.contains_key(&BackendTlsTargetKey::service("ml", "unrouted", None)));
+    let unrouted = configured("unrouted");
+    assert_eq!(unrouted.client_certificate, a.client_certificate);
+    assert_eq!(unrouted.digest, a.digest);
+}
+
+#[test]
+fn backend_tls_policy_validation_and_conflict_resolution() {
+    let mut f = Fixture::new();
+    let gw_key = ObjectKey::new("ml", "gw");
+    let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+
+    // Missing CA ConfigMap fails closed with InvalidCACertificateRef / NoValidCACertificate
+    // AND backend_tls_for returns Invalid (never Plaintext!).
+    f.config.config_maps_watched = true;
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: missing-ca, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: ConfigMap, name: nope}]
+    hostname: llama.local")];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+    let conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "missing-ca")][0].conditions;
+    assert_cond(
+        conds,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        conds,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert!(cond(conds, types::RESOLVED_REFS)
+        .message
+        .contains("ConfigMap ml/nope not found"));
+
+    // Without the ConfigMap watch the message names the disabled watch.
+    f.config.config_maps_watched = false;
+    let state = f.compile();
+    let conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "missing-ca")][0].conditions;
+    assert!(cond(conds, types::RESOLVED_REFS)
+        .message
+        .contains("does not watch ConfigMaps"));
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+
+    // Unsupported CA ref kind fails closed with InvalidKind.
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: bad-kind, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: Service, name: svc}]
+    hostname: llama.local")];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+    let conds = &state.status.backend_tls_policies[&ObjectKey::new("ml", "bad-kind")][0].conditions;
+    assert_cond(conds, types::RESOLVED_REFS, "False", reasons::INVALID_KIND);
+
+    // Both caCertificateRefs and wellKnownCACertificates set -> Invalid (fails closed).
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: both-ca, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: ConfigMap, name: a}]
+    wellKnownCACertificates: System
+    hostname: llama.local")];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+    let conds = &state.status.backend_tls_policies[&ObjectKey::new("ml", "both-ca")][0].conditions;
+    assert_cond(conds, types::ACCEPTED, "False", reasons::INVALID);
+
+    // Invalid section-specific policy fails closed rather than falling back to target-wide policy.
+    f.inputs.backend_tls_policies = vec![
+        obj("
+metadata: {name: whole-ok, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: whole.local}"),
+        obj("
+metadata: {name: section-bad, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama, sectionName: grpc}]
+  validation: {caCertificateRefs: [{group: '', kind: ConfigMap, name: missing}], hostname: grpc.local}"),
+    ];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(
+            &gw_key,
+            &BackendTlsTargetKey::inference_pool("ml", "llama", Some("grpc".to_owned()))
+        ),
+        BackendTlsResolution::Invalid(_)
+    ));
+    assert!(matches!(
+        state.backend_tls_for(
+            &gw_key,
+            &BackendTlsTargetKey::inference_pool("ml", "llama", Some("http".to_owned()))
+        ),
+        BackendTlsResolution::Configured(ref c) if c.hostname == "whole.local"
+    ));
+
+    // Conflict resolution: oldest creationTimestamp wins; newer policy gets Accepted: False / Conflicted.
+    f.inputs.backend_tls_policies = vec![
+        obj("
+metadata: {name: newer, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: newer.local}"),
+        obj("
+metadata: {name: older, namespace: ml, creationTimestamp: '2025-01-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: older.local}"),
+    ];
+    let state = f.compile();
+    assert_eq!(
+        state.backend_tls[&target].as_ref().unwrap().hostname,
+        "older.local"
+    );
+    assert_cond(
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "older")][0].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "newer")][0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::CONFLICTED,
+    );
+}
+
+#[test]
+fn backend_tls_policy_with_some_bad_ca_refs_stays_accepted_but_fails_closed() {
+    use k8s_openapi::api::core::v1::ConfigMap;
+
+    let mut f = Fixture::new();
+    f.config.config_maps_watched = true;
+    let mut ca = ConfigMap::default();
+    ca.metadata.namespace = Some("ml".to_owned());
+    ca.metadata.name = Some("good-ca".to_owned());
+    let (good_ca_cert, _) = test_cert_pair("good-ca.example.com");
+    ca.data = Some(BTreeMap::from([("ca.crt".to_owned(), good_ca_cert)]));
+    f.inputs.config_maps = vec![Arc::new(ca)];
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: partial, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs:
+    - {group: '', kind: ConfigMap, name: good-ca}
+    - {group: '', kind: ConfigMap, name: gone-1}
+    - {group: '', kind: ConfigMap, name: gone-2}
+    hostname: llama.local")];
+    let state = f.compile();
+    let conds = &state.status.backend_tls_policies[&ObjectKey::new("ml", "partial")][0].conditions;
+    assert_cond(conds, types::ACCEPTED, "True", reasons::ACCEPTED);
+    assert_cond(
+        conds,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    let message = &cond(conds, types::RESOLVED_REFS).message;
+    assert!(message.contains("gone-1") && message.contains("gone-2"));
+    assert!(matches!(
+        state.backend_tls_for(
+            &ObjectKey::new("ml", "gw"),
+            &BackendTlsTargetKey::inference_pool("ml", "llama", None)
+        ),
+        BackendTlsResolution::Invalid(_)
+    ));
+}
+
+#[test]
+fn a_partially_conflicted_backend_tls_policy_never_downgrades_its_other_targets() {
+    let mut f = Fixture::new();
+    let gw_key = ObjectKey::new("ml", "gw");
+    let pool = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+    let svc = BackendTlsTargetKey::service("ml", "secure-svc", None);
+    f.inputs.backend_tls_policies = vec![
+        obj("
+metadata: {name: older, namespace: ml, creationTimestamp: '2025-01-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: older.local}"),
+        obj("
+metadata: {name: newer, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
+spec:
+  targetRefs:
+  - {group: inference.networking.k8s.io, kind: InferencePool, name: llama}
+  - {group: '', kind: Service, name: secure-svc}
+  validation: {wellKnownCACertificates: System, hostname: newer.local}"),
+    ];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &pool),
+        BackendTlsResolution::Configured(ref c) if c.hostname == "older.local"
+    ));
+    // The target only the conflicted policy names fails closed, not plaintext.
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &svc),
+        BackendTlsResolution::Invalid(_)
+    ));
+}
+
+#[test]
+fn an_invalid_older_backend_tls_policy_keeps_its_targets() {
+    let mut f = Fixture::new();
+    f.config.config_maps_watched = true;
+    let gw_key = ObjectKey::new("ml", "gw");
+    let pool = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+    // The older policy's private CA is gone: its target must not switch to
+    // the newer policy's system roots.
+    f.inputs.backend_tls_policies = vec![
+        obj("
+metadata: {name: older, namespace: ml, creationTimestamp: '2025-01-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: ConfigMap, name: private-ca}]
+    hostname: older.local"),
+        obj("
+metadata: {name: newer, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: newer.local}"),
+    ];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &pool),
+        BackendTlsResolution::Invalid(_)
+    ));
+    assert_cond(
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "newer")][0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::CONFLICTED,
+    );
+}
+
+#[test]
+fn invalid_gateway_client_certificate_fails_closed_instead_of_downgrading_mtls() {
+    let gw_key = ObjectKey::new("ml", "gw");
+    let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+    let policy: Arc<BackendTLSPolicy> = obj("
+metadata: {name: llama-tls, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: llama.local}");
+
+    // 1. Cross-namespace clientCertificateRef without ReferenceGrant -> Invalid (no downgrade to one-way TLS).
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+  tls:
+    backend:
+      clientCertificateRef: {name: client, namespace: other}")];
+    f.inputs.backend_tls_policies = vec![policy.clone()];
+    let state = f.compile();
+    assert!(state.gateways[0].backend_client_certificate_error.is_some());
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+
+    // 2. Same-namespace clientCertificateRef whose Secret is not loaded (even with require_secret_objects = false) -> Invalid.
+    let mut f = Fixture::new();
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+  tls:
+    backend:
+      clientCertificateRef: {name: missing-secret}")];
+    f.inputs.backend_tls_policies = vec![policy];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw_key, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+}
+
 #[test]
 fn compilation_is_deterministic() {
     let f = Fixture::new();
@@ -1558,4 +2208,400 @@ spec:
         .insert("other".to_owned(), BTreeMap::new());
     let state = f.compile();
     assert_eq!(select(&state, "/").as_deref(), Some("other/svc"));
+}
+
+#[test]
+fn malformed_ca_certificate_pem_fails_closed_with_no_valid_ca_certificate() {
+    use k8s_openapi::api::core::v1::ConfigMap;
+
+    for bad_ca_value in [
+        "not-a-certificate",
+        "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----",
+    ] {
+        let mut f = Fixture::new();
+        f.config.config_maps_watched = true;
+        let mut bad_ca = ConfigMap::default();
+        bad_ca.metadata.namespace = Some("ml".to_owned());
+        bad_ca.metadata.name = Some("bad-ca".to_owned());
+        bad_ca.data = Some(BTreeMap::from([(
+            "ca.crt".to_owned(),
+            bad_ca_value.to_owned(),
+        )]));
+        f.inputs.config_maps = vec![Arc::new(bad_ca)];
+        f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: bad-pem, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: ConfigMap, name: bad-ca}]
+    hostname: llama.local")];
+
+        let state = f.compile();
+        let conds =
+            &state.status.backend_tls_policies[&ObjectKey::new("ml", "bad-pem")][0].conditions;
+        assert_cond(
+            conds,
+            types::ACCEPTED,
+            "False",
+            reasons::NO_VALID_CA_CERTIFICATE,
+        );
+        assert_cond(
+            conds,
+            types::RESOLVED_REFS,
+            "False",
+            reasons::INVALID_CA_CERTIFICATE_REF,
+        );
+        assert!(matches!(
+            state.backend_tls_for(
+                &ObjectKey::new("ml", "gw"),
+                &BackendTlsTargetKey::inference_pool("ml", "llama", None),
+            ),
+            BackendTlsResolution::Invalid(_)
+        ));
+    }
+}
+
+#[test]
+fn non_empty_backend_tls_options_and_empty_subject_alt_names_fail_closed() {
+    let gw = ObjectKey::new("ml", "gw");
+    let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+
+    // Non-empty options fails closed.
+    let mut f = Fixture::new();
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: with-opts, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  options: {'smg.ai/min-tls-version': '1.3'}
+  validation: {wellKnownCACertificates: System, hostname: llama.local}")];
+    let state = f.compile();
+    let conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "with-opts")][0].conditions;
+    assert_cond(conds, types::ACCEPTED, "False", reasons::INVALID);
+    assert!(matches!(
+        state.backend_tls_for(&gw, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+
+    // Empty options map stays valid.
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: empty-opts, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  options: {}
+  validation: {wellKnownCACertificates: System, hostname: llama.local}")];
+    let state = f.compile();
+    assert!(matches!(
+        state.backend_tls_for(&gw, &target),
+        BackendTlsResolution::Configured(_)
+    ));
+
+    // Explicitly empty subjectAltNames: [] fails closed.
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: empty-sans, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    wellKnownCACertificates: System
+    hostname: llama.local
+    subjectAltNames: []")];
+    let state = f.compile();
+    let conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "empty-sans")][0].conditions;
+    assert_cond(conds, types::ACCEPTED, "False", reasons::INVALID);
+    assert!(matches!(
+        state.backend_tls_for(&gw, &target),
+        BackendTlsResolution::Invalid(_)
+    ));
+}
+
+#[test]
+fn newer_conflicting_policy_with_failing_ca_reports_conflicted() {
+    use k8s_openapi::api::core::v1::ConfigMap;
+
+    let mut f = Fixture::new();
+    f.config.config_maps_watched = true;
+    let mut ca = ConfigMap::default();
+    ca.metadata.namespace = Some("ml".to_owned());
+    ca.metadata.name = Some("good-ca".to_owned());
+    let (good_ca_cert, _) = test_cert_pair("good-ca.example.com");
+    ca.data = Some(BTreeMap::from([("ca.crt".to_owned(), good_ca_cert)]));
+    f.inputs.config_maps = vec![Arc::new(ca)];
+    f.inputs.backend_tls_policies = vec![
+        obj("
+metadata: {name: older, namespace: ml, creationTimestamp: '2025-01-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: older.local}"),
+        obj("
+metadata: {name: newer-partial-ca, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
+spec:
+  targetRefs:
+  - {group: inference.networking.k8s.io, kind: InferencePool, name: llama}
+  - {group: '', kind: Service, name: svc-only-newer}
+  validation:
+    caCertificateRefs:
+    - {group: '', kind: ConfigMap, name: good-ca}
+    - {group: '', kind: ConfigMap, name: missing-ca}
+    hostname: newer.local"),
+        obj("
+metadata: {name: newer-with-opts, namespace: ml, creationTimestamp: '2025-03-01T00:00:00Z'}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  options: {'smg.ai/min-tls-version': '1.3'}
+  validation: {wellKnownCACertificates: System, hostname: newer-opts.local}"),
+    ];
+
+    let state = f.compile();
+    let newer_conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "newer-partial-ca")][0].conditions;
+    assert_cond(newer_conds, types::ACCEPTED, "False", reasons::CONFLICTED);
+    assert_cond(
+        newer_conds,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    let opts_conds =
+        &state.status.backend_tls_policies[&ObjectKey::new("ml", "newer-with-opts")][0].conditions;
+    assert_cond(opts_conds, types::ACCEPTED, "False", reasons::CONFLICTED);
+    assert_cond(
+        opts_conds,
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    // Older owner still serves its target, while the unclaimed target on the
+    // failing newer policy fails closed rather than falling back to plaintext.
+    let BackendTlsResolution::Configured(tls) = state.backend_tls_for(
+        &ObjectKey::new("ml", "gw"),
+        &BackendTlsTargetKey::inference_pool("ml", "llama", None),
+    ) else {
+        panic!("older policy should keep ownership");
+    };
+    assert_eq!(tls.hostname, "older.local");
+    assert!(matches!(
+        state.backend_tls_for(
+            &ObjectKey::new("ml", "gw"),
+            &BackendTlsTargetKey::service("ml", "svc-only-newer", None),
+        ),
+        BackendTlsResolution::Invalid(_)
+    ));
+}
+
+#[test]
+fn backend_tls_policy_ancestors_beyond_16_are_rejected_fail_closed() {
+    let mut f = Fixture::new();
+    // Create 16 older Gateways (`gw-00`..`gw-15`) plus two newer ones including
+    // an alphabetically earlier name (`aaa-newest`) to verify oldest-first
+    // ordering prevents a new Gateway from displacing an older serving Gateway.
+    let mut gateways: Vec<Arc<Gateway>> = (0..16)
+        .map(|i| {
+            obj(&format!(
+                "
+metadata: {{name: gw-{i:02}, namespace: ml, creationTimestamp: '2025-01-{:02}T00:00:00Z'}}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - {{name: http, port: {}, protocol: HTTP}}",
+                i + 1,
+                8000 + i
+            ))
+        })
+        .collect();
+    gateways.push(obj("
+metadata: {name: aaa-newest, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - {name: http, port: 8016, protocol: HTTP}"));
+    gateways.push(obj("
+metadata: {name: gw-17, namespace: ml, creationTimestamp: '2025-02-02T00:00:00Z'}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - {name: http, port: 8017, protocol: HTTP}"));
+    f.inputs.gateways = gateways;
+
+    let mut parent_names: Vec<String> = (0..16).map(|i| format!("gw-{i:02}")).collect();
+    parent_names.push("aaa-newest".to_owned());
+    parent_names.push("gw-17".to_owned());
+    let parent_refs: String = parent_names
+        .iter()
+        .map(|n| format!("{{name: {n}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    f.inputs.http_routes = vec![obj(&format!(
+        "
+metadata: {{name: chat, namespace: ml}}
+spec:
+  parentRefs: [{parent_refs}]
+  rules:
+  - backendRefs:
+    - {{group: inference.networking.k8s.io, kind: InferencePool, name: llama}}"
+    ))];
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: pool-tls, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: llama.local}")];
+
+    let state = f.compile();
+    let ancestors = &state.status.backend_tls_policies[&ObjectKey::new("ml", "pool-tls")];
+    assert_eq!(ancestors.len(), 16);
+    assert!(ancestors
+        .iter()
+        .all(|a| a.ancestor_ref.name != "aaa-newest"));
+
+    let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
+    // First 16 (oldest) Gateways are admitted and configured.
+    assert!(matches!(
+        state.backend_tls_for(&ObjectKey::new("ml", "gw-00"), &target),
+        BackendTlsResolution::Configured(_)
+    ));
+    assert!(matches!(
+        state.backend_tls_for(&ObjectKey::new("ml", "gw-15"), &target),
+        BackendTlsResolution::Configured(_)
+    ));
+    // Newer 17th+ Gateways (even alphabetically earlier `aaa-newest`) fail closed
+    // AND surface the overflow on their HTTPRoute parent status.
+    for excess in ["aaa-newest", "gw-17"] {
+        assert!(matches!(
+            state.backend_tls_for(&ObjectKey::new("ml", excess), &target),
+            BackendTlsResolution::Invalid(_)
+        ));
+        let route_parents = &state.status.http_routes[&ObjectKey::new("ml", "chat")];
+        let entry = route_parents
+            .iter()
+            .find(|p| p.parent_ref.name == excess)
+            .expect("excess Gateway parent status");
+        assert_cond(
+            &entry.conditions,
+            types::RESOLVED_REFS,
+            "False",
+            reasons::INVALID,
+        );
+    }
+    // Admitted Gateways keep ResolvedRefs=True on the route.
+    let route_parents = &state.status.http_routes[&ObjectKey::new("ml", "chat")];
+    let gw0 = route_parents
+        .iter()
+        .find(|p| p.parent_ref.name == "gw-00")
+        .unwrap();
+    assert_cond(
+        &gw0.conditions,
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+
+    // Invalid-CA policies that still own the target also signal overflow on the
+    // 17th+ Gateway's HTTPRoute parent status.
+    f.config.config_maps_watched = true;
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: pool-tls, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation:
+    caCertificateRefs: [{group: '', kind: ConfigMap, name: missing-ca}]
+    hostname: llama.local")];
+    let invalid_state = f.compile();
+    let invalid_route_parents = &invalid_state.status.http_routes[&ObjectKey::new("ml", "chat")];
+    let excess_entry = invalid_route_parents
+        .iter()
+        .find(|p| p.parent_ref.name == "aaa-newest")
+        .expect("excess Gateway parent status on invalid policy");
+    assert_cond(
+        &excess_entry.conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID,
+    );
+}
+
+#[test]
+fn secret_string_data_overrides_data_and_empty_override_does_not_fall_back() {
+    use k8s_openapi::{api::core::v1::Secret, ByteString};
+
+    let mut f = Fixture::new();
+    f.config.require_secret_objects = true;
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: server-tls}]}")];
+
+    let (test_cert_1, test_key_1) = test_cert_pair("old.example.com");
+    let (test_cert_2, test_key_2) = test_cert_pair("new.example.com");
+
+    // Both `data` (old pair 1) and `stringData` (rotated pair 2): `stringData` wins.
+    let mut s = Secret::default();
+    s.metadata.namespace = Some("ml".to_owned());
+    s.metadata.name = Some("server-tls".to_owned());
+    s.data = Some(BTreeMap::from([
+        (
+            "tls.crt".to_owned(),
+            ByteString(test_cert_1.as_bytes().to_vec()),
+        ),
+        (
+            "tls.key".to_owned(),
+            ByteString(test_key_1.as_bytes().to_vec()),
+        ),
+    ]));
+    s.string_data = Some(BTreeMap::from([
+        ("tls.crt".to_owned(), test_cert_2.clone()),
+        ("tls.key".to_owned(), test_key_2.clone()),
+    ]));
+    f.inputs.secrets = vec![Arc::new(s.clone())];
+    let state = f.compile();
+    let cert = state
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .expect("stringData pair should resolve");
+    assert_eq!(cert.cert_pem, test_cert_2.as_bytes());
+    assert_eq!(cert.key_pem, test_key_2.as_bytes());
+
+    // Explicit empty `stringData["tls.key"]` must NOT fall back to `data["tls.key"]`.
+    s.string_data = Some(BTreeMap::from([
+        ("tls.crt".to_owned(), test_cert_1),
+        ("tls.key".to_owned(), String::new()),
+    ]));
+    f.inputs.secrets = vec![Arc::new(s)];
+    let empty_override = f.compile();
+    assert!(empty_override
+        .listener_certificate(&ObjectKey::new("ml", "server-tls"))
+        .is_none());
+    assert!(empty_override.routes.listeners().is_empty());
+}
+
+#[test]
+fn rejected_inference_pool_does_not_consume_backend_tls_ancestor_slots() {
+    let mut f = Fixture::new();
+    // External endpoint picker causes pool `llama` to be rejected.
+    f.inputs.inference_pools = vec![obj("
+metadata: {name: llama, namespace: ml}
+spec:
+  selector: {matchLabels: {app: llama}}
+  targetPorts: [{number: 8000}]
+  endpointPickerRef: {name: external-epp}")];
+    f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: pool-tls, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: llama.local}")];
+
+    let state = f.compile();
+    // Rejected pool still receives diagnostic pool status, but does not consume
+    // BackendTLSPolicy ancestor slots.
+    assert!(state
+        .status
+        .inference_pools
+        .contains_key(&ObjectKey::new("ml", "llama")));
+    assert!(!state
+        .status
+        .backend_tls_policies
+        .contains_key(&ObjectKey::new("ml", "pool-tls")));
 }
