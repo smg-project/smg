@@ -2000,6 +2000,10 @@ impl<G: Generation> Asked<'_, G> {
                 // takes it at that ticket's turn, with the turn's booking
                 // ([`tickets::engines`]).
                 let engines = |stated: Ticket| tickets::engines(stated.id);
+                // A host whose ask has no answer asks a controller, and
+                // says so to its engine where no reader of its controller's
+                // specs said it first ([`InProcess::asks_a_controller`]).
+                engine.asks_a_controller();
                 let request = &PlaceRequest {
                     unjudged: !request.ticket.is_some_and(engines),
                     ..*request

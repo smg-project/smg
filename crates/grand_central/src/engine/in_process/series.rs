@@ -76,7 +76,10 @@ impl InProcess {
     ///   `load_limit` is the load limit's place in its admission's list,
     ///   from zero. A load limit that counts no worker reads a ratio of 1:
     ///   its pool has no room. A load limit of the encoders whose pool
-    ///   holds no list with a worker reads 0: it closes nothing.
+    ///   holds no list with a worker reads 0: it closes nothing. A host
+    ///   under a controller writes neither row of a load limit that reads
+    ///   a load report: it hears none, so that load limit counts nothing
+    ///   there.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
     ///   counter: the tickets that ended, one end a ticket. `end` is
     ///   `turn` where the ask that followed the ticket's turn took it up,

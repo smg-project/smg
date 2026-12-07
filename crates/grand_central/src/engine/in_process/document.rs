@@ -1480,8 +1480,10 @@ impl InProcess {
     /// asks the program of its workers under it
     /// ([`Members::standing`](super::membership::Members::standing),
     /// [`Members::facts_of`](super::membership::Members::facts_of)). No decision
-    /// takes that lock: decisions run on beside the call. The call reaches
-    /// no store: a store's word of membership takes the store's lock of its
+    /// takes that lock: decisions run on beside the call. An asking call
+    /// that first says its host asks a controller waits for it, once in the
+    /// engine's life (`Self::asks_a_controller`). The call reaches no
+    /// store: a store's word of membership takes the store's lock of its
     /// workers first and this one behind it.
     ///
     /// The engine's records of sent prefixes hear the list told here and
@@ -1566,7 +1568,20 @@ impl InProcess {
         let list = ids.as_deref().map(Membership::Snapshot);
         let engine = next.spec.engine();
         engine.succeed_again(standing.spec.engine(), list.as_ref());
+        // A host that asks a controller hears no load report under this
+        // document either. The document is told ahead of its store, so no
+        // decision reads it untold: one that did would file a ticket under
+        // a load limit that counts no worker here, and no turn would come.
+        // The word's first saying holds the lock this call holds
+        // (`Self::asks_a_controller`): one that waits for this call tells
+        // the document it then finds in the cell.
+        if self.asks.load(Ordering::Acquire) {
+            Self::hear_no_report(engine);
+        }
         self.document.store(next);
+        // A case's step runs here, behind the store.
+        #[cfg(test)]
+        tests::run_behind_the_store();
         // The document first, its number second: an entry that reads the
         // new number finds the new document in the cell. Until the number
         // stands, a thread that kept the standing document decides under
@@ -1646,4 +1661,4 @@ impl InProcess {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/document/tests.rs"]
-mod tests;
+pub(super) mod tests;

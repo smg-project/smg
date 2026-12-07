@@ -101,7 +101,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -254,7 +254,10 @@ pub struct InProcess {
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
-    /// that a new one is replacing. No decision takes it.
+    /// that a new one is replacing. A host's word that it asks a controller
+    /// is first said under it too (`Self::asks_a_controller`). No decision
+    /// takes it. The asking call that says that word first waits for it,
+    /// once in the engine's life.
     telling: Mutex<()>,
     /// The pools made so far: each draws the place its turns start at from
     /// its number.
@@ -281,6 +284,13 @@ pub struct InProcess {
     /// refused with the standing one kept. The engine's own, for its life:
     /// a scrape reads the two counts ([`Self::render_series`]).
     spec_applies: series::SpecApplies,
+    /// Whether the engine's host asks a controller
+    /// (`Self::asks_a_controller`, under the feature `follower`). Such a
+    /// host hears no load report, and each document put in force is told
+    /// so ahead of its store ([`Self::apply`]). Written under the
+    /// telling's lock, behind the telling of the document in force. The
+    /// engine's own, for its life: the word is never taken back.
+    asks: AtomicBool,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -960,6 +970,7 @@ impl InProcess {
             held: HeldFaults::default(),
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
+            asks: AtomicBool::new(false),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -1492,6 +1503,41 @@ impl InProcess {
     #[cfg(feature = "follower")]
     fn holds_own(&self) -> bool {
         document::holds_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Says that the engine's host asks a controller. The asking call says
+    /// it where an ask had no answer, and the reader of a controller's
+    /// pushed specs says it at its start
+    /// ([`apply_pushes`](crate::service::client::apply_pushes)). Such a
+    /// host hears no load report: its controller alone hears them. So the
+    /// document in force is told ([`Self::hear_no_report`]), and each
+    /// document put in force behind the word is told ahead of its store
+    /// ([`Self::apply`]). The word is the engine's own, for its life. A
+    /// call behind the first reads one byte.
+    ///
+    /// The first saying holds the telling's lock, as an apply does. It
+    /// tells the document of the cell and then stores the word. So an
+    /// apply reads the word as it stood at the apply's start, and no
+    /// document is stored untold behind the word. The caller holds no
+    /// lock of the engine's.
+    #[cfg(feature = "follower")]
+    pub(crate) fn asks_a_controller(&self) {
+        if self.asks.load(Ordering::Acquire) {
+            return;
+        }
+        let _held = self.telling.lock();
+        Self::hear_no_report(self.document.load().spec.engine());
+        self.asks.store(true, Ordering::Release);
+    }
+
+    /// Tells `engine`, a document's, that its host hears no load report
+    /// ([`Admitted::hear_no_report`](crate::engine::framework::admission::Admitted::hear_no_report)):
+    /// a load limit of it that reads a report counts nothing here. A
+    /// document that turns no admission on holds nothing to tell.
+    fn hear_no_report(engine: &Engine) {
+        if let Some(admitted) = engine.admitted() {
+            admitted.hear_no_report();
+        }
     }
 
     /// The profile a request names in the header its host names: the bytes

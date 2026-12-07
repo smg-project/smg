@@ -1115,6 +1115,10 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - **That engine judges such a request by its own load limits where they read nothing but `sent.` terms**, as a gateway alone does, by `share`.
   Where one of them reads a `load.` name or a signal, it holds the request under none: no load report reaches that gateway.
 
+- So it is for a request that the gateway's own engine places with no ask, as the pair router's token count.
+  Such a load limit holds it on no ticket.
+  `smg_policy_admission_requests_total` counts no answer of either request, under `enforce` or `count-only`.
+
 - The ask names the ticket it has, and waits as long as that ticket has left.
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
   A pick more than a lease's dispatch deadline behind its ask is not placed.
@@ -1343,8 +1347,8 @@ A spec lists at most 16, so no label is folded.
 - The ratio can stand over 1: under `count-only` no request is held, and under `enforce` a request outside the held bands is counted and not judged.
   A report's figure also counts work that ended since, until the worker's next report.
 
-- A gateway under a controller hears no load report, so a load limit of its own engine that reads one counts no worker.
-  Its two load limit gauges then read no worker and a ratio of 1, and its log warns once: read the load limits on the controller's page.
+- A gateway under a controller hears no load report, so a load limit of its own engine that reads one counts nothing there.
+  Its page shows neither gauge of that load limit, and its log says no warning: read the load limits on the controller's page.
 
 - A gateway under a controller counts a request that waits on a ticket of its own, as its engine counts its own tickets.
   The request reads `held` where that ticket is issued, and `full`, `band-full` or `closed` where it is shed there.
