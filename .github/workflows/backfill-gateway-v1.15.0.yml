@@ -50,7 +50,8 @@ jobs:
 
           for ((attempt=1; attempt<GITHUB_RUN_ATTEMPT; attempt++)); do
             previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" \
-              --jq '.jobs[].steps[] | select(.name == "Start the v1.15.0 gateway release") | .conclusion')
+              --jq '.jobs[] | if .conclusion == "cancelled" and .steps == [] then "skipped"
+                else .steps[] | select(.name == "Start the v1.15.0 gateway release") | .conclusion end')
             case "$previous" in
               skipped) ;;
               success) echo "Attempt $attempt already dispatched the release."; exit 0 ;;
