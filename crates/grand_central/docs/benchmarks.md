@@ -119,8 +119,10 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 - `--order` names the order of the requests' band by its `queue_order` word, in an entry that ages.
   A run of `enforced-queue` takes it, and so does a run that times one caller's ticket.
 
-- `--sizes` has the requests of `enforced-queue` state prompts of that many sizes, and its load limit then counts tokens.
-  `--tenants` has them state as many tenants: an order that reads a ticket's size or its tenant then has tickets to choose among.
+- `--sizes` has the requests of `enforced-queue` state prompts of that many sizes.
+  Its load limit then counts tokens, and `--room` is of the largest prompt: fewer than the callers hold of the mean one.
+
+- Under `enforced-queue`, `--tenants` has the requests state as many tenants: an order that reads a ticket's size or its tenant then has tickets to choose among.
 
 The line says the decisions a second and the time of one decision, of a stretch that reads no clock inside.
 It says `p50_ns` and `p99_ns`, the middle and the 99th percentile of one decision's time, of a second stretch that reads the clock once a decision.

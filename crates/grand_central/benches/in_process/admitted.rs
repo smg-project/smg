@@ -295,14 +295,18 @@ pub(super) fn room(run: &Run) -> usize {
 /// the clock (`--seconds`): its load limit holds a request a caller. It
 /// takes no `--limit`: its requests state no tenant, so a limit by tenant
 /// would count none of them, and a refused request is none of its kinds.
-/// So it is with a run of `enforced-queue`, whose load limit holds fewer
-/// requests than the run has callers, or the one caller's one: with room
-/// for every caller the order would empty, and a request would pass. A run
-/// names its order (`--order`) where it times one caller's ticket or every
-/// caller's (`enforced-queue`), and beside no `--bands`: the order's entry
-/// is the one entry of the requests' band. A run of `enforced-queue` alone
-/// states sizes for its prompts (`--sizes`): no more of them than the plain
-/// prompt has tokens.
+/// A run of `enforced-queue` takes none either, whatever tenant its
+/// requests state (`--tenants`): a refused request is none of its kinds.
+/// Its load limit holds fewer requests than the run has callers, or the
+/// one caller's one: with room for every caller the order would empty, and
+/// a request would pass. A run names its order (`--order`) where it times
+/// one caller's ticket or every caller's (`enforced-queue`), and beside no
+/// `--bands`: the order's entry is the one entry of the requests' band. A
+/// run of `enforced-queue` alone states sizes for its prompts (`--sizes`):
+/// no more of them than the plain prompt has tokens. Its room then counts
+/// the largest prompt, and a caller holds the mean one: the room stays
+/// under what the callers hold. And it reserves no room (`--reserve`): a
+/// band's share of room for one would not hold the largest prompt.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -319,7 +323,7 @@ pub(super) fn fits(run: &Run) {
     );
     assert!(
         !run.ticketed.by_many() || run.limit.is_none(),
-        "--limit: a request of enforced-mix or enforced-queue states no tenant, and a refused one is none of its kinds"
+        "--limit: no run of enforced-mix or enforced-queue takes one: a refused request is none of its kinds"
     );
     assert!(
         run.room == 0 || run.ticketed == Ticketed::Queue,
@@ -356,6 +360,17 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.sizes as usize <= place::PROMPT.len(),
         "--sizes: no more sizes than the plain prompt has tokens"
+    );
+    // The room counts the largest prompt, and a caller holds the mean one:
+    // half the smallest and the largest together.
+    let sizes = run.sizes as usize;
+    assert!(
+        sizes == 0 || 2 * sizes * room(run) < run.callers.max(2) * (sizes + 1),
+        "--sizes: room for fewer of the largest prompt than the callers hold of the mean one: with more, most requests would pass"
+    );
+    assert!(
+        sizes == 0 || run.reserve == 0,
+        "--sizes: beside no --reserve: a band's share of room for one would not hold the largest prompt"
     );
     assert!(
         run.reserve == 0 || run.admission == Some(true),
