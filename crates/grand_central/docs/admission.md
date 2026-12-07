@@ -430,10 +430,16 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **An end takes a send only from a tally that counted it.**
   Under a controller a request can end with no dispatch told, and a tally that counts a send at its dispatch holds none of that request.
 
-- **A place that holds no lease states its send, and no end.**
+- **A place that holds no lease states its send and its end.**
   [Cost](#cost) says which place holds none.
-  Its send counts until a report states the work.
-  An SMG gateway tells the end of each request that holds a lease, where its load guard goes.
+  Its placement tells that end where its host says it, or where the host lets the placement go.
+  So its send leaves a load limit at its request's end.
+
+- **Such a placement tells its end while the spec in force at its send stands.**
+  A send made under a spec with no load limit tells no end, and neither does one whose spec a push has replaced since.
+  That send counts as one whose end takes nothing.
+
+- **An SMG gateway tells each request's end where its load guard goes**, under a lease or with none.
 
 - **A gateway under a controller reads no worker's load.**
   There a send whose end takes nothing stays on its load limit until `sent_ttl_ms`, where the profile sets one, or its worker's next membership change.
@@ -1423,12 +1429,17 @@ Log lines come at an edge, and none at a request:
   A later change takes it back for a lease whose request booked nothing.
 
 - **Beside a load limit that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
-  Its placement states its send itself, and each count of sends and the load limits take it by its worker.
-  The call picks that place ahead of the request's maker where the request of every other single place of the spec is built.
-  `round_robin` then reads 1484.8 to 1487.3 instructions a decision, where the pick inside a decision read 1684.9 to 1687.3 and a lease 2472.0 to 2473.1.
-  With no admission in the spec it reads 500.0: the send's count stands, and a later change takes it.
+  Its placement states its send and its end, and each count of sends and the load limits take both.
 
-- **A decision made with no request built** holds no lease there either: `power_of_two` reads 3916.4 to 3949.3, where a lease read 4398.5 to 4430.4.
+- **The call picks that place ahead of the request's maker** where the request of every other single place of the spec is built.
+  `round_robin` then reads 1757.1 to 1764.9 instructions a decision, where a lease read 2472.0 to 2473.1.
+
+- **Telling its end costs such a request 261.4 to 269.0 instructions**, under `round_robin`, `random`, `passthrough` and `power_of_two`.
+  The pick inside a decision read 1684.9 to 1687.3 under `round_robin`, and told no end.
+
+- **With no admission in the spec** `round_robin` reads 508.0 to 508.2 there: the send's count stands, and a later change takes it.
+
+- **A decision made with no request built** holds no lease there either: `power_of_two` reads 4114.0 to 4149.7, where a lease read 4398.5 to 4430.4.
   A request the call builds keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.
 
 - **A request of the admission's own model** reads 20.4 to 30.0 fewer beside such a place.
@@ -1675,6 +1686,11 @@ A cell that moved is of the two together:
 `round_robin`, `random` and `passthrough` read level.
 So do five pairs by `decide_at`: `pair_passthrough`, `pair_random`, `pair_round_robin`, `pair_power_of_two_requests` and `pair_consistent_hashing_no_key`.
 By the placing call the drawn pairs read 3.4 to 12.2 more.
+
+The piece that has a placement with no lease tell its end moved two cells with no admission on, by the placing call.
+`least_load` and `power_of_two` read 7.0 more, 0.25 percent at most.
+A placement that owes a send there pays 4 at its release, 2 at its end's word and 1 at its send.
+`round_robin`, `random`, `passthrough` and `bucket` read level.
 
 The cells to count, head against parent:
 

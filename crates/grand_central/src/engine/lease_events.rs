@@ -269,6 +269,15 @@ pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
     sends.sent(sent, || true);
 }
 
+/// The counts' part of an end, for a send that no lease states
+/// ([`sent_of_host`]): each count of sends of `sends` is told the end, as
+/// it is told the end of a single's send under a lease ([`send_ended`]).
+/// `sends` is the engine whose document counted the send, and that
+/// document still stands (`InProcess::sent_ended`).
+pub(crate) fn sent_ended_of_host(sends: &Engine, sent: RankSend) {
+    sends.sent_ended(sent);
+}
+
 /// Tells one word of a single's lease to those who hear it, from what the
 /// lease's host lends back: a request's guard, or a controller's file of
 /// leases. A dispatch is told under the lease as issued with the index the

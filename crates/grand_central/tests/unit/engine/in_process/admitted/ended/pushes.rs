@@ -227,13 +227,13 @@ fn an_end_of_a_send_made_while_its_worker_was_away_takes_nothing_behind_the_retu
 }
 
 /// A send decided ahead of a push that turns the first load limit on, and
-/// sent behind it. Its place held no lease under the document before,
-/// so its placement states the send and no end, as a plain place's
-/// does beside an admission. Each count records it whole: the load limit
-/// reads it past its request's end, until its worker's next report
-/// states it.
+/// sent behind it. Its place held no lease under the document before, and
+/// its placement states its send to the document that stands by then.
+/// Each count of that document records it whole, and the placement tells
+/// them its end: the load limit reads it from its dispatch to its
+/// request's end, and its worker's next report finds nothing of it left.
 #[test]
-fn a_send_decided_ahead_of_the_first_load_limit_and_sent_behind_it_counts_to_the_next_report() {
+fn a_send_decided_ahead_of_the_first_load_limit_and_sent_behind_it_leaves_at_its_end() {
     let mut plain = stock("least_load");
     plain.generation = 1;
     let engine = hosted(&plain);
@@ -256,21 +256,17 @@ fn a_send_decided_ahead_of_the_first_load_limit_and_sent_behind_it_counts_to_the
     swept(engine);
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 200.0, 2)],
-        "behind it too, and the send since"
+        [(1.0, 200.0, 2)],
+        "its end takes it, and the send since reads whole"
     );
     drop(late);
     swept(engine);
-    assert_eq!(
-        load_limits_of(engine),
-        [(1.0, 200.0, 2)],
-        "no count takes its end"
-    );
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)], "both ended");
     reported(engine, &list, 0);
     assert_eq!(
         load_limits_of(engine),
         [(0.0, 200.0, 2)],
-        "its worker's report states it"
+        "its worker's report finds nothing of it"
     );
 }
 

@@ -624,6 +624,31 @@ impl Engine {
         }
     }
 
+    /// The end of a send that no lease states ([`Self::sent`]), told to
+    /// each count of sends that took the send ([`Self::sent_admitted`]).
+    /// This engine's own document counted the send, so each count
+    /// reckons the end by this engine's generation. Each gives back
+    /// the size it took of the send, by the share the send states where a
+    /// count credits a send's remainder ([`Self::ends_by_holding`]), as
+    /// the send was counted ([`DispatchCredit::sent_from`]). The rank's
+    /// row keeps it among its ended sends, and an admission's load limits
+    /// read the row's sends less them: a load limit reads the send from
+    /// its dispatch to its request's end. The row is asked of the send's
+    /// issue, as a lease's end asks it ([`Self::send_ended`]).
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    pub(crate) fn sent_ended(&self, sent: RankSend) {
+        debug_assert!(self.ends_sends(), "an end is told under a load limit alone");
+        let held = if self.ends_by_holding() {
+            sent.held()
+        } else {
+            0
+        };
+        for credit in &self.sent_credits {
+            credit.sent_ended(self.generation, sent, held);
+        }
+    }
+
     /// Records a send that no lease states in each profile tally that
     /// stages read: the send of a placement that owes it under no lease
     /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
@@ -680,10 +705,12 @@ impl Engine {
     /// ([`Self::credit_admitted`]): by its worker as a tally names it,
     /// and by the size a tally counts. The send is of a place that holds
     /// no lease beside the admission ([`Self::owes_sends_unadmitted`]),
-    /// or of a placement made under the document before. No word ends
-    /// such a send, and no count takes an end of it: each records it
-    /// whole, and a load limit reads it as a stage does, until its worker's
-    /// next report states it.
+    /// or of a placement made under the document before. Each count
+    /// records it whole. Its placement tells its end while this document
+    /// stands ([`Self::sent_ended`]): a load limit reads it from its
+    /// dispatch to its request's end. A send still in flight when a push
+    /// succeeds this document is ended by no word, and a load limit reads
+    /// it as a stage does, until its worker's next report states it.
     ///
     /// [`Admitted::sent`]: super::admission::Admitted::sent
     #[cfg(feature = "in-process")]
