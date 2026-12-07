@@ -289,15 +289,17 @@ pub enum XgrammarRefusal {
 /// feature its converter drops, in the order of vLLM's rules and wherever it
 /// stands, then a schema object whose bounds leave no value, read at the
 /// places that hold schemas alone (not inside the values of `const`, `enum`,
-/// `default` or `examples`). The weakest lower bound is set against the
-/// weakest upper one, so the pair leaves no value whichever of them the
-/// converter reads: on a number, a lower bound above the upper one, or at it
-/// where one of the two is exclusive; on an integer, no whole number between
-/// them (a double with no fraction part counts as that whole number up to
-/// 2^53 in magnitude; a pair with any other bound that is no integer is left
-/// to the engine); on an array, a `minItems` above a `maxItems`, each written
-/// as an integer (a count written as a double is left to the engine, which
-/// refuses it with another error). Bounds that meet and are both
+/// `default` or `examples`, nor beside a keyword the converter compiles the
+/// object from alone, nor in a fallback beside the keyword it prefers). The
+/// weakest lower bound is set against the weakest upper one, so the pair
+/// leaves no value whichever of them the converter reads: on a number, a
+/// lower bound above the upper one, or at it where one of the two is
+/// exclusive; on an integer, no whole number between them (a double with no
+/// fraction part counts as that whole number up to 2^53 in magnitude; a pair
+/// with any other bound that is no integer is left to the engine); on an
+/// array, a `minItems` above a `maxItems`, each written as an integer (a
+/// count written as a double is left to the engine, which refuses it with
+/// another error). Bounds that meet and are both
 /// inclusive are left to the engine. The text is scanned for the keys of each
 /// rule and parsed once, only where a scan finds them, so the common schema
 /// costs the scans alone. `None` for a text that breaks neither rule, and for
@@ -365,7 +367,9 @@ enum Places {
     /// A schema object: only the values the converter compiles as schemas
     /// under the type the object names ([`SCHEMA_KEYWORDS`]), so the literal
     /// values of `const`, `enum`, `default` and `examples` are never read as
-    /// schemas.
+    /// schemas; an object it compiles from one keyword alone
+    /// ([`SOLE_KEYWORDS`]) is read through that keyword alone, and a fallback
+    /// beside the keyword it prefers ([`FALLBACK_KEYWORDS`]) is not read.
     Schemas,
     /// An object that maps names to schemas (`properties` and its kin): a
     /// name here is no keyword, and every value is a schema.
@@ -394,12 +398,28 @@ const SCHEMA_KEYWORDS: [(&str, Option<&str>); 8] = [
 /// `dependentSchemas` it never reads).
 const NAMED_SCHEMA_KEYWORDS: [&str; 2] = ["patternProperties", "properties"];
 
+/// The keywords the converter compiles a schema object from alone, in the
+/// order it looks for them: an object that holds one is read through the
+/// first it holds and nothing else of it, its own bounds and typed children
+/// unread. `$ref`, `const` and `enum` hold no schema the walk reads (a
+/// definition is read only through a reference); the members of `anyOf`,
+/// `oneOf` and `allOf` are schemas.
+const SOLE_KEYWORDS: [&str; 6] = ["$ref", "const", "enum", "anyOf", "oneOf", "allOf"];
+
+/// The fallbacks the converter reads only where the keyword it prefers is
+/// absent, each with that keyword.
+const FALLBACK_KEYWORDS: [(&str, &str); 2] = [
+    ("unevaluatedItems", "items"),
+    ("unevaluatedProperties", "additionalProperties"),
+];
+
 impl Places {
     /// Where the value under `key` of the object `parent` read at `self`
     /// stands, or `None` where the walk does not go. A keyword of one type is
     /// followed under a parent whose `type` names that type, as the converter
-    /// reads it; under any other parent, one with no `type` among them, a
-    /// pair is left to the engine.
+    /// reads it, a fallback only where its preferred keyword is absent; under
+    /// any other parent, one with no `type` among them, a pair is left to the
+    /// engine.
     fn below(self, key: &str, parent: &serde_json::Map<String, Value>) -> Option<Self> {
         match self {
             Self::Every => Some(Self::Every),
@@ -409,7 +429,12 @@ impl Places {
             }
             Self::Schemas => match SCHEMA_KEYWORDS.iter().find(|(keyword, _)| *keyword == key) {
                 Some((_, None)) => Some(Self::Schemas),
-                Some((_, Some(wanted))) => names_type(parent, wanted).then_some(Self::Schemas),
+                Some((_, Some(wanted))) => {
+                    let yields = FALLBACK_KEYWORDS.iter().any(|(fallback, preferred)| {
+                        *fallback == key && parent.contains_key(*preferred)
+                    });
+                    (names_type(parent, wanted) && !yields).then_some(Self::Schemas)
+                }
                 None => None,
             },
         }
@@ -417,7 +442,9 @@ impl Places {
 }
 
 /// `rule` on one schema object, then on its nested schemas (an object
-/// value, or the objects of an array value) at the `places` of the walk.
+/// value, or the objects of an array value) at the `places` of the walk; at
+/// [`Places::Schemas`], an object that holds one of [`SOLE_KEYWORDS`] is
+/// read through the first it holds alone, `rule` not run on it.
 /// `pointer` holds the path down to `value` and is cut back on the way up, so
 /// it reads the hit's path when one returns.
 fn unsupported_in(
@@ -429,12 +456,21 @@ fn unsupported_in(
     let Value::Object(obj) = value else {
         return None;
     };
-    if places != Places::Names {
+    let sole = match places {
+        Places::Schemas => SOLE_KEYWORDS
+            .into_iter()
+            .find(|keyword| obj.contains_key(*keyword)),
+        Places::Every | Places::Names => None,
+    };
+    if places != Places::Names && sole.is_none() {
         if let Some(keyword) = rule(obj) {
             return Some(keyword);
         }
     }
     for (key, nested) in obj {
+        if sole.is_some_and(|sole| sole != key) {
+            continue;
+        }
         let Some(below) = places.below(key, obj) else {
             continue;
         };
@@ -1124,6 +1160,118 @@ mod tests {
             xgrammar_refusal_in_text(dropped, false),
             Some(XgrammarRefusal::Unsupported(_))
         ));
+    }
+
+    /// A schema the converter compiles from one keyword alone (`$ref`,
+    /// `const`, `enum`, `anyOf`, `oneOf` or `allOf`) has no other keyword
+    /// read, its own bounds and typed children among them, and a fallback
+    /// beside the keyword the converter prefers (`unevaluatedItems` beside
+    /// `items`, `unevaluatedProperties` beside `additionalProperties`) is not
+    /// read: a pair there is served, and the same schema without that keyword
+    /// is refused at the pair; the members of `anyOf`, `oneOf` and `allOf`
+    /// are read.
+    #[test]
+    fn the_bounds_rule_reads_a_schema_by_the_keyword_the_converter_takes() {
+        use serde_json::json;
+        let pair = json!({"type": "integer", "minimum": 10, "maximum": 2});
+        let defs = json!({"a": {"type": "integer"}});
+        for (schema, keyword, pointer) in [
+            (
+                json!({"type": "array", "items": true, "unevaluatedItems": pair}),
+                "items",
+                "/unevaluatedItems",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string"}, "unevaluatedItems": pair}),
+                "items",
+                "/unevaluatedItems",
+            ),
+            (
+                json!({"type": "object", "additionalProperties": true, "unevaluatedProperties": pair}),
+                "additionalProperties",
+                "/unevaluatedProperties",
+            ),
+            (
+                json!({"$defs": defs, "$ref": "#/$defs/a", "type": "integer", "minimum": 10, "maximum": 2}),
+                "$ref",
+                "",
+            ),
+            (
+                json!({"$defs": defs, "$ref": "#/$defs/a", "type": "object", "properties": {"b": pair}}),
+                "$ref",
+                "/properties/b",
+            ),
+            (
+                json!({"type": ["integer", "null"], "const": null, "minimum": 10, "maximum": 2}),
+                "const",
+                "",
+            ),
+            (
+                json!({"type": "object", "const": {}, "properties": {"a": pair}}),
+                "const",
+                "/properties/a",
+            ),
+            (
+                json!({"type": "array", "const": [], "minItems": 3, "maxItems": 1}),
+                "const",
+                "",
+            ),
+            (
+                json!({"type": "integer", "enum": [1, 2], "minimum": 10, "maximum": 2}),
+                "enum",
+                "",
+            ),
+            (
+                json!({"type": "object", "enum": [{}], "properties": {"a": pair}}),
+                "enum",
+                "/properties/a",
+            ),
+            (
+                json!({"type": "integer", "anyOf": [{"type": "integer"}], "minimum": 10, "maximum": 2}),
+                "anyOf",
+                "",
+            ),
+            (
+                json!({"type": "array", "anyOf": [{"type": "array"}], "items": pair}),
+                "anyOf",
+                "/items",
+            ),
+            (
+                json!({"type": "integer", "oneOf": [{"type": "integer"}], "minimum": 10, "maximum": 2}),
+                "oneOf",
+                "",
+            ),
+            (
+                json!({"type": "object", "allOf": [{"type": "object"}], "properties": {"a": pair}}),
+                "allOf",
+                "/properties/a",
+            ),
+        ] {
+            let text = schema.to_string();
+            assert_eq!(xgrammar_refusal_in_text(&text, false), None, "{text}");
+            let mut control = schema;
+            control.as_object_mut().unwrap().remove(keyword);
+            let text = control.to_string();
+            let Some(XgrammarRefusal::ConflictingBounds(found)) =
+                xgrammar_refusal_in_text(&text, false)
+            else {
+                panic!("no pair found in {text}");
+            };
+            assert_eq!(found.pointer, pointer, "{text}");
+        }
+        for (schema, pointer) in [
+            (json!({"anyOf": [pair]}), "/anyOf/0"),
+            (json!({"oneOf": [{"type": "string"}, pair]}), "/oneOf/1"),
+            (json!({"allOf": [pair]}), "/allOf/0"),
+        ] {
+            let text = schema.to_string();
+            let Some(XgrammarRefusal::ConflictingBounds(found)) =
+                xgrammar_refusal_in_text(&text, false)
+            else {
+                panic!("no pair found in {text}");
+            };
+            assert_eq!(found.pointer, pointer, "{text}");
+        }
     }
 
     /// The exclusive forms as xgrammar's converter reads them: a number whose
