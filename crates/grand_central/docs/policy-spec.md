@@ -477,7 +477,7 @@ It holds an encode request of an `epd` binding the same way, with an item or wit
 A request that passes books its part on the load limits until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
 Such a request is in no load limit from that decision to its send.
-The counts are `passed`, `held`, `full` and `closed`.
+The counts are `passed`, `held`, `full` and `closed`, and `band-full` under an admission that lists `bands`.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
@@ -566,7 +566,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 
 - The admission's `queue_size` still bounds the tickets of every band together.
   The entries' sizes may sum to more than the admission's.
-  A band at its entry's `queue_size` is refused as at a full hold: the same shed, retry hint and count.
+  A band at its entry's `queue_size` is refused as at a full hold, and counted as `band-full` while the hold has room.
 
 - Under a controller an entry's `queue_size` is the fleet's, as the admission's is.
   Where its controller gives no answer, a gateway bounds its own tickets by each entry's `queue_size` too.

@@ -280,6 +280,26 @@ fn the_end_aged_is_written_for_an_admission_that_ages() {
     assert_eq!(counted[5..], [aged(2)], "a name keeps what it counted");
 }
 
+/// A request shed at its entry's own cap is written under a name of its
+/// own, `band-full`, behind the rows of the other answers.
+#[test]
+fn an_entrys_own_cap_is_written_band_full() {
+    let counts = [
+        count("low", Some(0), AdmissionResult::Full, 2),
+        count("low", Some(0), AdmissionResult::Closed, 1),
+        count("low", Some(0), AdmissionResult::BandFull, 3),
+    ];
+    let told = page(&counts, &[], &[]);
+    assert_eq!(
+        rows(&told),
+        [
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"full\"} 2",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"closed\"} 1",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"band-full\"} 3",
+        ]
+    );
+}
+
 /// Each bound of the wait is labelled by the seconds the engine counts
 /// it by, one label a bound and in the engine's order: a wait is counted
 /// in microseconds and read in seconds.

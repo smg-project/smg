@@ -1242,7 +1242,7 @@ A spec lists at most 16, so no label is folded.
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_requests_total{admission,band,result}` | Requests of a held band by their first answer: `passed`, `held`, `full`, `closed` behind the close, and `would-hold` under count-only. |
+| `smg_policy_admission_requests_total{admission,band,result}` | Requests of a held band by their first answer: `passed`, `held`, `full`, `band-full` at an entry's own cap, `closed` behind the close, and `would-hold` under count-only. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages. |
 | `smg_policy_admission_held{admission}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
@@ -1252,6 +1252,10 @@ A spec lists at most 16, so no label is folded.
 
 - `band` is one of the contract's four bands, or `other`.
   A controller shows the same families on its own metrics page.
+
+- `band-full` is a request shed at its band's entry's `queue_size` while the hold had room.
+  `full` counts the admission's cap, a request that found both caps reached, and one of a host that holds none.
+  The row is written under `enforce`, for an admission that lists an entry of `bands`.
 
 - `aged` is a starved ticket's turn that an ask took up, in the place of `turn`.
   One that no ask takes up ends `abandoned`, and the close counts one that stands as `closed`.
@@ -1276,7 +1280,7 @@ A spec lists at most 16, so no label is folded.
   Its two load limit gauges then read no worker and a ratio of 1, and its log warns once: read the load limits on the controller's page.
 
 - A gateway under a controller counts a request that waits on a ticket of its own, as its engine counts its own tickets.
-  The request reads `held` where that ticket is issued, and `full` or `closed` where it is shed there.
+  The request reads `held` where that ticket is issued, and `full`, `band-full` or `closed` where it is shed there.
 
 - Such a ticket has one end, with its wait from its issue, or from its request's first frame where the ticket keeps that ask.
   It is `turn` where its controller's answer takes its place: a pick, a ticket or a shed.

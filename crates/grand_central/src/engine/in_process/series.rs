@@ -64,7 +64,10 @@ impl InProcess {
     ///   too. `band` is one of the contract's four numbers, or `other`.
     ///   `result` is `passed` or `would-hold` under `count-only`, and
     ///   `passed`, `held`, `full` or `closed` under an admission that
-    ///   holds requests.
+    ///   holds requests. One that lists entries of `bands` writes
+    ///   `band-full` too: a request shed at its entry's own cap while the
+    ///   admission's hold had room. `full` counts the admission's cap, and
+    ///   a request that found both caps reached.
     /// -
     ///   `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`
     ///   and
@@ -104,9 +107,9 @@ impl InProcess {
     ///
     ///   A host under a controller holds a request whose first ask got no
     ///   answer on a ticket of its own (`Asked::place`, under the feature
-    ///   `follower`), and counts it whole. Among the requests it is
-    ///   `held` at the ticket's issue, or `full` or `closed` where it is
-    ///   shed there. The ticket has one end with its wait, and the gauge
+    ///   `follower`), and counts it whole. Among the requests it is `held`
+    ///   at the ticket's issue, or `full`, `band-full` or `closed` where it
+    ///   is shed there. The ticket has one end with its wait, and the gauge
     ///   counts it while it waits, beside the engine's own: `queue_size`
     ///   bounds each of the two counts, so the gauge can read up to twice
     ///   that. Its end is `turn` where its controller's answer takes its

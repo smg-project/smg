@@ -446,10 +446,20 @@ pub(crate) enum Admitted {
         /// was filed.
         filed: bool,
     },
-    /// The admission holds its `queue_size` tickets.
+    /// The admission holds its `queue_size` tickets, or the entry of the
+    /// request's band holds its own. The request is refused alike under
+    /// either cap.
     Full {
         /// The refusal's retry hint.
         retry_after_secs: u16,
+        /// Whether the band's entry refused alone: its own `queue_size`
+        /// tickets wait while the admission's hold has room, and the
+        /// request's host holds requests. The hold counts such a refusal
+        /// by itself
+        /// ([`Judged::BandFull`](crate::engine::framework::admission::Judged::BandFull)).
+        /// `false` where the admission's cap stands reached too: a larger
+        /// cap of the entry's would not have held the request.
+        band_alone: bool,
     },
     /// The step is closed.
     Closed {
@@ -1478,7 +1488,9 @@ impl Tickets {
             .copied();
         // A band's own words, where the admission's `bands` lists an
         // entry: its ticket's longest wait, and its entry's cap, which
-        // refuses as the admission's does.
+        // refuses as the admission's does. The answer says where the
+        // entry's cap refused alone, with room left in the admission's.
+        let mut band_alone = false;
         let entries = room.entries();
         if !entries.is_empty() {
             // The tickets that an entry has tried first go ahead of a new
@@ -1498,7 +1510,10 @@ impl Tickets {
                 OfEntry::Waits(millis) => {
                     terms.queue_timeout = Duration::from_millis(millis.into());
                 }
-                OfEntry::Full => full = true,
+                OfEntry::Full => {
+                    band_alone = !full;
+                    full = true;
+                }
             }
         }
         // A kept number stands where its order has it: behind a higher
@@ -1522,7 +1537,12 @@ impl Tickets {
             return if file.closed {
                 Admitted::Closed { retry_after_secs }
             } else {
-                Admitted::Full { retry_after_secs }
+                // A request of a host that holds none is refused as at
+                // the admission's cap, whatever its band's entry says.
+                Admitted::Full {
+                    retry_after_secs,
+                    band_alone: band_alone && asked.holds,
+                }
             };
         }
         let id = kept.unwrap_or_else(|| {

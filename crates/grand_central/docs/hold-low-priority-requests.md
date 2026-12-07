@@ -449,7 +449,8 @@ The values of `result`:
 |---|---|
 | `passed` | It fit, and did not wait. |
 | `held` | It got a ticket, and waited. |
-| `full` | It was refused, because the hold was full, or its band was at its entry's cap. |
+| `full` | It was refused, because the hold was full. |
+| `band-full` | It was refused, because its band was at its entry's cap while the hold had room. Only an admission with `bands` writes it. |
 | `closed` | It was refused, because the gateway was shutting down. |
 | `would-hold` | Under `count-only`: it would have waited, and was placed. |
 
@@ -487,7 +488,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms`, or the band's own, bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's entry lets the entry's first request go ahead. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near `queue_size`: the controller's series, where there is one. |
-| A band reaches its entry's `queue_size`. | Its next request is refused the same way and counted as `full` under its band, while the other bands still take tickets. |
+| A band reaches its entry's `queue_size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other bands still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms`, and each band's own, under that proxy's idle time. |
 | One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits. |
 | The first held request does not fit, and smaller ones of its band behind it would. | Under `fifo` they wait. Under `queue_order: first-fit` in the band's entry, those among the band's first 32 pass it, until it has waited the entry's threshold. |

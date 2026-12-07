@@ -392,7 +392,8 @@ fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
         assert_eq!(
             full,
             Admitted::Full {
-                retry_after_secs: hint
+                retry_after_secs: hint,
+                band_alone: false,
             }
         );
     }
@@ -493,7 +494,8 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(
         refused,
         Admitted::Full {
-            retry_after_secs: 4
+            retry_after_secs: 4,
+            band_alone: false,
         }
     );
     assert!(!spec.pool().waits.get(), "no ticket waits");
@@ -504,7 +506,8 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(
         behind,
         Admitted::Full {
-            retry_after_secs: 3
+            retry_after_secs: 3,
+            band_alone: false,
         }
     );
     assert!(spec.pool().waits.get(), "the one ticket still waits");

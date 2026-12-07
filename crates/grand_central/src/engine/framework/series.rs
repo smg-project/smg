@@ -252,6 +252,7 @@ impl Text {
             AdmissionResult::Held => "held",
             AdmissionResult::Full => "full",
             AdmissionResult::Closed => "closed",
+            AdmissionResult::BandFull => "band-full",
         };
         let name = REQUESTS.name;
         let _ = writeln!(
