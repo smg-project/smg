@@ -760,7 +760,8 @@ engine simulator: no engine load, no KV events, no request record (a canned
 worker, which runs no engine, still reports an open one as running). A gRPC worker
 keeps what its newest eight scripted calls asked (the request id, the prompt
 ids, the choices as the request names them, the token limit, the stream flag,
-the top logprobs asked and the ids to score), and a test in the same process
+the top logprobs asked, the ids to score, and the `traceparent` of its metadata
+where the call carried one), and a test in the same process
 reads them with `mock_worker::script::asked`. The prompt's text
 is what an HTTP worker was sent (the Messages request's top-level `system`,
 a string or text blocks, read ahead of the messages; a message's string
