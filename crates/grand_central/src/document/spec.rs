@@ -35,7 +35,7 @@ pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::KeySources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
-    stages::{registry::StageRegistry, scorers::LeastCost},
+    stages::{cost_terms::signal_named, registry::StageRegistry, scorers::LeastCost},
 };
 
 mod digest;
@@ -1171,7 +1171,7 @@ impl OverloadLimitsSpec {
                     Capacity::Fixed(_) => None,
                 };
                 let read = limit.used.keys().map(String::as_str).chain(capacity);
-                names.extend(read.filter_map(|name| name.strip_prefix("signal.")));
+                names.extend(read.filter_map(signal_named));
             }
         }
         names
