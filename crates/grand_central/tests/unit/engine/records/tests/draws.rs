@@ -739,8 +739,8 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     // A profile that holds a filter the engine does not fold into its one
     // test of a row, here the room rule, draws from the floor on: the
     // request below is its draw's but for the places. Such a filter may be
-    // a host's own, and the rule for a list whose every place is refused
-    // looks at every row, so every record is written.
+    // a host's own, which is handed the whole list and may read any row of
+    // it, so every record is written.
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
@@ -900,8 +900,8 @@ fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool)
 }
 
 /// Where a hard filter refuses every place, the engine's rule for such a
-/// list looks at every row of it: whether any is over its thresholds, and
-/// whether any is doubted. On this road a row at no place holds what the
+/// list reads the rows at its places: whether one is over its thresholds,
+/// and whether one is doubted. On this road a row at no place holds what the
 /// thread's last whole write left on it. Here one such row reads over its
 /// thresholds and one doubted where their workers say neither now, and
 /// then the other way about. Under a binding that steers and one that
