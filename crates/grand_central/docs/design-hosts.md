@@ -872,10 +872,11 @@ Over a list every worker of which publishes its state available it costs none, w
 The pick is made among them, still on the short path.
 A retry and a request that states a demand take the full path among them.
 Under a scorer that orders by its rows the request takes the full path among them too.
-Such a scorer sets a worker against a figure it takes over every row it is handed, their mean or their least, and that figure then counts no worker the rule refuses.
+Such a scorer sets a worker against a figure over every row it is handed, their mean or their least, and that figure then counts no worker the rule refuses.
 The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` are such scorers.
 So is `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
-So the `cache_aware`, `least_load` and `power_of_two` presets hold such a request.
+So is `consistent-hash` under a bounded-load rule.
+So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
 A rule that takes none sheds the request ahead of a decision, under the rule's name.
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.
