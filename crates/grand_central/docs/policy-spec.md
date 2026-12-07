@@ -975,7 +975,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 - The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
-- A spec that states the field at a depth of 256 blocks or fewer gets one warning where a host checks it: at its start, and at a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start).
+- A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
   The warning says the depth in blocks.
 
 - A spec that states the field makes its engine hash every request's prompt whole and look its deepest holder up.
@@ -2021,7 +2021,7 @@ bindings:
 - A binding with neither gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
-- A spec whose binding with neither names a profile of such a scorer gets one warning where a host checks it: at its start, and at a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start).
+- A spec whose binding with neither names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
   The `encode` side of an `epd` plan is not counted: a ring places an item there by the item's content.
 
 **Beside a match on the request.**
