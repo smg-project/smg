@@ -49,6 +49,28 @@ fn test_argmax() {
 }
 
 #[test]
+fn test_argmax_tie_takes_the_first_class() {
+    // Equal logits give equal probabilities: the first tied class wins.
+    let probs = ClassifyResponseProcessingStage::softmax(&[0.5, 3.0, 3.0]);
+    assert_eq!(ClassifyResponseProcessingStage::argmax(&probs), 1);
+}
+
+#[test]
+fn test_argmax_uniform_takes_the_first_class() {
+    // The uniform answer `softmax` gives for a zero sum.
+    assert_eq!(ClassifyResponseProcessingStage::argmax(&[0.25; 4]), 0);
+}
+
+#[test]
+fn test_argmax_nan_row_takes_the_first_class() {
+    // A NaN logit makes every probability NaN: no class is greater than
+    // another, so the row reads its first class.
+    let probs = ClassifyResponseProcessingStage::softmax(&[1.0, f32::NAN, 0.5]);
+    assert!(probs.iter().all(|p| p.is_nan()));
+    assert_eq!(ClassifyResponseProcessingStage::argmax(&probs), 0);
+}
+
+#[test]
 fn test_get_label_with_mapping() {
     let mut id2label = HashMap::new();
     id2label.insert(0, "negative".to_string());
