@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, BTreeSet, HashMap},
     rc::Rc,
     sync::Arc,
 };
@@ -208,6 +208,9 @@ thread_local! {
     static NAMES_READ: Cell<usize> = const { Cell::new(0) };
     /// The values whose schema a [`Length`] measured on this thread.
     static VALUES_MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// The indices of named definitions [`Definitions::reached`] read on this thread for its
+    /// answers.
+    static DEFINITIONS_READ: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The names this thread read so far to find a definition.
@@ -220,6 +223,12 @@ pub(super) fn names_read() -> usize {
 #[cfg(test)]
 pub(super) fn values_measured() -> usize {
     VALUES_MEASURED.with(Cell::get)
+}
+
+/// The indices of named definitions this thread read so far for the definitions values reach.
+#[cfg(test)]
+pub(super) fn definitions_read() -> usize {
+    DEFINITIONS_READ.with(Cell::get)
 }
 
 impl Definitions {
@@ -247,16 +256,11 @@ impl Definitions {
     }
 
     /// The definitions `own` reaches, directly or through others, per group: the indices of
-    /// the named ones in the group's order (all of them where a reference may reach any).
+    /// the named ones in the group's order (all of them where a reference may reach any). Only
+    /// the definitions reached are marked and read, so a value that reaches few of a group's
+    /// definitions reads few of them.
     fn reached(&self, own: &Part) -> Vec<Vec<usize>> {
-        let mut seen: Vec<Vec<bool>> = self
-            .groups
-            .iter()
-            .map(|(_, group)| match group {
-                Group::Named(named, _) => vec![false; named.len()],
-                Group::Whole(_) => Vec::new(),
-            })
-            .collect();
+        let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.groups.len()];
         let mut any = own.refs.any;
         let mut todo: Vec<&(usize, String)> = own.refs.to.iter().collect();
         while let Some((at, name)) = todo.pop() {
@@ -277,19 +281,25 @@ impl Definitions {
                 });
                 if let Ok(found) = found {
                     let index = by_name[found];
-                    if !seen[index] {
-                        seen[index] = true;
+                    if seen.insert(index) {
                         any |= named[index].1.refs.any;
                         todo.extend(named[index].1.refs.to.iter());
                     }
                 }
             }
         }
-        seen.into_iter()
-            .map(|seen| {
-                (0..seen.len())
-                    .filter(|&index| any || seen[index])
-                    .collect()
+        self.groups
+            .iter()
+            .zip(seen)
+            .map(|((_, group), seen)| {
+                let reached: Vec<usize> = match group {
+                    Group::Named(named, _) if any => (0..named.len()).collect(),
+                    Group::Named(..) => seen.into_iter().collect(),
+                    Group::Whole(_) => Vec::new(),
+                };
+                #[cfg(test)]
+                DEFINITIONS_READ.with(|read| read.set(read.get() + reached.len()));
+                reached
             })
             .collect()
     }

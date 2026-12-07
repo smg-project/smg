@@ -754,6 +754,24 @@ fn a_json_value_carries_only_the_definitions_it_reaches() {
 }
 
 #[test]
+fn a_value_reads_only_the_definitions_it_reaches() {
+    // A parameter that refers to no definition reads none of the twenty its schema holds, and
+    // carries none.
+    let defs: Map<String, Value> = (0..20)
+        .map(|k| (format!("d{k}"), json!({"type": "integer"})))
+        .collect();
+    let schema = json!({"type": "object", "properties": {
+        "via": {"type": "object", "properties": {"x": {"type": "integer"}}}
+    }, "required": ["via"], "$defs": defs});
+    let before = build::definitions_read();
+    let parameters = spelling().parameters(&schema, Syntax::Closed);
+    let mut found = Vec::new();
+    documents(&parameters.declared[0].grammar.to_json(), &mut found);
+    assert_eq!(found[0].get("$defs"), None);
+    assert_eq!(build::definitions_read() - before, 0);
+}
+
+#[test]
 fn annotations_are_left_out_of_json_values() {
     let spelling = spelling();
     let schema = json!({"type": "object", "properties": {
