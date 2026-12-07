@@ -15,7 +15,7 @@
 //! address too. Under a controller's spec that limits tokens, the decode of
 //! a chat stream is asked for its usage frame.
 //!
-//! The cases stand on the two targets that build the controller's client.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{

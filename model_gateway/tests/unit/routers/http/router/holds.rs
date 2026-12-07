@@ -455,8 +455,7 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
 
 /// The cases of a chat under a served controller: one that its admission
 /// holds, one beside a shadow of its spec, and one under its canary by
-/// `tenants`. They stand on the two targets that build the controller's
-/// client.
+/// `tenants`. They stand on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;

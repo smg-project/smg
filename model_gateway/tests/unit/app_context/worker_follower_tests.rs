@@ -17,7 +17,7 @@
 //! client certificate, and a followed worker's breaker takes the gateway's
 //! settings.
 //!
-//! The cases stand on the two targets that build the follower.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{

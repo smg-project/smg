@@ -2037,8 +2037,9 @@ impl ConfigValidator {
     /// the list it follows with its own engine, so the address needs Grand
     /// Central on, in a mode that places by a routing policy. The
     /// controller supplies the workers, so the address stands beside no
-    /// worker URL and no discovery provider. The crate's client builds on
-    /// Linux and macOS, so the address is refused on any other target. The
+    /// worker URL and no discovery provider. The cases of a gateway under a
+    /// controller serve one, and the controller builds on Linux and macOS
+    /// alone, so the address is refused elsewhere. The
     /// root of the dial (`--grand-central-ca-cert-path`) proves that
     /// controller's certificate, so it is refused where no address is
     /// given. The validator holds a configuration to them, and so can a

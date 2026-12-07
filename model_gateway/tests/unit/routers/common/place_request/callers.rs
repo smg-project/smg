@@ -143,7 +143,6 @@ pub(crate) fn leasing_callers_engine_on(policies: &PolicyRegistry) -> Said {
 
 /// [`callers_engine_on`] over the spec's last binding alone: a spec that
 /// matches by no caller.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn unmatched_engine_on(policies: &PolicyRegistry) -> Said {
     callers_engine(policies, false, false)
 }
@@ -151,7 +150,6 @@ pub(crate) fn unmatched_engine_on(policies: &PolicyRegistry) -> Said {
 /// The whole spec of [`callers_engine_on`] under the next number, with its
 /// document: what a controller pushes behind [`unmatched_engine_on`]'s
 /// spec. Its profiles say into `said`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn callers_spec_behind(said: &Said) -> (PolicySpec, AppliedSpec) {
     numbered(said, false, 2, true)
 }
