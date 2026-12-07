@@ -35,7 +35,7 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -45,8 +45,8 @@ use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
-        developer_messages_as_system, ChatTemplateContentFormat, ChatTemplateParams,
-        SystemRewrites, ThinkingKeyName, ThinkingToggle,
+        developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
+        ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
     json_dumps,
     traits::RendererCapabilities,
@@ -625,8 +625,12 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
 }
 
 fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: bool) -> Result<()> {
-    let sorted: Vec<SortedKeys<'_>> = tools.iter().map(SortedKeys).collect();
-    let compact = json_compact(&sorted)?;
+    let spelled_apart = Cell::new(false);
+    let sorted: Vec<SortedKeys<'_>> = tools
+        .iter()
+        .map(|tool| SortedKeys::new(tool, &spelled_apart))
+        .collect();
+    let compact = json_compact(&sorted, &spelled_apart)?;
     let body = if dynamic {
         format!(
             "## New Tools Available\n\
@@ -707,7 +711,10 @@ fn push_response_format(
                         .and_then(|schema| schema.get("schema"))
                 });
             let schema = response_schema
-                .map(|schema| json_compact(&SortedKeys(schema)))
+                .map(|schema| {
+                    let spelled_apart = Cell::new(false);
+                    json_compact(&SortedKeys::new(schema, &spelled_apart), &spelled_apart)
+                })
                 .transpose()?
                 .unwrap_or_else(|| "null".to_string());
             let body = format!(
@@ -877,9 +884,18 @@ fn scalar_str(value: &Value) -> String {
 /// Compact JSON with `serde_json`'s `(",", ":")` separators and no non-ASCII
 /// escaping — matching `json.dumps(..., ensure_ascii=False, separators=(",", ":"))`.
 /// Callers wrap the value in [`SortedKeys`] so object keys serialize in sorted
-/// order despite the crate's `preserve_order` feature.
-fn json_compact(value: &impl Serialize) -> Result<String> {
-    serde_json::to_string(value).map_err(Into::into)
+/// order despite the crate's `preserve_order` feature. serde_json spells a
+/// float as Python's `repr` does but a nonzero one from 1e-9 up to 1e-4
+/// (`0.00001` and `1e-6` where Python writes `1e-05` and `1e-06`): where the
+/// view met one, `spelled_apart` reads true and the value is written again by
+/// the shared Python writer.
+fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
+    let text = serde_json::to_string(value)?;
+    if spelled_apart.get() {
+        return serialize_with_python_json(value, None, JsonSeparators::compact(), false)
+            .map_err(Into::into);
+    }
+    Ok(text)
 }
 
 fn empty_object() -> Value {
@@ -888,24 +904,51 @@ fn empty_object() -> Value {
 
 /// A value that serializes with the keys of every object in ascending order
 /// (array order is kept), read in place rather than copied into a sorted value.
+/// `spelled_apart` turns true at a float serde_json spells apart from Python's
+/// `repr`: nonzero, from 1e-9 up to 1e-4.
 ///
 /// Required because the crate enables `serde_json`'s `preserve_order` feature,
 /// so serialization would otherwise keep the caller's insertion order.
-struct SortedKeys<'a>(&'a Value);
+struct SortedKeys<'a> {
+    value: &'a Value,
+    spelled_apart: &'a Cell<bool>,
+}
+
+impl<'a> SortedKeys<'a> {
+    fn new(value: &'a Value, spelled_apart: &'a Cell<bool>) -> Self {
+        Self {
+            value,
+            spelled_apart,
+        }
+    }
+}
 
 impl Serialize for SortedKeys<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.value {
             Value::Object(map) => {
                 let mut entries: Vec<(&String, &Value)> = map.iter().collect();
                 entries.sort_by_key(|entry| entry.0);
                 let mut object = serializer.serialize_map(Some(entries.len()))?;
                 for (key, value) in entries {
-                    object.serialize_entry(key, &SortedKeys(value))?;
+                    object.serialize_entry(key, &SortedKeys::new(value, self.spelled_apart))?;
                 }
                 object.end()
             }
-            Value::Array(items) => serializer.collect_seq(items.iter().map(SortedKeys)),
+            Value::Array(items) => serializer.collect_seq(
+                items
+                    .iter()
+                    .map(|item| SortedKeys::new(item, self.spelled_apart)),
+            ),
+            Value::Number(number) => {
+                if number.is_f64() {
+                    let magnitude = number.as_f64().unwrap_or_default().abs();
+                    if (1e-9..1e-4).contains(&magnitude) {
+                        self.spelled_apart.set(true);
+                    }
+                }
+                number.serialize(serializer)
+            }
             other => other.serialize(serializer),
         }
     }
@@ -1214,8 +1257,61 @@ mod tests {
     #[test]
     fn sorted_keys_order_nested_keys() {
         let value = json!({"b": 1, "a": {"d": 2, "c": [{"f": 3, "e": 4}, 5]}});
-        let sorted = json_compact(&SortedKeys(&value)).unwrap();
-        assert_eq!(sorted, r#"{"a":{"c":[{"e":4,"f":3},5],"d":2},"b":1}"#);
+        assert_eq!(
+            compact(&value),
+            r#"{"a":{"c":[{"e":4,"f":3},5],"d":2},"b":1}"#
+        );
+    }
+
+    fn compact(value: &Value) -> String {
+        let spelled_apart = Cell::new(false);
+        json_compact(&SortedKeys::new(value, &spelled_apart), &spelled_apart).unwrap()
+    }
+
+    #[test]
+    fn json_compact_writes_each_float_as_the_reference_does() {
+        // `json.dumps` writes a float positionally from 1e-4 up to 1e16 and in
+        // exponent form with two digits at least beyond; serde_json spells a
+        // nonzero float from 1e-9 up to 1e-4 apart (`0.00001`, `1e-6`).
+        for (float, written) in [
+            (0.0, "[0.0]"),
+            (-0.0, "[-0.0]"),
+            (1e-4, "[0.0001]"),
+            (0.5, "[0.5]"),
+            (9999999999999998.0, "[9999999999999998.0]"),
+            (9.999999999999999e-5, "[9.999999999999999e-05]"),
+            (1e-5, "[1e-05]"),
+            (-2.5e-7, "[-2.5e-07]"),
+            (1e-9, "[1e-09]"),
+            (9.999999999999999e-10, "[9.999999999999999e-10]"),
+            (1e-10, "[1e-10]"),
+            (1e16, "[1e+16]"),
+            (1.5e300, "[1.5e+300]"),
+        ] {
+            assert_eq!(compact(&json!([float])), written, "{float:e}");
+        }
+    }
+
+    #[test]
+    fn tool_schema_floats_render_as_the_reference_writes_them() {
+        // `json.dumps(tools, ensure_ascii=False, separators=(",", ":"))` spells a
+        // float as Python's `repr` does: `1e-05` and `1e+16`.
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "number", "minimum": 1e-5, "maximum": 1e16}}
+                }
+            }
+        })];
+        let messages = vec![json!({"role": "user", "content": "Hi"})];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), Some(&tools))).unwrap();
+        assert!(
+            rendered.contains(r#"{"maximum":1e+16,"minimum":1e-05,"type":"number"}"#),
+            "got: {rendered}"
+        );
     }
 
     #[test]
