@@ -1203,31 +1203,54 @@ fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     }
 }
 
-/// A sample's last frame past the tracker's bound is skipped, as an event
-/// of that size is on every route: its sample reports nothing. Beside it, a
-/// sample of the same batch that ended under the bound reports its output
-/// and no prompt: its frame names its place.
+/// A sample's last frame past the tracker's bound is read as it passes,
+/// however its chunks cut it and on however many `data:` lines it comes,
+/// and reports as a frame under the bound does: one prompt with one sample
+/// reports its prompt and its output, a frame that names its place its
+/// output alone. A running frame of that size reports nothing.
 #[test]
-fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_nothing() {
+fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
-    let over = |index: &str| {
+    let half = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES / 2 + 64);
+    let meta = |reason: &str| {
         format!(
-            r#"{{"text":"{text}"{index},"meta_info":{{"finish_reason":{{"type":"length"}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+            r#""meta_info":{{"finish_reason":{reason},"prompt_tokens":7,"completion_tokens":9}}}}"#
         )
     };
-    let mut alone = SseUsageTracker::new(GENERATE_ROUTE);
-    alone.feed(generate_stream(&[GENERATE_RUNNING, over("").as_str()]).as_bytes());
-    assert_eq!(alone.reported(), None);
-
-    let mut batch = SseUsageTracker::new(GENERATE_ROUTE);
-    batch.feed(generate_stream(&[GENERATE_FIRST, over(r#","index":1"#).as_str()]).as_bytes());
-    let output_alone = ReportedUsage {
-        input_tokens: 0,
-        output_tokens: 9,
+    let ended = meta(r#"{"type":"length"}"#);
+    let over = |index: &str| format!(r#"{{"text":"{text}"{index},{ended}"#);
+    let lines = format!("{{\"text\":\"{half}\",\ndata: \"more\":\"{half}\",{ended}");
+    let running = format!(r#"{{"text":"{text}",{}"#, meta("null"));
+    let usage = |input_tokens, output_tokens| ReportedUsage {
+        input_tokens,
+        output_tokens,
         cached_tokens: None,
         cache_write_tokens: None,
     };
-    assert_eq!(batch.reported(), Some(output_alone));
+    let streams = [
+        (
+            generate_stream(&[GENERATE_RUNNING, &over("")]),
+            Some(usage(7, 9)),
+        ),
+        (
+            generate_stream(&[GENERATE_RUNNING, &lines]),
+            Some(usage(7, 9)),
+        ),
+        (
+            generate_stream(&[GENERATE_FIRST, &over(r#","index":1"#)]),
+            Some(usage(0, 18)),
+        ),
+        (generate_stream(&[GENERATE_RUNNING, &running]), None),
+    ];
+    for (stream, reported) in streams {
+        for piece in [stream.len(), 4096, 65_537] {
+            let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+            for chunk in stream.as_bytes().chunks(piece) {
+                tracker.feed(chunk);
+            }
+            assert_eq!(tracker.reported(), reported, "chunks of {piece} bytes");
+        }
+    }
 }
 
 /// Under a spec that limits tokens a `/generate` stream states its tokens
