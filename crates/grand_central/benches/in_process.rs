@@ -188,7 +188,7 @@
 //! `--admission enforced-mix` has the callers take the tickets of one load
 //! limit (the bench's `threads` file). `--admission enforced-queue` has
 //! every request of the callers take one: its load limit holds `--room N`
-//! requests, one by default and fewer than the run has callers.
+//! requests: one by default, fewer than the callers or a lone caller's one.
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's

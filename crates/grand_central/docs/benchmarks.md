@@ -112,7 +112,9 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 
 - `--admission enforced` holds the requests' band behind a gate that stands open.
   `--admission enforced-mix` has the callers take tickets and turns of one load limit, in one band.
-  `--admission enforced-queue` has every request take a ticket: its load limit holds `--room` requests, one by default and fewer than the callers.
+
+- `--admission enforced-queue` has every request take a ticket.
+  Its load limit holds `--room` requests, one by default and fewer than the callers, or one under a single caller.
 
 The line says the decisions a second and the time of one decision, of a stretch that reads no clock inside.
 It says `p50_ns` and `p99_ns`, the middle and the 99th percentile of one decision's time, of a second stretch that reads the clock once a decision.

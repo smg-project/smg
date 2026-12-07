@@ -38,15 +38,15 @@
 //!
 //! `--admission enforced-queue`: every request of the callers takes a
 //! ticket. Each turn asks its request while the caller's last stands, and
-//! the load limit holds fewer requests than the run has callers (`--room`,
-//! one by default; the line says `room`). So the turns taken up a second
-//! are what the order hands on with every caller in it. Under `--room 1`
-//! they pass one behind another, each behind the wake of the one parked
-//! caller whose turn came. With room for more, as many turns are under way
-//! at once, and the callers stand in each other's way at the order. A
-//! caller that stops asking, at the start and behind the deadline, ends
-//! its request and wakes the order: no ticket waits behind a request that
-//! never ends. The first requests of a stretch fill the load limit and
+//! the load limit holds fewer requests than the callers, or a lone caller's
+//! one (`--room`, one by default; the line says `room`). So the turns taken
+//! up a second are what the order hands on with every caller in it. Under
+//! `--room 1` they pass one behind another, each behind the wake of the one
+//! parked caller whose turn came. With room for more, as many turns are
+//! under way at once, and the callers stand in each other's way at the
+//! order. A caller that stops asking, at the start and behind the deadline,
+//! ends its request and wakes the order: no ticket waits behind a request
+//! that never ends. The first requests of a stretch fill the load limit and
 //! pass, and so may the last ones, where other callers have stopped.
 //!
 //! What no such line can say. A time needs a quiet machine: on a busy one a
@@ -159,8 +159,8 @@ impl Own for () {
     }
 }
 
-/// The turns of `enforced-mix` by what the engine answered, and the spans
-/// of its calls by kind under a stretch that reads the clock.
+/// The turns of `enforced-mix` and `enforced-queue` by the engine's answer,
+/// and the spans of its calls by kind under a stretch that reads the clock.
 #[derive(Default)]
 struct Kinds {
     /// Requests placed at once.

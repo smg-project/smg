@@ -79,14 +79,14 @@
 //! that pass with tickets, give-ups and turns, all in one band.
 //!
 //! `--admission enforced-queue` has every request of such callers take a
-//! ticket. Its load limit holds fewer requests than the run has callers
-//! (`--room`, one where the run states none), and every turn of a caller
-//! asks the next request while the last stands. Where a caller asks, the
-//! load limit is full or a ticket waits ahead of its request, so the
-//! request takes a ticket. The caller then ends its last request, wakes the
-//! order and waits for its turn, as under `enforced-mix`. So the turns pass
-//! from caller to caller: under `--room 1` one behind another, each behind
-//! the wake of the one caller whose turn came.
+//! ticket. Its load limit holds fewer requests than the callers, or a lone
+//! caller's one (`--room`, one where the run states none), and every turn
+//! of a caller asks the next request while the last stands. Where a caller
+//! asks, the load limit is full or a ticket waits ahead of its request, so
+//! the request takes a ticket. The caller then ends its last request, wakes
+//! the order and waits for its turn, as under `enforced-mix`. So the turns
+//! pass from caller to caller: under `--room 1` one behind another, each
+//! behind the wake of the one caller whose turn came.
 //!
 //! `--bands 1`: the admission of a run that times a ticket lists one entry
 //! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
