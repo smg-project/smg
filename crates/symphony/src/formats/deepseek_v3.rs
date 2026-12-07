@@ -687,4 +687,35 @@ mod tests {
             assert_eq!(finish(&events), (FinishReason::Stop, 1), "cut at {at}");
         }
     }
+
+    /// An argument string may spell the table's markers: inside one of the object's strings the
+    /// call's close, the calls' end and the next call's opener are that string's text, whole and
+    /// cut inside the marker, and the call ends at its own close behind the object's.
+    #[test]
+    fn a_marker_inside_an_argument_string_is_that_strings_text() {
+        for marker in [
+            "```<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>",
+        ] {
+            let arguments = format!("{{\"note\": \"a {marker} b\"}}");
+            let output = format!(
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>save_note\
+                 \n```json\n{arguments}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+            );
+            let at = output
+                .find(&format!("{marker} b"))
+                .expect("the marker in the string")
+                + 1;
+            for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+                let events = run(PROMPT, &pieces);
+                assert_eq!(content(&events), "", "{pieces:?}");
+                assert_eq!(
+                    calls(&events),
+                    [("save_note".to_string(), arguments.clone())],
+                    "{pieces:?}"
+                );
+            }
+        }
+    }
 }

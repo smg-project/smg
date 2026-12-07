@@ -296,7 +296,8 @@ What the table says beyond the DSML ones:
   written, then the arguments object alone. The call's close is its own terminal, so the object's
   bytes end at the object and `<｜tool▁call▁end｜>` is wrapping; a new `<｜tool▁call▁begin｜>` before
   the close ends the call that was open and starts the next, and the block's close ends a call
-  still open, as the DSML tables have it.
+  still open, as the DSML tables have it; a marker spelled inside one of the object's strings is
+  that string's text, as the object is still open.
 - **A calls block ends the thought** (`reasoning + calls_open = calls`), as the V4 table reads it;
   the template closes the thought before the block.
 - **The prompt opens or closes the thought.** The template ends the generation prompt with
@@ -702,9 +703,10 @@ What the table says beyond the others:
 - **A call has no closing marker.** `[TOOL_CALLS]` opens the call state, and the state's own rows
   are the next `[TOOL_CALLS]` and the end of the turn: the arguments object's close ends the call
   (`json::named`, reading the arguments alone), the next opener or the turn's end ends the
-  region. Text after a closed object and before the next opener is the template's wrapping:
-  whitespace dropped, anything else malformed. The tool's name is the text between the opener and
-  `[ARGS]`, taken as written; the object after `[ARGS]` is the arguments alone, so
+  region; an opener spelled inside one of the object's strings is that string's text, as the
+  object is still open. Text after a closed object and before the next opener is the template's
+  wrapping: whitespace dropped, anything else malformed. The tool's name is the text between the
+  opener and `[ARGS]`, taken as written; the object after `[ARGS]` is the arguments alone, so
   `ToolCallStart` carries the name and the marker as its source, and the fragments are the
   object's bytes.
 - **The prompt ends at `[/INST]`, or after a tool result.** The template writes no assistant opener
@@ -720,11 +722,7 @@ What the table says beyond the others:
   `--parser symphony`, and the registry picks this one for the v13 groups.
 
 What the table leaves open: whether every engine takes a tag whose `end` is empty (xgrammar's
-structural tag allows it; the Symphony e2e lane says so for the engines it runs). An argument
-string that holds `[TOOL_CALLS]` ends the first call there: the table enters a call at that marker
-wherever it stands, so the call's arguments stop at it and their rest is read as content, where the
-reference keeps the string whole (one case of Mistral Large 4's native set; the fixture test lists
-it).
+structural tag allows it; the Symphony e2e lane says so for the engines it runs).
 
 ## Mistral, the list (`mistral`)
 

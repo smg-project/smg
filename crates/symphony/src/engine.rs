@@ -335,7 +335,9 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     }
 
     /// Whether the region closes at `terminal`, a terminal with a row out of the call's state:
-    /// always, but for a shaped call, whose trailer must end right before it.
+    /// always, but for a shaped call, whose trailer must end right before it, and for a call
+    /// whose JSON may hold the terminal as text: a forced call's value, a list's objects, and the
+    /// arguments of a call named before them while they stand inside a string.
     fn closes(&mut self, _terminal: &str) -> bool {
         true
     }
@@ -827,8 +829,9 @@ impl Engine {
             if leaves && self.emits() == Emits::Arguments {
                 let terminal = self.format.terminal_text(index).to_string();
                 if !self.call_closes(&terminal) {
-                    // The trailer does not end at the terminal: it closes nothing and is the
-                    // call's text, as the template's closing pattern reads past it.
+                    // The call does not end at the terminal (a trailer that does not end right
+                    // before it, a string of the arguments it stands in): it closes nothing and is
+                    // the call's text, as the template's closing pattern reads past it.
                     // No header stands moved here: it moves behind a terminal with a row into
                     // a call's state, and the table check gives a state that holds a call no
                     // such row and starts no turn in one ([`Format::validate`]).
@@ -886,7 +889,8 @@ impl Engine {
     }
 
     /// Whether the call open in this state closes at `terminal`, a terminal with a row out of it:
-    /// a shaped call's trailer must end right before the terminal.
+    /// a shaped call's trailer must end right before the terminal, and the arguments of a call
+    /// named before them must stand outside their strings ([`CallAssembler::closes`]).
     fn call_closes(&mut self, terminal: &str) -> bool {
         self.call.as_mut().is_none_or(|call| call.closes(terminal))
     }
