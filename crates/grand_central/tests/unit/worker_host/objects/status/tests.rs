@@ -436,11 +436,12 @@ fn a_next_life_behind_a_spent_budget_of_pending_probes_starts_it_anew() {
 }
 
 /// Run `inside` between the two writes of the lay of [`Leader`]'s key as
-/// another worker ([`another_worker`]): behind the write that turns the
-/// standing object pending, ahead of the registry's replacement. The
-/// put's first write of the holder's entries waits on a read of them, so
-/// the case holds one and the lay stands between its two writes. The lay
-/// has ended when this returns.
+/// another worker ([`another_worker`]): behind the store's write of the
+/// next life's row, ahead of the registry's replacement. The put's first
+/// write of the holder's entries waits on a read of them, so the case
+/// holds one and the lay stands ahead of the registry's write. `inside`
+/// runs once the store's epoch has moved. The lay has ended when this
+/// returns.
 fn inside_another_workers_lay<T>(
     leader: &Leader,
     (failure, success): (u32, u32),
@@ -450,8 +451,7 @@ fn inside_another_workers_lay<T>(
         role: Role::Decode,
         ..stated(2, "gold", failure, success)
     };
-    let registry = leader.objects.registry();
-    let standing = registry.get(&leader.id).expect("it stands");
+    let written = leader.store.epoch();
     thread::scope(|scope| {
         let entries = leader.objects.held.read();
         let lay = scope.spawn(move || {
@@ -460,8 +460,8 @@ fn inside_another_workers_lay<T>(
                 .upsert(&leader.store, another, Registrant::Control)
         });
         let deadline = Instant::now() + Duration::from_secs(30);
-        while standing.status() != ObjectStatus::Pending {
-            assert!(Instant::now() < deadline, "the lay wrote no status");
+        while leader.store.epoch() == written {
+            assert!(Instant::now() < deadline, "the store took no row");
             thread::yield_now();
         }
         let answer = inside();
@@ -488,46 +488,41 @@ fn counts(leader: &Leader) -> (usize, usize, usize) {
     (failures, passes, probes)
 }
 
-/// A probe of the old life that passes between a next life's two writes
-/// is not counted for the next life. Under a success threshold of two the
-/// standing object, pending since the write ahead of the put, counts the
-/// pass and stays pending. The replacement hands that count on with the
-/// running state, and the write behind it counts the next life's probes
-/// anew. So the next life's first passing probe leaves it pending, and
-/// its second readies it.
+/// A probe of the old life that passes between a next life's two writes,
+/// the store's and the registry's, is not counted for the next life.
+/// Under a success threshold of two the standing object is ready, and it
+/// counts the pass where it stands. The registry's write hands that count
+/// on with the running state and, in the same hold of the object's lock,
+/// counts the next life's probes anew and lays pending. So the next
+/// life's first passing probe leaves it pending, and its second readies
+/// it.
 #[test]
 fn a_pass_of_the_old_life_between_a_next_lifes_two_writes_is_not_counted_for_it() {
     let leader = Leader::with(3, 2);
     for _ in 0..4 {
         leader.probe(true);
     }
-    let pending = ObjectStatus::Pending;
+    let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
     let passed = inside_another_workers_lay(&leader, (3, 2), || leader.probe(true));
-    assert_eq!(
-        passed,
-        ProbeAnswer::Stood(pending),
-        "counted where it stood"
-    );
+    assert_eq!(passed, ProbeAnswer::Stood(ready), "counted where it stood");
     assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
     assert_eq!(counts(&leader), (0, 0, 0), "behind the replacement");
     assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
     let readied = ProbeAnswer::Moved {
         old: pending,
-        new: ObjectStatus::Ready,
+        new: ready,
     };
     assert_eq!(probe_now(&leader, true), readied);
 }
 
-/// The one case a next life that starts pending reads ready in, and its
-/// end. Under a success threshold of one a probe of the old life that
-/// passes between the two writes readies the standing object again, and
-/// the replacement hands that status on. The write behind the
-/// replacement lays pending once more, with every count at nothing. So
-/// the registry tells the status ahead, the probe's move, the
-/// replacement and the status behind it, and the next life is readied
-/// by a probe of its own.
+/// A next life that starts pending is never told ready ahead of a probe
+/// of its own. Under a success threshold of one a probe of the old life
+/// passes between the two writes: the standing object is ready and stays
+/// so. The registry then tells one replacement and no status: the next
+/// life reads pending in it, with every count at nothing. A probe of its
+/// own readies it.
 #[test]
-fn a_pass_of_the_old_life_under_a_threshold_of_one_reads_ready_until_the_write_behind() {
+fn a_next_life_that_starts_pending_is_told_by_one_replacement_and_no_status() {
     let leader = Leader::new();
     assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
     let mut events = leader.objects.registry().subscribe_events();
@@ -537,7 +532,7 @@ fn a_pass_of_the_old_life_under_a_threshold_of_one_reads_ready_until_the_write_b
         new: ready,
     };
     let passed = inside_another_workers_lay(&leader, (1, 1), || leader.probe(true));
-    assert_eq!(passed, readied, "the standing object is ready again");
+    assert_eq!(passed, ProbeAnswer::Stood(ready), "where it stood");
     assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
     assert_eq!(counts(&leader), (0, 0, 0), "behind the replacement");
     let mut told = Vec::new();
@@ -553,13 +548,7 @@ fn a_pass_of_the_old_life_under_a_threshold_of_one_reads_ready_until_the_write_b
             } => ("status", Some((old_status, new_status))),
         });
     }
-    let wanted = [
-        ("status", Some((ready, pending))),
-        ("status", Some((pending, ready))),
-        ("replaced", None),
-        ("status", Some((ready, pending))),
-    ];
-    assert_eq!(told, wanted);
+    assert_eq!(told, [("replaced", None)]);
     assert_eq!(probe_now(&leader, true), readied, "by a probe of its own");
 }
 

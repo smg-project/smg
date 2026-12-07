@@ -1483,15 +1483,14 @@ fn a_told_next_life_over_a_draining_object_lays_the_status_its_row_tells() {
     assert_eq!(after.load(), 0, "its end");
 }
 
-/// Another worker's next life, told a follower, turns pending ahead of its
+/// Another worker's next life, told a follower, reads pending at its
 /// replacement. The follower's object stands ready, by its leader's
 /// connect signal, with a request in flight. The leader tells the key's
 /// next life as another worker, which starts pending. The registry tells
-/// the pending status first, on the object that stands, then one
-/// replacement, and no status behind it: the object the replacement tells
-/// reads pending. The request in flight counts on.
+/// one replacement and no status, ahead of it or behind it: the object
+/// the replacement tells reads pending. The request in flight counts on.
 #[test]
-fn a_told_next_life_of_another_worker_turns_pending_ahead_of_its_replacement() {
+fn a_told_next_life_of_another_worker_reads_pending_at_its_replacement() {
     type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
     let (leader, watching) = (Replica::new(), Replica::new());
     let id = leader.upsert(facts(1, "gold")).expect("registered").id();
@@ -1525,8 +1524,7 @@ fn a_told_next_life_of_another_worker_turns_pending_ahead_of_its_replacement() {
             } => ("status", Some((old_status, new_status))),
         });
     }
-    let turned = (ObjectStatus::Ready, ObjectStatus::Pending);
-    assert_eq!(told, [("status", Some(turned)), ("replaced", None)]);
+    assert_eq!(told, [("replaced", None)]);
     drop(in_flight);
     assert_eq!(after.load(), 0, "its end");
 }

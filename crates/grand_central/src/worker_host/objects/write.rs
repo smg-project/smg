@@ -62,10 +62,10 @@
 //! life starts in the status the rule hands on from the object that stood,
 //! and its object is built in it. The object it is laid in the place of
 //! hands it its own status and its probe counts with the running state.
-//! So a next life that starts pending starts its admission anew ahead of
-//! the replacement and once more behind it: the object's probes are
-//! counted anew, and it turns pending unless a drain marks it
-//! ([`Objects::start_anew`]). The holder lays the rule's status on the
+//! So a next life that starts pending is admitted anew in the registry's
+//! own write, under the lock of its replacement: its probes are counted
+//! anew, and it reads pending unless a drain marks it
+//! ([`OldLife::HandsOnAnew`]). The holder lays the rule's status on the
 //! next life once more behind the replacement, as the store's word.
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
@@ -312,11 +312,11 @@ impl<G: Generation> Objects<G> {
         // The object's status leads. One laid in the place of its row's own
         // took the standing object's there, and the table is told it. A new
         // object is built in the status its row starts in. A key's next
-        // life took the standing object's status with the running state:
-        // the pending one laid ahead of the put where it starts pending.
-        // The status the rule handed on, which the table holds, is laid on
-        // it once more: a probe's outcome can have moved the standing
-        // object between the two writes.
+        // life took the standing object's status with the running state,
+        // or reads pending by the registry's own write where it starts
+        // pending. The status the rule handed on, which the table holds,
+        // is laid on it once more: a probe's outcome can have moved the
+        // standing object between the store's write and the registry's.
         if in_place {
             self.tell_row(store, row.id, row.revision, term);
         } else if next_life {
