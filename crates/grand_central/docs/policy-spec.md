@@ -437,6 +437,7 @@ It places the request at once.
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
+An SMG gateway answers that shed 429 under `policy_rate_limit_exceeded`, with the hint as `Retry-After`.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 
 The standalone service charges a request at the ask it decides, by the size the ask states.
