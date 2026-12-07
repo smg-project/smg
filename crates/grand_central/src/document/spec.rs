@@ -1774,6 +1774,27 @@ impl AdmissionRateLimit {
     }
 }
 
+/// The order in which the waiting tickets of one band take their turns
+/// where room opens, as an entry of an admission's `bands` states it.
+/// Bands stay strict among themselves, but for a starved ticket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum QueueOrder {
+    /// The earliest ticket goes, and no ticket passes it.
+    #[default]
+    Fifo,
+    /// The earliest of the band's first 32 tickets whose part fits goes.
+    /// No ticket passes a starved one.
+    FirstFit,
+    /// Listed, and not built: the validator refuses it.
+    BestFit,
+    /// Listed, and not built: the validator refuses it.
+    SmallestFirst,
+    /// Listed, and not built: the validator refuses it.
+    TenantFair,
+}
+
 /// One entry of an admission's `bands`: what the admission says of the
 /// tickets of a range of its bands, and the share of its load limits that
 /// the bands under them leave free. Its words are the hold's, so only an
@@ -1812,6 +1833,13 @@ pub struct AdmissionBand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
+    /// The order of the waiting tickets of each of the entry's bands:
+    /// `fifo`, or `first-fit`, which needs the entry's
+    /// `starvation_threshold_ms`. `best-fit`, `smallest-first` and
+    /// `tenant-fair` are listed, and refused until a build has them. Left
+    /// out, it is `fifo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_order: Option<QueueOrder>,
 }
 
 /// An admission of a document's `admissions`, which its bindings name: a

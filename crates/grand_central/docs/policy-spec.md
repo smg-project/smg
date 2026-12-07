@@ -466,6 +466,9 @@ Such a band is held at its own ceiling, while a request of the entry's bands is 
 An entry may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
 No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
 
+An entry that ages may also state `queue_order`.
+Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
+
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
@@ -530,6 +533,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
 | `reserved_share` | The share of every load limit's ceiling that the bands under the entry leave free, from 0 to under 1. Above 0 only where a held band lies under it. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under their longest wait. | Unset: no ageing |
+| `queue_order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` in an entry that ages. | `fifo` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -597,6 +601,18 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 
 - An entry that states no threshold does not age, and neither does a band that no entry names.
   A threshold stands under the longest wait of its entry's bands, since a ticket ends at that wait.
+
+- Under `queue_order: first-fit` a band's turn reads on where its first ticket does not fit.
+  It reads the band's first 32 tickets at the most, and each one that fits takes its turn.
+
+- No ticket passes one that waited the entry's `starvation_threshold_ms`: past that age the band is `fifo` again.
+  So an entry that says `first-fit` states a threshold, and the validator refuses one that states none.
+
+- Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
+  A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
+
+- `queue_order` lists `best-fit`, `smallest-first` and `tenant-fair` too.
+  The validator refuses each by its name until a build has it.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.

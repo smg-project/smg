@@ -57,6 +57,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | A band's own queue in an admission's hold, [`bands`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | A band's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| A band's held request that goes ahead of its band's first one, where it fits and the first one does not, [`queue_order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events | Yes |
 | A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes on a `single` binding, over gRPC and HTTP, by admission and by tenant. On a `pd-pair` or `epd` binding: not yet proved | Yes | Yes |
@@ -85,6 +86,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 - A canary on an `epd` binding, in a spec with a match on the request.
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
+- A band's queue order other than `fifo` and `first-fit`: the spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.

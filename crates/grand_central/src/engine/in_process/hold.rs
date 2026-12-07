@@ -948,7 +948,15 @@ fn filed<'m>(
             trace,
         }))
     };
-    match own.tickets.admit(&asked, &**load_limits, own.document, now) {
+    // Under an entry that says `first-fit` the order may choose a ticket
+    // behind its filing: the same ask, with that pass out of line.
+    let room = &**load_limits;
+    let admitted = if room.hold().entries.chooses() {
+        own.tickets.admit_choosing(&asked, room, own.document, now)
+    } else {
+        own.tickets.admit(&asked, room, own.document, now)
+    };
+    match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
         tickets::Admitted::Arrived { booked } => passed(

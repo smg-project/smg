@@ -22,8 +22,8 @@ use super::{
 use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec, RateLimitBy, SpecError,
-        COST_PARAMETER_LIMIT, MAX_ADMISSIONS, MAX_ADMISSION_BANDS, MAX_ADMISSION_LIMITS,
+        BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec, QueueOrder, RateLimitBy,
+        SpecError, COST_PARAMETER_LIMIT, MAX_ADMISSIONS, MAX_ADMISSION_BANDS, MAX_ADMISSION_LIMITS,
         MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
@@ -418,11 +418,12 @@ fn check_hold(
 
 /// The entries of an admission's `bands`, under `at`: four at the most,
 /// each a range of bands inside the admission's own, with no band in two
-/// of them, and each of an entry's words in its range. An entry that
-/// states `priority` alone reads the admission's two and reserves nothing.
-/// The entries' reserves sum under 1, and an entry reserves only where a
-/// held band lies under it. The admission's own range and its cap passed
-/// their checks ahead of this.
+/// of them, each of an entry's words in its range, and an order that the
+/// entry may state ([`refused_order`]). An entry that states `priority`
+/// alone reads the admission's two and reserves nothing. The entries'
+/// reserves sum under 1, and an entry reserves only where a held band lies
+/// under it. The admission's own range and its cap passed their checks
+/// ahead of this.
 fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
     let listed = admission.bands.len();
     if listed > MAX_ADMISSION_BANDS {
@@ -476,6 +477,13 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
             let reason = "a whole number from 1 to under the longest wait of the entry's bands";
             return Err(at.bad("starvation_threshold_ms", ms, reason));
         }
+        let ages = entry.starvation_threshold_ms.is_some();
+        let refused = entry
+            .queue_order
+            .and_then(|order| refused_order(order, ages));
+        if let Some((written, reason)) = refused {
+            return Err(at.bad("queue_order", written, reason));
+        }
     }
     // The lowest band keeps a part of every load limit: the reserves
     // together stay under the whole of it. They are summed as the hold sums
@@ -491,6 +499,35 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
         return Err(at.bad("bands", reserved, reason));
     }
     Ok(())
+}
+
+/// Why an entry of `bands` may not state `order`, with the word as it is
+/// written: `None` for an order the entry may state. Every order but
+/// `fifo` lets a ticket pass an earlier one of its band, and only a starved
+/// ticket ends that, so such an order needs the entry's threshold (`ages`).
+/// An order that is listed and that no build has is refused in its own
+/// words, whatever else the entry states.
+const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
+    match order {
+        QueueOrder::Fifo => None,
+        QueueOrder::FirstFit if ages => None,
+        QueueOrder::FirstFit => Some((
+            "first-fit",
+            "an order of an entry with no `starvation_threshold_ms`: state one, or write `fifo`",
+        )),
+        QueueOrder::BestFit => Some((
+            "best-fit",
+            "a built order: no build has `best-fit` yet, write `fifo` or `first-fit`",
+        )),
+        QueueOrder::SmallestFirst => Some((
+            "smallest-first",
+            "a built order: no build has `smallest-first` yet, write `fifo` or `first-fit`",
+        )),
+        QueueOrder::TenantFair => Some((
+            "tenant-fair",
+            "a built order: no build has `tenant-fair` yet, write `fifo` or `first-fit`",
+        )),
+    }
 }
 
 /// The range a refusal's retry hint is drawn from: both ends written, each

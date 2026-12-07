@@ -112,6 +112,11 @@ pub(crate) struct BandEntries {
     /// The part of a load limit's ceiling that a band of each level may
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
+    /// The entries that say `first-fit` (`queue_order`), a bit an entry in
+    /// the document's order ([`Self::choosing`]). Where the first ticket
+    /// of such an entry's band does not fit, the earliest of the band's
+    /// first tickets that does goes. Every other entry's bands are `fifo`.
+    first_fit: u8,
 }
 
 impl Default for BandEntries {
@@ -143,6 +148,7 @@ impl BandEntries {
         floors: [0; Self::MOST],
         reserving: 0,
         factors: [1.0; Self::LEVELS],
+        first_fit: 0,
     };
 
     /// The entries of `listed`, in their order: the first four stand.
@@ -240,6 +246,34 @@ impl BandEntries {
     /// under a document that lists no entry.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
+    }
+
+    /// These entries with their orders: `orders` says of each entry, in
+    /// the document's order, whether it states `first-fit`.
+    pub(crate) fn choosing(mut self, orders: impl IntoIterator<Item = bool>) -> Self {
+        let listed = orders.into_iter().take(usize::from(self.listed));
+        for (index, first_fit) in listed.enumerate() {
+            self.first_fit |= u8::from(first_fit) << index;
+        }
+        self
+    }
+
+    /// Whether an entry says `first-fit`: the word of the entries that a
+    /// turn's pass of the starved tickets reads, and that the filing of a
+    /// ticket reads. Where none does, no ticket passes another, as under
+    /// a document that lists no entry.
+    pub(crate) const fn chooses(&self) -> bool {
+        self.first_fit != 0
+    }
+
+    /// The age at which a ticket of `band` is starved, in milliseconds,
+    /// where the entry that names the band says `first-fit`: `None` for
+    /// every other band, whose order is `fifo`. Such an entry ages: the
+    /// validator refuses one that states no threshold.
+    pub(crate) fn first_fit(&self, band: i32) -> Option<u32> {
+        let listed = self.entries.iter().take(usize::from(self.listed));
+        let (index, entry) = listed.enumerate().find(|(_, entry)| entry.names(band))?;
+        (self.first_fit & (1 << index) != 0).then_some(entry.starvation_threshold_ms)
     }
 
     /// The entries that age, the lowest band's first: the order their
@@ -443,7 +477,7 @@ impl LoadLimits {
         of_pools(&self.tried, pools).for_each(|sums| sums.add(whole));
         move_left(part, &self.left.tried, 1);
         let open = self.latch.load(Relaxed) & crossed_for(part.level()) == 0;
-        let holds = open && self.holds_booked(part, pools, true);
+        let holds = open && self.holds_booked(part, pools, true, true);
         if holds {
             of_pools(&self.booked, pools).for_each(|sums| sums.add(whole));
             move_left(part, &self.left.booked, 1);
@@ -467,7 +501,23 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let open = self.latch.load(Relaxed) & crossed_for(part.level()) == 0;
-        open && self.holds_booked(part, pools, false)
+        open && self.holds_booked(part, pools, false, false)
+    }
+
+    /// Whether `part` would stand booked on the load limits of `pools` now,
+    /// by [`Self::book`]'s own rule: judged beside every part that is
+    /// booked or tried, with no sum written. A pass may ask it of many
+    /// parts, and none of them holds back another request's booking. The
+    /// answer is a look: the room may go to another request ahead of the
+    /// booking that follows, and that booking judges again. A load limit
+    /// found at its ceiling is marked crossed, as a booking marks it.
+    ///
+    /// Out of line: the turn of a band that says `first-fit` asks it, and
+    /// neither road of the rule's two other callers holds a word of it.
+    #[inline(never)]
+    pub(crate) fn candidate(&self, part: impl Booked, pools: u8) -> bool {
+        let open = self.latch.load(Relaxed) & crossed_for(part.level()) == 0;
+        open && self.holds_booked(part, pools, true, false)
     }
 
     /// Books `part` on the load limits of `pools` again, with no test of room:
@@ -543,14 +593,16 @@ impl LoadLimits {
     }
 
     /// Whether every load limit holds with `part` booked on the load limits of
-    /// `pools`. `own` says whether the part stands among the tried ones,
-    /// as [`Self::book`] puts it there. Where it does not
-    /// ([`Self::fits`]), the part is counted beside what the load limit holds,
-    /// and no tried or booked part is read: the load limits hold none. In line
-    /// at its two callers, each with its own word settled: one rule in
-    /// the source, and the booking's road reads no word of the other.
+    /// `pools`. `own` says whether the tried and the booked parts are read:
+    /// they are where the load limits keep a booking ([`Self::book`],
+    /// [`Self::candidate`]), and they are not where the load limits hold
+    /// none ([`Self::fits`]). `among` says whether the part stands among
+    /// the tried ones, as [`Self::book`] puts it there: any other part is
+    /// counted beside what it is judged against. In line at its three
+    /// callers, each with its own words settled: one rule in the source,
+    /// and the booking's road reads no word of the others.
     #[inline(always)]
-    fn holds_booked(&self, part: impl Booked, pools: u8, own: bool) -> bool {
+    fn holds_booked(&self, part: impl Booked, pools: u8, own: bool, among: bool) -> bool {
         let mut holds = true;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A load limit of a pool the request books nothing on reads no
@@ -600,14 +652,14 @@ impl LoadLimits {
             // its band stay free.
             holds &= if asked > whole {
                 // The parts that the other requests try.
-                let others = if own {
+                let others = if among {
                     used + tried - asked
                 } else {
                     used + tried
                 };
                 others <= rule.reopen * ceiling
             } else {
-                let with = if own {
+                let with = if among {
                     added + tried
                 } else {
                     added + tried + asked
