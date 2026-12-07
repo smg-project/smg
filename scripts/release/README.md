@@ -124,7 +124,10 @@ publishes the amd64 and arm64 gateway image under that version on Docker Hub
 and GHCR.
 
 For v1.15.0, the merge of #10746 into `main` by `slin1237` dispatches this
-command once. Check that release run before starting another publication.
+command once. If merge details are delayed, the check retries and reports a
+failure if GitHub still cannot confirm them. Rerun the failed check once the
+merge details are available. If a previous dispatch has an uncertain outcome,
+inspect the release runs before starting another publication.
 
 ## The gate
 
