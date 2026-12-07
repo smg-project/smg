@@ -5,7 +5,10 @@
 //! lease a frame ends ([`ended`]), and the ids of the asks a session's end
 //! left unanswered ([`Unanswered`]).
 //!
-//! The state that holds them, and its operations, stand in the parent.
+//! The state that holds them, and its operations, stand in the parent. So
+//! does an asker's record of an ask that outlived its wait ([`Kept`]).
+//!
+//! [`Kept`]: super::Kept
 
 use std::{
     borrow::Borrow,

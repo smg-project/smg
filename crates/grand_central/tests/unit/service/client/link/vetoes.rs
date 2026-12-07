@@ -205,14 +205,14 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
     let (_controller, session) = mpsc::unbounded_channel();
     let (_decide, decisions) = mpsc::unbounded_channel();
     let started = link.shared.start(
-        seat.session,
+        seat.session(),
         welcome(1, Duration::ZERO),
         WELCOME_TERM,
         UnboundedReceiverStream::new(session),
         UnboundedReceiverStream::new(decisions),
     );
     assert!(started.is_some());
-    assert!(link.shared.state.lock().line.is_empty());
+    assert!(link.shared.state().line.is_empty());
     drop(seat);
 
     let link = Link {
@@ -223,8 +223,8 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
         link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
             .expect("a veto the link keeps");
     }
-    assert!(!link.shared.state.lock().holds(seat.session));
-    let why = link.shared.unstarted(seat.session);
+    assert!(!link.shared.state().holds(seat.session()));
+    let why = link.shared.unstarted(seat.session());
     assert!(matches!(why, Error::FrameQueueFull), "{why:?}");
     drop(seat);
     let (_seat, mut frames) = opening(&link);
