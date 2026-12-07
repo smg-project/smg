@@ -3,11 +3,12 @@
 //! gauge all follow it. A controller is ready as the leader and as a
 //! follower: both answer `Leader`, and a rollout that adds a replica before
 //! it removes one needs the follower's probe to pass. A follower that runs
-//! a standby is ready only while it is synced with its leader (design
-//! 5.4): before its first frame, and after a silence of its stream as long
-//! as the bound, it is `Syncing` and the probes answer not ready, so a
-//! rollout waits until the replica that would take over holds the
-//! leader's state.
+//! a standby is ready only while it is synced with its leader: until a
+//! frame leaves it at the head its leader states, and once the bound has
+//! passed with no further such frame, it is `Syncing` and the probes
+//! answer not ready, so a rollout waits until the replica that would take
+//! over holds the leader's state. Under a leader that states no head, any
+//! applied frame is such a frame.
 //!
 //! The role is never told: it is read from the fence at the instant of the
 //! question, so a leader whose renewals stalled reads as a follower from the

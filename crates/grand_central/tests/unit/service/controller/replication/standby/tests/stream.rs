@@ -628,11 +628,11 @@ async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head(
         standing.send_replace(bed.holds("leader-1", 1));
         let named = standby.shared.leader_elsewhere();
         let applied = AtomicBool::new(false);
-        let synced = || standby.shared.sync(Instant::now()).is_some();
+        let held = || standby.shared.sync(Instant::now()).is_some();
         let script = async {
             let mut opened = bed.opened().await;
             assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-            assert!(!synced(), "before any frame");
+            assert!(!held(), "before any frame");
             let ack = |entry: &Entry| {
                 let seq = entry.at.seq;
                 Some(Frame::Ack(proto::ReplicationAck { seq }))
@@ -641,11 +641,11 @@ async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head(
             // states: the standby applied it and stands behind.
             opened.says(batch_of(&tail[..1], head)).await;
             assert_eq!(opened.frame().await, ack(&tail[0]));
-            assert_eq!(synced(), !stated, "a frame short of the head");
+            assert_eq!(held(), !stated, "a frame short of the head");
             // The frame that ends there leaves it at the head.
             opened.says(batch_of(&tail[1..], head)).await;
             assert_eq!(opened.frame().await, ack(&tail[2]));
-            assert!(synced(), "the frame that reached the head");
+            assert!(held(), "the frame that reached the head");
             opened.refuses(Status::aborted("deposed")).await;
         };
         let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
@@ -739,8 +739,8 @@ async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during
         assert_eq!((ended.next, ended.applied), (Next::Lease, true));
         // Restored and behind what was written since, it is not synced:
         // the frame that brings that tail leaves it at the head.
-        let synced = standby.shared.sync(Instant::now()).is_some();
-        assert_eq!(synced, tail, "the tail applied: {tail}");
+        let held = standby.shared.sync(Instant::now()).is_some();
+        assert_eq!(held, tail, "the tail applied: {tail}");
     }
 }
 
@@ -1121,7 +1121,7 @@ async fn a_standby_whose_event_did_not_land_reads_not_synced() {
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let mut turns = standby.lag.lag().turns();
-    let synced = || standby.shared.sync(Instant::now()).is_some();
+    let held = || standby.shared.sync(Instant::now()).is_some();
     let script = async {
         let mut opened = bed.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
@@ -1130,13 +1130,13 @@ async fn a_standby_whose_event_did_not_land_reads_not_synced() {
         opened.says(proto::ReplicationBatch::default()).await;
         let turned = timeout(FIVE, turns.changed()).await;
         assert!(matches!(turned, Ok(Ok(()))), "the heartbeat's turn");
-        assert!(synced(), "at the heartbeat");
+        assert!(held(), "at the heartbeat");
         opened.says(batch(&past)).await;
         opened
     };
     let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!(ended.next, Next::Join);
-    assert!(!synced(), "the sync outlived an event that did not land");
+    assert!(!held(), "the sync outlived an event that did not land");
 }
 
 #[tokio::test]
@@ -1564,7 +1564,8 @@ async fn a_lease_that_names_nobody_under_another_term_ends_the_stream() {
 
 /// The sync is with one leader's term: once the lease names another
 /// leader, or the same one's next term, the frame applied before is
-/// forgotten, and the replica is synced again at that leader's first.
+/// forgotten, and the replica is synced again at that leader's next frame
+/// at the head, as the lag reads one.
 #[tokio::test]
 async fn a_standby_forgets_its_sync_once_its_lease_names_another_leaders_term() {
     let far = Duration::from_secs(60);

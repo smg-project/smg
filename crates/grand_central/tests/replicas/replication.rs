@@ -1,4 +1,4 @@
-//! The replication scope's call end to end (design 5.4), against the
+//! The replication scope's call end to end (design 10.1), against the
 //! controller's serve in the case's own process: `Replicate` from a
 //! standby's place, and the snapshot a standby is restored from on it.
 //!
