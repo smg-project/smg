@@ -2189,9 +2189,24 @@ impl Worker for BasicWorker {
                 // its allocation once; every later call's future holds a
                 // pointer where it held kilobytes.
                 let cell = self.engine_connection.load_full();
+                // A connected worker answers from the cell, with no read of
+                // the failed connects.
+                if let Some(client) = cell.get() {
+                    return Ok(Some(Arc::clone(client)));
+                }
+                let failed_before = self.engine_connection.failed.count();
                 let client = cell
                     .get_or_try_init(|| {
                         Box::pin(async {
+                            let failure = |e: &str| WorkerError::ConnectionFailed {
+                                url: self.metadata.spec.url.clone(),
+                                reason: format!("Failed to connect to gRPC server: {e}"),
+                            };
+                            // A connect that failed while this caller queued
+                            // is its answer too (`FailedConnects`).
+                            if let Some(e) = self.engine_connection.failed.since(failed_before) {
+                                return Err(failure(&e));
+                            }
                             let runtime_str = self.metadata.spec.runtime_type.to_string();
                             tracing::info!(
                                 "Lazily initializing gRPC client ({}) for worker: {}",
@@ -2225,10 +2240,7 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    Err(WorkerError::ConnectionFailed {
-                                        url: self.metadata.spec.url.clone(),
-                                        reason: format!("Failed to connect to gRPC server: {e}"),
-                                    })
+                                    Err(failure(&self.engine_connection.failed.record(e)))
                                 }
                             }
                         })
