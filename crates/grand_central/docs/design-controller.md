@@ -469,7 +469,7 @@ Four steps, each small:
    The store takes a decided change only where the record it was decided over still stands at the revision the keeper read, tested under the membership lock: a write that landed between the two is never written over, and the keeper reads no record behind the refusal.
 
    A first copy is cut from the objects in the keeper's turn, the last part of step 2.
-   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, a key's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
+   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, the same worker's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
 
    A change the store refuses lays nothing new: a refused write reads no record of the store, and a refused removal leaves its object as it stood.
    A record with no object waits for a cut laid whole, and its key's registration through the keeper is refused until then.
@@ -484,6 +484,13 @@ Four steps, each small:
    Once that release returns, the caught unwinding is resumed.
 
    A change that moves a fact the object holds builds the object again: the new object takes the standing one's place under its id, with its running state, as the code that keeps the objects does today for a record that changed.
+
+   A key's next life is laid so too, at a leader's write and at a follower's event.
+   Its object takes the old life's place in the registry, with that object's running state, and its record takes a new id.
+
+   The status that the store's rule hands on is the old life's for the same worker, and pending for another worker's next life or behind a drain.
+   A next life that starts pending starts anew in the registry's own write of the replacement.
+   Under the object's lock its probes are counted anew, and it reads pending unless a drain marks it.
 2. A standby applies the leader's events to its own worker objects **[built]**.
    A call reads the record that stands from the worker objects **[built]**.
    A gateway's watcher hands its watch's events to its own worker objects **[built]**.

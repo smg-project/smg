@@ -31,6 +31,7 @@ use crate::{
     },
 };
 
+mod next_life;
 mod registered_again;
 
 /// The shed of a frame no worker's window holds.

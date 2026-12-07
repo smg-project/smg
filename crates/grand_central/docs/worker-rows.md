@@ -303,6 +303,11 @@ A job's earlier steps have refusals of their own.
 
 - One that changes the role, the wire or the models is the URL's next life, and the worker takes a new id.
 
+- The next life's object takes the old one's place in the registry, with the requests still running on the worker and its circuit breaker.
+  A breaker that is open goes on trial when the next life turns ready.
+
+- That next life starts pending and is admitted anew: the probes counted for the worker before it are not its own.
+
 - `registration_into_store` takes the object holder for that read.
 
 - It is a step of the local kind: it skips a registration of another kind, whose workers the host's own steps write.

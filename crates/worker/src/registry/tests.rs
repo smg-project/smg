@@ -2603,6 +2603,117 @@ fn test_replace_preserves_runtime_state_and_circuit_breaker() {
     assert_eq!(current.routing_key_load(), 0);
 }
 
+/// The three probe counts of `worker`: its failures in a row, its passes in
+/// a row and its pending probes. The running state tells its passes by a
+/// step alone: the case steps them once, and counts them anew where that
+/// step was the first.
+fn probe_counts(worker: &Arc<dyn Worker>) -> (usize, usize, usize) {
+    let state = worker.runtime_state().expect("a running state");
+    let passes = state.consecutive_successes_increment() - 1;
+    if passes == 0 {
+        state.consecutive_successes_reset();
+    }
+    (
+        state.consecutive_failures(),
+        passes,
+        state.total_pending_probes(),
+    )
+}
+
+/// A ready worker registered under `registry` with one probe counted of
+/// each kind, and the worker another registration of its URL hands in.
+fn a_ready_worker_and_its_replacement(
+    registry: &WorkerRegistry,
+) -> (WorkerId, Arc<dyn Worker>, Arc<dyn Worker>) {
+    let (first, second) = replacement_pair();
+    let id = registry.register_or_replace(Arc::clone(&first));
+    first.set_status(WorkerStatus::Ready);
+    let state = first.runtime_state().expect("a running state");
+    state.consecutive_failures_increment();
+    state.consecutive_successes_increment();
+    state.total_pending_probes_increment();
+    (id, first, second)
+}
+
+/// A registration that starts anew is admitted as a new worker is. Under
+/// the worker's mutation lock the replacement's probe counts are reset and
+/// it reads `Pending`, ahead of its `Replaced` event, and no `StatusChanged`
+/// is published. The request in flight passes on, as at every replacement.
+#[test]
+fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
+    let registry = WorkerRegistry::new();
+    let (id, first, second) = a_ready_worker_and_its_replacement(&registry);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&first), None);
+    let mut events = registry.subscribe_events();
+
+    let upserted = registry.register_or_replace_starting_anew(Arc::clone(&second), false);
+
+    assert_eq!(upserted, id);
+    let current = registry.get(&id).expect("the replacement stands");
+    assert!(Arc::ptr_eq(&current, &second));
+    assert_eq!(current.status(), WorkerStatus::Pending);
+    assert_eq!(probe_counts(&current), (0, 0, 0));
+    assert_eq!(current.load(), 1, "the request in flight");
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => "registered",
+            WorkerEvent::Replaced { .. } => "replaced",
+            WorkerEvent::Removed { .. } => "removed",
+            WorkerEvent::StatusChanged { .. } => "status",
+        });
+    }
+    assert_eq!(told, ["replaced"]);
+    drop(in_flight);
+}
+
+/// A registration that starts anew leaves a removal's `Draining` mark as it
+/// stands, with the probes counted anew all the same, and clears the mark
+/// where its caller asks, as `register_or_replace_clearing_drain` does.
+#[test]
+fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
+    let asked = [
+        (false, WorkerStatus::Draining),
+        (true, WorkerStatus::Pending),
+    ];
+    for (clear_drain, reads) in asked {
+        let registry = WorkerRegistry::new();
+        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        registry
+            .transition_status(&id, WorkerStatus::Draining)
+            .expect("the mark is written");
+
+        registry.register_or_replace_starting_anew(Arc::clone(&second), clear_drain);
+
+        assert_eq!(second.status(), reads, "clear_drain {clear_drain}");
+        assert_eq!(probe_counts(&second), (0, 0, 0));
+    }
+}
+
+/// The registrations that stood before keep their answers. A create refuses
+/// a URL that is taken, and each upsert hands the replaced worker's status
+/// and probe counts on as they stand: only a registration that starts anew
+/// counts them anew.
+#[test]
+fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
+    for clearing_drain in [false, true] {
+        let registry = WorkerRegistry::new();
+        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        let created = registry.register(Arc::clone(&second));
+        assert!(created.is_none(), "a create over a taken URL");
+
+        let upserted = if clearing_drain {
+            registry.register_or_replace_clearing_drain(Arc::clone(&second))
+        } else {
+            registry.register_or_replace(Arc::clone(&second))
+        };
+
+        assert_eq!(upserted, id);
+        assert_eq!(second.status(), WorkerStatus::Ready, "{clearing_drain}");
+        assert_eq!(probe_counts(&second), (1, 1, 1), "{clearing_drain}");
+    }
+}
+
 #[test]
 fn test_builder_default_status_is_pending() {
     // Without an explicit override, health-checked workers start Pending.

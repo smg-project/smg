@@ -1880,7 +1880,13 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
 
-- One change that tells a worker's next life still ends the old object first: a model of one worker stands with none between that worker's two writes of the registry.
+- One change that tells a worker's next life lays its object so too: the registry replaces the standing object and removes nothing.
+
+- A next life's circuit breaker passes on with the running state, where its settings are the same.
+  A breaker that is open goes on trial when the next life turns ready.
+
+- A next life that starts pending reads pending in the replacement that the registry tells, with its probes counted anew, and no status is told ahead of it.
+  Another worker's next life starts so, and one behind a drain.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

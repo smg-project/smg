@@ -1414,6 +1414,13 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 /// id the entry names: a list lent in the instant of a lay still holds the
 /// object the lay replaces, and the registry names that one until the
 /// lay's write of it.
+///
+/// The registry is asked nothing while a write of the holder takes a row
+/// out ([`Objects::leaving`]). A key's next life is such a write: its lay
+/// writes the next life's entry ahead of the registry's write, and between
+/// the two the registry lists the old life's object under that entry's
+/// id. That object is another record's, so a target of the next life is
+/// passed over there.
 fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
@@ -1423,6 +1430,9 @@ fn object_in<G: Generation>(
     let own = objects.object_of(row)?;
     if let Some(at) = place(&own) {
         return Some((own, at));
+    }
+    if objects.leaving() {
+        return None;
     }
     let listed = objects.registry().get(&objects.object(row)?)?;
     let at = place(&listed)?;

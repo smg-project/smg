@@ -6,7 +6,7 @@
 
 mod held;
 
-use std::{future::Future, num::NonZeroU16, pin::pin, task::Poll};
+use std::{future::Future, num::NonZeroU16, pin::pin, sync::mpsc, task::Poll, thread};
 
 use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
 use tokio::time::timeout;
@@ -31,7 +31,9 @@ use crate::{
         },
         protocol::gateway_id,
     },
-    store::{EncodeHandoff, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
+    store::{
+        identity, EncodeHandoff, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts,
+    },
     tracking::{lease::TransportClass, Placed, PlacedPair, PlacementSide, Stated},
     worker_host::{Members, Objects},
 };
@@ -475,6 +477,78 @@ async fn a_target_is_placed_on_the_object_its_list_holds() {
         assert_eq!((gave_up, placement.profile), (None, "controller"));
         assert!(Arc::ptr_eq(&placement.worker, lent), "the list's object");
     }
+}
+
+/// A target of a next life's row is not placed on the old life's object.
+/// The lay of a key's next life writes the row's entry ahead of the
+/// registry's write. Between the two the registry lists the old life's
+/// object under the entry's id, and a list lent there holds that object,
+/// ready. The holder counts such a write, and the registry is asked
+/// nothing inside it: the target is passed over, and the host's own engine
+/// decides the request. Here the next life is another worker, whose wire
+/// moved. The case holds the old object's lock, so the lay stands ahead of
+/// the registry's write.
+#[tokio::test(start_paused = true)]
+async fn a_target_of_a_next_lifes_row_is_not_placed_on_the_old_lifes_object() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let key = "http://worker-0:8000".to_owned();
+    let next_row = identity(&key, 2);
+    let told = pick_of(&[next_row]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+
+    let (objects, store) = (&host.objects, &host.store);
+    let registry = objects.registry();
+    let id = objects.object(host.rows[0]).expect("the row's object");
+    let stood = registry.get(&id).expect("it stands").revision();
+    let another = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 2,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        reachable_from: Reachability::Any,
+        ..WorkerFacts::default()
+    };
+    let (holds, held) = mpsc::channel();
+    let (lets_go, let_go) = mpsc::channel();
+    let (places, placed) = mpsc::channel();
+    let ((placed, gave_up), late) = thread::scope(|scope| {
+        let hold = scope.spawn(move || {
+            registry.apply_if_revision(&id, stood, |_| {
+                holds.send(()).expect("the case waits on the hold");
+                let_go.recv().expect("the case lets the hold go");
+                ((), None)
+            })
+        });
+        held.recv().expect("the old object's lock is held");
+        let lay = scope.spawn(move || objects.upsert(store, another, Registrant::Control));
+        // The hold is let go behind the placing, or behind the case's
+        // patience where the placing waits on the lay: the case then fails.
+        let end = scope.spawn(move || {
+            let late = placed.recv_timeout(PATIENCE).is_err();
+            lets_go.send(()).expect("the hold waits");
+            late
+        });
+        let deadline = Instant::now() + PATIENCE;
+        while objects.object(next_row).is_none() {
+            assert!(Instant::now() < deadline, "the lay wrote no entry");
+            thread::yield_now();
+        }
+        let answer = asked.place_saying(&host.request());
+        // The end that ran out of patience took its receiver with it.
+        places.send(()).ok();
+        let late = end.join().expect("the end returned");
+        assert!(hold.join().expect("the hold ended").is_some());
+        assert!(lay.join().expect("the lay ended").is_some(), "a next life");
+        (answer, late)
+    });
+    assert!(!late, "the placing waited on the lay");
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let placement = placed.expect("the host's own placement");
+    assert!(host.decided_itself(&placement));
 }
 
 /// An answer none of whose targets holds is given up as a commit that
