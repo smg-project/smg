@@ -186,7 +186,9 @@
 //! time beside the decisions a second. `--tenants N` has the requests of
 //! such a run under a limit by tenant take turns among `N` tenants, and
 //! `--admission enforced-mix` has the callers take the tickets of one load
-//! limit (the bench's `threads` file).
+//! limit (the bench's `threads` file). `--admission enforced-queue` has
+//! every request of the callers take one: its load limit holds `--room N`
+//! requests: one by default, fewer than the callers or a lone caller's one.
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
@@ -2063,6 +2065,10 @@ struct Run {
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
     refused: pair::Refused,
+    /// The requests that the load limit of a run of `enforced-queue`
+    /// holds; `0`, the default, leaves it one: the bench's `admitted` file
+    /// reads it.
+    room: usize,
     /// The seconds each stretch of a run by the clock lasts; `0`, the
     /// default, has each caller make `decisions` of them: the bench's
     /// `threads` file reads it.
@@ -2123,6 +2129,7 @@ fn run() -> Run {
         overloaded: false,
         publish_ms: 0,
         refused: pair::Refused::No,
+        room: 0,
         seconds: 0,
         shadow: Shadowed::No,
         tenants: 0,
@@ -2199,6 +2206,10 @@ fn run() -> Run {
                     "--reserve: 1 over the requests' band, 2 under"
                 );
                 run.reserve = reserve as u8;
+            }
+            "--room" => {
+                run.room = number() as usize;
+                assert!(run.room != 0, "--room: one request at the least");
             }
             "--seconds" => run.seconds = number(),
             "--shadow" => {
@@ -2620,10 +2631,10 @@ fn main() {
             "a pair's cell alone takes place_alone"
         );
         assert!(run.lists == 1, "--lists 2 at the engine's own entry alone");
-        // The callers of `enforced-mix` keep requests between their turns,
-        // so their turns are their own (the bench's `threads` file): the
-        // list's first requests here each pass and end.
-        if run.ticketed == admitted::Ticketed::Mix {
+        // The callers of `enforced-mix` and `enforced-queue` keep requests
+        // between their turns, so their turns are their own (the bench's
+        // `threads` file): the list's first requests here each pass and end.
+        if run.ticketed.by_many() {
             measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
                 threads::passed(&host)
