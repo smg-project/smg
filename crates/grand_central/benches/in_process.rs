@@ -577,6 +577,22 @@ const CELLS: &[Cell] = &[
         request: session,
         ..Cell::PLAIN
     },
+    // The `cache_aware_sessions` cell on a host that lends a token tree. A
+    // pinned key's request is kept from the profile there too, and named
+    // no holder. By the keyed call with `--key-body 1`, under a limit that
+    // states an input kind (`--limit admission --limit-kinds 1`), it is
+    // charged by the estimate of its cached part: that reads the tree's
+    // match of its prompt, the naming its pin spares it otherwise.
+    Cell {
+        name: "cache_aware_sessions_lent",
+        document: || sessions_over("cache_aware", RulePlaced::Untold),
+        behind: |engine| {
+            sessions(engine);
+            conversations::lends(engine);
+        },
+        request: session,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_sessions_told",
         document: || sessions_over("cache_aware", RulePlaced::Told),
