@@ -38,13 +38,18 @@ complete), `GetLoads`, `Abort`, and (realistic mode only) `SubscribeKvEvents`, a
 the admin fan-out's `FlushCache` (every rank's cache cleared at once,
 `success: true`), `StartProfile` and `StopProfile` (a run in progress refused
 with `success: false`, the trace file written at the stop), the same on each
-wire; `Embed` answers on the vLLM, SGLang and TensorRT-LLM wires with a vector
-fixed by the input ids; the other RPCs (`GetTokenizer`, LoRA) return
-`unimplemented` (a replay answers `GetTokenizer` where its recording holds the
-fetch). The TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`,
-which has no admin fan-out RPCs: its `HealthCheck` answers the status `OK`,
-its server info one width of each parallel kind, and its `SubscribeKvEvents`
-answers `unimplemented`. A worker of that wire takes no role (the start
+wire; `Embed` answers on the vLLM and SGLang wires with a vector fixed by the
+input ids; the other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
+replay answers `GetTokenizer` where its recording holds the fetch). The
+TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
+admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
+one width of each parallel kind, and its `Embed` answers `unimplemented`, as
+the engine's does. Its `SubscribeKvEvents` streams the load records alone to
+a `loads_only` subscription and answers `unimplemented` to an event
+subscription: the engine relays no KV events on this wire. In a replay of a
+recording made on another wire its model info states the recorded context
+length, input bound and vocabulary size; a recorder on this wire keeps its
+`GetTokenizer` fetch alone. A worker of that wire takes no role (the start
 refuses `--worker-type` with it), and its requests carry no media and name no
 rank.
 `GetLoads` and the pushed load record count a rank's resident tokens

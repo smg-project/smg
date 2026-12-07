@@ -120,19 +120,10 @@ impl TrtllmService for MockScheduler {
 
     async fn embed(
         &self,
-        request: Request<trt::EmbedRequest>,
+        _request: Request<trt::EmbedRequest>,
     ) -> Result<Response<trt::EmbedResponse>, Status> {
-        let request = request.into_inner();
-        let input_ids = request
-            .tokenized
-            .as_ref()
-            .map(|tokenized| tokenized.input_token_ids.as_slice())
-            .unwrap_or(&[]);
-        Ok(Response::new(trt::EmbedResponse {
-            embedding: super::embedding_of(input_ids),
-            prompt_tokens: u32::try_from(input_ids.len()).unwrap_or(u32::MAX),
-            request_id: request.request_id.clone(),
-        }))
+        // Neither servicer of the engine serves embeddings on this wire.
+        Err(Status::unimplemented("mock-worker"))
     }
 
     async fn health_check(
@@ -165,13 +156,21 @@ impl TrtllmService for MockScheduler {
     ) -> Result<Response<trt::GetModelInfoResponse>, Status> {
         self.overrides.model_info().refusal("model info")?;
         let context = i32::try_from(self.cfg.context_length).unwrap_or(i32::MAX);
-        Ok(Response::new(trt::GetModelInfoResponse {
+        let mut info = trt::GetModelInfoResponse {
             model_id: self.cfg.model_id.clone(),
             max_input_len: context,
             max_seq_len: context,
             vocab_size: 32000,
             ..Default::default()
-        }))
+        };
+        // A replay states the bounds of the recorded engine, whichever wire
+        // recorded them; this answer has no entry for the rest.
+        if let Some(model) = super::recorded_model() {
+            info.max_input_len = model.max_req_input_len;
+            info.max_seq_len = model.max_context_length;
+            info.vocab_size = model.vocab_size;
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_server_info(
@@ -235,9 +234,15 @@ impl TrtllmService for MockScheduler {
 
     async fn subscribe_kv_events(
         &self,
-        _request: Request<smg_grpc_client::common_proto::SubscribeKvEventsRequest>,
+        request: Request<smg_grpc_client::common_proto::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        // The engine relays no KV events on this wire; its servicer streams
+        // the load records alone, to a `loads_only` subscription.
+        let request = request.into_inner();
+        if !request.loads_only {
+            return Err(Status::unimplemented("mock-worker"));
+        }
+        Ok(Response::new(self.kv_events(request)?))
     }
 }
 
@@ -301,7 +306,7 @@ fn logprobs(logprobs: LogProbs) -> Vec<trt::TokenLogprob> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use serde_json::json;
     use smg_grpc_client::tokenspeed_proto as ts;
@@ -430,8 +435,8 @@ mod tests {
     }
 
     /// The info answers name the model and its bounds, one width of each
-    /// parallel kind, and a load row for the worker's one rank; an embedding
-    /// is the vector the mock makes of the input ids.
+    /// parallel kind, and a load row for the worker's one rank; `Embed` is
+    /// refused, as the engine refuses it.
     #[tokio::test]
     async fn the_info_loads_and_embed_answers_take_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_523);
@@ -462,7 +467,7 @@ mod tests {
             .into_inner();
         assert_eq!(loads.dp_rank_count, 1);
         assert_eq!(loads.loads[0].dp_rank, 0);
-        let embedded = service
+        let refused = service
             .embed(Request::new(trt::EmbedRequest {
                 request_id: "tw-embed".to_string(),
                 tokenized: Some(trt::TokenizedInput {
@@ -471,10 +476,43 @@ mod tests {
                 }),
             }))
             .await
-            .expect("an embedding")
-            .into_inner();
-        assert_eq!(embedded.embedding, super::super::embedding_of(&[3, 4, 5]));
-        assert_eq!(embedded.prompt_tokens, 3);
+            .expect_err("no embedding on this wire");
+        assert_eq!(refused.code(), Code::Unimplemented);
+    }
+
+    /// An event subscription is refused, as the engine relays no KV events
+    /// on this wire; a `loads_only` one streams the load records alone.
+    #[tokio::test]
+    async fn a_loads_only_subscription_streams_the_load_records_alone() {
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_wire: SchedulerWire::Trtllm,
+                ..Default::default()
+            },
+            65_524,
+        );
+        let subscribe = |loads_only| {
+            service.subscribe_kv_events(Request::new(
+                smg_grpc_client::common_proto::SubscribeKvEventsRequest {
+                    loads_only,
+                    ..Default::default()
+                },
+            ))
+        };
+        let refused = subscribe(false)
+            .await
+            .err()
+            .expect("an event subscription is refused");
+        assert_eq!(refused.code(), Code::Unimplemented);
+        let mut records = subscribe(true).await.expect("subscribed").into_inner();
+        let batch = tokio::time::timeout(Duration::from_secs(2), records.next())
+            .await
+            .expect("a record at the first tick")
+            .expect("an item")
+            .expect("a batch");
+        assert!(batch.load.is_some_and(|load| load.load_only));
+        assert!(batch.events.is_empty());
     }
 
     /// The served worker answers this wire's health check with the status

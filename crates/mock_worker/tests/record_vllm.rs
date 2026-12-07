@@ -12,7 +12,9 @@ use mock_worker::{
     config::{Config, ReplayConfig, SchedulerWire},
     grpc, script,
 };
-use smg_grpc_client::{vllm_proto as vllm, TokenSpeedSchedulerClient, VllmEngineClient};
+use smg_grpc_client::{
+    vllm_proto as vllm, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpSocket},
@@ -210,7 +212,12 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
         server
     );
 
-    let other = start(config("the-replay", SchedulerWire::TokenSpeed, script)).await?;
+    let other = start(config(
+        "the-replay",
+        SchedulerWire::TokenSpeed,
+        script.clone(),
+    ))
+    .await?;
     let other = TokenSpeedSchedulerClient::connect(&other)
         .await
         .map_err(anyhow::Error::from_boxed)
@@ -219,6 +226,28 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
     assert!(
         format!("{stated:?}").contains("supports_vision: true"),
         "what shapes a request is the recording's on another wire: {stated:?}"
+    );
+
+    // The TensorRT-LLM wire states the recorded bounds in its own entries,
+    // whatever context length its start names.
+    let bounded = start(Config {
+        context_length: 77,
+        ..config("the-replay", SchedulerWire::Trtllm, script)
+    })
+    .await?;
+    let bounded = TrtllmServiceClient::connect(&bounded)
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("connect to the worker")?;
+    let stated = bounded.get_model_info().await.context("the model info")?;
+    assert_eq!(
+        [stated.max_input_len, stated.max_seq_len, stated.vocab_size],
+        [
+            model.max_req_input_len,
+            i32::try_from(model.max_context_length)?,
+            i32::try_from(model.vocab_size)?,
+        ],
+        "the bounds of the recording on the TensorRT-LLM wire"
     );
     Ok(())
 }
