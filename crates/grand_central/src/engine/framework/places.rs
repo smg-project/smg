@@ -21,11 +21,13 @@
 //!   the sessions rule and the placing assignment, the walk under a lifted
 //!   veto, each pass of the all-vetoed rule and the ranks. So the rule for
 //!   a pool whose every worker is vetoed steers among the places. The pass
-//!   that asks a profile's filters as one test of a row over a pair's side
-//!   opens with them too ([`held`]): it reads the rows at the places and no
-//!   other, and where it keeps one they are the rows the staged pass
-//!   leaves. A side that names its decode by number stays the staged
-//!   pass's, which counts the number among the rows it opens with.
+//!   that asks a profile's filters as one test of a row opens with them
+//!   too ([`held`]): over a pair's side, and at the opening of a single
+//!   request's stages where a whole pass handed them that test. It reads
+//!   the rows at the places and no other, and where it keeps one they are
+//!   the rows the stages leave. Where it keeps none, the stages decide. A
+//!   side that names its decode by number stays the staged pass's, which
+//!   counts the number among the rows it opens with.
 //! - **What opens a set of its own, or reads a row by its place, steps
 //!   aside** ([`stated`]): the pass that asks a profile's filters as one
 //!   test of a row over a whole pool, the draw, the
@@ -102,7 +104,8 @@ pub(super) fn rows<'a>(
 
 /// The rows of `candidates` at the places the request is held to, each
 /// with its place in the list: what the one test of a row is asked about
-/// over a pair's side held to places. They come as a set opens with them
+/// for a single request held to places, and over a pair's side held to
+/// them. They come as a set opens with them
 /// ([`open`]): in the order their host states them, ascending, each once,
 /// and a place past the list's end names no row. No row where the
 /// request states no places.

@@ -163,10 +163,11 @@ impl PoolRecords {
     /// profile that draws and whose filters the engine folds into its one
     /// test of a row, as its caller has asked ([`Engine::folds`]). The
     /// records at the places alone are written ([`Self::write_held`]). The
-    /// pass opens its set with the places, and its looks at the list read
-    /// the rows at the places alone: under such a profile neither reads a
-    /// row at no place. The engine's whole decision then runs over the
-    /// rows as it does behind the whole write ([`Self::pass`]).
+    /// pass asks its one test of the rows at the places, or opens its
+    /// stages' set with them, and its looks at the list read the rows at
+    /// the places alone: under such a profile none of them reads a row at
+    /// no place. The engine's whole decision then runs over the rows as it
+    /// does behind the whole write ([`Self::pass`]).
     ///
     /// Out of line, and handed the thread's buffers whole as [`decide`]
     /// was: a decision held to no places holds none of this, computes
