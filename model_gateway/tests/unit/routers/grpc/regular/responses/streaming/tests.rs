@@ -1443,10 +1443,14 @@ fn a_frame_of_valid_bytes_is_borrowed_and_an_invalid_one_is_replaced() {
     assert_eq!(frame.as_ref(), "data: \u{FFFD}\n\n");
 }
 
-/// Only a stored stream its client left runs the departure, so the
-/// departure's future lies in a block of its own, outside the stream's.
+/// A stream's future stays within the size measured for it. The departure
+/// that only a stored stream its client left runs is boxed, but no size in
+/// a test build shows that box today: the case tells a growth of the
+/// stream's future, not a lost box. The figure is a test build's on
+/// x86_64 Linux, and the case runs nowhere else.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
-fn a_streams_future_does_not_hold_its_departure() {
+fn a_streams_future_stays_within_its_measured_size() {
     let (tx, _rx) = mpsc::channel(1);
     let request = Arc::new(ResponsesRequest::default());
     let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
@@ -1481,7 +1485,8 @@ fn a_streams_future_does_not_hold_its_departure() {
     // the departure's future (5,504 B) takes no room beyond what the
     // stream's other states take. So the pin holds the stream's future at
     // that size: a departure that grows past that room and is awaited in
-    // place sizes the stream's future past it.
+    // place sizes the stream's future past it. A change that shrinks the
+    // future lowers the ceiling.
     let held = size_of_val(&stream);
     let departure = size_of_val(&departure);
     assert!(
