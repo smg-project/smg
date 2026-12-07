@@ -1929,7 +1929,7 @@ enum CutEnd {
     EngineError,
 }
 
-/// The generate stream's state between items.
+/// The generate stream of a choice and its state between items.
 struct Generating {
     /// The choice's share of the rank's pending prefill where this stream
     /// reads the engine itself, settled at the first token or the end.
@@ -2027,9 +2027,9 @@ impl ChoiceRelay {
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
-    streams: VecDeque<FrameStream>,
+    streams: VecDeque<Generating>,
     /// The frame stream being read.
-    current: Option<FrameStream>,
+    current: Option<Generating>,
 }
 
 impl Stream for FanOut {
@@ -2077,7 +2077,7 @@ fn choice_stream(
     stream_chunks: bool,
     cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
     index: u32,
-) -> FrameStream {
+) -> Generating {
     if choices == 1 {
         return generate_stream(from_engine, share, stream_chunks, cut, index);
     }
@@ -2093,7 +2093,7 @@ fn choice_stream(
 /// Map the engine's [`engine::GenEvent`] channel to the generate stream's
 /// frames. In streaming mode each token becomes a chunk; otherwise tokens
 /// are accumulated and only the final completion is sent. After the engine's
-/// `Done` it has dropped the sender, so the next `recv()` yields `None` and
+/// `Done` it has dropped the sender, so the next read yields `None` and
 /// the stream ends. With `cut`, the stream ends with the given status or
 /// engine-failure completion instead once the engine has produced more than
 /// the given number of tokens (the fault hook's `after_tokens`); an output no
@@ -2105,8 +2105,8 @@ fn generate_stream(
     stream_chunks: bool,
     cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
     index: u32,
-) -> FrameStream {
-    let init = Generating {
+) -> Generating {
+    Generating {
         rx,
         share,
         output_ids: Vec::new(),
@@ -2114,13 +2114,19 @@ fn generate_stream(
         cut,
         index,
         ended: false,
-    };
-    Box::pin(stream::unfold(init, |mut st| async move {
+    }
+}
+
+impl Stream for Generating {
+    type Item = Result<Frame, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let st = &mut *self;
         if st.ended {
-            return None;
+            return Poll::Ready(None);
         }
         loop {
-            match st.rx.recv().await {
+            match std::task::ready!(st.rx.poll_recv(cx)) {
                 Some(engine::GenEvent::Token {
                     token_id,
                     prompt_tokens,
@@ -2150,7 +2156,7 @@ fn generate_stream(
                             };
                             cut_total.fetch_add(1, Ordering::Relaxed);
                             st.ended = true;
-                            return Some((item, st));
+                            return Poll::Ready(Some(item));
                         }
                     }
                     if st.stream_chunks {
@@ -2162,7 +2168,7 @@ fn generate_stream(
                             logprobs: None,
                             index: st.index,
                         });
-                        return Some((Ok(chunk), st));
+                        return Poll::Ready(Some(Ok(chunk)));
                     }
                     // Non-streaming: keep accumulating until Done.
                 }
@@ -2183,12 +2189,12 @@ fn generate_stream(
                         matched_stop: None,
                         index: st.index,
                     });
-                    return Some((Ok(complete), st));
+                    return Poll::Ready(Some(Ok(complete)));
                 }
-                None => return None,
+                None => return Poll::Ready(None),
             }
         }
-    }))
+    }
 }
 
 /// The cache keys a media item's tokens by the item: the ids
