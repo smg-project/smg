@@ -74,7 +74,8 @@ use super::{
 use crate::{
     app_context::{
         worker_follower_tests::{
-            controller_config, gateway_no_controller_answers, tell_over, until_one_waits, Refusal,
+            controller_config, counted_in, each_side_is_shadowed, gateway_no_controller_answers,
+            shadowed_pair, shadows_in, side_shadows_in, tell_over, until_one_waits, Refusal, SIDES,
         },
         AppContext,
     },
@@ -2839,39 +2840,6 @@ fn counting_to(amount: u32) -> PolicySpec {
     placement::hold::limited_spec(document, limits)
 }
 
-/// What `page`, a read of a controller's admin page ([`Served::page`]),
-/// tells of the series family `family`: the sum of the family's rows that
-/// hold every label of `labels`.
-fn counted_in(page: &str, family: &str, labels: &[&str]) -> u64 {
-    let held = |row: &&str| labels.iter().all(|label| row.contains(*label));
-    let rows = page
-        .lines()
-        .filter(|row| row.starts_with(family))
-        .filter(held);
-    let count = |row: &str| -> u64 {
-        let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
-        count.expect("a series row ends in its count")
-    };
-    rows.map(count).sum()
-}
-
-/// The shadow decisions `page` tells of the first binding's `single` side
-/// ([`side_shadows_in`]).
-fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
-    side_shadows_in(page, "single", kind)
-}
-
-/// The shadow decisions `page` tells of the first binding's side `side`
-/// ([`counted_in`]): under `kind` where one is named, and else under every
-/// kind.
-fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
-    let side = format!(r#"side="{side}""#);
-    let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
-    let mut labels = vec![r#"binding="0""#, side.as_str()];
-    labels.extend(kind.as_deref());
-    counted_in(page, "smg_policy_shadow_decisions_total{", &labels)
-}
-
 /// One request of `stage`, of `asker` ([`turn_as`]), counted in `asked`.
 /// The stage must place it, whoever decides it: a refusal fails the case
 /// with the refusal's words. Says whether its controller's own answer
@@ -3177,37 +3145,12 @@ async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_requests_th
     Box::pin(a_canary_takes_its_own_requests(Draw::Header, 8457)).await;
 }
 
-/// A spec whose one `pd-pair` binding names a shadow on each side: `twin`,
-/// a twin of its live profile `live`. Where `canary` names a draw, the
-/// binding names a canary by it too: its profile `next` takes each side of
-/// the pairs that draw names, and each side's shadow is asked beside every
-/// pair the canary does not decide. Each profile takes its workers in
-/// turn. Where `epd`, the binding is under the plan `epd` instead, and its
-/// encode side runs the live profile.
+/// The spec of [`shadowed_pair`] for a stage of the pair mode, or of the
+/// encode mode where `epd`. Where `canary` names a draw, the binding's
+/// canary takes the pairs that draw names, and the spec's view lists what
+/// the draw reads.
 fn pair_shadowed_by_side(epd: bool, canary: Option<Draw>) -> PolicySpec {
-    let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
-    let on_each_side = |profile: &str| serde_json::json!({ "prefill": profile, "decode": profile });
-    let mut profiles = serde_json::json!({ "live": in_turn(), "twin": in_turn() });
-    let mut binding = serde_json::json!({
-        "match": { "model": "*" },
-        "plan": if epd { "epd" } else { "pd-pair" },
-        "profiles": on_each_side("live"),
-        "shadow": on_each_side("twin"),
-    });
-    if epd {
-        binding["profiles"]["encode"] = "live".into();
-    }
-    if let Some(by) = canary {
-        profiles["next"] = in_turn();
-        binding["canary"] = by.rule();
-        binding["canary"]["profiles"] = on_each_side("next");
-    }
-    let mut spec = serde_json::json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": profiles,
-        "bindings": [binding],
-    });
+    let mut spec = shadowed_pair(epd, canary.map(Draw::rule));
     if let Some(by) = canary {
         by.viewed_in(&mut spec);
     }
@@ -3244,30 +3187,6 @@ async fn pair_stage_under(
     };
     let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
     (served, app, stage)
-}
-
-/// The sides of a pair's first decision, as the controller's page names
-/// them.
-const SIDES: [&str; 2] = ["prefill", "decode"];
-
-/// Holds what `page` tells of each side's shadow of a pair: a side's
-/// decisions stand between `least` and `asked`, and none picked another
-/// worker or made another outcome.
-fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
-    for side in SIDES {
-        let all = side_shadows_in(page, side, None);
-        assert!(
-            (least..=asked).contains(&all),
-            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
-        );
-        let apart = ["other-target", "other-outcome"];
-        let apart = apart.map(|kind| side_shadows_in(page, side, Some(kind)));
-        assert_eq!(
-            apart,
-            [0, 0],
-            "the {side} twin picks its live side's worker"
-        );
-    }
 }
 
 /// Each side's shadow of its controller's spec is decided beside each gRPC
