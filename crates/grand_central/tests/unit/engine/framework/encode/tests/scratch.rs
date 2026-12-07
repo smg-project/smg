@@ -463,14 +463,9 @@ fn decided_widths(bed: &Bed, table: PairTable<'_>) -> (Decision, [usize; 4]) {
         .encode
         .as_deref()
         .expect("the entry leaves its side in the scratch");
-    let (encoders, decodes) = (&side.encoders, &side.decode_classes);
-    let sets = [
-        &encoders.open,
-        &encoders.member,
-        &decodes.registered,
-        &decodes.vision,
-    ];
-    (decision, sets.map(|set| set.words.len()))
+    let [open, member] = side.encoders.widths();
+    let [registered, vision] = side.decode_classes.widths();
+    (decision, [open, member, registered, vision])
 }
 
 #[test]
@@ -598,14 +593,8 @@ fn an_encode_class_equal_to_the_count_of_the_encoders_stands_in_the_bits() {
         .as_deref()
         .expect("the entry leaves its side in the scratch");
     let encoders = &side.encoders;
-    assert_eq!(
-        (
-            encoders.open.words.len(),
-            encoders.far_open.len(),
-            encoders.far_member.len()
-        ),
-        (2, 0, 0)
-    );
+    let [far_open, far_member] = encoders.far_lens();
+    assert_eq!((encoders.widths()[0], far_open, far_member), (2, 0, 0));
     // The class is a member in the bits' second word, and is read there.
     // Beside a decode that takes no image, a request that asks one of its
     // decode is left the decode's gap: an encoder serves its prefill.
@@ -659,8 +648,7 @@ fn a_tables_decode_classes_stand_in_the_tables_own_width() {
     let classes = index_of(&decodes, PairTable::new(&ends, &listed));
     assert!(classes.holds(70));
     assert!(classes.holds_vision(70));
-    let sets = [&classes.registered, &classes.vision];
-    assert_eq!(sets.map(|set| set.words.len()), [2, 2]);
+    assert_eq!(classes.widths(), [2, 2]);
     // A number above the table's count is no class of it, and no list
     // keeps it.
     let (ends, listed) = ([1], [1]);

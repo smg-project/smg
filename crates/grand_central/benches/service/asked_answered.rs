@@ -19,7 +19,7 @@
 //!   then every request is ended. The line names the requests.
 //! - `policy_asked_placing/counted/<workers>` (`--limit counted`): the
 //!   same under a spec whose admission states a limit of tokens in
-//!   `log-only`, with a budget no run spends. Each request states the size
+//!   `count-only`, with a budget no run spends. Each request states the size
 //!   of its body, and the controller charges it where it decides the ask.
 //! - `policy_asked_placing/refused/<workers>` (`--limit refused`): under a
 //!   limit of one token a minute in `enforce`. Each request states a
@@ -77,19 +77,20 @@ const BODY: u32 = 64;
 /// The controller's document of a cell under a limit: the preset's, whose
 /// first binding names an admission of one limit of tokens. Where it
 /// `refuses`, the limit is one token a minute in `enforce`, which no body
-/// of [`BODY`] tokens fits. Else it is in `log-only`, with a budget no run
+/// of [`BODY`] tokens fits. Else it is in `count-only`, with a budget no run
 /// spends.
 fn limited(refuses: bool) -> AppliedSpec {
     let (amount, mode) = if refuses {
         (1, "enforce")
     } else {
-        (u32::MAX, "log-only")
+        (u32::MAX, "count-only")
     };
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
     let mut written = serde_json::to_value(&document).expect("the document serializes");
     let limit = serde_json::json!({ "by": "admission", "tokens_per_minute": amount, "mode": mode });
-    written["admissions"] = serde_json::json!({ "batch": { "enabled": true, "limits": [limit] } });
+    written["admissions"] =
+        serde_json::json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     let document: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
     AppliedSpec::validate(&document).expect("the document validates")

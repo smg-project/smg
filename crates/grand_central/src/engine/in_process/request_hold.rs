@@ -16,7 +16,8 @@ use std::{
 };
 
 use super::{
-    place::{Ticket, Turn, Unplaced},
+    request::Ticket,
+    unplaced::{Turn, Unplaced},
     InProcess,
 };
 use crate::tracking::lease::ReleaseReason;
@@ -113,7 +114,7 @@ impl RequestHold {
     /// ticket's wait to that number. `None` for a request whose turn has
     /// not come: its ask states no ticket.
     ///
-    /// [`PlaceRequest::ticket`]: super::place::PlaceRequest::ticket
+    /// [`PlaceRequest::ticket`]: super::request::PlaceRequest::ticket
     #[inline]
     #[must_use]
     pub fn stated(&self) -> Option<Ticket> {

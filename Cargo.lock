@@ -7501,6 +7501,9 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "image",
  "jsonwebtoken",
  "k8s-openapi",
@@ -7586,6 +7589,7 @@ dependencies = [
  "wasmtime-wasi",
  "wat",
  "wfaas",
+ "x509-parser",
  "xxhash-rust",
  "zeromq",
  "zip",
@@ -7680,11 +7684,18 @@ dependencies = [
 name = "smg-gateway-api"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "futures",
+ "http",
  "k8s-openapi",
  "kube",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

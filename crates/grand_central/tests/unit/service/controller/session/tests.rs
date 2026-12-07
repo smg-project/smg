@@ -44,20 +44,22 @@ use crate::{
         controller::{
             config::Scope,
             decision_slots::tests::{followed, ready, unserved},
-            election::{tests::Said, ElectionObservation, LeasePlace},
             floor::{FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH},
             gateways::{
                 tests::{lease, PATIENT},
                 Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
-            generations::{tests::switched, Format},
             hello_pages::{
                 tests::{keyed_document, page, pin, single},
                 LEASES_MAX,
             },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
+            policy::generations::{tests::switched, Format},
             principal::{tests::told, Layer, ENTRY},
-            replication::journaled_at,
+            replication::{
+                election::{tests::Said, ElectionObservation, LeasePlace},
+                journaled_at,
+            },
             service::{Service, Shared},
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },

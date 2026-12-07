@@ -3,11 +3,12 @@
 //! and a limit's refusal under a number of the mint.
 
 use super::*;
+use crate::document::spec::TenantSpec;
 
 /// A request of a band the host's own document holds is not placed by the
 /// host where its first ask gets no answer: only its controller places
 /// it. It waits on a ticket of the host's own, whatever the admission's
-/// lines read. No controller tells that ticket's turn. Behind a refusal
+/// load limits read. No controller tells that ticket's turn. Behind a refusal
 /// that names no time it would ask again a second on, which is the
 /// admission's longest wait here: it ends there, with the admission's
 /// retry hint, and no word of it crosses the wire.
@@ -33,7 +34,8 @@ async fn a_first_ask_with_no_answer_waits_on_the_hosts_own_ticket() {
 /// close ends them. A request over the cap is shed under the admission's
 /// name, until a ticket given up frees its place. One behind the close
 /// is shed under the close's name. The close's line counts the tickets
-/// it ended, and the controller is told of none.
+/// it ended, and the controller is told of none. Each of the two sheds is
+/// the host's own answer: its page counts each once, by reason and name.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     // A window for each ask of the case: an ask with no credit sends none.
@@ -68,6 +70,12 @@ async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     let declined = shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(declined));
+    // The host answered both sheds itself, and counts each once.
+    let sheds = [
+        r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} 1"#,
+        r#"smg_policy_sheds_total{reason="policy-declined",name="admission-closed"} 1"#,
+    ];
+    assert_eq!(shed_rows(host.engine), sheds);
 }
 
 /// The host decides by itself a request its own document does not hold:
@@ -97,13 +105,55 @@ async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
     }
 }
 
-/// An admission under `log-only` holds no request. The host decides by
-/// itself a first ask of its band that got no answer.
+/// Under a document that states a tenant's highest band (`tenants`) the
+/// host's own ticket reads the band cut to it. A request that states a
+/// band above the admission's is held as one of the band it is cut to: it
+/// waits on the host's own ticket, and the host counts it once. Its frame
+/// states the band as the host stated it: the controller cuts it by its
+/// own document.
 #[tokio::test(start_paused = true)]
-async fn a_first_ask_under_a_log_only_admission_is_decided_by_the_host() {
+async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
+    let mut document = admitting("enforce");
+    let highest = TenantSpec {
+        max_priority: Some(TOP),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    document.generation = 1;
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holds(admitting("log-only")), 2, &peer);
+    let host = Host::of(engine, 2, &peer);
+    let above = PlaceRequest {
+        priority: TOP + 1,
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (sent, asked) = host.asked_beside(&mut peer, &above, busy, None).await;
+    let stated = sent.facts.expect("the request's facts").priority;
+    assert_eq!(stated, TOP + 1, "the band as the host stated it");
+    let answered = asked.place(&above).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("the host's own document holds the cut band: {answered:?}");
+    };
+    assert_ne!(ticket.id & LeaseId::OWN, 0, "a number of the host's own");
+    let mut page = String::new();
+    host.engine.render_series(&mut page);
+    let counted = "smg_policy_tenant_priority_cut_total 1\n";
+    assert!(page.contains(counted), "counted once, by the host: {page}");
+}
+
+/// An admission under `count-only` holds no request. The host decides by
+/// itself a first ask of its band that got no answer.
+#[tokio::test(start_paused = true)]
+async fn a_first_ask_under_a_count_only_admission_is_decided_by_the_host() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holds(admitting("count-only")), 2, &peer);
     let request = host.request();
     let placed = unanswered(&host, &mut peer, &request).await;
     let placement = placed.expect("the host's engine decides");
@@ -141,16 +191,16 @@ fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
     let engine = holding(true);
     assert!(engine.holds_own(), "an admission under enforce");
     assert!(!holding(false).holds_own(), "no admission");
-    assert!(!holds(admitting("log-only")).holds_own(), "log-only");
+    assert!(!holds(admitting("count-only")).holds_own(), "count-only");
     // A host that holds no request takes no admission under `enforce`:
     // the validator refuses one. Its document reads the word unset.
-    let mut stock = admitting("log-only");
+    let mut stock = admitting("count-only");
     stock.generation = 1;
     let catalog = StageRegistry::builtin().stating_priorities();
     let stock = AppliedSpec::validate_in(&stock, &catalog, &[]);
     let stock = InProcess::new(stock.expect("the document validates"));
     assert!(!stock.holds_own(), "a host that holds no request");
-    let mut next = admitting("log-only");
+    let mut next = admitting("count-only");
     next.generation = 2;
     let catalog = StageRegistry::builtin()
         .stating_priorities()
@@ -158,7 +208,7 @@ fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
-    assert!(!engine.holds_own(), "behind a document under log-only");
+    assert!(!engine.holds_own(), "behind a document under count-only");
 }
 
 /// A controller's answer to an ask that states the host's own ticket
@@ -358,7 +408,7 @@ async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hos
     let mut limited = admitting("enforce");
     let limit = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     let batch = limited.admissions.get_mut("batch").expect("the admission");
-    batch.limits = serde_json::from_value(limit).expect("a limit");
+    batch.rate_limits = serde_json::from_value(limit).expect("a limit");
     let host = Host::of(holds(limited), 2, &peer);
     // One cell of the host's, lent on every request it makes.
     let kept = Cell::new(None);

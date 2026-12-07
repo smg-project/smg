@@ -4,18 +4,23 @@
 //! kept. The spec in force gives one tenant a prefill profile of its own,
 //! and the bands over `default` another.
 //!
-//! The last five cases hold five shapes a `pd-pair` binding takes: labels
-//! of its own beside a match on the prompt's size, a shadow for each side
-//! beside such a match, such a shadow under a sessions rule, a canary's
-//! decode profile chosen by the prompt's size, and a ring on its decode
-//! side beside such a match. Each spec is checked by the gateway's own
-//! check over its own table, and pairs are placed under it.
+//! The last seven cases hold seven shapes a `pd-pair` binding takes:
+//! labels of its own beside a match on the prompt's size, a shadow for each
+//! side beside such a match, such a shadow under a sessions rule, a
+//! canary's decode profile chosen by the prompt's size, a ring on its
+//! decode side beside such a match, a routing key of its own beside such a
+//! match, and a match on the estimate of a prompt's uncached tokens. Each
+//! spec is checked by the gateway's own check over its own table, and
+//! pairs are placed under it.
 
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{Candidate, RequestFacts, Scorer, ShadowKind, ShadowSide, TieBand},
+    engine::{Candidate, InProcess, RequestFacts, Scorer, ShadowKind, ShadowSide, TieBand},
     stages::{Lifecycle, StageRegistry},
+};
+use smg_grpc_client::common_proto::{
+    kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
@@ -28,6 +33,13 @@ use crate::{
     middleware::{
         scheduler::{Class, StaticTenantPolicyResolver},
         TenantRequestMeta,
+    },
+    policies::{
+        kv_index::{
+            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+            index_backend::KvIndex,
+        },
+        EngineCaches,
     },
     routers::{
         common::{
@@ -320,14 +332,29 @@ async fn placed_pair(
     tokens: usize,
     key: Option<&str>,
 ) -> (String, String) {
+    let stated: Vec<_> = key.map(|key| ("x-talk", key)).into_iter().collect();
+    placed_stating(stage, registry, tokens, &stated).await
+}
+
+/// The prefill and the decode that one pair of `tokens` token ids is
+/// placed on, by their addresses. The request carries each value of
+/// `stated` under its header.
+async fn placed_stating(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    tokens: usize,
+    stated: &[(&'static str, &str)],
+) -> (String, String) {
     let mut ctx = pair_ctx(registry, None, None, false);
     ctx.state.preparation = Some(PreparationOutput::Generate {
         original_text: None,
         token_ids: vec![7; tokens],
     });
-    ctx.input.headers = key.map(|key| {
+    ctx.input.headers = (!stated.is_empty()).then(|| {
         let mut headers = HeaderMap::new();
-        headers.insert("x-talk", key.parse().expect("a header value"));
+        for &(name, value) in stated {
+            headers.insert(name, value.parse().expect("a header value"));
+        }
         headers
     });
     stage.execute(&mut ctx).await.expect("a pair");
@@ -568,6 +595,16 @@ async fn a_pairs_shadows_are_counted_beside_the_sides_its_sessions_rule_places()
 /// for each word of `says`: a scorer that says its word for each request it
 /// is shown ([`SaysProfile`]). What they said is handed back.
 fn host_saying(stage: &WorkerSelectionStage, text: &str, says: &[&'static str]) -> Said {
+    let (spec, said) = hosted_spec(text, says);
+    engine_on(&stage.policy_registry, spec);
+    said
+}
+
+/// The spec of `text` as a gateway checks the one it hosts
+/// (`RouterConfig::hosted_policy`), over the gateway's own table with one
+/// scorer more for each word of `says` ([`SaysProfile`]), and what those
+/// scorers said.
+fn hosted_spec(text: &str, says: &[&'static str]) -> (AppliedSpec, Said) {
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
     for &word in says {
@@ -581,8 +618,7 @@ fn host_saying(stage: &WorkerSelectionStage, text: &str, says: &[&'static str]) 
     let spec = config
         .hosted_policy(&document, &table)
         .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
-    engine_on(&stage.policy_registry, spec);
-    said
+    (spec, said)
 }
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
@@ -635,10 +671,9 @@ async fn a_canarys_pair_is_decoded_by_the_profile_of_its_own_bindings_canary() {
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size.
 /// A prompt of eight token ids or more is decoded by the hash ring, from
-/// where its key stands. A pair's binding states no routing key beside
-/// such a match, so the key is a sessions rule's: both bindings state the
-/// one rule, which reads the header `x-talk` and holds no cap. Every other
-/// profile takes its workers in turn.
+/// where its key stands. The key here is a sessions rule's, stated alike
+/// on both bindings: the one rule reads the header `x-talk` and holds no
+/// cap. Every other profile takes its workers in turn.
 fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
@@ -705,4 +740,220 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
     }
     assert_ne!(short[0], short[1], "a short prompt's decodes: {short:?}");
     assert_eq!(short[..2], short[2..], "taken in turn: {short:?}");
+}
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose two `pd-pair` bindings are told apart by the prompt's size
+/// and state a routing key each. A prompt of eight token ids or more is
+/// keyed by the header `x-talk`, and every other pair by `x-chat`. Both
+/// bindings decode by the hash ring, from where the pair's key stands, and
+/// take their prefills in turn.
+fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = |header: &str| {
+        format!(
+            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"ring"}},
+               "routing_key":{{"sources":[{{"header":"{header}"}}]}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-talk","x-chat"]}},
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
+                {{"match":{{"model":"*"}},{short}}}]}}"#,
+        long = sides("x-talk"),
+        short = sides("x-chat"),
+    );
+    host(&stage, &text);
+    (stage, registry)
+}
+
+/// A routing key that a `pd-pair` binding states beside a match on the
+/// request is read off the pair's own binding, through the stage. Each
+/// pair here carries a value under both bindings' headers. A prompt of
+/// eight token ids is decoded where the value of `x-talk` stands on the
+/// gateway's own ring of the model, and a shorter prompt where the value
+/// of `x-chat` stands: the other binding's header is no key of the pair.
+/// The sixteen keys of each binding take both decodes.
+#[tokio::test]
+async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring() {
+    let (stage, registry) = keyed_stage();
+    let ring = stage.policy_registry.hash_ring(&registry, MODEL);
+    let ring = ring.expect("the model's ring");
+    for (tokens, long) in [(8, true), (7, false)] {
+        let mut placed = Vec::new();
+        for n in 0..16 {
+            let (talk, chat) = (format!("talk-{n}"), format!("chat-{n}"));
+            let stated = [("x-talk", talk.as_str()), ("x-chat", chat.as_str())];
+            let key = if long { &talk } else { &chat };
+            let owner = ring.find_healthy_url(key, |url| DECODES.contains(&url));
+            let pair = placed_stating(&stage, &registry, tokens, &stated).await;
+            assert_eq!(Some(pair.1.as_str()), owner, "the ring's decode of {key}");
+            placed.push(pair);
+        }
+        assert_eq!(workers_of(&placed, true), 2, "the decodes: {placed:?}");
+    }
+}
+
+/// The block size of the model's index of cache events in tokens, and the
+/// bound of the first binding's estimate under [`estimating_stage`]: two
+/// blocks. The encode mode's case of the estimate takes both.
+pub(super) const BLOCK: usize = 16;
+pub(super) const BOUND: usize = 2 * BLOCK;
+
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec whose two `pd-pair` bindings are told apart by the estimate of a
+/// prompt's uncached tokens. A pair estimated at [`BOUND`] tokens or more
+/// takes the first binding, whose prefill profile says `cold`. Every other
+/// pair takes the second, whose prefill profile says `warm`. The engine is
+/// handed the model's index by [`index_handed_to`], and the index is
+/// handed back with what the two profiles said.
+fn estimating_stage() -> (
+    WorkerSelectionStage,
+    Arc<WorkerRegistry>,
+    Said,
+    Arc<KvIndex>,
+) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = |prefill: &str| {
+        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"cold":{{"score":["cold"],"pick":"best"}},
+                         "warm":{{"score":["warm"],"pick":"best"}},
+                         "second":{{"pick":"round-robin"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","uncached_tokens":{{"min":{BOUND}}}}},{cold}}},
+                {{"match":{{"model":"*"}},{warm}}}]}}"#,
+        cold = sides("cold"),
+        warm = sides("warm"),
+    );
+    let (spec, said) = hosted_spec(&text, &["cold", "warm"]);
+    let policies = &stage.policy_registry;
+    let engine = InProcess::new(spec);
+    let index = index_handed_to(&engine, policies, MODEL);
+    policies.set_engine(Box::leak(Box::new(engine)));
+    (stage, registry, said, index)
+}
+
+/// Hands `engine` the caches that a gateway's start hands its own
+/// (`AppContext::engine_caches`): the monitor of the workers' cache
+/// events, which keeps `model`'s index of chains and its block size of
+/// [`BLOCK`] tokens. The index is handed back. The encode mode's case of
+/// the estimate takes it too, so the two cases stand on one wiring.
+pub(super) fn index_handed_to(
+    engine: &InProcess,
+    policies: &PolicyRegistry,
+    model: &str,
+) -> Arc<KvIndex> {
+    let events = Arc::new(KvEventMonitor::new());
+    let index = Arc::new(KvIndex::chain());
+    events.set_index(model, Arc::clone(&index));
+    events.set_block_size(model, BLOCK);
+    let caches = EngineCaches::of(Some(events), policies.lent_cell(), false);
+    let caches = caches.expect("the monitor's caches");
+    engine.affinity().set_indexes(Arc::new(caches));
+    index
+}
+
+/// The cache events of the worker at `url` store the first block of the
+/// prompts that [`placed_pair`] sends: the index learns that the worker
+/// holds it.
+fn stores_first_block(index: &KvIndex, url: &str) {
+    stores_blocks(index, url, 1);
+}
+
+/// The cache events of the worker at `url` store the first `blocks` blocks
+/// of a prompt of the token id seven, as one chain in one event: the index
+/// learns that the worker holds them. The encode mode's case of the
+/// estimate sends such prompts too.
+pub(super) fn stores_blocks(index: &KvIndex, url: &str, blocks: i64) {
+    let held = |block_hash| KvBlock {
+        block_hash,
+        token_ids: vec![7; BLOCK],
+        block_size: i32::try_from(BLOCK).expect("a block's size"),
+        ..Default::default()
+    };
+    let stored = KvCacheEvent {
+        event_id: 1,
+        data: Some(Data::Stored(KvBlocksStored {
+            blocks: (1..=blocks).map(held).collect(),
+            ..Default::default()
+        })),
+    };
+    let batch = KvEventBatch {
+        events: vec![stored],
+        ..Default::default()
+    };
+    let mut feed = IndexFeed::new(index, url).expect("a free worker number");
+    feed.apply(index, &batch);
+}
+
+/// How long a case waits for a list's holders to be read again: the
+/// engine reads them off a table that stands for a second, and a busy
+/// machine may take longer.
+pub(super) const READ_WITHIN: Duration = Duration::from_secs(10);
+
+/// The prefill profile that decides one pair of `tokens` token ids.
+async fn decided_by(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    said: &Said,
+    tokens: usize,
+) -> Vec<&'static str> {
+    placed_pair(stage, registry, tokens, None).await;
+    said_since(said)
+}
+
+/// The estimate of a prompt's uncached tokens chooses a pair's binding,
+/// through the stage. The engine reads the estimate off the workers' cache
+/// events, over the pair's prefills. While no prefill holds a block a
+/// prompt is estimated whole: a pair at the bound takes the first binding,
+/// and a shorter one the second. A decode that stores the prompt's first
+/// block changes nothing: what a decode holds is not read. Once a
+/// prefill's events store that block the estimate is what lies past it:
+/// the pair at the bound takes the second binding, and a pair one block
+/// longer the first. The engine reads a list's holders off a table that
+/// stands for a second, so the pair at the bound is asked again until the
+/// prefill's block is read. A wait that runs out says the pair's last
+/// reading.
+#[tokio::test]
+async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
+    let (stage, registry, said, index) = estimating_stage();
+    let decided = |tokens| decided_by(&stage, &registry, &said, tokens);
+    // No prefill holds a block: a prompt is estimated whole.
+    assert_eq!(decided(BOUND).await, ["cold"], "no block is held");
+    assert_eq!(decided(BOUND - 1).await, ["warm"], "no block is held");
+    // A decode's events store the first block: nothing is read of it.
+    stores_first_block(&index, DECODES[0]);
+    assert_eq!(decided(BOUND).await, ["cold"], "a decode holds the block");
+    // A prefill's events store it: the estimate lies past the block, once
+    // the list's table of holders is read again.
+    stores_first_block(&index, PREFILLS[1]);
+    let mut last = Vec::new();
+    let read = async {
+        loop {
+            last = decided(BOUND).await;
+            if last == ["warm"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let read = tokio::time::timeout(READ_WITHIN, read).await;
+    assert!(read.is_ok(), "a prefill's block is read: last {last:?}");
+    assert_eq!(decided(BOUND + BLOCK).await, ["cold"], "one block past it");
+    assert_eq!(
+        decided(BOUND + BLOCK - 1).await,
+        ["warm"],
+        "under the bound"
+    );
 }

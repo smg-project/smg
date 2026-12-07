@@ -12,7 +12,7 @@ use crate::{
             admission::booked::tests::charged,
             limits::{Answer, TENANTS},
         },
-        in_process::place::Unplaced,
+        in_process::unplaced::Unplaced,
         records::worker_id,
     },
     tracking::{
@@ -583,7 +583,7 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
-          "limits":[{"by":"admission","tokens_per_minute":600}]}},
+          "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -597,7 +597,7 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     let lists = WorkerLists::Single(members.lent());
     let judged = || {
         let own = engine.loaded().members_of(members.lent());
-        own.lines[0].get().is_some()
+        own.load_limits[0].get().is_some()
     };
     // The words the engine keeps of its requests' charges.
     let words = || {

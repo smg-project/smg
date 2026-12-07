@@ -401,6 +401,46 @@ fn resource_identities_match_the_upstream_apis() {
         "inference.networking.k8s.io/v1"
     );
     assert_eq!(InferencePool::plural(&()), "inferencepools");
+    assert_eq!(
+        ReferenceGrant::api_version(&()),
+        "gateway.networking.k8s.io/v1beta1"
+    );
+    assert_eq!(ReferenceGrant::kind(&()), "ReferenceGrant");
+    assert_eq!(ReferenceGrant::plural(&()), "referencegrants");
+}
+
+#[test]
+fn reference_grant_reads_from_and_to_entries() {
+    const GRANT: &str = r"
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-gateway-certs
+  namespace: certs
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    namespace: ml-serving
+  to:
+  - group: ''
+    kind: Secret
+    name: shared-tls
+  - group: inference.networking.k8s.io
+    kind: InferencePool
+";
+    let grant: ReferenceGrant = serde_yaml::from_str(GRANT).unwrap();
+    assert_eq!(grant.metadata.namespace.as_deref(), Some("certs"));
+    assert_eq!(grant.spec.from.len(), 1);
+    assert_eq!(grant.spec.from[0].group, GATEWAY_API_GROUP);
+    assert_eq!(grant.spec.from[0].kind, "Gateway");
+    assert_eq!(grant.spec.from[0].namespace, "ml-serving");
+    assert_eq!(grant.spec.to.len(), 2);
+    assert_eq!(grant.spec.to[0].group, CORE_GROUP);
+    assert_eq!(grant.spec.to[0].kind, "Secret");
+    assert_eq!(grant.spec.to[0].name.as_deref(), Some("shared-tls"));
+    assert_eq!(grant.spec.to[1].group, INFERENCE_API_GROUP);
+    assert_eq!(grant.spec.to[1].name, None);
 }
 
 #[test]
@@ -589,4 +629,16 @@ fn custom_resource_definitions_generate() {
             "{kind} should declare a status subresource"
         );
     }
+    // ReferenceGrant has no status, so it declares no status subresource.
+    let grant_crd = ReferenceGrant::crd();
+    assert_eq!(grant_crd.spec.group, GATEWAY_API_GROUP);
+    assert_eq!(grant_crd.spec.names.plural, "referencegrants");
+    assert_eq!(grant_crd.spec.scope, "Namespaced");
+    let version = &grant_crd.spec.versions[0];
+    assert_eq!(version.name, "v1beta1");
+    assert!(version
+        .schema
+        .as_ref()
+        .and_then(|v| v.open_api_v3_schema.as_ref())
+        .is_none());
 }

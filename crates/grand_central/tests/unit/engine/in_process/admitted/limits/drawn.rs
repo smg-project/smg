@@ -9,16 +9,16 @@ use crate::engine::decision::ShedReason;
 /// `members` lends: its judge asks the list its word, and no draw does.
 fn judged(engine: &'static InProcess, members: &PublishedList) -> bool {
     let own = engine.loaded().members_of(members.lent());
-    own.lines[0].get().is_some()
+    own.load_limits[0].get().is_some()
 }
 
 /// A place that its picker's draw decides but for a limit says so. The
-/// engine names its profile for the call that draws a request's place,
-/// and the document asks that draw first, as under no admission. One pick
+/// engine names its profile for the call that draws a request's place, and
+/// the document asks that draw first, as under no admission. One pick
 /// decides no request of it, charged or not, and a caller that asks for
 /// picks alone is named the stage it is named under no admission. An
-/// admission that states a line beside its limits judges a request, and
-/// no draw decides its place.
+/// admission that states a load limit beside its rate limits judges a
+/// request, and no draw decides its place.
 #[test]
 fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
@@ -44,11 +44,12 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert!(!asked.picks_charged() && !asked.singles_alone());
     assert!(document.draws_charged && !document.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Drawn);
-    // A line beside the limit: the admission judges, and no draw decides.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let mut both = admitting(stock("power_of_two"), 1, lines);
+    // A load limit beside the rate limit: the admission judges, and no draw
+    // decides.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut both = admitting(stock("power_of_two"), 1, load_limits);
     for admission in both.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&both);
     let document = engine.in_force();

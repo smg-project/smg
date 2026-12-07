@@ -233,15 +233,30 @@ message Hello {
   uint32 pin_count = 9;
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
-  // No build reads it. A Hello with pages is restored whole whatever it
-  // says: what the pages list is restored, and of the gateway's single
-  // leases the controller holds that they omit, each that was dispatched
-  // is released (the inverse rule, design 4.3). One that waits for its
-  // dispatch is left to its deadline. Where a page lists a side of a pair,
-  // each dispatched side of the gateway's pairs that no page lists is
-  // released so too, the side alone. Where no page lists one, a pair's
-  // lease stays. A Hello with no page restores and releases nothing. The
-  // vetoes are no page's: `vetoes` below lists them whole.
+  // The gateway says it where this Hello and its pages state all that it
+  // holds: nothing is cut out of the list, and no request of the gateway
+  // waits on a ticket. A Hello counts no ticket, so a gateway that holds
+  // one says no such word. A Hello with pages is restored
+  // whole whatever it says: what the pages list is restored, and of the
+  // gateway's single leases the controller holds that they omit, each
+  // that was dispatched is released (the inverse rule, design 4.3). One
+  // that waits for its dispatch is left to its deadline. Where a page
+  // lists a side of a pair, or the Hello says it, each dispatched side of
+  // the gateway's pairs that no page lists is released so too, the side
+  // alone: a gateway that says it lists each pair it holds. Where neither
+  // is so, a pair's lease stays. A Hello with no page that says it on
+  // protocol 3, and counts neither a lease nor a pin, restores nothing
+  // and lets go what the controller holds of the gateway. It drops each
+  // ticket of the gateway, and then releases each dispatched side of the
+  // gateway on file, a pair's sides too: the gateway holds none of them,
+  // as a process that started again under its name holds none. A Hello
+  // with no page that does not say it restores and releases nothing, and
+  // the gateway's tickets stay: a gateway of a build before this meaning
+  // sends it so, and so does one whose list is cut short, or that holds
+  // a ticket. Neither does one on an older protocol, which counts no lease.
+  // A controller of an older build reads the word on a Hello with no page
+  // alone, and one older still reads no such word. Neither drops a ticket
+  // at it. The vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
@@ -755,8 +770,8 @@ message DecideRequest {
   // frame of a host older than the field is decided as it was. Read under a
   // spec whose binding for the frame names a target source: on a frame that
   // is decided over one list, a single request's and one that stands alone
-  // at a side's phase, and on a pair's frame at its prefill. Not read on an
-  // encode request's frame.
+  // at a side's phase, and on a pair's frame at its prefill, an encode
+  // request's too.
   //
   // A pair's frame states the one number for its two sides, and each side
   // whose profile is the plain hash ring reads it. The prefill's side counts
@@ -774,6 +789,23 @@ message DecideRequest {
   // read. Where every decode is over its thresholds and the spec steers
   // such a pool, the decode goes by load and its number is not read. The
   // pair's decode_later stands as it is stated.
+  //
+  // An encode request's frame states the one number as its pair's frame
+  // does, and it is counted so, over the pair's two lists: no encoder takes
+  // a number. A frame that states no item and holds its decode to no
+  // images is decided as a pair's frame that states the number, where a
+  // side of its binding reads the number. For any other, where its items
+  // carry a key, a side of the pair is counted by every part of the
+  // request's demands but the media's, as its decision holds that side.
+  // The decision is held to the two workers, or to the prefill alone, and
+  // places each item's encoder beside them. What that decision answers for
+  // its encoders stands as it is, and so does a gap it names over the lists
+  // whole. Any other shed of it with no endpoint, or for workers over their
+  // thresholds, is the request's shed with no endpoint under
+  // `target-worker`. Where the decode's side alone reads the number such a
+  // frame is shed so too, and nothing is decided: an encode request's
+  // decision counts no number. A controller older than this read decides
+  // such a frame as one that names no worker.
   optional uint32 named_worker = 8;
   // The request's hard demands of the worker that takes it. Absent, or with
   // no part stated, the request demands nothing and the frame is decided as
@@ -823,7 +855,7 @@ message DecideRequest {
   // arrival. A controller reads the field on such a session. A host
   // states it on an ask whose attempt is 0: a later attempt is not asked
   // of the admission. The wait's bound is the host's own: a ticket taken
-  // again waits the admission's longest wait from its own issue. The
+  // again waits its band's longest wait from its own issue. The
   // library's placing call states it for a request it asks again.
   optional fixed64 ticket = 11;
   // The size of the request's body in tokens, every prompt of it, as its

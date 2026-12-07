@@ -44,6 +44,7 @@ import asyncio
 import dataclasses
 import glob
 import importlib.util
+import ipaddress
 import json
 import logging
 import multiprocessing
@@ -51,7 +52,9 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.constrained_decoding import structural_tag_vocabulary
+from smg_grpc_servicer.hostport import host_port
 
 # The lifecycle's defaults and the switch's choices, re-exported: this
 # launcher's own documented values.
@@ -248,6 +251,8 @@ def default_kv_events_config(
     args: argparse.Namespace,
     environ: Mapping[str, str] | None = None,
     exclude: Iterable[int | None] = (),
+    *,
+    skip_multinode: bool = False,
 ) -> Any | None:
     """Turn vLLM's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None.
@@ -258,14 +263,24 @@ def default_kv_events_config(
     is importable, else the JSON form the launcher's parser takes; the ZMQ
     endpoint at a free port of this host, one per data-parallel engine (each
     publishes at the port after its predecessor's), clear of the gRPC port
-    and of ``exclude``; vLLM's own defaults for the rest (the topic).
+    and of ``exclude``; vLLM's own defaults for the rest (the topic). When
+    ``skip_multinode`` is set (the Rust servicer path), multi-node
+    data-parallel launches leave automatic publishing off unless
+    ``--kv-events-config`` is passed explicitly because remote worker nodes
+    cannot see a port probed on the leader.
     """
+    unless = (
+        (lambda: "multi-node data-parallel worker nodes run on separate hosts")
+        if (skip_multinode and _is_multinode_dp_args(args))
+        else None
+    )
     return apply_kv_events_default(
         args,
         _zmq_publisher_config,
         env_name=KV_EVENTS_ENV,
         environ=environ,
         ranks=int(getattr(args, "data_parallel_size", None) or 1),
+        unless=unless,
         exclude=exclude,
     )
 
@@ -529,26 +544,545 @@ def _fill_frontend_defaults(ns: argparse.Namespace) -> None:
             setattr(ns, field.name, None)
 
 
+@dataclasses.dataclass(frozen=True)
+class MultinodeDpPlan:
+    """Resolved cross-node data-parallel topology behind one leader Rust
+    gRPC servicer: local and remote engine cores dial ``tcp://<address>:<port>``
+    and the leader spawns only its ``data_parallel_size_local`` local ranks."""
+
+    data_parallel_size: int
+    data_parallel_size_local: int
+    data_parallel_address: str
+    data_parallel_rpc_port: int
+
+
+def _normalize_dp_address(raw: str) -> str:
+    """Validate and normalize ``--data-parallel-address`` to a bare host or IP.
+
+    Bracketed IPv6 literals (``[fd00::5]``) are validated and unbracketed so
+    vLLM's ``ParallelConfig`` / ``get_tcp_uri`` receive a bare IPv6 literal
+    while :func:`host_port` brackets it for ZMQ ``tcp://`` URLs. Schemes,
+    embedded ports, userinfo, and whitespace are refused.
+    """
+    address = raw.strip()
+    if "@" in address:
+        raise ServicerConfigError("--data-parallel-address must be a host or IP without userinfo")
+    if any(ch.isspace() for ch in address) or "/" in address:
+        raise ServicerConfigError(
+            f"--data-parallel-address must be a bare host or IP (no scheme or path), got {address!r}"
+        )
+    if "[" in address or "]" in address:
+        if not (address.startswith("[") and address.endswith("]")):
+            raise ServicerConfigError(
+                f"--data-parallel-address has malformed brackets, got {address!r}"
+            )
+        bare = address[1:-1]
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError as error:
+            raise ServicerConfigError(
+                f"--data-parallel-address bracketed value must be an IPv6 literal, got {address!r}"
+            ) from error
+        return bare
+    try:
+        ipaddress.ip_address(address)
+    except ValueError:
+        if ":" in address:
+            raise ServicerConfigError(
+                "--data-parallel-address must be a bare host or IP without a port "
+                f"(pass the port via --data-parallel-rpc-port), got {address!r}"
+            ) from None
+    return address
+
+
+def _host_flags(host: str) -> tuple[bool, bool]:
+    """Return ``(is_loopback, is_unspecified)`` for a bare IP literal or hostname."""
+    if host == "*":
+        return False, True
+    if host.lower() == "localhost":
+        return True, False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False, False
+    return addr.is_loopback, addr.is_unspecified
+
+
+def _is_multinode_dp_args(args: Any) -> bool:
+    """Whether ``args`` asks for DP ranks split across hosts
+    (``data_parallel_size_local < data_parallel_size``, or ``nnodes > 1`` with
+    ``data_parallel_size > 1`` when local size is unset)."""
+    dp_size = positive_int(getattr(args, "data_parallel_size", None)) or 1
+    if dp_size <= 1:
+        return False
+    dp_local = positive_int(getattr(args, "data_parallel_size_local", None))
+    if dp_local is not None:
+        return dp_local < dp_size
+    nnodes = positive_int(getattr(args, "nnodes", None))
+    return nnodes is not None and nnodes > 1
+
+
+def _resolve_dp_local(args: Any, dp_size: int) -> int | None:
+    """Resolve local DP rank count from ``--data-parallel-size-local`` or
+    ``--nnodes`` (when ``dp_size > 1`` and local size is unset)."""
+    raw_local = getattr(args, "data_parallel_size_local", None)
+    if raw_local is not None:
+        dp_local = positive_int(raw_local)
+        if dp_local is None:
+            raise ServicerConfigError(
+                f"--data-parallel-size-local must be a positive integer, got {raw_local!r}"
+            )
+        if dp_local > dp_size:
+            raise ServicerConfigError(
+                f"--data-parallel-size-local ({dp_local}) cannot exceed "
+                f"--data-parallel-size ({dp_size})"
+            )
+        return dp_local
+    raw_nnodes = getattr(args, "nnodes", None)
+    if raw_nnodes is None or dp_size <= 1:
+        return None
+    nnodes = positive_int(raw_nnodes)
+    if nnodes is None:
+        raise ServicerConfigError(f"--nnodes must be a positive integer, got {raw_nnodes!r}")
+    if nnodes == 1:
+        return None
+    if dp_size % nnodes == 0:
+        return dp_size // nnodes
+    if nnodes % dp_size == 0:
+        tp = positive_int(getattr(args, "tensor_parallel_size", None)) or 1
+        pp = positive_int(getattr(args, "pipeline_parallel_size", None)) or 1
+        pcp = positive_int(getattr(args, "prefill_context_parallel_size", None)) or 1
+        world_size = dp_size * tp * pp * pcp
+        if world_size % nnodes == 0:
+            return 1
+        raise ServicerConfigError(
+            f"total parallel world size (dp={dp_size} * tp={tp} * pp={pp} * pcp={pcp} = "
+            f"{world_size}) must be evenly divisible by --nnodes ({nnodes}) "
+            "(or pass --data-parallel-size-local explicitly)"
+        )
+    raise ServicerConfigError(
+        f"--data-parallel-size ({dp_size}) must be evenly divisible by --nnodes ({nnodes}) "
+        "(or pass --data-parallel-size-local explicitly)"
+    )
+
+
+def _split_tcp_host_port(endpoint: str) -> tuple[str, str | None]:
+    """Return ``(host, port)`` for a ``tcp://`` endpoint (brackets stripped for IPv6)."""
+    authority = endpoint[len("tcp://") :]
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            return authority, None
+        rest = authority[end + 1 :]
+        port = rest[1:] if rest.startswith(":") else None
+        return authority[1:end], port
+    if ":" in authority:
+        host, port = authority.rsplit(":", 1)
+        return host, port
+    return authority, None
+
+
+def _hosts_may_overlap(first: str, second: str) -> bool:
+    """Return whether two bare hosts are equal or could resolve to the same IP.
+
+    Two distinct literal IP addresses cannot collide; if either side is a
+    hostname (not a literal IP), conservatively assume it may resolve to the
+    other host without performing DNS lookups.
+    """
+    try:
+        return ipaddress.ip_address(first) == ipaddress.ip_address(second)
+    except ValueError:
+        return True
+
+
+def _check_multinode_kv_endpoint(
+    field: str,
+    endpoint: str,
+    *,
+    dp_local: int = 1,
+    handshake_endpoint: tuple[str, int] | None = None,
+    excluded_ports: tuple[int | None, ...] = (),
+) -> None:
+    """Reject KV-event publisher endpoints that cannot be bound and dialed across nodes.
+
+    vLLM's ``ZmqEventPublisher`` special-cases ``tcp://*:0`` to resolve
+    ``get_ip()`` (honoring ``VLLM_HOST_IP``), enable ``ZMQ_IPV6`` when needed,
+    bind an ephemeral port on that IP, and report the concrete
+    ``tcp://<node_ip>:<port>`` in the handshake. Non-``tcp://`` schemes,
+    missing or non-numeric ports, concrete-host port-zero endpoints (e.g.
+    ``tcp://10.0.0.8:0``, ``tcp://[fd00::5]:0``), fixed IPv6 endpoints (e.g.
+    ``tcp://[fd00::5]:5557``), fixed-port wildcards (``tcp://*:5557``,
+    ``tcp://0.0.0.0:...``, ``tcp://[::]:...``), loopback hosts, and node-local
+    schemes remain unroutable across nodes. For ``endpoint`` (PUB), concrete
+    IPv4/hostname addresses call ``PUB.connect()`` instead of ``PUB.bind()``
+    (leaving no listener for SMG's ``SUB.connect()``), whereas
+    ``replay_endpoint`` always binds across ``port .. port + dp_local - 1``
+    (which must fit in ``1..65535`` and must not collide with the leader's
+    handshake or gRPC/metrics listener ports).
+    """
+    if endpoint == "tcp://*:0":
+        return
+    guidance = (
+        'set "tcp://*:0" (with VLLM_HOST_IP if needed) so each node binds an '
+        "ephemeral port on its own reachable IP and reports it at handshake"
+    )
+    if endpoint.startswith(("ipc://", "inproc://")):
+        raise ServicerConfigError(
+            f"multi-node data parallelism cannot relay node-local --kv-events-config "
+            f"{field}={endpoint!r}; {guidance}"
+        )
+    if not endpoint.startswith("tcp://"):
+        raise ServicerConfigError(
+            f"multi-node data parallelism requires a tcp:// --kv-events-config "
+            f"{field}={endpoint!r}; {guidance}"
+        )
+    host, port = _split_tcp_host_port(endpoint)
+    is_loopback, is_unspecified = _host_flags(host)
+    if is_loopback or is_unspecified:
+        raise ServicerConfigError(
+            f"multi-node data parallelism cannot relay wildcard or loopback --kv-events-config "
+            f"{field}={endpoint!r}; {guidance}"
+        )
+    if port is None or not port.isdigit():
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} must include a numeric port 1..65535; "
+            f"{guidance}"
+        )
+    base_port = int(port)
+    if base_port == 0:
+        raise ServicerConfigError(
+            f"multi-node data parallelism cannot use ephemeral port 0 on concrete "
+            f"--kv-events-config {field}={endpoint!r} because vLLM only resolves and reports "
+            f"assigned ephemeral ports for 'tcp://*:0'; {guidance}"
+        )
+    if ":" in host:
+        raise ServicerConfigError(
+            f"multi-node data parallelism cannot relay fixed IPv6 --kv-events-config "
+            f"{field}={endpoint!r} because vLLM's ZmqEventPublisher does not enable ZMQ_IPV6 "
+            f"on fixed endpoints; {guidance}"
+        )
+    if field == "endpoint":
+        raise ServicerConfigError(
+            f"multi-node data parallelism cannot relay concrete --kv-events-config "
+            f"{field}={endpoint!r} because vLLM's ZmqEventPublisher connects instead of binding "
+            f"non-wildcard IPv4/hostname PUB endpoints (leaving no listener for SMG's SUB "
+            f"socket); {guidance}"
+        )
+    span = max(int(dp_local), 1)
+    last_port = base_port + span - 1
+    if last_port > 65535:
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} with --data-parallel-size-local "
+            f"{span} spans ports {base_port}..{last_port}, exceeding 65535; {guidance}"
+        )
+    replay_ports = range(base_port, last_port + 1)
+    if handshake_endpoint is not None:
+        leader_host, leader_port = handshake_endpoint
+        if leader_port in replay_ports and _hosts_may_overlap(host, leader_host):
+            raise ServicerConfigError(
+                f"--kv-events-config {field}={endpoint!r} (ports {base_port}..{last_port}) "
+                f"conflicts with the leader data-parallel handshake "
+                f"tcp://{host_port(leader_host, leader_port)}; "
+                f'use a distinct port or "tcp://*:0"'
+            )
+    excluded = {p for p in excluded_ports if p}
+    overlap = sorted(excluded.intersection(replay_ports))
+    if overlap:
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} (ports {base_port}..{last_port}) "
+            f"conflicts with the leader gRPC/metrics listener port(s) {overlap}; "
+            f'use a distinct port or "tcp://*:0"'
+        )
+
+
+def _validate_multinode_kv_events(
+    kv_events_config: Any,
+    *,
+    dp_local: int = 1,
+    handshake_endpoint: tuple[str, int] | None = None,
+    excluded_ports: tuple[int | None, ...] = (),
+) -> None:
+    """Validate explicit ``--kv-events-config`` on a multi-node DP launch.
+
+    Accepts disabled or non-ZMQ configs, ``endpoint="tcp://*:0"`` (vLLM's
+    native bind-and-resolve-IP mode), and ``replay_endpoint`` set to
+    ``tcp://*:0`` or a non-loopback concrete fixed IPv4/hostname ``tcp://``
+    address whose local-rank port range ``port .. port + dp_local - 1`` stays
+    within ``1..65535`` and does not collide with the leader handshake or
+    gRPC/metrics listeners. Refuses omitted or whitespace-padded endpoints,
+    fixed-port wildcards, concrete-host port ``0``, fixed IPv6 endpoints,
+    concrete IPv4/hostname PUB ``endpoint`` values, loopback hosts, node-local
+    schemes, and colliding fixed replay port ranges.
+    """
+    if kv_events_config is None:
+        return
+    cfg: Any = kv_events_config
+    if isinstance(cfg, str):
+        stripped = cfg.strip()
+        if not stripped:
+            return
+        try:
+            cfg = json.loads(stripped)
+        except ValueError:
+            return
+    if isinstance(cfg, Mapping):
+        enabled = bool(cfg.get("enable_kv_cache_events", False))
+        # vLLM's KVEventsConfig defaults `publisher` to "zmq" when omitted.
+        publisher = cfg.get("publisher", "zmq")
+        raw_endpoint = cfg.get("endpoint")
+        raw_replay_endpoint = cfg.get("replay_endpoint")
+    else:
+        enabled = bool(getattr(cfg, "enable_kv_cache_events", False))
+        publisher = getattr(cfg, "publisher", "zmq")
+        raw_endpoint = getattr(cfg, "endpoint", None)
+        raw_replay_endpoint = getattr(cfg, "replay_endpoint", None)
+    if not enabled or publisher != "zmq":
+        return
+    endpoint = str(raw_endpoint) if raw_endpoint is not None else ""
+    replay_endpoint = str(raw_replay_endpoint) if raw_replay_endpoint is not None else ""
+    if endpoint and endpoint != endpoint.strip():
+        raise ServicerConfigError(
+            f"--kv-events-config endpoint={endpoint!r} must not have leading or trailing whitespace"
+        )
+    if replay_endpoint and replay_endpoint != replay_endpoint.strip():
+        raise ServicerConfigError(
+            f"--kv-events-config replay_endpoint={replay_endpoint!r} must not have leading or "
+            "trailing whitespace"
+        )
+    if not endpoint:
+        raise ServicerConfigError(
+            "multi-node data parallelism requires an explicit --kv-events-config endpoint "
+            '(omitting it defaults to "tcp://*:5557", which is unroutable across nodes); '
+            'set "endpoint": "tcp://*:0" (with VLLM_HOST_IP if needed) so each node binds '
+            "an ephemeral port on its own reachable IP and reports it at handshake"
+        )
+    _check_multinode_kv_endpoint(
+        "endpoint",
+        endpoint,
+        dp_local=dp_local,
+        handshake_endpoint=handshake_endpoint,
+        excluded_ports=excluded_ports,
+    )
+    if replay_endpoint:
+        _check_multinode_kv_endpoint(
+            "replay_endpoint",
+            replay_endpoint,
+            dp_local=dp_local,
+            handshake_endpoint=handshake_endpoint,
+            excluded_ports=excluded_ports,
+        )
+
+
+_EC_CONSUMER_ROLES = ("ec_consumer", "ec_both")
+
+
+def _is_ec_mooncake_consumer(ec_config: Any) -> bool:
+    """Whether ``ec_config`` (a CLI JSON string, mapping, or ``ECTransferConfig``)
+    configures an ``ECMooncakeConnector`` consumer."""
+    if ec_config is None:
+        return False
+    cfg: Any = ec_config
+    if isinstance(cfg, str):
+        stripped = cfg.strip()
+        if not stripped:
+            return False
+        try:
+            cfg = json.loads(stripped)
+        except ValueError:
+            return False
+    if isinstance(cfg, Mapping):
+        connector = str(cfg.get("ec_connector") or "")
+        is_consumer = bool(cfg.get("is_ec_consumer", False)) or (
+            str(cfg.get("ec_role") or "") in _EC_CONSUMER_ROLES
+        )
+    else:
+        connector = str(getattr(cfg, "ec_connector", None) or "")
+        is_consumer = bool(getattr(cfg, "is_ec_consumer", False)) or (
+            str(getattr(cfg, "ec_role", None) or "") in _EC_CONSUMER_ROLES
+        )
+    return connector == "ECMooncakeConnector" and is_consumer
+
+
+def _validate_multinode_ec_transfer(ec_transfer_config: Any) -> None:
+    """Refuse ``ECMooncakeConnector`` consumers on multi-node DP launches.
+
+    ``ec_transfer_facts`` computes every DP rank's EC ZMQ address from the
+    leader's single ``ec_ip``, which would route remote ranks' encoder-cache
+    transfers to the leader node instead of their own host.
+    """
+    if _is_ec_mooncake_consumer(ec_transfer_config):
+        raise ServicerConfigError(
+            "multi-node data parallelism does not yet support ECMooncakeConnector consumers "
+            "(remote ranks' encoder-cache endpoints cannot be derived from the leader's ec_ip)"
+        )
+
+
+def resolve_multinode_dp(
+    args: Any,
+    *,
+    data_parallel_size: int | None = None,
+    handshake_port: int | None = None,
+    excluded_ports: tuple[int | None, ...] = (),
+    require_port: bool = True,
+) -> MultinodeDpPlan | None:
+    """Validate data-parallel flags and return a :class:`MultinodeDpPlan` when
+    DP ranks span hosts behind this leader servicer, or ``None`` for a
+    same-host launch.
+
+    Raises :class:`ServicerConfigError` on unsupported or conflicting flags
+    (external/hybrid LB, non-zero start rank on the leader, invalid local size,
+    unreachable loopback/wildcard address, unroutable ``--kv-events-config``
+    endpoints, or missing/colliding RPC port).
+    """
+    if (
+        bool(getattr(args, "data_parallel_hybrid_lb", False))
+        or bool(getattr(args, "data_parallel_external_lb", False))
+        or getattr(args, "data_parallel_rank", None) is not None
+    ):
+        raise ServicerConfigError(
+            "--data-parallel-hybrid-lb, --data-parallel-external-lb, and --data-parallel-rank "
+            "are not supported by the Rust vLLM servicer; run one gRPC servicer on the leader "
+            "node with --data-parallel-address and --data-parallel-rpc-port, and "
+            "`vllm serve --headless` on worker nodes"
+        )
+    start_rank = getattr(args, "data_parallel_start_rank", None)
+    if start_rank is not None:
+        try:
+            parsed_start = int(start_rank)
+        except (TypeError, ValueError) as error:
+            raise ServicerConfigError(
+                f"--data-parallel-start-rank must be 0 or unset on the leader, got {start_rank!r}"
+            ) from error
+        if parsed_start != 0:
+            raise ServicerConfigError(
+                f"the Rust vLLM gRPC servicer runs on the leader node "
+                f"(--data-parallel-start-rank 0 or unset, got {parsed_start}); "
+                "start worker nodes with `vllm serve --headless`"
+            )
+    dp_size = (
+        data_parallel_size
+        if data_parallel_size is not None
+        else (positive_int(getattr(args, "data_parallel_size", None)) or 1)
+    )
+    dp_local = _resolve_dp_local(args, dp_size)
+    if dp_local is None or dp_local == dp_size:
+        return None
+    node_rank = getattr(args, "node_rank", None)
+    if node_rank is not None:
+        try:
+            parsed_node_rank = int(node_rank)
+        except (TypeError, ValueError) as error:
+            raise ServicerConfigError(
+                f"--node-rank must be 0 or unset on the leader, got {node_rank!r}"
+            ) from error
+        if parsed_node_rank != 0:
+            raise ServicerConfigError(
+                f"the Rust vLLM gRPC servicer runs on the leader node "
+                f"(--node-rank 0 or unset, got {parsed_node_rank}); "
+                "start worker nodes with `vllm serve --headless`"
+            )
+    dp_backend = str(getattr(args, "data_parallel_backend", None) or "").strip().lower()
+    if dp_backend == "ray":
+        raise ServicerConfigError(
+            "--data-parallel-backend ray is not supported for multi-node data parallelism "
+            "with the Rust vLLM servicer (Ray engine actors skip the leader TCP handshake); "
+            "use --data-parallel-backend mp and start worker nodes with `vllm serve --headless`"
+        )
+
+    raw_address = str(getattr(args, "data_parallel_address", None) or "").strip()
+    if not raw_address:
+        raise ServicerConfigError(
+            f"multi-node data parallelism (--data-parallel-size-local {dp_local} < "
+            f"--data-parallel-size {dp_size}) requires a reachable non-loopback "
+            "--data-parallel-address so remote engine cores can connect"
+        )
+    address = _normalize_dp_address(raw_address)
+    is_loopback, is_unspecified = _host_flags(address)
+    if is_loopback or is_unspecified:
+        raise ServicerConfigError(
+            f"multi-node data parallelism (--data-parallel-size-local {dp_local} < "
+            f"--data-parallel-size {dp_size}) requires a reachable non-loopback "
+            f"--data-parallel-address, got {raw_address!r}"
+        )
+
+    raw_rpc_port = getattr(args, "data_parallel_rpc_port", None)
+    cli_rpc_port: int | None = None
+    if raw_rpc_port is not None:
+        cli_rpc_port = positive_int(raw_rpc_port)
+        if cli_rpc_port is None or not 1 <= cli_rpc_port <= 65535:
+            raise ServicerConfigError(
+                f"--data-parallel-rpc-port must be 1..65535, got {raw_rpc_port!r}"
+            )
+    if handshake_port is not None and cli_rpc_port is not None and handshake_port != cli_rpc_port:
+        raise ServicerConfigError(
+            f"{HANDSHAKE_PORT_ENV}={handshake_port} conflicts with --data-parallel-rpc-port "
+            f"{cli_rpc_port}; remote engine cores dial the latter"
+        )
+    rpc_port = handshake_port if handshake_port is not None else cli_rpc_port
+    if rpc_port is not None and not 1 <= rpc_port <= 65535:
+        raise ServicerConfigError(f"--data-parallel-rpc-port must be 1..65535, got {rpc_port}")
+    _validate_multinode_kv_events(
+        getattr(args, "kv_events_config", None),
+        dp_local=dp_local,
+        handshake_endpoint=(address, rpc_port) if rpc_port is not None else None,
+        excluded_ports=excluded_ports,
+    )
+    _validate_multinode_ec_transfer(getattr(args, "ec_transfer_config", None))
+
+    if rpc_port is None:
+        if not require_port:
+            return None
+        raise ServicerConfigError(
+            f"multi-node data parallelism requires --data-parallel-rpc-port (1..65535) or "
+            f"{HANDSHAKE_PORT_ENV} so remote engine cores know which port to dial"
+        )
+    if rpc_port in excluded_ports:
+        raise ServicerConfigError(
+            f"data-parallel handshake port {rpc_port} must differ from the gRPC and metrics ports"
+        )
+    return MultinodeDpPlan(
+        data_parallel_size=dp_size,
+        data_parallel_size_local=dp_local,
+        data_parallel_address=address,
+        data_parallel_rpc_port=rpc_port,
+    )
+
+
 def headless_namespace(
-    args: argparse.Namespace, *, handshake_port: int, data_parallel_size: int
+    args: argparse.Namespace,
+    *,
+    handshake_port: int,
+    data_parallel_size: int,
+    multinode_dp: MultinodeDpPlan | None = None,
 ) -> argparse.Namespace:
     """The launcher's parsed namespace re-aimed at ``vllm serve --headless``.
 
     Every engine argument stays exactly as parsed (there is no argv round
     trip, so the ``vllm serve <model> --grpc`` and ``python -m`` entrypoints
-    both work); the data-parallel group is pinned to this host and to the
-    handshake port the Rust server bound, with every engine local."""
+    both work); on a same-host launch the data-parallel group is pinned to
+    this host and to the handshake port the Rust server bound, with every
+    engine local; on a multi-node DP launch ``multinode_dp`` keeps the leader's
+    local rank count and reachable TCP address so remote worker nodes dial the
+    same handshake.
+    """
     ns = argparse.Namespace(**vars(args))
     _fill_frontend_defaults(ns)
     ns.model_tag = None  # `args.model` already carries the positional
     ns.grpc = False
     ns.headless = True
     ns.api_server_count = 0
-    ns.data_parallel_size = data_parallel_size
-    ns.data_parallel_size_local = data_parallel_size
-    ns.data_parallel_address = "127.0.0.1"
-    ns.data_parallel_rpc_port = handshake_port
-    ns.data_parallel_start_rank = None
+    if multinode_dp is not None:
+        ns.data_parallel_size = multinode_dp.data_parallel_size
+        ns.data_parallel_size_local = multinode_dp.data_parallel_size_local
+        ns.data_parallel_address = multinode_dp.data_parallel_address
+        ns.data_parallel_rpc_port = multinode_dp.data_parallel_rpc_port
+        ns.data_parallel_start_rank = 0
+    else:
+        ns.data_parallel_size = data_parallel_size
+        ns.data_parallel_size_local = data_parallel_size
+        ns.data_parallel_address = "127.0.0.1"
+        ns.data_parallel_rpc_port = handshake_port
+        ns.data_parallel_start_rank = None
     ns.data_parallel_hybrid_lb = False
     ns.data_parallel_external_lb = False
     return ns
@@ -573,7 +1107,70 @@ def launch_headless_engine(ns: argparse.Namespace) -> EngineProcess:
     return EngineProcess(process)
 
 
-def launch_engine_cores(ns: argparse.Namespace) -> EngineProcessGroup | EngineProcess:
+def _headless_config(engine_args: Any) -> Any:
+    """Build vLLM's headless ``VllmConfig`` once so rendezvous ports stay shared."""
+    from vllm.usage.usage_lib import UsageContext
+
+    return engine_args.create_engine_config(
+        usage_context=UsageContext.OPENAI_API_SERVER, headless=True
+    )
+
+
+_DP_RENDEZVOUS_REQUIRED = (
+    "data_parallel_master_ip",
+    "data_parallel_master_port",
+    "data_parallel_size",
+)
+_DP_RENDEZVOUS_OPTIONAL = (
+    "_data_parallel_master_port_list",
+    "_coord_store_port",
+)
+
+
+def _needs_dp_rendezvous(vllm_config: Any) -> bool:
+    """Whether multi-node DP ranks coordinate via a shared process group.
+
+    Mirrors vLLM's ``coordinated_dp`` gate (``dp_size > 1 and
+    model_config.is_moe``): MoE engines run ``DPEngineCoreProc`` and must
+    adopt the leader's rendezvous fields, whereas dense engines call
+    ``reconfigure_for_independent_dp_rank()`` (``dp_size=1, dp_rank=0``)
+    and expect an empty ``parallel_config`` map in INIT. Sending
+    ``data_parallel_size > 1`` to a dense engine overwrites the reset size
+    while leaving ``data_parallel_rank=0``, deadlocking distributed init.
+    """
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if int(getattr(parallel, "data_parallel_size", 1) or 1) <= 1:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    is_moe = getattr(model_config, "is_moe", None)
+    if is_moe is not None:
+        return bool(is_moe)
+    get_num_experts = getattr(model_config, "get_num_experts", None)
+    if callable(get_num_experts):
+        return int(get_num_experts()) > 0
+    return False
+
+
+def _dp_rendezvous_config(vllm_config: Any) -> dict[str, Any]:
+    """Extract the leader's data-parallel rendezvous fields to share in INIT.
+
+    Private vLLM attributes (``_data_parallel_master_port_list`` and
+    ``_coord_store_port``) are version-dependent and included only when present
+    and non-None. Port lists are copied so later mutations in vLLM cannot alter
+    the snapshot handed to the Rust servicer.
+    """
+    parallel = vllm_config.parallel_config
+    payload: dict[str, Any] = {key: getattr(parallel, key) for key in _DP_RENDEZVOUS_REQUIRED}
+    for key in _DP_RENDEZVOUS_OPTIONAL:
+        value = getattr(parallel, key, None)
+        if value is not None:
+            payload[key] = list(value) if key == "_data_parallel_master_port_list" else value
+    return payload
+
+
+def launch_engine_cores(
+    ns: argparse.Namespace, *, config: Any = None
+) -> EngineProcessGroup | EngineProcess:
     """Start the engine cores from this process, the way vLLM's headless
     launcher (``run_headless``) starts them on the head node: the headless
     engine config from the same namespace, then ``CoreEngineProcManager``
@@ -592,12 +1189,9 @@ def launch_engine_cores(ns: argparse.Namespace) -> EngineProcessGroup | EnginePr
     :func:`launch_headless_engine` unchanged.
     """
     from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.usage.usage_lib import UsageContext
 
     engine_args = AsyncEngineArgs.from_cli_args(ns)
-    vllm_config = engine_args.create_engine_config(
-        usage_context=UsageContext.OPENAI_API_SERVER, headless=True
-    )
+    vllm_config = _headless_config(engine_args) if config is None else config
     view = EngineConfigView(vllm_config)
     parallel = view.parallel
     if parallel.node_rank_within_dp > 0 or parallel.data_parallel_backend == "ray":
@@ -702,6 +1296,7 @@ class VllmLauncher(RustLauncher):
         self.vllm_config: Any = None
         self.media: Any = None
         self.encoder_budget: int = 0
+        self.multinode_launch: tuple[argparse.Namespace, Any] | None = None
 
     def warmup_inputs(self, args: argparse.Namespace, facts: Mapping[str, Any]) -> Any:
         return warmup_inputs_from_config(self.vllm_config)
@@ -714,17 +1309,27 @@ class VllmLauncher(RustLauncher):
 
     def prepare(self, args: argparse.Namespace) -> None:
         configure_logging()
+        # Reject unsupported/invalid multi-node DP flags before loading vLLM.
+        resolve_multinode_dp(args, require_port=False)
 
     def kv_events_default(
         self, args: argparse.Namespace, exclude: Iterable[int | None] = ()
     ) -> Any | None:
-        return default_kv_events_config(args, exclude=exclude)
+        return default_kv_events_config(args, exclude=exclude, skip_multinode=True)
 
     def facts(self, args: argparse.Namespace) -> dict[str, Any]:
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.usage.usage_lib import UsageContext
 
-        engine_args = AsyncEngineArgs.from_cli_args(args)
+        config_args = args
+        if _is_multinode_dp_args(args):
+            raw_dp_address = str(getattr(args, "data_parallel_address", None) or "").strip()
+            if raw_dp_address:
+                normalized = _normalize_dp_address(raw_dp_address)
+                if normalized != getattr(args, "data_parallel_address", None):
+                    config_args = argparse.Namespace(**vars(args))
+                    config_args.data_parallel_address = normalized
+        engine_args = AsyncEngineArgs.from_cli_args(config_args)
         self.vllm_config = engine_args.create_engine_config(
             usage_context=UsageContext.OPENAI_API_SERVER
         )
@@ -778,11 +1383,58 @@ class VllmLauncher(RustLauncher):
             else "off",
             settings.source if (smg_media is not None or self.media is not None) else "-",
         )
-        return {"media_processor": self.media, "smg_media_processor": smg_media}
+        extras: dict[str, Any] = {"media_processor": self.media, "smg_media_processor": smg_media}
+        if self.multinode_launch is not None:
+            _, config = self.multinode_launch
+            if _needs_dp_rendezvous(config):
+                extras["parallel_config"] = _dp_rendezvous_config(config)
+        return extras
+
+    def engine_endpoints(
+        self,
+        args: argparse.Namespace,
+        knobs: Any,
+        facts: Mapping[str, Any],
+        *,
+        listener_ports: tuple[int | None, ...],
+    ) -> tuple[str, str, int]:
+        """Resolve multi-node TCP endpoints and build the shared headless
+        config once, or fall back to the same-host ``ipc://`` wire."""
+        plan = resolve_multinode_dp(
+            args,
+            data_parallel_size=facts["data_parallel_size"],
+            handshake_port=knobs.handshake_port,
+            excluded_ports=listener_ports,
+        )
+        if plan is None:
+            self.multinode_launch = None
+            return super().engine_endpoints(
+                args,
+                knobs,
+                facts,
+                listener_ports=listener_ports,
+            )
+        _validate_multinode_ec_transfer(getattr(self.vllm_config, "ec_transfer_config", None))
+        from vllm.engine.arg_utils import AsyncEngineArgs
+
+        # Independent configs allocate independent rendezvous ports. Bind the
+        # server and launch local EngineCores from the same headless config.
+        ns = headless_namespace(
+            args,
+            handshake_port=plan.data_parallel_rpc_port,
+            data_parallel_size=plan.data_parallel_size,
+            multinode_dp=plan,
+        )
+        self.multinode_launch = ns, _headless_config(AsyncEngineArgs.from_cli_args(ns))
+        tcp_addr = f"tcp://{host_port(plan.data_parallel_address, plan.data_parallel_rpc_port)}"
+        return tcp_addr, tcp_addr, plan.data_parallel_rpc_port
 
     def launch(
         self, args: argparse.Namespace, handshake_port: int, facts: Mapping[str, Any]
     ) -> Any:
+        if self.multinode_launch is not None:
+            ns, config = self.multinode_launch
+            return launch_engine_cores(ns, config=config)
         return launch_engine_cores(
             headless_namespace(
                 args, handshake_port=handshake_port, data_parallel_size=facts["data_parallel_size"]

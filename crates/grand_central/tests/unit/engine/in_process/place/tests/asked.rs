@@ -6,7 +6,7 @@
 
 mod held;
 
-use std::{future::Future, pin::pin, task::Poll};
+use std::{future::Future, num::NonZeroU16, pin::pin, task::Poll};
 
 use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
 use tokio::time::timeout;
@@ -18,7 +18,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
         in_process::lists::WALKED,
         view::WireModes,
-        EncoderFacts, IssuedSession,
+        EncoderFacts, IssuedSession, Refusal,
     },
     service::{
         client::{
@@ -948,7 +948,7 @@ fn limited() -> InProcess {
         "admissions": { "batch": {
             "enabled": true,
             "share": 0.5,
-            "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "round_robin", "admission": "batch" }]
     }"#;

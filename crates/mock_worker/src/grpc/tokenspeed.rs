@@ -213,7 +213,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
                 named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
-                named_score_ids: req.token_ids_logprob.clone(),
+                named_score_ids: req.token_ids_logprob,
                 pin: req.data_parallel_rank,
                 rendezvous,
                 encode_items,

@@ -411,6 +411,7 @@
   {"model": "Qwen/WebWorld-32B", "also": ["WebWorld-8B", "WebWorld-14B"], "table": "qwen3", "opener": null, "after": null},
   {"model": "tencent/WeVisOne-VL-4B", "also": ["WeVisOne-VL-2B"], "table": "qwen3", "opener": null, "after": null},
   {"model": "microsoft/X-Reasoner-7B", "also": [], "table": "qwen2.5", "opener": null, "after": null},
+  {"model": "Salesforce/xLAM-2-1b-fc-r", "also": [], "table": "xlam", "opener": null, "after": null},
   {"model": "Salesforce/xRouter", "also": ["JetLM/PI-Mem-7B", "OpenMOSS-Team/Embodied_Planner-R1-Alfworld", "OpenMOSS-Team/Embodied_R1-ScienceWorld", "tencent/DRIVE-RL"], "table": "qwen2.5", "opener": null, "after": null},
   {"model": "tencent/Youtu-Parsing-Omni", "also": [], "table": "qwen3", "opener": "<|begin_of_text|>assistant\n", "after": null},
   {"model": "Zyphra/ZAYA1-74B-preview", "also": [], "table": "zaya", "opener": null, "after": null},

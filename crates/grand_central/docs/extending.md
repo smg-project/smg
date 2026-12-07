@@ -73,8 +73,8 @@ Over any other it refuses the field as not in this build.
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. |
-| `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, the spec's section `tenants`. |
+| `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, the spec's section `tenants`. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `routing_key`, and `sessions` rules of two keys on the bindings one request can be taken by, in a spec that matches on a fact of the request. |
@@ -99,19 +99,19 @@ By the first the engine over worker lists keeps a table of holders for each prof
 By the second each request states its place on a lent ring by the profile that decides it: a canary's own, and one of two ring rules for one model.
 By the third it takes each request's estimated uncached tokens, ahead of the request's binding, so a binding matches by `match.uncached_tokens`.
 
-A host that links the library runs an admission under `mode: log-only`, and under `enforce` where its catalog says `holding_requests`.
+A host that links the library runs an admission under `mode: count-only`, and under `enforce` where its catalog says `holding_requests`.
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
-  `InProcess::admission_lines` tells each line's use, its limit and the workers it counts.
-  `InProcess::render_series` writes both as a scrape's text, and the engine logs a line's turns.
+  `InProcess::admission_load_limits` tells each load limit's use, its ceiling and the workers it counts.
+  `InProcess::render_series` writes both as a scrape's text, and the engine logs a load limit's turns.
 
 - A placing call judges its request once, at its first ask.
   A stage may place a request, or ask a decision, from inside a decision of its thread.
   Such a request is judged at the first ask of its own call.
 
 - A limit charges a request ahead of its admission's judge and hold, in the same call and once.
-  `InProcess::render_series` writes a limit's two families beside the others.
+  `InProcess::render_series` writes a limit's three families beside the others.
   The engine's sweep drops the counters that have filled again, and says a limit's warnings.
 
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
@@ -136,6 +136,8 @@ This holds there in this build:
   Its binding names no admission, or one whose limits count no token.
   It keeps its pick or its draw ahead of a request's making, and holds no lease for the limit.
 
+- A request that follows its key's settled pin ahead of its making is one of them: its binding names no admission that is on.
+
 - The charge of a single request is kept under its seed until that end.
   A host that makes its own requests states a seed of its own for each, `RequestFacts::seed`: two requests under one seed at once share one record.
 
@@ -149,32 +151,34 @@ This holds there in this build:
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
-  Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
+  Under `count-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
+  Nor is it charged a token at its decision: that call states no size of its body.
+  So no budget of tokens takes anything of it, of every kind or of one.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.
 
 - A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged or charged.
 
-- The engine's own task feeds the lines each load snapshot.
-  Where a host does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask.
-  A request of a held band soon counts as `would-hold` there, or waits out its ticket under `enforce`.
+- The engine's own task feeds the load limits each load snapshot.
+  Where a host does not spawn it, a load limit that reads a `load.` name takes no report behind its list's first ask.
+  A held band's request soon counts as `would-hold` there, or waits out its ticket under `enforce`.
 
-- A line lets a send go where its request ends, and the request's placement tells that end.
+- A load limit lets a send go where its request ends, and the request's placement tells that end.
   A placement tells it by the outcome its host reports, and by its drop where its host reported none.
 
 - A host keeps a request's placement, or the load guard that holds it, until the request has ended.
-  A placement dropped at its send ends the send there, and the line then reads less than its workers hold.
+  A placement dropped at its send ends the send there, and the load limit then reads less than its workers hold.
 
-- A host that says no word of its request tells no end: its lines count each send until a report states it.
-  So does a line whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
+- A host that says no word of its request tells no end: its load limits count each send until a report states it.
+  So does a load limit whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
 
 - A sessions rule can keep a pick from its profile (`rule_placed: untold`).
-  No end is told of such a pick: its line counts it until a report states it.
+  Such a pick leaves its load limit at its request's end too: the admissions count it in a tally of their own.
 
-- A worker list's lines are those of the model the list was first asked for.
+- A worker list's load limits are those of the model the list was first asked for.
   A request of another model over the same list is not judged.
 
 A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it.

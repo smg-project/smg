@@ -24,152 +24,161 @@
 //! `--workers` is the list's size: every worker is ready and has a load
 //! report. `--publish-ms N` publishes the reports again, as a new snapshot,
 //! every `N` milliseconds while the timed decisions run; `0`, the default,
-//! publishes once. `--overloaded 1` puts every worker over its
-//! overload threshold, so the list admits no worker, and gives each worker
-//! requests in flight: its place plus one, the middle worker none, so the
-//! rule for such a list has loads to steer by. `--unready N` takes the
-//! list's last `N` workers out of service: the list then holds a worker
-//! that publishes a veto, so it does not rest, and a decision reads every
-//! worker it asks about. A single request's cell alone takes the switch,
-//! and a run under an `N` over 0 says `N` on its row. `--refused limit` puts every
-//! prefill of a pair's cell at its host's admission limit, and `--refused
-//! partners` takes its every decode out of service: each decision is then
-//! refused, and a turn refused that way counts. `--refused overload` puts
-//! its every decode over its thresholds under a binding that sheds such a
-//! list: each request is then shed as saturated. `--refused outage` takes
-//! its every decode out of service under such a binding: each request is
-//! then shed with no endpoint. `--no-room N` leaves the last `N` decodes of
-//! a pair's cell with no room at their host's gate: each pair then goes to
-//! a decode that has one. `--live-gates 1` has a pair's host read each
-//! place's worker at every answer of its gate. `--classes 2` pairs each
-//! prefill of a pair's cell with the decodes of its own parity: two
-//! partner classes a side. `--shadow twin` names a
-//! copy of the cell's profile as its binding's shadow, so each decision is
-//! followed by its shadow profile's. On a pair's cell and on an encode
-//! request's it names a copy of each side's profile as that side's
-//! shadow. `--shadow other` names that
-//! shadow at
-//! a binding of another model: the cell's decisions then have no shadow,
-//! under a document that names one. `--canary N` names a copy of the
-//! cell's profile as its binding's canary, for `N` in a hundred of the
-//! cell's requests: no request of the cell is then answered by one pick.
-//! Under a pair's cell the canary names a copy of each side's profile.
-//! `--admission held` has the cell's binding name an admission that is on
-//! under `log-only` and holds the band of the cell's requests, with its
-//! gate open: each request is judged and counted, and placed at once.
+//! publishes once. `--overloaded 1` puts every worker over its overload
+//! threshold, so the list admits no worker, and gives each worker requests
+//! in flight: its place plus one, the middle worker none, so the rule for
+//! such a list has loads to steer by. `--new-keys 1` has each request of
+//! the keyed placing call (`--entry place_keyed`) state a key of its own,
+//! its seed's digits: past the list's untimed first requests each is its
+//! session's first. `--key-body 1` has each request of that call state the
+//! size of its body, as a gateway does under a limit of tokens: a limit
+//! that states an input kind then charges it by an estimate, which reads
+//! the naming that a key's pin spares a request of no stated size.
+//! `--unready N` takes the list's last `N` workers out of
+//! service: the list then holds a worker that publishes a veto, so it does
+//! not rest, and a decision reads every worker it asks about. A single
+//! request's cell alone takes the switch, and a run under an `N` over 0
+//! says `N` on its row. `--refused limit` puts every prefill of a pair's
+//! cell at its host's admission limit, and `--refused partners` takes its
+//! every decode out of service: each decision is then refused, and a turn
+//! refused that way counts. `--refused overload` puts its every decode over
+//! its thresholds under a binding that sheds such a list: each request is
+//! then shed as saturated. `--refused outage` takes its every decode out of
+//! service under such a binding: each request is then shed with no
+//! endpoint. `--no-room N` leaves the last `N` decodes of a pair's cell
+//! with no room at their host's gate: each pair then goes to a decode that
+//! has one. `--live-gates 1` has a pair's host read each place's worker at
+//! every answer of its gate. `--classes 2` pairs each prefill of a pair's
+//! cell with the decodes of its own parity: two partner classes a side.
+//! `--shadow twin` names a copy of the cell's profile as its binding's
+//! shadow, so each decision is followed by its shadow profile's. On a
+//! pair's cell and on an encode request's it names a copy of each side's
+//! profile as that side's shadow. `--shadow other` names that shadow at a
+//! binding of another model: the cell's decisions then have no shadow,
+//! under a document that names one. `--canary N` names a copy of the cell's
+//! profile as its binding's canary, for `N` in a hundred of the cell's
+//! requests: no request of the cell is then answered by one pick. Under a
+//! pair's cell the canary names a copy of each side's profile. `--admission
+//! held` has the cell's binding name an admission that is on under
+//! `count-only` and holds the band of the cell's requests, with its gate
+//! open: each request is judged and counted, and placed at once.
 //! `--admission unheld` names one that holds no band of theirs.
 //! `--admission enforced` names one under `enforce` that holds their band,
-//! under a host that holds requests: with its gate open each request
-//! books its part and is placed at once (the bench's `admitted` file).
+//! under a host that holds requests: with its gate open each request books
+//! its part and is placed at once (the bench's `admitted` file).
 //! `--admission enforced-unheld` names one under `enforce` that holds no
-//! band of theirs.
-//! `--admission enforced-issue` and `--admission enforced-turn` time a
-//! ticket under such an admission, whose one line a single request fills:
-//! a request that takes a ticket and gives it up, and a ticket's turn
-//! taken up. One caller asks the one call (`--entry place`) of a single
-//! request's cell.
-//! `--admission shared` names one under `log-only` at a `share` under 1
-//! that holds their band: each request books its part as under `enforced`.
-//! `--admission shared-unheld` names that one where it holds no band of
-//! theirs.
-//! `--admission elsewhere` names `unheld`'s at a binding of another model,
-//! ahead of the cell's own, which names none: a single request's cell or
-//! an encode request's.
-//! `--admission elsewhere-encoders` is that run with a line of the other
-//! model's encoders.
-//! `--line tokens` has each line of that admission read the tokens of its
-//! side's sends in the place of their number, and `--line uncached` the
-//! tokens left to prefill: a held request is then sized by its estimate,
-//! inside its decision's naming (a single request's cell).
+//! band of theirs. `--admission enforced-issue` and `--admission
+//! enforced-turn` time a ticket under such an admission, whose one load
+//! limit a single request fills: a request that takes a ticket and gives it
+//! up, and a ticket's turn taken up. `--admission enforced-stopped` times
+//! an order that is woken while that load limit is full, and stops at its
+//! first ticket. One caller asks the one call (`--entry
+//! place`) of a single request's cell. `--bands 1` has the admission of
+//! such a run list an entry of `bands` for the requests' band, with a cap
+//! and a longest wait of its own: each ticket then reads its entry's words
+//! and is counted under its entry. `--bands 2` has that entry state the age
+//! at which its first ticket is starved too: no ticket of the run waits so
+//! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
+//! filing takes a look at its part, and an order that stops reads on
+//! through its first ticket's band. `--reserve 1` has an admission that
+//! holds the requests' band list an entry of `bands` over that band, which
+//! reserves a quarter of every load limit: each request is then judged
+//! under its band's own ceiling. `--reserve 2` has that entry list the
+//! band under the requests' instead: each request then reads its level
+//! and the load limit's own ceiling. `--admission shared` names one under
+//! `count-only` at a `share` under 1 that holds their band: each request
+//! books its part as under `enforced`. `--admission shared-unheld` names
+//! that one where it holds no band of theirs. `--admission elsewhere` names
+//! `unheld`'s at a binding of another model, ahead of the cell's own, which
+//! names none: a single request's cell or an encode request's. `--admission
+//! elsewhere-encoders` is that run with a load limit of the other model's
+//! encoders. `--line tokens` has each load limit of that admission read the
+//! tokens of its side's sends in the place of their number, and `--line
+//! uncached` the tokens left to prefill: a held request is then sized by
+//! its estimate, inside its decision's naming (a single request's cell).
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no counted run reaches:
 //! each request is charged in its one counter and placed, and trued up at
-//! its end by the tokens that end states. `--limit-tokens 0` has each
-//! limit state its requests alone: no request is trued up.
-//! `--end-tokens N` has each end state `N` tokens of its prompt, where it
-//! states 1,024. Under `--end-tokens 0` an end states no count: a request
-//! under a limit of tokens is charged, and its end moves no counter.
-//! `--limit-elsewhere 1` names the limit's admission at a binding of
-//! another model, ahead of the cell's own, which names none: no limit
-//! charges a request of the run. Beside `--admission` the cell's own
-//! binding names the admission of the lines, which states no limit.
-//! `--limit tenant`
-//! states the limit by tenant, and each request of the placing call
-//! states one of 1,024 tenants by its turn's seed (`--entry place` alone).
-//! `--limit no-tenant` states the same limit over requests that state no
-//! tenant: each passes it uncounted. With no `--admission` the admission
-//! states the limit and no line. `--limit both` states two limits, one by
-//! admission and one by tenant, over requests that each state a tenant.
-//! `--limit-mode enforce` writes each limit in `enforce`: a request is
-//! looked at in each, under their locks held together, and charged.
-//! `--limit-mode refused` writes each in `enforce` with one request a
-//! minute: every request behind a budget's first is shed under the limits'
-//! name, and a turn answered so counts (`--entry place` alone).
-//! `--labels N` has the cell's binding list one label, which the first
-//! worker of each `N` of the list carries: each request is then held to
-//! those workers. Under the cells `round_robin`, `random` and
-//! `passthrough` one pick among them answers a plain request of the
-//! placing call (`--entry place`). Under any other cell, and by the
-//! host's own entry, the request is made. `0`, the
-//! default, lists none, and a run under an `N` over 0 says `N` on its
-//! row. A single request's cell, a pair's and an encode request's take the
-//! switch: on a pair's cell the first worker of each `N` of each of its two
-//! lists carries the label, and each side is held to those, and an encode
-//! request's cell does the same over its three lists. `--labels-at K` has the
-//! document's binding at `K`, counted from 0, list that label in the place
-//! of the cell's own: the cell's requests are then held to no label, under
-//! a document that holds one. A single request's cell alone takes that
-//! switch. Under `--other-models 1` the binding at 0 is
-//! the other model's. In the cell `power_of_two_by_size` the binding at 1
-//! is the one behind the binding that asks a prompt's size: a turn could
-//! take it, and none does.
-//! `--other-models N` states `N` other
-//! models ahead of the cell's own, each bound to a copy of the cell's
-//! profile under a name of its own: the document then holds `N` more
-//! profiles, as one that gives each model a profile does. No request
-//! names one of them: the cell's own binding, of every model, stands
-//! behind them. Each one's id is as long as the cell's own, up to
-//! 100,000 of them: a lookup that compares two ids reads their letters.
-//! `--other-profile NAME` binds each of them to the profile of the stock
-//! spec `NAME` in the place of that copy: the cell then stands beside a
-//! place of another kind.
-//! A cell the engine picks alone for finds its binding once a list: a
-//! timed decision that keeps that pick looks no binding up. A call that
-//! decides again looks one up, as under `--entry place_held` where the
-//! rule refuses the first pick. So does a call that states a rule under
-//! a document one of whose pickers takes turns: it reads its own
-//! picker's word by its binding.
-//! A single request's cell alone takes the switch, and a run under an
-//! `N` over 0 says `N` on its row.
-//! `--runtimes N` has the host state a
-//! fact of each worker beside its object: the number of one of `N` runtimes
-//! by the worker's place, as a gateway that dials several runtimes states
-//! it; `0`, the default, states nothing. The two cells named `on_runtime`
-//! hold each request to the first runtime, and state two runtimes where
-//! the run names no count: half the list then takes the request, and
-//! under `--runtimes 1` the whole list does.
-//! The cells named `..._retry` state each request's second attempt and the
-//! worker its first went to, one of the list's by the turn. No such
+//! its end by the tokens that end states. `--limit-tokens 0` has each limit
+//! state its requests alone: no request is trued up. `--limit-kinds 1` has
+//! each limit state a budget for each kind of token too, of an amount no
+//! counted run reaches: a request is charged in a counter of five numbers,
+//! and its end corrects each kind's. `--end-tokens N` has each end state
+//! `N` tokens of its prompt, where it states 1,024. Under `--end-tokens 0`
+//! an end states no count: a request under a limit of tokens is charged,
+//! and its end moves no counter. `--limit-elsewhere 1` names the limit's
+//! admission at a binding of another model, ahead of the cell's own, which
+//! names none: no limit charges a request of the run. Beside `--admission`
+//! the cell's own binding names the admission of the load limits, which
+//! states no rate limit. `--limit tenant` states the limit by tenant, and
+//! each request of the placing call states one of 1,024 tenants by its
+//! turn's seed (`--entry place` alone). `--limit no-tenant` states the same
+//! limit over requests that state no tenant: each passes it uncounted. With
+//! no `--admission` the admission states the rate limit and no load limit.
+//! `--limit both` states two limits, one by admission and one by tenant,
+//! over requests that each state a tenant. `--limit-mode enforce` writes
+//! each limit in `enforce`: a request is looked at in each, under their
+//! locks held together, and charged. `--limit-mode refused` writes each in
+//! `enforce` with one request a minute: every request behind a budget's
+//! first is shed under the limits' name, and a turn answered so counts
+//! (`--entry place` alone). `--labels N` has the cell's binding list one
+//! label, which the first worker of each `N` of the list carries: each
+//! request is then held to those workers. Under the cells `round_robin`,
+//! `random` and `passthrough` one pick among them answers a plain request
+//! of the placing call (`--entry place`). Under any other cell, and by the
+//! host's own entry, the request is made. `0`, the default, lists none, and
+//! a run under an `N` over 0 says `N` on its row. A single request's cell,
+//! a pair's and an encode request's take the switch: on a pair's cell the
+//! first worker of each `N` of each of its two lists carries the label, and
+//! each side is held to those, and an encode request's cell does the same
+//! over its three lists. `--labels-at K` has the document's binding at `K`,
+//! counted from 0, list that label in the place of the cell's own: the
+//! cell's requests are then held to no label, under a document that holds
+//! one. A single request's cell alone takes that switch. Under
+//! `--other-models 1` the binding at 0 is the other model's. In the cell
+//! `power_of_two_by_size` the binding at 1 is the one behind the binding
+//! that asks a prompt's size: a turn could take it, and none does.
+//! `--other-models N` states `N` other models ahead of the cell's own, each
+//! bound to a copy of the cell's profile under a name of its own: the
+//! document then holds `N` more profiles, as one that gives each model a
+//! profile does. No request names one of them: the cell's own binding, of
+//! every model, stands behind them. Each one's id is as long as the cell's
+//! own, up to 100,000 of them: a lookup that compares two ids reads their
+//! letters. `--other-profile NAME` binds each of them to the profile of the
+//! stock spec `NAME` in the place of that copy: the cell then stands beside
+//! a place of another kind. A cell the engine picks alone for finds its
+//! binding once a list: a timed decision that keeps that pick looks no
+//! binding up. A call that decides again looks one up, as under `--entry
+//! place_held` where the rule refuses the first pick. So does a call that
+//! states a rule under a document one of whose pickers takes turns: it
+//! reads its own picker's word by its binding. A single request's cell
+//! alone takes the switch, and a run under an `N` over 0 says `N` on its
+//! row. `--runtimes N` has the host state a fact of each worker beside its
+//! object: the number of one of `N` runtimes by the worker's place, as a
+//! gateway that dials several runtimes states it; `0`, the default, states
+//! nothing. The two cells named `on_runtime` hold each request to the first
+//! runtime, and state two runtimes where the run names no count: half the
+//! list then takes the request, and under `--runtimes 1` the whole list
+//! does. The cells named `..._retry` state each request's second attempt
+//! and the worker its first went to, one of the list's by the turn. No such
 //! request is plain: each is made and decided among the workers it has not
 //! tried. `power_of_two_retry_beside_rotation` decides that retry under a
 //! document that also binds another model to a profile of the rotation.
 //! `--engines 2` builds a second engine under the cell's document, and each
 //! turn asks it one word of that document ahead of its decision: a caller's
 //! thread then asks two engines by turns, and reads each one's document
-//! anew at each turn. A pair's cell and an encode request's take one engine,
-//! and a cell whose callers make turns of their own refuses the switch.
-//! `--lists 2` publishes the cell's workers a second time, as a list of its
-//! own, and each turn asks the engine a decision over that list ahead of its
-//! own: a caller's thread then turns between two lists, and the rows it
-//! wrote whole for one are not the other's. At the engine's own entry
-//! alone, and on no cell whose callers make turns of their own.
+//! anew at each turn. A pair's cell and an encode request's take one
+//! engine, and a cell whose callers make turns of their own refuses the
+//! switch. `--lists 2` publishes the cell's workers a second time, as a
+//! list of its own, and each turn asks the engine a decision over that list
+//! ahead of its own: a caller's thread then turns between two lists, and
+//! the rows it wrote whole for one are not the other's. At the engine's own
+//! entry alone, and on no cell whose callers make turns of their own.
 //! `--holders N` has the index of a cell named `held` hold the head alone,
 //! for the list's first `N` workers, and no conversation: each turn is then
 //! named those `N` workers. `0`, the default, holds every conversation and
-//! the head for every worker.
-//! `--callers` threads each
-//! make `--decisions` timed decisions behind untimed first ones. The result
-//! is one line.
+//! the head for every worker. `--callers` threads each make `--decisions`
+//! timed decisions behind untimed first ones. The result is one line.
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
@@ -393,6 +402,21 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell whose turns each state the size of their body,
+    // as a gateway states it under a limit of tokens. The one call alone
+    // takes that word (`--entry place`). Under a limit that states an input
+    // kind (`--limit admission --limit-kinds 1`) each turn is charged inside
+    // its decision, by the estimate of its cached part: the count beside the
+    // same run with no `--limit-kinds` is what the estimate costs a turn.
+    Cell {
+        name: "cache_aware_body",
+        document: || preset("cache_aware"),
+        behind: conversations::lends,
+        caller: Some(conversations::caller_sized),
+        fits: fits_the_one_call,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The `cache_aware_by_size` cell where the binding that asks names a
     // profile that reads holders by rows of its own. The preset's own
     // binding stands later, so each turn is named its holders from the
@@ -553,6 +577,22 @@ const CELLS: &[Cell] = &[
         request: session,
         ..Cell::PLAIN
     },
+    // The `cache_aware_sessions` cell on a host that lends a token tree. A
+    // pinned key's request is kept from the profile there too, and named
+    // no holder. By the keyed call with `--key-body 1`, under a limit that
+    // states an input kind (`--limit admission --limit-kinds 1`), it is
+    // charged by the estimate of its cached part: that reads the tree's
+    // match of its prompt, the naming its pin spares it otherwise.
+    Cell {
+        name: "cache_aware_sessions_lent",
+        document: || sessions_over("cache_aware", RulePlaced::Untold),
+        behind: |engine| {
+            sessions(engine);
+            conversations::lends(engine);
+        },
+        request: session,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_sessions_told",
         document: || sessions_over("cache_aware", RulePlaced::Told),
@@ -673,6 +713,16 @@ const CELLS: &[Cell] = &[
         validated: host::validated,
         ..Cell::PLAIN
     },
+    // A host's scorer that places a keyed request by itself in the place
+    // of the hash ring's, written with the walk that has no bound: the
+    // engine reaches it through the walk held to its most, as provided.
+    Cell {
+        name: "host_owner",
+        document: || host::owner(preset("consistent_hashing")),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "host_picker",
         document: || host::picker(preset("consistent_hashing"), host::SILENT_PICKER),
@@ -725,6 +775,17 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "least_load_ring_canary",
         document: ring_canary,
+        ..Cell::PLAIN
+    },
+    // The manual preset with a request of a session that comes back, one
+    // of 4,096: its rule follows the key's pin. Through the one call with
+    // the key under its header (`--entry place_keyed`) the engine derives
+    // the key itself, as a gateway's request states it.
+    Cell {
+        name: "manual",
+        document: || preset("manual"),
+        behind: sessions,
+        request: session,
         ..Cell::PLAIN
     },
     // The manual preset with a request that states no key: its rule places
@@ -901,9 +962,11 @@ const CELLS: &[Cell] = &[
     // A pair whose two sides draw under `random`. Each side's draw is its
     // pass's, so a request that states nothing beside its two lists is
     // decided by its draws where its records rest. With `--no-room 1`, a
-    // place its host's gate refuses, or `--classes 2`, two partner classes
-    // a side, no draw decides the pair: what such a pair pays for the
-    // draw's question is its count on a change less its count on main.
+    // place its host's gate refuses, the draws decide the pair where they
+    // name no record of that place, and the whole pass decides it behind
+    // a draw that does. With `--classes 2`, two partner classes a side, no
+    // draw decides the pair: what such a pair pays for the draw's question
+    // is its count on a change less its count on main.
     Cell {
         name: "pair_random",
         document: || pair::of("random"),
@@ -1716,6 +1779,20 @@ fn session_key(seed: u64) -> &'static str {
     &sessions[(seed % sessions.len() as u64) as usize].0
 }
 
+/// A routing key of a request's own (`--new-keys 1`): the sixteen
+/// hexadecimal digits of `seed`, written into `digits`. A turn whose seed
+/// no earlier turn took states its session's first request. The list's
+/// untimed first requests take the seeds of a caller's first turns, and
+/// every later turn has a seed of its own.
+fn seed_digits(seed: u64, digits: &mut [u8; 16]) -> &str {
+    for (at, digit) in digits.iter_mut().enumerate() {
+        let nibble = (seed >> (60 - 4 * at)) & 0xf;
+        *digit = b"0123456789abcdef"[nibble as usize];
+    }
+    // Sixteen ASCII digits: the conversion cannot fail.
+    std::str::from_utf8(digits).unwrap_or_default()
+}
+
 /// [`plain`]'s request with a routing key of its own, by its seed: the
 /// first request of its key where no earlier request took the seed.
 fn first_of_its_key(seed: u64) -> Request<'static> {
@@ -1880,13 +1957,27 @@ struct Run {
     /// its issue or its turn.
     ticketed: admitted::Ticketed,
     /// Whether the cell's admission states a `share` under 1, under
-    /// `log-only`.
+    /// `count-only`.
     shared: bool,
     /// Whether a binding of another model names the cell's admission, and
     /// the cell's own names none.
     elsewhere: bool,
-    /// Whether that other model's admission keeps a line of its encoders.
+    /// Whether that other model's admission keeps a load limit of its encoders.
     elsewhere_encoders: bool,
+    /// Whether the admission of a run that times a ticket lists an entry
+    /// of `bands` for the band of the cell's requests: the bench's
+    /// `admitted` file reads it.
+    bands: bool,
+    /// Whether that entry states the age at which its first ticket is
+    /// starved, too (`--bands 2`).
+    ages: bool,
+    /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
+    /// under `--bands 2`.
+    first_fit: bool,
+    /// Where the cell's admission lists an entry of `bands` that reserves a
+    /// share of every load limit: 1 over the band of the cell's requests,
+    /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
+    reserve: u8,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1907,6 +1998,9 @@ struct Run {
     /// with no conversation stored; `0` stores every conversation, and the
     /// head for every worker: the bench's `conversations` file reads it.
     holders: usize,
+    /// Whether each request of the keyed placing call states the size of
+    /// its body.
+    key_body: bool,
     /// How many workers of the list share one that carries the label the
     /// cell's binding lists, the first of each so many; `0` lists none.
     labels: usize,
@@ -1924,12 +2018,15 @@ struct Run {
     /// Whether each limit the cell's admission states names an amount of
     /// tokens beside its requests: the bench's `admitted` file reads it.
     limit_tokens: bool,
+    /// Whether each limit the cell's admission states names a budget for
+    /// each kind of token too: the bench's `admitted` file reads it.
+    limit_kinds: bool,
     /// Whether a binding of another model names the admission that states
     /// the cell's limit, and the cell's own names none: no limit charges a
     /// request of the run.
     limit_elsewhere: bool,
-    /// The term that each line of the cell's admission reads of its side's
-    /// sends: the bench's `admitted` file reads it.
+    /// The term that each load limit of the cell's admission reads of its
+    /// side's sends: the bench's `admitted` file reads it.
     line: admitted::Term,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
@@ -1937,6 +2034,9 @@ struct Run {
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
+    /// Whether each request of the keyed placing call states a key of its
+    /// own, its seed's digits: each is then its session's first request.
+    new_keys: bool,
     /// How many decodes at the end of a pair's cell have no room at their
     /// host's gate: the bench's `pair` file reads it.
     no_room: usize,
@@ -1973,6 +2073,10 @@ fn run() -> Run {
         shared: false,
         elsewhere: false,
         elsewhere_encoders: false,
+        bands: false,
+        ages: false,
+        first_fit: false,
+        reserve: 0,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1982,15 +2086,18 @@ fn run() -> Run {
         engines: 1,
         entry: "decide_at".to_owned(),
         holders: 0,
+        key_body: false,
         labels: 0,
         labels_at: None,
         limit: None,
         limit_mode: admitted::Mode::Counted,
         limit_tokens: true,
+        limit_kinds: false,
         limit_elsewhere: false,
         line: admitted::Term::Requests,
         lists: 1,
         live_gates: false,
+        new_keys: false,
         no_room: 0,
         other_models: 0,
         other_profile: None,
@@ -2018,13 +2125,16 @@ fn run() -> Run {
                 run.elsewhere = value.starts_with("elsewhere");
                 run.elsewhere_encoders = value == "elsewhere-encoders";
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
-                        Some(true)
-                    }
+                    "held" | "enforced" | "shared" => Some(true),
+                    _ if run.ticketed != admitted::Ticketed::No => Some(true),
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     "elsewhere" | "elsewhere-encoders" => Some(false),
                     other => panic!("no admission {other}"),
                 };
+            }
+            "--bands" => {
+                let entry = number();
+                (run.bands, run.ages, run.first_fit) = (entry != 0, entry >= 2, entry == 3);
             }
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
@@ -2042,15 +2152,18 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--key-body" => run.key_body = number() != 0,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--limit-tokens" => run.limit_tokens = number() != 0,
+            "--limit-kinds" => run.limit_kinds = number() != 0,
             "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
+            "--new-keys" => run.new_keys = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
@@ -2058,6 +2171,14 @@ fn run() -> Run {
             "--overloaded" => run.overloaded = number() != 0,
             "--publish-ms" => run.publish_ms = number(),
             "--refused" => run.refused = pair::Refused::named(&value),
+            "--reserve" => {
+                let reserve = number();
+                assert!(
+                    reserve <= 2,
+                    "--reserve: 1 over the requests' band, 2 under"
+                );
+                run.reserve = reserve as u8;
+            }
             "--shadow" => {
                 run.shadow = match value.as_str() {
                     "twin" => Shadowed::Twin,
@@ -2071,6 +2192,14 @@ fn run() -> Run {
             other => panic!("no switch {other}"),
         }
     }
+    assert!(
+        !run.new_keys || run.entry == place::KEYED,
+        "--new-keys at the entry `place_keyed`: the key is that call's"
+    );
+    assert!(
+        !run.key_body || (run.entry == place::KEYED && !run.new_keys),
+        "--key-body at the entry `place_keyed`, with its sessions' keys"
+    );
     run
 }
 
@@ -2494,6 +2623,23 @@ fn main() {
             });
             return;
         }
+        if run.entry == place::KEYED && run.new_keys {
+            // Each request states a key of its own: its session's first.
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                let mut digits = [0_u8; 16];
+                place::keyed(&host, seed_digits(seed, &mut digits))
+            });
+            return;
+        }
+        if run.entry == place::KEYED && run.key_body {
+            // Each request states its body's size too.
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::keyed_sized(&host, session_key(seed))
+            });
+            return;
+        }
         if run.entry == place::KEYED {
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
@@ -2712,6 +2858,14 @@ fn measure(
     // A run that walked says so on its row: its times hold the walk.
     if run.cold_kb > 0 {
         print!(" cold_kb={}", run.cold_kb);
+    }
+    // A run whose requests state keys of their own says so too: each
+    // timed request is its session's first.
+    if run.new_keys {
+        print!(" new_keys=1");
+    }
+    if run.key_body {
+        print!(" key_body=1");
     }
     // A run beside other models says so too: its times are of the
     // document that holds them.

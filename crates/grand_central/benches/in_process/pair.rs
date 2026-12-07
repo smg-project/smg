@@ -360,8 +360,9 @@ impl PairAdmission for Rooms {
 /// gateway that keeps its gate on its workers does: a prefill has capacity
 /// by its load, and a decode ahead of the stated place has a room by its
 /// running window, its admitted requests and the rooms waited for at its
-/// gate. No decode from the stated place on has a room. The engine asks
-/// each place of the two lists once a decision, ahead of a pair's draws.
+/// gate. No decode from the stated place on has a room. A pair's draws ask
+/// the engine's host of the places they name alone, and a whole pass asks
+/// each place of the two lists once.
 #[derive(Debug)]
 struct Gates {
     prefills: Arc<[Arc<dyn Worker>]>,
@@ -1036,6 +1037,13 @@ pub(super) fn runs(run: &Run) -> bool {
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
         if decode_side.ring.is_some() {
+            // The ring's cell asks the one call and keeps its sides: a run
+            // that hands them to another thread would be measured without
+            // the handing.
+            assert!(
+                !handed::stated(run),
+                "the cell beside a decode ring takes no handed entry"
+            );
             measure(run, &host, upkeep, publish, converted, |_| {
                 decode_side.called::<false, true>(&host, rule, named)
             });

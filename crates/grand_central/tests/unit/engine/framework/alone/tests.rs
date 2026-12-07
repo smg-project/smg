@@ -2,6 +2,8 @@ use super::{
     super::{Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
+#[cfg(feature = "in-process")]
+use crate::engine::sticky_sessions::SessionVerdict;
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
@@ -963,7 +965,7 @@ fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
 
 /// `document`, of two bindings, with each thing a binding asks of a
 /// request beside its match, on either binding: a shadow, a canary, a
-/// label, and an admission that is on, of a line and of a limit.
+/// label, and an admission that is on, of a load limit and of a rate limit.
 #[cfg(feature = "in-process")]
 fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
     let mut turned = Vec::new();
@@ -984,18 +986,21 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         labelled.view.labels = vec!["tier=gold".to_owned()];
         labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
-        let line = serde_json::json!({
+        let load_limit = serde_json::json!({
             "enabled": true,
-            "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
             "queue_timeout_ms": 1000,
             "queue_size": 8,
             "retry_after_s": { "min": 1, "max": 2 },
         });
         let limit = serde_json::json!({
             "enabled": true,
-            "limits": [{ "by": "admission", "requests_per_minute": 3 }],
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
         });
-        for (what, written) in [("an admission's line", line), ("a limit", limit)] {
+        for (what, written) in [
+            ("an admission's load limit", load_limit),
+            ("a limit", limit),
+        ] {
             let mut admitted = document.clone();
             let admission = serde_json::from_value(written);
             let admission = admission.expect("a well-formed admission");
@@ -1438,4 +1443,105 @@ fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
     assert!(scorer.scope().is_none(), "it states no scope");
     assert!(!scorer.owns(), "it owns no request");
     assert!(!scorer.needs().signal_cells, "it reads no signal");
+}
+
+/// A document names a place that lets a key's pin be followed where a
+/// sessions rule's assignment decides a request with no key and the rule
+/// holds no cap of a key's requests. A rule that holds a cap names none:
+/// it counts a key's requests, and each is made. Neither does a rule whose
+/// assignment reads every row, or a profile under no rule.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
+    let mut document = preset("manual");
+    assert!(engine_of(&document).follows_settled(), "the preset");
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").inflight_cap = 4;
+    assert!(!engine_of(&document).follows_settled(), "a cap");
+    let read = manual_under(Assignment::MinLoad);
+    assert!(!engine_of(&read).follows_settled(), "min_load");
+    let plain = preset("round_robin");
+    assert!(!engine_of(&plain).follows_settled(), "no rule");
+}
+
+/// The follow of a settled key ahead of a request's making, by the engine
+/// alone, under the preset's one binding. The first of the key's pins that
+/// its caller finds fit is followed, at the place in its list that the
+/// caller names, and the key is renewed at the instant the caller's clock
+/// answers. The answer names that pin and that instant beside the place:
+/// the request's send tells the table its dispatch by them. Where a claim
+/// stands on the key, or none of its pins is fit, the follow answers none,
+/// writes nothing and reads no clock: the request is the whole pass's.
+/// Under a rule that holds a cap it answers none for a settled key too.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
+    let engine = engine_of(&preset("manual"));
+    let binding = engine.binding_at(0).expect("the preset's binding");
+    let rule = binding.sessions.as_ref().expect("the preset's rule");
+    let (key, id, table) = (Session::from_raw(7), WorkerId, &engine.sessions);
+    let mut reads = 0;
+    let seen = table.lookup(key, 10, rule);
+    let _ = table.claim(key, seen, id(2), 10, rule);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    let followed = engine.follow_settled(0, key, clock, |_| Some(0));
+    assert_eq!(followed, None, "a claim stands on the key");
+    assert_eq!(table.held(key), stood, "nothing is written");
+    table.dispatched(key, SessionVerdict::Claimed(id(2)), id(2), 10);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    assert_eq!(engine.follow_settled(0, key, clock, |_| None), None);
+    assert_eq!(table.held(key), stood, "no pin is fit: nothing is written");
+    assert_eq!(reads, 0, "no pin is followed: no clock is read");
+    // An hour on the key's end stands a sweep behind: the follow moves it.
+    let later = || 3_600_000_000;
+    let fit = |pin| (pin == id(2)).then_some(5);
+    let followed = engine.follow_settled(0, key, later, fit);
+    assert_eq!(
+        followed,
+        Some((5, id(2), later())),
+        "the place, the pin, the instant"
+    );
+    assert_ne!(table.held(key), stood, "the follow renews the key");
+    // A second pin joins: the pins are asked in their order.
+    table.dispatched(key, SessionVerdict::Pinned, id(3), later());
+    let pins = table.pins(key).expect("the key's pins");
+    assert!(pins.contains(&id(2)) && pins.contains(&id(3)), "{pins:?}");
+    let placed = |pin| {
+        pins.iter()
+            .position(|held| *held == pin)
+            .map(|at| at as u32)
+    };
+    let first = engine.follow_settled(0, key, later, placed);
+    assert_eq!(first, Some((0, pins[0], later())));
+    let second = |pin| placed(pin).filter(|&at| at == 1);
+    let second = engine.follow_settled(0, key, later, second);
+    assert_eq!(second, Some((1, pins[1], later())));
+
+    // The same key, settled under a rule that holds a cap.
+    let mut document = preset("manual");
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").inflight_cap = 4;
+    let capped = engine_of(&document);
+    let binding = capped.binding_at(0).expect("the preset's binding");
+    let rule = binding.sessions.as_ref().expect("the preset's rule");
+    let table = &capped.sessions;
+    let seen = table.lookup(key, 10, rule);
+    let _ = table.claim(key, seen, id(2), 10, rule);
+    table.dispatched(key, SessionVerdict::Claimed(id(2)), id(2), 10);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    assert_eq!(capped.follow_settled(0, key, clock, |_| Some(0)), None);
+    assert_eq!(table.held(key), stood, "a cap: nothing is written");
+    assert_eq!(reads, 0, "a cap: no clock is read");
 }

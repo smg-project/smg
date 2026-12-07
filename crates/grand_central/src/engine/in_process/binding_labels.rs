@@ -34,7 +34,7 @@ use std::{cell::Cell, sync::Arc, time::Instant};
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    lists::LentList, place::Made, signals, single, single::Stepped, with_shadow::Beside, InProcess,
+    lists::LentList, made::Made, signals, single, single::Stepped, with_shadow::Beside, InProcess,
     Loaded, PoolMembers,
 };
 use crate::engine::{

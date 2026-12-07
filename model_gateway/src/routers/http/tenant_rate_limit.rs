@@ -43,10 +43,11 @@ use openai_protocol::{
 };
 use serde::{
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer,
+    Deserializer,
 };
-use serde_json::{value::RawValue, Value};
+use serde_json::Value;
 
+use super::usage::{body_usage, generate_counts, Count, GenerateCounts, UsageCounts};
 #[cfg(test)]
 use crate::routers::common::request_lease::test_probe::DropProbeRequest;
 use crate::{
@@ -672,36 +673,20 @@ pub(crate) fn usage_from_body(
     body: &[u8],
 ) -> Option<UsageSettlement> {
     if route == "/generate" {
-        let value: Value = serde_json::from_slice(body).ok()?;
-        return generate_usage(&value, samples_per_prompt);
+        return generate_usage(generate_counts(body)?, samples_per_prompt);
     }
-    // The answer's `usage` object alone is read into a value; the rest of
+    // The counts of the answer's `usage` object alone are read; the rest of
     // the document (the choices, the text) is scanned past, not built.
-    #[derive(Deserialize)]
-    struct UsageOnly<'a> {
-        #[serde(borrow)]
-        usage: Option<&'a RawValue>,
-    }
-    let usage: Value = serde_json::from_str(
-        serde_json::from_slice::<UsageOnly<'_>>(body)
-            .ok()?
-            .usage?
-            .get(),
-    )
-    .ok()?;
-    let usage = &usage;
+    let usage = &body_usage(body)?;
     let (input, output) = match route {
         "/v1/embeddings" | "/v1/classify" => (
-            as_u32(usage.get("prompt_tokens")?)?,
-            count_or_zero(usage, "completion_tokens")?,
+            usage.prompt_tokens.as_u32()?,
+            count_or_zero(usage.completion_tokens)?,
         ),
-        "/v1/messages" => (
-            messages_input_tokens(usage)?,
-            as_u32(usage.get("output_tokens")?)?,
-        ),
+        "/v1/messages" => (messages_input_tokens(usage)?, usage.output_tokens.as_u32()?),
         "/v1/interactions" => return interactions_usage(usage),
-        _ => token_pair(usage, "prompt_tokens", "completion_tokens")
-            .or_else(|| token_pair(usage, "input_tokens", "output_tokens"))?,
+        _ => token_pair(usage.prompt_tokens, usage.completion_tokens)
+            .or_else(|| token_pair(usage.input_tokens, usage.output_tokens))?,
     };
     Some(UsageSettlement {
         actual_input_tokens: input,
@@ -718,26 +703,14 @@ pub(crate) fn usage_from_body(
 /// `samples_per_prompt` entries repeats its count, so the prompts' sum is
 /// the entries' sum over that. `None` for an answer whose entries do not
 /// come `samples_per_prompt` to a prompt.
-fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlement> {
-    let items = match value {
-        Value::Array(items) if !items.is_empty() => items.as_slice(),
-        Value::Array(_) => return None,
-        item => std::slice::from_ref(item),
-    };
+fn generate_usage(counts: GenerateCounts, samples_per_prompt: u32) -> Option<UsageSettlement> {
     let samples = u64::from(samples_per_prompt.max(1));
-    if !(items.len() as u64).is_multiple_of(samples) {
+    if !counts.entries.is_multiple_of(samples) {
         return None;
     }
-    let (mut prompts, mut completions) = (0u64, 0u64);
-    for item in items {
-        let (prompt, completion) =
-            token_pair(item.get("meta_info")?, "prompt_tokens", "completion_tokens")?;
-        prompts += u64::from(prompt);
-        completions += u64::from(completion);
-    }
     Some(UsageSettlement {
-        actual_input_tokens: u32::try_from(prompts.div_ceil(samples)).ok()?,
-        completion_tokens: u32::try_from(completions).ok()?,
+        actual_input_tokens: u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?,
+        completion_tokens: u32::try_from(counts.completion_tokens).ok()?,
         ..UsageSettlement::default()
     })
 }
@@ -753,12 +726,14 @@ fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlem
 /// as an answer that is all thought leaves `total_output_tokens` out; one
 /// that is not a `u32`, or a `total_input_tokens` left out, makes the usage
 /// unreadable.
-fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
-    let thought = count_or_zero(usage, "total_thought_tokens")?;
+fn interactions_usage(usage: &UsageCounts) -> Option<UsageSettlement> {
+    let thought = count_or_zero(usage.total_thought_tokens)?;
     Some(UsageSettlement {
-        actual_input_tokens: as_u32(usage.get("total_input_tokens")?)?
-            .checked_add(count_or_zero(usage, "total_tool_use_tokens")?)?,
-        completion_tokens: count_or_zero(usage, "total_output_tokens")?.checked_add(thought)?,
+        actual_input_tokens: usage
+            .total_input_tokens
+            .as_u32()?
+            .checked_add(count_or_zero(usage.total_tool_use_tokens)?)?,
+        completion_tokens: count_or_zero(usage.total_output_tokens)?.checked_add(thought)?,
         reasoning_tokens: thought,
         ..UsageSettlement::default()
     })
@@ -770,29 +745,23 @@ fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
 /// `cache_creation_input_tokens` written to it. SGLang's Messages adapter
 /// reports its cached prefix the same way, out of `input_tokens`. Unlike
 /// Responses, whose `input_tokens` include their cached tokens.
-fn messages_input_tokens(usage: &Value) -> Option<u32> {
-    as_u32(usage.get("input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_read_input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_creation_input_tokens")?)
+fn messages_input_tokens(usage: &UsageCounts) -> Option<u32> {
+    usage
+        .input_tokens
+        .as_u32()?
+        .checked_add(count_or_zero(usage.cache_read_input_tokens)?)?
+        .checked_add(count_or_zero(usage.cache_creation_input_tokens)?)
 }
 
-/// The two counts `object` reports under `input` and `output`, when both
-/// are there as `u32`s.
-fn token_pair(object: &Value, input: &str, output: &str) -> Option<(u32, u32)> {
-    Some((as_u32(object.get(input)?)?, as_u32(object.get(output)?)?))
+/// The two counts `input` and `output`, when both are there as `u32`s.
+fn token_pair(input: Count, output: Count) -> Option<(u32, u32)> {
+    Some((input.as_u32()?, output.as_u32()?))
 }
 
-/// The count `object` reports under `key`, zero when it reports none (absent
-/// or null); `None` for one that is not a `u32`.
-fn count_or_zero(object: &Value, key: &str) -> Option<u32> {
-    match object.get(key) {
-        None | Some(Value::Null) => Some(0),
-        Some(count) => as_u32(count),
-    }
-}
-
-fn as_u32(count: &Value) -> Option<u32> {
-    count.as_u64().and_then(|n| u32::try_from(n).ok())
+/// `count`, zero when the usage reports none (absent or null); `None` for
+/// one that is not a `u32`.
+fn count_or_zero(count: Count) -> Option<u32> {
+    u32::try_from(count.optional()?.unwrap_or(0)).ok()
 }
 
 #[cfg(test)]

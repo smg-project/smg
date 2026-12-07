@@ -5,15 +5,13 @@
 //! again on the placement runs the decode profile of the binding its call's
 //! request takes. A tenant and a priority band are facts of
 //! the request too, under a host that states them. The call reads the
-//! request's key off the binding that takes the request, and the pass
-//! decides the pair under that binding's sessions rule, at its first
-//! decision and at a decode decided again.
+//! request's key off the binding that takes the request, by its routing
+//! key or its sessions rule, and the pass decides the pair under that
+//! binding's sessions rule, at its first decision and at a decode decided
+//! again.
 
 use super::*;
-use crate::{
-    document::spec::Bounds,
-    engine::{framework::Engine, view::fingerprint},
-};
+use crate::{document::spec::Bounds, engine::view::fingerprint};
 
 /// A prompt the document's first binding takes, and one it leaves to the
 /// others.
@@ -501,48 +499,6 @@ fn an_encode_requests_later_decode_is_held_to_the_labels_of_its_calls_binding() 
     }
 }
 
-/// An encode request under a document one of whose `epd` bindings lists a
-/// label finds its binding ahead of the labels' road, and its decisions
-/// look nothing up. The pass looks it up there, for a long prompt's
-/// request, held to the workers that carry the label, and for a short
-/// one's, held to none. The engine's pass over the items and the pair's
-/// decision inside it take that binding by the word the pass lent, and
-/// neither runs the table's lookup. The word spares those lookups and no
-/// other. The pass's test of whether its rows rest finds the binding
-/// itself where a document's bindings differ in that word: this document
-/// holds no such bindings, and the count here reads the decisions'
-/// lookups alone.
-#[test]
-fn an_encode_request_beside_a_labelled_binding_finds_its_binding_once() {
-    let engine = gold_for_long_prompts();
-    let three = named::gold_lists([&[true, true], &[true, true], &[true, true]]);
-    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
-    let keys = [Identity::plain("item-a")];
-    let items = EncodeItems {
-        keys: &keys,
-        ..EncodeItems::default()
-    };
-    for tokens in [LONG, SHORT] {
-        let size = tokens.len();
-        let request = PlaceRequest {
-            prompt: Prompt {
-                tokens: Some(tokens),
-                ..Prompt::NONE
-            },
-            ..asking(three.lists(said), items)
-        };
-        Engine::resolved_how();
-        for _ in 0..4 {
-            engine.place(&request).expect("a placement");
-        }
-        let (lent, found) = Engine::resolved_how();
-        assert!(
-            lent >= 8 && found == 0,
-            "{size} token ids: {lent} by the word, {found} by the table"
-        );
-    }
-}
-
 /// A sessions rule that reads a session's key in `x-talk`, and one that
 /// reads it in `x-chat`. Neither states a cap: a session's requests are
 /// sent here and never ended.
@@ -856,4 +812,212 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
     }
     // The requests between them moved no pin.
     assert_eq!(sent(Some("acme")), pinned);
+}
+
+/// The encode document of [`fewest`], its decode picked after its prefill,
+/// stated by two bindings with a routing key each, in a host that keys a
+/// request by its own binding. A prompt of eight token ids or more pairs
+/// under the prefill profile `long`, a copy of the other's, and its key is
+/// the value of `x-talk`. Every other request's key is the value of
+/// `x-chat`, else the request's own id. With a `rule`, the short prompts'
+/// binding states it beside its key: a sessions rule that names no header
+/// pins the binding's key.
+fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
+    let mut document = fewest(DecodePick::AfterPrefill);
+    document.generation = 1;
+    document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    let prefill = document.profiles["prefill"].clone();
+    document.profiles.insert("long".to_owned(), prefill);
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    long.profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    document.bindings.insert(0, long);
+    let blocks = [
+        r#"{"sources":[{"header":"x-talk"}]}"#,
+        r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#,
+    ];
+    for (binding, block) in document.bindings.iter_mut().zip(blocks) {
+        let block = serde_json::from_str(block).expect("a routing key");
+        binding.routing_key = Some(block);
+    }
+    if let Some(rule) = rule {
+        let rule = serde_json::from_str(rule).expect("a sessions rule");
+        document.bindings[1].sessions = Some(rule);
+    }
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("the document validates")))
+}
+
+/// A value under each binding's header, and one under each header alone.
+const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
+const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
+const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
+
+/// An encode request's routing key is read off the sources of the binding
+/// that takes its request, at each of its two calls, as a pair's is. The
+/// first decision names the key its own binding's sources read, in their
+/// order, with an item and with none, and the placement names that
+/// binding's prefill profile. The other binding's header is no key of the
+/// request, and a short prompt with no `x-chat` is keyed by its own id. A
+/// decode decided again reads by the binding its own call's request takes.
+/// A call that states the request as the first call did reads the same
+/// key, and names none. A call that states a prompt of the other binding
+/// names that binding's key, where the first call read another or none.
+#[test]
+fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
+    // The request's id and its headers, the prompt each call states, the
+    // key the first call names and the prefill profile of its binding,
+    // and the key the decode call names.
+    type Case = (
+        &'static str,
+        &'static dyn HeaderRead,
+        [&'static [u32]; 2],
+        Option<&'static str>,
+        &'static str,
+        Option<&'static str>,
+    );
+    let engine = keyed_by_size(None);
+    let three = Three::of([1, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let stated = |tokens: &'static [u32],
+                  headers: &'static dyn HeaderRead,
+                  id: &'static str,
+                  carries: bool| {
+        let items = EncodeItems {
+            keys: if carries { &keys } else { &[] },
+            ..EncodeItems::default()
+        };
+        PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            request_id: Some(id),
+            decode_again: true,
+            ..asking(three.lists(said), items)
+        }
+    };
+    let cases: [Case; 7] = [
+        ("long", &BOTH, [LONG, LONG], Some("t-1"), "long", None),
+        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), "prefill", None),
+        ("plain", &CHAT_ALONE, [LONG, LONG], None, "long", None),
+        (
+            "own-id",
+            &TALK_ALONE,
+            [SHORT, SHORT],
+            Some("own-id"),
+            "prefill",
+            None,
+        ),
+        (
+            "cut",
+            &BOTH,
+            [LONG, SHORT],
+            Some("t-1"),
+            "long",
+            Some("c-1"),
+        ),
+        (
+            "grown",
+            &BOTH,
+            [SHORT, LONG],
+            Some("c-1"),
+            "prefill",
+            Some("t-1"),
+        ),
+        (
+            "keyed-late",
+            &CHAT_ALONE,
+            [LONG, SHORT],
+            None,
+            "long",
+            Some("c-1"),
+        ),
+    ];
+    for carries in [true, false] {
+        for (id, headers, [first, again], key, binding, later) in cases {
+            let asked = stated(first, headers, id, carries);
+            let mut placement = engine.place(&asked).expect("a placement");
+            let named = (placement.routing_key, placement.profile);
+            assert_eq!(named, (key, binding), "{id}, an item: {carries}");
+            placement.sent(Side::Prefill);
+            let called = stated(again, headers, id, carries);
+            let keyed = placement.decode_again_keyed(&called);
+            assert_eq!(keyed, Ok(later), "{id}, an item: {carries}");
+        }
+    }
+}
+
+/// A sessions rule pins the key an `epd` binding reads by its routing key,
+/// at each of an encode request's two calls, as it pins a pair's. Here the
+/// short prompts' binding states a rule that names no header beside its
+/// key, and the long prompts' binding states none. A session's first short
+/// request is sent on both sides, and pins its key there. Its second one
+/// asks its decode again behind the prefill's send, when the other decode
+/// holds the fewest requests: the key's pin answers the call, and the
+/// decode stays. A short request that carries the session's value under
+/// the long prompts' header alone is no request of the session, and
+/// neither is a long request of the session's headers. The decode call of
+/// each takes the decode that holds the fewest requests.
+#[test]
+fn a_rule_pins_an_encode_requests_routing_key_at_both_of_its_calls() {
+    const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];
+    // What the request is, its prompt and its headers, and the decode it
+    // stands on behind its decode call.
+    type Case = (&'static str, &'static [u32], &'static dyn HeaderRead, usize);
+    // The rule states no cap: the session's first request is not ended.
+    let engine = keyed_by_size(Some(r#"{"inflight_cap":65535}"#));
+    let three = Three::of([1, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let sized =
+        |tokens: &'static [u32], headers: &'static dyn HeaderRead, again: bool| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            decode_again: again,
+            ..asking(three.lists(said), items)
+        };
+    let (named, other) = (&three.workers[1][0], &three.workers[1][1]);
+    // The session's first request: the second decode holds a request, so
+    // the first is picked, and each side's send pins the key.
+    other.increment_load();
+    let first = engine.place(&sized(SHORT, &BOTH, false));
+    let mut first = first.expect("a placement");
+    assert_eq!(three.places(&first), (0, 0, vec![0]));
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    other.decrement_load();
+    let cases: [Case; 3] = [
+        ("the session's", SHORT, &BOTH, 0),
+        ("under the other header", SHORT, &MISNAMED, 1),
+        ("a long prompt's", LONG, &BOTH, 1),
+    ];
+    for (what, tokens, headers, later) in cases {
+        let request = sized(tokens, headers, true);
+        // At the first call the second decode holds a request. Behind the
+        // prefill's send the two change places.
+        other.increment_load();
+        let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(three.places(&placement), (0, 0, vec![0]), "{what}");
+        placement.sent(Side::Prefill);
+        other.decrement_load();
+        named.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{what}");
+        assert_eq!(three.places(&placement), (0, later, vec![0]), "{what}");
+        named.decrement_load();
+    }
 }

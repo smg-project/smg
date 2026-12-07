@@ -201,9 +201,14 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
 /// states it. One that is none is stated with no form too: it still says
 /// that the items are taken as one, and its form is only what that one
 /// placement is placed by.
+///
+/// `named` is the number the request names its worker by, as [`request`]
+/// takes it. The frame states the one number for its pair's two sides: no
+/// encoder takes a number.
 pub(crate) fn encode_request(
     request: &Request<'_>,
     items: EncodeItems<'_>,
+    named: Option<Option<u32>>,
 ) -> (proto::DecideRequest, usize) {
     let stated = Request {
         facts: RequestFacts {
@@ -212,7 +217,7 @@ pub(crate) fn encode_request(
         },
         ..*request
     };
-    let (mut asked, left_out) = self::request(&stated, None);
+    let (mut asked, left_out) = self::request(&stated, named);
     asked.encode = Some(proto::EncodeItems {
         keys: items
             .keys

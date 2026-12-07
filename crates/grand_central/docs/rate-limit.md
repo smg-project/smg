@@ -1,31 +1,32 @@
 # A rate limit in a policy spec: a design
 
-**Status: pieces 1 to 10 and 13 of the [build order](#build-order) are built, pieces 11 and 12 are built in part, and pieces 14 and 15 are not.
-Built: a limit counts and refuses in a host's own process and under a controller, and trues up in a host's own process alone.
-Of piece 11 a refusal names the amount with no room, for requests and tokens.
-Of piece 12 the wire's shed carries that amount.
-Proposed and not built: three kinds of tokens with a budget each, the estimate at the decision, and a controller's true-up.**
+**Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
+Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
+A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
+Proposed and not built: a controller's three budgets for an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
 
-A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
+A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
+[Rate limit tenants](rate-limit-tenants.md) is the operator's page: how to write a limit, try it and watch it.
 
-Three kinds of tokens, each with a budget of its own, are proposed and not built: [Three kinds of tokens](#three-kinds-of-tokens) defines them.
+Three kinds of tokens, each with a budget of its own, are built in a host's own process: [Three kinds of tokens](#three-kinds-of-tokens) defines them.
 
 The problem is one caller that takes more than its part.
-A pressure line guards a pool and cannot tell callers apart.
+A load limit guards a pool and cannot tell callers apart.
 So one tenant's flood fills the pool, or the hold that guards it, and every other tenant waits or is refused.
+A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 
 This design changes two things that the crate's pages state.
 Section 11 of [the design](design.md) says that a rate limiter is no part of it: here a spec can write one, beside the gateway's own.
-The admission page required four of an admission's words: `lines`, `queue_timeout_ms`, `queue_size` and `retry_after_s`.
+The admission page required four of an admission's words: `load_limits`, `queue_timeout_ms`, `queue_size` and `retry_after_s`.
 Now an admission may state limits alone, and [The spec](#the-spec) names each row that turned.
 
 ## What a limit does
 
 1. An admission lists up to four limits.
    Each is a budget for a minute: a count of requests, a count of tokens, or both.
-   Proposed: a count of tokens of each kind too, which are uncached input, cached input and output.
+   It may count the tokens of each kind too, which are uncached input, cached input and output.
 
 2. A limit counts for each tenant, or for the admission as a whole.
 
@@ -35,58 +36,62 @@ Now an admission may state limits alone, and [The spec](#the-spec) names each ro
 
 5. A request over a budget is refused at once, with the time after which a retry can pass.
 
-6. Under `log-only` the engine counts what it would refuse, and refuses nothing.
+6. Under `count-only` the engine counts what it would refuse, and refuses nothing.
 
 7. At a request's good end a limit of tokens settles: the answer's tokens and the prompt's true count, less the charge.
-   Proposed: the engine corrects each kind's budget by the counts of the worker's answer.
+   The engine corrects each kind's budget by the counts of the worker's answer.
 
 ## What is new
 
-Each row is the maintainer's to grant.
+Rows 1 to 9 are built, and [Three kinds of tokens](#three-kinds-of-tokens) says how far rows 23 to 29 are.
 No flag is new.
 
 | # | What is new | Recommended |
 |---|---|---|
-| 1 | Four words in an admission's `limits`: `by`, `requests_per_minute`, `tokens_per_minute` and `mode`. | As [The spec](#the-spec) lists them. |
-| 2 | Two defaults: `by: tenant` and `mode: log-only`. | These. A limit can be tried beside a hold that already enforces. |
+| 1 | Four words in an admission's `rate_limits`: `by`, `requests_per_minute`, `tokens_per_minute` and `mode`. | As [The spec](#the-spec) lists them. |
+| 2 | Two defaults: `by: tenant` and `mode: count-only`. | These. A limit can be tried beside a hold that already enforces. |
 | 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, a new tenant passes that limit uncounted. The other roads: one shared counter, dropping the idlest, or one bound for a host's limits together. |
 | 4 | A use for the kept name `admission-limit`: the engine's refusal under the reason `FlowLimit`. | Yes. Main keeps the name since the admission step's first piece, so no kept name is new. No spec that validates today is refused. |
 | 5 | A meaning for a retry hint of zero, under that name alone: no retry helps. | Yes. The gateway then sends no `Retry-After`. |
 | 6 | An HTTP answer: 429 with `Retry-After`, under the code `policy_rate_limit_exceeded`. | Yes. |
-| 7 | Two series, with no tenant label. The first counts by `result`: `passed`, `refused`, `would-refuse`, `no-tenant`, `past-bound`. | As [listed](#log-only-and-what-an-operator-sees). |
+| 7 | Two series, with no tenant label. The first counts by `result`: `passed`, `refused`, `would-refuse`, `no-tenant`, `past-bound`. | As [listed](#count-only-and-what-an-operator-sees). |
 | 8 | A value and a field on the wire: the client's door keeps `admission-limit`, and an ask states its body's size. No frame or protocol number is new. | Yes. |
 | 9 | What a gateway states under a limit: each request's tenant, where main states one only under a spec that reads it, and each prompt's own size. | Yes. [What a gateway states](#what-a-gateway-states) says why. |
 | 23 | Three words in a limit: `uncached_tokens_per_minute`, `cached_tokens_per_minute` and `output_tokens_per_minute`. | As [The spec](#the-spec) lists them. `tokens_per_minute` keeps its name and counts the three together. |
 | 24 | A third count on a request's end, the cached part of its input: a field `tokens_cached` of the crate's `Outcome`, and the calls `RequestEnd::add_cached_tokens` and `SharedEnd::add_cached_tokens`. | Yes. No name of main moves. An end that states none counts its input as uncached. A batch's readers state their parts through the second call. |
 | 25 | A field on the wire for that count, in the contract's `Completed` message. No frame or protocol number is new. | Yes. A plugin's record of a completed lease does not carry it yet: decision 37. |
 | 26 | The engine's estimate of a request's cached part at its first decision, where its profile names the workers that hold its prefix: the one fact of [the admission step](admission.md#one-fact-three-readers). | Yes. A limit charges two budgets by it: decision 30. |
-| 27 | A changed request to a worker: where an admission that is on states `tokens_per_minute`, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
+| 27 | A changed request to a worker: where an admission that is on limits tokens, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
-| 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#log-only-and-what-an-operator-sees). |
+| 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#count-only-and-what-an-operator-sees). |
 
 ## Room and budget
 
-**A line guards room, and a limit guards a budget.**
+**A load limit guards room, and a rate limit guards a budget.**
 
-| | A pressure line | A limit |
+| | A load limit | A rate limit |
 |---|---|---|
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. In a host's own process a good end that states its counts can give a limit of tokens some back. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
 The engine counts each send once: one request, and its prompt's tokens.
-Those are `sent.requests` and `sent.tokens`, the part that a held request books on a line.
+Those are `sent.requests` and `sent.tokens`, the part that a held request books on a load limit.
 A limit takes one request from its budget as well, and of tokens the body's own size, which a gateway states beside the prompt's.
-Both are counted where the engine decides, so hosts split one `share`, and a controller owns both counts.
+Both are counted where the engine decides, so one `share` gives each host its part of both, and a controller owns both counts.
 
 ## Three kinds of tokens
 
-**Proposed: a token is one of three kinds, and each kind may have a budget of its own.**
+**A token is one of three kinds, and each kind may have a budget of its own.**
 The three cost a fleet differently, so one number for all of them fits none.
-Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24, 25, 27 and 28 are built, row 29 in part, and no build has the rest.
+
+Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
+A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for single requests and pairs with no estimate.
+The gateway's cases run each kind's budget under a controller, by tenant in `enforce`: a gRPC generation and an HTTP chat.
+Under a controller an admission that an `epd` binding names takes no kind's budget yet: [The spec](#the-spec) has the refusal.
 
 | Kind | What it is |
 |---|---|
@@ -122,51 +127,52 @@ Input tokens are the first two together: a prompt's whole size.
 
 ## The spec
 
-A limit is one entry of an admission's `limits` list.
+A limit is one entry of an admission's `rate_limits` list.
 
 | Field | Meaning | Bounds | Default |
 |---|---|---|---|
 | `by` | Whose budget it is. `tenant` keeps a counter for each tenant. `admission` keeps one for every request of the bindings that name the admission. | The two words. | `tenant` |
 | `requests_per_minute` | The budget in requests. | 1 to 4294967295. | Unset: requests have no budget |
 | `tokens_per_minute` | The budget in tokens. | 1 to 4294967295. | Unset: tokens have no budget |
-| `uncached_tokens_per_minute` | Proposed: the budget in uncached input tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
-| `cached_tokens_per_minute` | Proposed: the budget in cached input tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
-| `output_tokens_per_minute` | Proposed: the budget in output tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
-| `mode` | `log-only` judges and counts. `enforce` also refuses. | The two words. | `log-only` |
+| `uncached_tokens_per_minute` | The budget in uncached input tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
+| `cached_tokens_per_minute` | The budget in cached input tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
+| `output_tokens_per_minute` | The budget in output tokens. | 1 to 4294967295. | Unset: that kind has no budget of its own |
+| `mode` | `count-only` judges and counts. `enforce` also refuses. | The two words. | `count-only` |
 
-- A limit states one amount or both, in the gateway limiter's own two words.
-  The admission's `share` serves a budget as it serves a line's room.
+- A limit may state requests, tokens or both, in the gateway limiter's own two words.
+  The admission's `share` serves a budget as it serves a load limit's room.
 
-- **Proposed: a limit may state a kind's budget too**, alone or beside the two.
+- **A limit may state a kind's budget too**, alone or beside the two.
   `tokens_per_minute` counts every token of a request, whatever its kind.
   A request needs room in each amount that its limit states.
 
-- **An admission states `lines`, `limits` or both**, and `enabled` switches both.
-  Its `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are its hold's words: they switch no limit, and the table below refuses each with no line.
+- **An admission states `load_limits`, `rate_limits` or both**, and `enabled` switches both.
+  Its `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are its hold's words: they switch no rate limit, and the table below refuses each with no load limit.
 
-- **With no line, a hold's rules fall away.**
-  The hold's words stay unset or at their defaults, and two refusals do not stand: a host that states no band, and no line of a `sent.` term.
+- **With no load limit, a hold's rules fall away.**
+  The hold's words stay unset or at their defaults, and the spec then needs neither a band from its host nor a load limit of a `sent.` term.
 
 - **No public field is re-typed.**
-  On main `lines` defaults to empty, and `queue_timeout_ms`, `queue_size` and `retry_after_s` are optional.
+  On main `load_limits` defaults to empty, and `queue_timeout_ms`, `queue_size` and `retry_after_s` are optional.
 
 - **A tenant's own amount is written with bindings.**
-  A binding with `match.tenant` names another admission, and two admissions are two budgets.
+  A binding with [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) names another admission, and two admissions are two budgets.
 
-- **An admission with no line keeps no order.**
-  A binding that names it counts as naming none for the hold's rule of one admission, and its bindings need not state one `match.labels` or one tally of sends.
+- **An admission with no load limit keeps no order.**
+  A binding that names it does not count for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
   Two may stand over one model, and one budget may span different workers.
 
 The validator refuses these, each by its path:
 
 | Path | What is refused |
 |---|---|
-| `admissions.NAME.limits` | A fifth limit. |
-| `admissions.NAME.limits[N]` | A limit that states no amount. |
-| `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
-| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME` | An admission that is on with no line and no limit. |
-| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
+| `admissions.NAME.rate_limits` | A fifth limit. |
+| `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
+| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names, under a controller: such a budget is not built there yet. |
+| `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
+| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
 
 An SMG gateway, a host that links the library and the standalone service run the part of a spec below.
 Every number in it is an example.
@@ -175,7 +181,7 @@ Every number in it is an example.
 admissions:
   shared:
     enabled: true
-    limits:
+    rate_limits:
       - by: tenant
         requests_per_minute: 600
         tokens_per_minute: 2000000
@@ -189,9 +195,9 @@ bindings:
 ```
 
 Here each tenant may send 600 requests and two million tokens a minute.
-All tenants together may send thirty million tokens a minute: that limit is only counted, since `log-only` is its default.
+All tenants together may send thirty million tokens a minute: that limit is only counted, since `count-only` is its default.
 
-No build reads the limit below.
+A host's own process runs the limit below, and so does a controller for the single requests and the pairs that it decides.
 It gives each tenant three budgets of tokens in place of one:
 
 ```yaml
@@ -208,16 +214,25 @@ Its answers may hold 400,000 tokens.
 
 ## The counter
 
+### The bucket
+
 - **One counter for each limit and key.**
   The key is a tenant's fingerprint, or the admission itself.
   A request that states no tenant passes a limit by tenant uncounted.
   A counter holds two numbers: requests and tokens.
+  Under a limit that states a kind it holds five: each kind's too.
 
 - **It is a bucket.**
   A counter starts full, at the limit's amounts.
   A charge takes from it.
   It refills evenly, the whole amount in a minute, and never holds more than the amount.
   The gateway's limiter counts the same way, so one number means one thing in both.
+
+- **One minute can take twice the amount.**
+  A full counter holds the amount, and that minute's refill brings as much again.
+  An end can add to it: [the true-up](#the-true-up-at-a-requests-end) can leave a debt, which the refill pays.
+
+### The charge at the decision
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
@@ -235,8 +250,8 @@ Its answers may hold 400,000 tokens.
   A request that an enforced limit refuses charges no limit.
   Any other request goes on, and it charges each limit that has room for its part.
 
-- **A log-only limit with no room.**
-  A log-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
+- **A count-only limit with no room.**
+  A count-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
 
 - **A charge is kept.**
   A request that is shed later, or whose ticket ends, keeps its charge.
@@ -246,13 +261,21 @@ Its answers may hold 400,000 tokens.
   A limit charges the body's own size, as its host states it.
   A request that states none is charged one request and no token.
 
-- **Proposed: the kinds at the decision.**
+- **The kinds at the decision.**
   Where a request's profile names the workers that hold its prefix, the engine estimates the cached part: the deepest prefix that one of them holds.
   A limit charges that estimate to its cached budget, and the rest of the body to its uncached one.
 
+- **The estimate is taken ahead of the pick**, among the workers that the request can go to.
+  Where the pick is another worker, the charge stays the deepest holder's part, and the end corrects each budget by the counts it states.
+
+- **A host's own process takes it for a single request**, at the first ask of a new arrival.
+  A pair and an encode request are charged with none, and a controller takes none.
+
 - **With no estimate, the whole body is uncached.**
-  That holds under a profile that names no holders, and for a request that states no prompt.
+  That is so under a profile that names no holders, and for a request that states no size.
   The uncached budget then carries each request's cached part until its end.
+
+- **A decision that declines a request ahead of its naming charges it whole too**, as where no worker meets a hard demand.
 
 - **Why the estimate.**
   Take prompts of 100,000 tokens with 95,000 cached, under three million uncached tokens a minute.
@@ -261,11 +284,14 @@ Its answers may hold 400,000 tokens.
 
 - **Output at the decision.**
   Nobody knows an answer's length, so a decision charges no output.
-  It tests one thing: that the output budget is above zero.
+  It tests one thing: that the output budget is not in debt.
+  With no estimate the cached budget takes the same test.
 
 - **A request that another amount refuses takes no estimate.**
-  The amounts that need none are tested first in every limit, so a flood that the count of requests refuses pays for no estimate.
-  A log-only limit then judges its input kinds as with no estimate: the whole body as uncached.
+  The limits that enforce are asked the amounts that need none first, so a flood that the count of requests refuses pays for no estimate.
+  Every limit then judges such a request as with no estimate: the whole body as uncached.
+
+### The true-up at a request's end
 
 - **Tokens that the routes report.**
   On main the gRPC routes report a lease's tokens, and under a limit of tokens so do the HTTP routes that piece 4 names.
@@ -286,8 +312,22 @@ Its answers may hold 400,000 tokens.
   Under a spec that states a limit of tokens, a placement that holds a lease asks its host for the request's end: `Placement::owes_events` answers `true`.
   The host states the request's counts on that end, and the true-up hears them there.
 
+- **Under a controller the end is a frame.**
+  A `Completed` frame states the request's counts, and the controller trues its limits up by them.
+  It finds the request's charge under the lease that it filed for it.
+  Two requests of one seed keep a charge each there.
+
+- **A kind's budgets under a controller** are corrected by the frame's cached part too.
+  An end that states no cached part leaves the whole input uncached.
+
 - **A placing call's later decision** settles by the size it states, and gives back and takes, where that call asked the request first.
   So does a ticket's turn, at its first decision and under the spec that issued its ticket.
+
+- **An estimate stands in a request's first charge alone.**
+  A retry and a call's later decision are handed no word of it, and settle as with no estimate.
+  The end ahead of either stated no count, and moved the estimated part to the uncached budget.
+
+- **A ticket keeps the part that was charged as cached**, and its turn's end corrects each input budget by it.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
   So it is for a ticket's turn behind a pushed spec, and for a later decision of a turn's call.
@@ -305,24 +345,45 @@ Its answers may hold 400,000 tokens.
 
 - **Each of these ends settles every limit of tokens that can read its request.**
   It cannot tell which of them charged that request.
-  So where it gives back, a log-only limit that had no room is corrected as if it had charged the request.
+  So where it gives back, a count-only limit that had no room is corrected as if it had charged the request.
 
 - **Which ends settle.**
   A pair settles at its decode's end.
   A good end that states its output and no prompt takes the output, and the prompt's charge stands.
-  A request with an item to encode is charged and not trued up yet.
+  A request with an item to encode settles at its pair's decode's end too.
+
+- **A controller settles the same ends.**
+  A pair that it decides settles at its decode's `Completed` frame, and so does a request with an item to encode.
 
 - **Which ends keep the charge.**
   An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
   A pair whose decode is never sent is given up at its prefill's last word.
 
+- **Such an end undoes an estimate.**
+  No count confirmed the part that the decision charged as cached, so each limit moves it to its uncached budget.
+  The charge then stands as with no estimate.
+  A request that is given nothing back keeps the cached charge as well.
+
+- **A request with no pick keeps its split.**
+  One that is shed behind its charge has none, nor has one whose ticket ends with no turn.
+  Nothing then moves the part charged as cached.
+
+- **Two more ends true nothing up at a controller.**
+  One comes under a lease that its deadline released ahead of its dispatch, and one under an id that its gateway minted itself.
+
 - **What stands until the end.**
   The engine keeps the word of a charge under its request's key: 16 bytes, beside a held request's part and under the same lock.
   Each request's last word ends its record, and a request that is refused, shed or handed a ticket leaves none.
 
+- **What stands at a controller.**
+  Until its filing the word waits with the deciding thread: under no seed, and no lock.
+  The filing keeps it under the lease's number.
+  A pick that is filed no lease keeps none, and a frame that faults leaves none.
+
 - **The locks of that word.**
   The engine takes one where the word is kept.
   It takes one more at each word that can end it: a single's end, a pair's prefill's last word and its decode's end.
+  A controller takes that one at its filing, for a charged request alone.
 
 - **A pair that sends its decode later** takes two more locks: where its word is set apart, and where its decode goes.
 
@@ -330,10 +391,12 @@ Its answers may hold 400,000 tokens.
   A record whose lease tells no end stands until the next spec is applied.
 
 - **A spec pushed under a request.**
-  A request sent under an earlier spec is not trued up: it pays the size that it stated.
+  A request sent under an earlier spec is not trued up: it pays the size it stated, as its decision split it, whatever its end.
   Its retry is given nothing back, and neither is a held request that takes its turn behind the push.
 
-- **Proposed: the kinds at the end.**
+### The three kinds at the end
+
+- **The kinds at the end.**
   The end reports a third count, the cached part of the input.
   The cached budget takes that count and the uncached budget the rest of the input, each less its charge at the decision.
   The output budget takes the output.
@@ -352,12 +415,15 @@ Its answers may hold 400,000 tokens.
   A request that draws on it is refused until the refill has paid, and every request draws on the output budget.
   So a long answer is paid for by its caller's next requests, never by the answer itself.
 
-- **An end that states no count corrects nothing.**
+- **An end that states no count keeps the charge.**
   The decision's charge stands for a request whose client left, for a failed one, and for an answer with no usage.
+  A good end alone keeps an estimate too: any other end behind a pick moves it to the uncached budget.
 
 - **An end may state its output and no input.**
   A limit then takes the output alone, and both input budgets keep the decision's charge.
   A `/generate` stream whose frames name an `index` ends so.
+
+### A counter's life
 
 - **A forgotten counter is a full one.**
   A counter that has refilled is dropped.
@@ -373,6 +439,10 @@ Its answers may hold 400,000 tokens.
   A counter whose admission's name or limit's place a pushed spec lacks is dropped.
   A name that comes back starts with full counters.
 
+- **A limit that gains its first kind, or loses its last.**
+  It starts with full counters, and its series count from zero.
+  A limit that states a kind keeps another slot, and no counter crosses between the two.
+
 ## One decision's order
 
 1. The match picks the binding, and so the admission.
@@ -381,7 +451,7 @@ Its answers may hold 400,000 tokens.
    A request over an enforced budget is refused.
    Any other goes on, charged in each limit that has room.
 
-3. **The hold**, where the admission has lines.
+3. **The hold**, where the admission has load limits.
    A request of a held band passes and books its part, takes a ticket, or meets the cap.
 
 4. The profile places the request.
@@ -420,36 +490,22 @@ The gateway's message carries the word, under the same code.
 A budget in debt has room again once the refill has paid it, and the hint counts to then.
 The amount named and the hint can differ: with no request left and more tokens than a whole budget, the refusal names `requests` and its hint is zero.
 
-That is built in a host's own process and under a controller, for the two amounts that a limit states today: requests and tokens.
+That is built in a host's own process and under a controller, for each amount that a limit states.
 The engine's shed carries the amount, as `Shed::amount`.
 A decision record kept by a spec's `explain` sample writes it in JSON as the shed's `amount`, in the contract's word: `LIMIT_AMOUNT_TOKENS` for tokens.
 Where a host lends a cell on its request, `PlaceRequest::refusal_amount_kept`, a placing call writes the amount there, and the host reads it beside the typed refusal: `PlaceRequest::refusal_amount`.
-The gateway's 429 then ends `: no room in its requests`, or `tokens`.
+The gateway's 429 then ends `: no room in its requests`, or in the word of another amount: `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
 
 A refusal that a controller makes names its amount at the gateway too: the wire's shed carries it, as `Shed.amount`.
 A controller older than that field sends none, and its gateway's message then names no amount.
 
 That order is the order of the test: the last two amounts need the estimate, and a request that an earlier one refuses takes none.
-So the hint counts the amounts that were tested, and a retry behind it may still meet one of the last two.
+Such a request is judged as with no estimate, which tests every amount, so the hint counts them all.
+A request that the charge by its estimate refuses was tested in every amount too.
 
 ## Beside the gateway's own limiter
 
-**The gateway's tenant rate limiter stays, unchanged, with `--grand-central` off and on.**
-A request meets the two in this order:
-
-1. The gateway's request queue, or its priority scheduler.
-
-2. The gateway's own limiter, in the request's route.
-   It charges the request there.
-
-3. The engine's decision: the spec's limits, then the hold, then the profile.
-
-- **A request that passes both is charged in both**, each against its own budget.
-  They are two budgets, by design.
-
-- **A request that the spec refuses keeps its charge in the gateway's limiter**, as a request that the hold refuses does.
-
-- **A request that the gateway's limiter refuses never reaches the engine.**
+[Rate limit tenants](rate-limit-tenants.md#with-the-gateways-own-limiter) says in what order a request meets the two limiters and what each refusal keeps: the rows below are the design's own.
 
 - **The gateway's limiter counts no kind.**
   It keeps its two amounts, its estimate and its settlement as they are.
@@ -457,10 +513,7 @@ A request meets the two in this order:
 | | The gateway's limiter | A limit in a spec |
 |---|---|---|
 | Where it counts | In each gateway's memory. N gateways give a tenant about N times its limit. | In the host's engine. Under a controller, once for every gateway, for each request that it is asked. |
-| Its keys | A tenant, and one model rule of that tenant. | A tenant or an admission, over the bindings that name it. |
 | A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Trued up to input and output, but never for a streamed HTTP answer. | The body's own size, by that same estimate where a gateway states it. The output's tokens come with the lease's end. |
-| Its numbers | A file of its own: a default, and a limit for each tenant it names. | The policy spec. |
-| Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
 
 ## In a host's own process, and under a controller
 
@@ -474,10 +527,17 @@ Each budget is the limit's whole amount: the controller's count reads no `share`
 Its validator still refuses `enforce` where an amount times `share` is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
+**A good end trues the controller's count up**, by the counts that its `Completed` frame states.
+That end is a single request's, or the decode's of a pair or of a request with an item to encode.
+[The counter](#the-counter) names the ends that settle there and those that keep the charge.
+
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
 So set `share` to one over the number of gateways there too.
-A tenant then gets two budgets at most: the controller's, and the gateways' together.
-A leader's change adds a third in its minute: the new leader's counters start full.
+
+A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.
+In one minute the two can hand out up to four, by [the bucket's rule](#the-bucket): a full counter and its refill at each.
+A leader's change adds one more in its minute: the new leader's counters start full.
+A debt that an end leaves comes on top: it is bounded by the requests in flight, as [What can go wrong](#what-can-go-wrong) says.
 
 - One value and one field are new on the wire.
   The value is the shed's name: the client's door keeps `admission-limit` among the names it reads, as it keeps `binding`.
@@ -502,7 +562,7 @@ A leader's change adds a third in its minute: the new leader's counters start fu
 - A new leader starts each counter full, or as its own earlier lead left it, refilled.
   No counter is replicated.
   What a gateway decides alone reaches no controller's count.
-  A request whose answer came late or went unused may be charged twice: at the controller and at its gateway.
+  A request whose answer came behind its ask's wait may be charged twice: at the controller and at its gateway.
 
 - A held band's request waits for its controller: a gateway keeps the request's first ask on its own ticket, and sends no second frame while that ask is out.
 
@@ -511,7 +571,7 @@ A leader's change adds a third in its minute: the new leader's counters start fu
 
 - A pick that is given up is asked no second time: the gateway's own engine decides that request.
   That is a pick behind its lease's dispatch deadline, or one with no target to send to.
-  Such a request may be charged at the controller and at its gateway, as above.
+  Its gateway's limits charge that request no second time: the controller's charge stands.
 
 ## What a gateway states
 
@@ -521,7 +581,7 @@ On main a gateway states one only under a spec that reads a tenant.
 It states the fingerprint of its canonical tenant key, the key that its own limiter counts by.
 A limit by tenant asks it for every request, on every route.
 
-An unauthenticated caller with no trusted tenant header is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
+An unauthenticated caller with no [trusted tenant header](policy-spec.md#the-tenant-and-the-priority-band) is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
 
 Why the fingerprint: the engine needs who a caller is, and never the caller's text.
 A fingerprint is eight bytes and no copy.
@@ -566,7 +626,8 @@ A cached part greater than its input is held to the input, so an answer that sta
 
 **The usage frame.**
 A chat or completions stream over HTTP states its counts by its usage frame alone.
-Where an admission that is on states `tokens_per_minute`, the gateway asks the worker for that frame, and keeps it from a client that did not ask.
+Where an admission that is on limits tokens, the gateway asks the worker for that frame, and keeps it from a client that did not ask.
+A kind's budget asks it as `tokens_per_minute` does.
 Both are built, since build piece 13: to one worker, and to the decode side of a pair.
 
 The ask is as wide as the spec: every chat or completions stream over HTTP is asked, whichever its binding.
@@ -580,47 +641,41 @@ Where such a client states `continuous_usage_stats`, the gateway does not send t
 No other road needs the ask: gRPC states the counts on every frame, and the responses, messages and `/generate` streams state theirs unasked.
 An HTTP stream whose client leaves states nothing, so an output budget charges nothing for it.
 
-## Log-only, and what an operator sees
+## Count-only, and what an operator sees
 
-`mode: log-only` is a limit's default.
-The engine judges each request as under `enforce` and counts what it would refuse.
-That limit does not stop such a request, and takes nothing for it, as a refusal takes nothing.
-The request still charges every other limit that has room, so a limit under trial loosens no enforced one.
+[The metrics page](metrics.md#admissions) says what each series and label counts, and [Rate limit tenants](rate-limit-tenants.md#try-a-limit-first-in-count-only) says how an operator tries a limit.
+The table stays for the decisions that cite it, and the rows under it are the design's own.
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under log-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
-| `smg_policy_admission_limit_counters{admission,limit}` | The counters that a limit holds now. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under count-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The counters that a limit holds now. |
+| `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of a limit's charged requests at their ends, by kind, for a limit that states a kind. |
 
-- `limit` is the limit's place in its list, from 0.
+- `rate_limit` is the limit's place in its list, from 0.
   No label names a tenant: tenants have no bound.
   A limit with room counts no result for a request that another limit refuses.
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - **The label `amount`** names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`.
-  Each of those two results has a row for each amount that the limit states: `requests`, `tokens` or both.
+  Each of those two results has a row for each amount that the limit states: `requests`, `tokens`, `output_tokens`, `uncached_tokens` and `cached_tokens`.
 
 - **Behind a pushed spec a limit keeps the row of an amount that it states no more**, where it took over a count under that amount.
-  A limit of another `by` takes nothing over and counts from zero.
+  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
 
 - **The label is empty under every other result**: those rows are written without it.
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
-- Proposed: `smg_policy_admission_limit_tokens_total{admission,limit,kind}` counts a charged request's tokens at its end.
-  `kind` is `uncached`, `cached` or `output`, and an end that states no count adds nothing.
-  A controller would show it on its own metrics page, beside the two series of today.
-
 - No log line comes at a request.
   One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
-  A controller shows the two series on its own metrics page.
 
 ## What can go wrong
 
 | What | How this design answers it |
 |---|---|
-| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; the hint rounds that wait up to a whole second. The gateway's own limiter still charges each retry. |
+| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; the hint rounds up to a whole second. The gateway's own limiter still charges each retry. |
 | One tenant fills an admission's hold. | A request is charged when it takes its ticket. An enforced budget bounds a tenant's tickets. |
-| A tenant spends a minute's budget in one burst. | By design, as in the gateway's limiter. A line of the same admission still guards the pool. |
+| A tenant spends a minute's budget in one burst. | By design, as in the gateway's limiter. A load limit of the same admission still guards the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit `by: admission` bounds them together. |
 | More tenants than a limit counts. | Past 65,536 tenants a new one passes that limit uncounted, so no tenant pays for strangers. A limit `by: admission` still bounds them all. The bound's WARN says so. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
@@ -628,7 +683,7 @@ The request still charges every other limit that has room, so a limit under tria
 | A pushed spec brings a limit of tokens under a request. | That limit never charged it. Its retry and its turn behind the push are given nothing back, and pay what they use beyond their size. |
 | A host states no body size. | Its requests are charged no token at their decision: their ends' counts alone bound them. A host states the size on its placing call, and on no other call. |
 | A stream ends with no usage frame. | A chat or completions stream states its counts by its usage frame alone. Where it ends with none, the limit counts that request's prompt alone. |
-| A host states one seed for two requests at once. | The two share one record of a charge. The second is never trued up, and the first's late word may settle a third's. A placing call draws each seed itself. |
+| A host states one seed for two requests at once, in its own process. | The two share one record of a charge. The second is never trued up, and the first's late word may settle a third's. A placing call draws each seed itself. |
 | A worker states no cached count. | The whole input counts as uncached. The dearer budget is charged, and no budget reads low. |
 | The estimate of the cached part is wrong. | The request passes or is refused by it, as by any estimate of a prompt. An end that states the input corrects both input budgets to the worker's counts. |
 | A cached prefix runs deeper than the engine reads. | The estimate reads `view.max_block_hashes` blocks deep, or to a lent tree's own bound. What lies deeper is charged as uncached until the end corrects it. |
@@ -636,10 +691,10 @@ The request still charges every other limit that has room, so a limit under tria
 | No estimate is to be had. | The whole body is charged as uncached, so that budget carries the cached part of each request in flight. The end gives it back. |
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
-| A worker sends no usage frame when asked. | Where an admission that is on states `tokens_per_minute`, the gateway asks each HTTP chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
+| A worker sends no usage frame when asked. | Where an admission that is on limits tokens, the gateway asks each HTTP chat or completions stream for that frame. A worker that sends none leaves the decision's charge standing. |
 | A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
-| A new leader has none of the old one's counters. | A tenant can spend three budgets in that minute: the old leader's, the gateways' own by `share`, and the new leader's full one. Not answered: no counter is replicated. |
+| A new leader has none of the old one's counters. | A tenant can spend five budgets in that minute: [the four of any minute](#in-a-hosts-own-process-and-under-a-controller), and the new leader's full one. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant, and maybe no size. Its requests pass a limit by tenant uncounted, with no tokens counted. A limit `by: admission` of requests still bounds them. |
 
@@ -648,7 +703,7 @@ The request still charges every other limit that has room, so a limit under tria
 - **With no limit written**, no instruction more at a request's first decision: that is the bar.
   A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of place.
 
-- Where one pick decides a place but for a limit with no line, a plain request of that place is charged and then picked.
+- Where one pick decides a place but for a rate limit with no load limit, a plain request of that place is charged and then picked.
   That holds beside places of other kinds too, where the spec keeps no sample.
 
 - Where a stage or a count of the spec takes a lease's events, such a pick tells them what a pick under no limit tells them.
@@ -681,7 +736,7 @@ The request still charges every other limit that has room, so a limit under tria
 - **A request that no limit of tokens charges** is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.
 
-- It keeps the pick or the draw ahead of its maker, the charge ahead of them under a limit of requests, and the labelled pick.
+- It keeps the pick, the draw or the follow of a pin ahead of its maker, the charge ahead of them under a limit of requests, and the labelled pick.
   Its whole decision takes no lease where its placement states its send itself.
 
 - **Under a spec that states a limit of tokens no lease's word is told in line**, for all its requests.
@@ -716,18 +771,51 @@ The request still charges every other limit that has room, so a limit under tria
   So 64 full limits take about 277 MB.
   That sum is arithmetic over the table's layout: no run has measured it.
 
-- **Proposed: a limit that states a kind** takes a slot of 56 bytes, three numbers more, and a limit that states none keeps the slot of 32.
+- **A limit that states a kind** takes a slot of 56 bytes, three numbers more, and a limit that states none keeps the slot of 32.
   A full limit of that kind takes 7,471,360 bytes, 114 bytes a tenant, and 64 of them about 478 MB.
 
-- **Its request** pays a compare for each amount that the limit states, five at the most, and a subtraction for each but output.
-  At its end it pays one lookup of its counter for each limit that charged it, and an addition for each budget of tokens.
+- **Its request** pays the refill, a compare and an addition for each of its counter's five numbers, whatever the limit states.
+  Its end pays one lookup of its counter for each limit that charged it, the refill and an addition for each of the four numbers of tokens.
+
+- **By count**, under `round_robin`, a count-only limit by admission that states a kind reads 146.9 to 147.1 instructions a request more than the same limit with no kind, and 213.0 to 213.1 under `enforce`.
+  A limit by tenant reads 150.9 to 151.1 more, and 217.8 to 218.2 under `enforce`.
+  Those are the counts at 8 and at 64 workers.
+  A limit that states no kind pays a test for the other's slot, at its decision and at its end.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
-  Under a profile that names holders a request pays about nothing more for it.
-  Under any other profile no estimate is taken, and nothing is paid.
+  None is taken under a profile that names no holders, nor for a request that states no size.
+
+- **Where the estimate is taken**, a request pays 547.5 to 569.1 instructions more under a count-only limit that states an input kind, and 716.4 to 728.1 under `enforce`.
+  That is 1.87 to 3.41 percent of its decision under `cache_aware`, at 8 and at 64 workers.
+
+- **A request that a sessions rule placed alone pays more**, under `rule_placed: untold`: the rule spared it the naming, and the estimate reads it.
+  It pays 1,198.9 to 1,200.8 instructions more under a count-only limit that states an input kind, and 1,360.6 to 1,361.3 under `enforce`.
+
+- **Of the 1,360.8 at 8 workers, 469 are the naming**; the rest is the charge in two steps and the decision's longer path.
+  The whole is 19.7 to 22.2 percent of such a decision.
+
+- **Under `rule_placed: told`** the profile names such a request already, and it pays 837.0 to 838.0 under `enforce`.
+  The cells are `cache_aware_sessions` and `cache_aware_sessions_told` by `--entry place_keyed --key-body 1`, at 8 and at 64 workers.
+  Their host lends no tree.
+
+- **On a host that lends a token tree** the naming is that tree's match of the prompt, and such a request's estimate reads it.
+  By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, at 8 and at 64 workers, and 3.7 allocations a request at 8.
+  The cell is `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`: its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
+
+- **Where none is taken**, a request with no size stated, under `cache_aware` and a count-only limit by admission that states a kind, reads 146.8 to 167.8 instructions more than under the same limit with no kind.
+  Under `round_robin` that limit reads the 146.9 to 147.1 above; the wider band is the spread of `cache_aware`'s own takes.
+
+- **A limit of tokens that states no input kind pays for no estimate.**
+  A request that it charges moves between 28.1 instructions fewer and 16.9 more, and one that it refuses pays 2.9 to 3.1 more.
+
+- **A load limit of the term `sent.uncached_tokens` pays too, with no rate limit written**: 8.9 to 63.1 instructions more a held band's request, 0.03 to 0.27 percent.
+  It reads the naming that a limit's estimate reads: [the admission step](admission.md#one-fact-three-readers) has the row.
+
+- **A spec with no admission** moves between 9.2 instructions fewer a request and 10.0 more.
+  A request under a limit of requests alone reads level.
 
 - **A request that an uncached or a cached budget refuses** has paid the estimate, and takes no pick.
-  A flood that the count of requests refuses pays none: every limit tests that amount first.
+  A flood that the count of requests refuses pays none: the limits that enforce are asked that amount first.
 
 - **Inside a tree that the host lends**, the estimate is one read-only descent more.
   No run has counted it.
@@ -747,6 +835,23 @@ The request still charges every other limit that has room, so a limit under tria
 
 - **The controller's own charge is not counted yet**: its deciding thread stands outside that cell.
 
+- **A controller's true-up costs a spec with no limit of tokens** 5 instructions at a single request's filing and 7 at a word of its lease.
+  The bench's cell tells one word, a release, and reads 12 at 64 members; a gateway tells two words.
+
+- **Each place tests the spec**: once with no admission on, and twice with one.
+  A pair pays nothing for it: its words read level, and its decode's call reads 1 instruction fewer.
+
+- **Under a controller a charged single request pays 630 instructions for its true-up**: 272 at its ask, 52 at the filing and 306 at its good end.
+  Those are sums by function at 64 members, and the good end reads the clock once beside.
+
+- **A pair's true-up costs a single request nothing**, charged or not: it reads 5 fewer at its ask and 2 more at each word of its lease.
+  A charged one's good end reads level, by the same sums.
+
+- **A pair pays nothing for it either**, with no limit of tokens: its word reads 4 fewer or level, and its deciding path 2 fewer or level.
+  A decode call's cell, which tells three words, reads 11 fewer.
+
+- **No cell runs a pair under a limit of tokens**: a charged pair's price is not counted.
+
 - **Under a limit of tokens** the new cells show a charge with its end, at one thread and at many.
 
 The cells with no limit of tokens, by the placing call, in instructions a request, head against parent:
@@ -754,12 +859,12 @@ The cells with no limit of tokens, by the placing call, in instructions a reques
 | The cell's admission | A single request | A pair |
 |---|---|---|
 | None. | Level. | 1 more. |
-| Lines that hold its band, under `log-only`. | 4 fewer. | 3 more. |
+| Load limits that hold its band, under `count-only`. | 4 fewer. | 3 more. |
 | The same, at a request's later decision. | Level. | 6 more. |
-| Lines that hold its band, under `enforce`. | 2 fewer, and 4 fewer by `decide_at`. | 7 more, and 7 by `decide_at`. |
+| Load limits that hold its band, under `enforce`. | 2 fewer, and 4 fewer by `decide_at`. | 7 more, and 7 by `decide_at`. |
 | A limit of requests. | 16 fewer where a pick or a draw decides, 9 fewer at a whole decision. | 13 fewer. |
-| Lines under `enforce` and a limit of requests. | 7 fewer. | 9 fewer. |
-| Lines, and a limit of requests at another binding. | 9 more. | 5 more. |
+| Load limits under `enforce` and a rate limit of requests. | 7 fewer. | 9 fewer. |
+| Load limits, and a rate limit of requests at another binding. | 9 more. | 5 more. |
 
 Under a spec that states a limit of tokens, at 8 workers, beside the same spec with its limits of requests alone:
 
@@ -767,7 +872,7 @@ Under a spec that states a limit of tokens, at 8 workers, beside the same spec w
 |---|---|---|
 | A limit of tokens charges it. | 1,437 to 4,071 more: its whole decision, its lease, its end, and the draw's question where one is asked. | 1,379 more. |
 | No limit charges it, and its binding names no admission. | Level where it holds no lease: at a pick, a draw or a whole decision. 309 more under `bucket`, whose pick holds one. | 646 to 647 more. |
-| No limit charges it, under an admission that states lines alone. | 429 more. | 663 to 664 more. |
+| No rate limit charges it, under an admission that states load limits alone. | 429 more. | 663 to 664 more. |
 
 ## Decisions for the maintainer
 
@@ -775,7 +880,7 @@ Decisions 1 to 9 and 23 to 29 are the rows of [What is new](#what-is-new).
 The others:
 
 10. Where a limit is written.
-    Recommended: in a named admission's `limits`, and an admission states lines, limits or both.
+    Recommended: in a named admission's `rate_limits`, and an admission states load limits, rate limits or both.
     That turns rows of the admission page, which [The spec](#the-spec) names.
     They turn with build piece 5, not before.
 
@@ -807,7 +912,7 @@ The others:
     A header's token ids, a batch's first prompt and ids read as text do not stand for it: a caller's header must not set its own charge.
 
 18. `share` for a budget.
-    Recommended: the admission's one word, for lines and limits alike.
+    Recommended: the admission's one word, for load limits and rate limits alike.
     Under a controller a limit reads it at each gateway, where the hold reads it nowhere.
 
 19. Under a controller.
@@ -903,7 +1008,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 5. **The list's shape.**
    Built: the fields, their checks and the schema, with the admission page's rows turned.
 
-6. **The counter, log-only**, in a host's own process.
+6. **The counter, count-only**, in a host's own process.
    Built: both keys and the series, in an SMG gateway and a host that links the library.
    A limit by tenant asks a host for each request's tenant.
 
@@ -916,9 +1021,10 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A controller takes an admission whose `mode` is `enforce`, limits and all.
 
 9. **The true-up.**
-   Built, in a host's own process: a good end that states its counts settles each limit of tokens that charged its request.
+   A good end that states its counts settles each limit of tokens that charged its request.
+   Built: in a host's own process and under a controller.
    The gateway's routes state those counts with piece 4.
-   A request that a controller decides is charged and not trued up: that true-up is not built.
+   Under a controller the gateway's cases true only a single request up.
 
 10. **The end's third count.**
     Built: the crate's field and its two calls, and the wire's field, which a controller's stages hear.
@@ -926,21 +1032,30 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     A plugin's record of a completed lease does not carry the count yet.
 
 11. **Three budgets**, in a host's own process, on pieces 9 and 10.
-    Built: the answer's amount and the label `amount`, for the two amounts that a limit states today.
-    Not built: the three words, the counter's slot, the charge and its correction, and the series of tokens.
+    Built: the three words, the counter's slot, the charge and its correction, the answer's amount, the label `amount` and the series of tokens.
+
+    Piece 14 gives a single request's decision its estimate: any other charges the whole body as uncached.
+    A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names: piece 12 has not built those budgets there.
 
 12. **Three budgets under a controller**, on piece 8.
     Built: the wire's field of the amount that a shed names, which a gateway under a controller writes in its 429.
-    Not built: the three budgets at a controller, and its estimate of an ask.
+
+    Built too: the three budgets at a controller, for single requests and pairs.
+    An ask charges the body whole as uncached, and a single request's good end or a pair's decode's corrects the three by its frame's counts.
+    The controller's own cases hold it, and the gateway's cases run each kind's budget under a served controller, by tenant in `enforce`.
+    Not built: the three budgets under an `epd` binding there, and a controller's estimate of an ask.
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.
     Built: the ask in the body of a chat or completions stream over HTTP, and the frame kept from a client that did not ask.
 
-    Built as wide as the spec: every such stream is asked where an admission that is on states `tokens_per_minute`, whichever its binding.
+    Built as wide as the spec: every such stream is asked where an admission that is on limits tokens, whichever its binding.
 
 14. **The estimate at the decision**, on piece 12 of [the admission step's build order](admission.md#build-order).
-    That piece moves a binding's naming ahead of the lines, for a held band's request alone.
-    This one moves it ahead of the limits, where a limit states an input kind.
+    That piece has a held band's request take its step inside its binding's naming.
+    This one takes that naming ahead of the charge, where a limit states an input kind.
+
+    Built: in a host's own process, for a single request under a profile that names holders, at its first ask.
+    Not built: the estimate for a pair or an encode request.
 
 15. **A cluster proof.**
     One tenant's flood beside other tenants, with the limit and without.
@@ -951,7 +1066,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 - Any change to the gateway's own limiter: its file, its flags, its counting and its answer.
 
 - A request that waits for budget.
-  A limit refuses, and only a line makes a request wait.
+  A rate limit refuses, and only a load limit makes a request wait.
 
 - A price for a token.
   A limit counts tokens of three kinds, and what each costs a caller is outside the engine.

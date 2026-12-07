@@ -53,6 +53,25 @@ fn runs(engine: &InProcess) -> (u64, Option<Digest>) {
     (spec.generation(), spec.digest())
 }
 
+/// What `engine`'s page shows of its spec: the generation it runs, the
+/// documents it put in force and the documents refused.
+fn counted(engine: &InProcess) -> (u64, u64, u64) {
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let read = |row: &str| {
+        let shown = page
+            .lines()
+            .find_map(|line| line.strip_prefix(row)?.strip_prefix(' '));
+        let shown = shown.unwrap_or_else(|| panic!("no row {row}: {page}"));
+        shown.parse::<u64>().expect("a count")
+    };
+    (
+        read("smg_policy_spec_generation"),
+        read(r#"smg_policy_spec_apply_total{result="applied"}"#),
+        read(r#"smg_policy_spec_apply_total{result="rejected"}"#),
+    )
+}
+
 /// The controller pushes `document` under `generation` on `peer`'s session.
 fn push(peer: &Peer, generation: u64, document: &[u8], format: &str) {
     let push = SpecPush {
@@ -100,7 +119,10 @@ fn refused(generation: u64, error: &str) -> SpecAck {
 /// bytes write and whatever number the controller pushed it under. The
 /// document the engine runs already is taken and not applied again, in
 /// either form and under any number. A document that differs is put in
-/// force under a number the controller used before.
+/// force under a number the controller used before. The engine's page
+/// follows: its gauge reads the engine's own number, each document put in
+/// force counts one applied, and the standing document pushed again
+/// counts as neither result.
 #[tokio::test]
 async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -113,10 +135,12 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
         engine.apply(spec)
     }));
 
+    assert_eq!(counted(&engine), (1, 1, 0), "the start's document");
     push(&peer, 7, &with_line(RANDOM, 3), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
     assert_eq!(runs(&engine), (2, digest_of(RANDOM)), "not 7, and not 3");
     assert_eq!(puts.load(Relaxed), 1);
+    assert_eq!(counted(&engine), (2, 2, 0), "the engine's number, not 7");
 
     // The controller starts again: its number is 1, its document the same.
     push(&peer, 1, RANDOM.as_bytes(), "yaml");
@@ -125,18 +149,23 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     assert_eq!(answered(&mut peer, &mut reading).await, taken(2));
     assert_eq!(runs(&engine), (2, digest_of(RANDOM)));
     assert_eq!(puts.load(Relaxed), 1, "nothing was applied again");
+    assert_eq!(counted(&engine), (2, 2, 0), "neither result");
 
     // Another document under a number the controller used before.
     push(&peer, 1, LEAST_LOAD.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(1));
     assert_eq!(runs(&engine), (3, digest_of(LEAST_LOAD)));
     assert_eq!(puts.load(Relaxed), 2);
+    assert_eq!(counted(&engine), (3, 3, 0));
 }
 
 /// A push the document's pass refuses is answered refused in the pass's
 /// own words, and the document before stands: one the stages refuse, one
 /// over the size bound, and one in a form that is neither name. A refusal
-/// of the host's own apply is answered the same way.
+/// of the host's own apply is answered the same way. The engine counts
+/// each push its pass refuses as one document refused. A refusal of the
+/// host's own is the engine's apply as a rule, which counts its own: this
+/// case's host refuses with no apply, so the engine counts nothing for it.
 #[tokio::test]
 async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stands() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -169,6 +198,7 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
         0,
         "no refused document reached the host"
     );
+    assert_eq!(counted(&engine), (1, 1, 3), "three refused by the pass");
 
     // A document the pass takes, which the host's own apply refuses.
     push(&peer, 12, RANDOM.as_bytes(), "yaml");
@@ -179,6 +209,7 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     assert_eq!(answered(&mut peer, &mut reading).await, said);
     assert_eq!(puts.load(Relaxed), 1);
     assert_eq!(runs(&engine), (1, digest_of(LEAST_LOAD)));
+    assert_eq!(counted(&engine), (1, 1, 3), "the host asked no apply");
 }
 
 /// A host's judge on the catalog a push is validated over

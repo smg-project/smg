@@ -3,7 +3,7 @@
 A profile of a policy spec names its stages: some filters, some scorers and one picker.
 This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
 
-The [README](../README.md#built-in-stages) has the short tables.
+[The reference tables](reference-tables.md) have the short tables.
 The [policy spec's page](policy-spec.md) shows where a profile names its stages.
 
 ## Filters
@@ -581,7 +581,7 @@ Under the kind `hash` no tree is asked for.
   One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
   Under this picker that veto stands for the key.
 
-- Where one pick decides a single request's place ([design, section 5.6](design.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
+- Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
   This picker does not: at zero it still draws by the request's seed and names its alternates.
 
 - Where every score lies within the profile's tie band, the workers weigh alike.

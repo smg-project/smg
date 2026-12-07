@@ -5,6 +5,7 @@
 //! transparently.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     future::Future,
     pin::Pin,
@@ -60,7 +61,7 @@ pub(crate) use smg_grpc_client::media_identity::identity as vllm_mm_identity;
 use self::shm::vllm_mm_hash_identity;
 pub use self::{
     embed::{ProtoEmbedComplete, ProtoEmbedRequest},
-    logprobs::{ProtoInputLogProbs, ProtoOutputLogProbs, ProtoTopLogProbs},
+    logprobs::{ProtoInputLogProbs, ProtoOutputLogProbs},
     multimodal::{
         ChunkSemantics, MultimodalData, SglangMultimodalData, TensorBytes, TokenSpeedModality,
         TokenSpeedMultimodalData, TokenSpeedMultimodalItem, TokenSpeedTensor,
@@ -82,24 +83,6 @@ pub(crate) use self::{
         finish_tokenspeed_request, finish_vllm_request,
     },
 };
-
-/// Helper macro to convert input logprobs from proto types to unified type.
-macro_rules! convert_input_logprobs {
-    ($lp:expr) => {
-        ProtoInputLogProbs {
-            token_logprobs: $lp.token_logprobs.iter().map(|t| t.value).collect(),
-            token_ids: $lp.token_ids.clone(),
-            top_logprobs: $lp
-                .top_logprobs
-                .iter()
-                .map(|t| ProtoTopLogProbs {
-                    values: t.values.clone(),
-                    token_ids: t.token_ids.clone(),
-                })
-                .collect(),
-        }
-    };
-}
 
 /// Unified GenerateResponse from stream
 pub enum ProtoGenerateResponse {
@@ -695,42 +678,39 @@ impl ProtoGenerateComplete {
         wire_field!(self, c => c.spec_draft_tokens, Mlx => 0)
     }
 
-    /// Get input/prompt logprobs (SGLang, vLLM, and TensorRT-LLM)
-    pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs> {
+    /// Get input/prompt logprobs (SGLang, vLLM, and TensorRT-LLM), read in
+    /// place on this answer.
+    pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c
                 .input_logprobs
                 .as_ref()
-                .map(|lp| convert_input_logprobs!(lp)),
+                .map(|lp| ProtoInputLogProbs::Sglang(Cow::Borrowed(lp))),
             Self::Vllm(c) => c
                 .input_logprobs
                 .as_ref()
-                .map(|lp| convert_input_logprobs!(lp)),
-            Self::Trtllm(c) => {
-                if c.prompt_logprobs.is_empty() {
-                    None
-                } else {
-                    Some(ProtoInputLogProbs {
-                        // First token has None logprob (no prior context)
-                        token_logprobs: c
-                            .prompt_logprobs
-                            .iter()
-                            .enumerate()
-                            .map(|(i, lp)| if i == 0 { None } else { Some(lp.logprob) })
-                            .collect(),
-                        token_ids: c.prompt_logprobs.iter().map(|lp| lp.token_id).collect(),
-                        top_logprobs: c
-                            .prompt_logprobs
-                            .iter()
-                            .map(|lp| ProtoTopLogProbs {
-                                values: lp.top_logprobs.iter().map(|t| t.logprob).collect(),
-                                token_ids: lp.top_logprobs.iter().map(|t| t.token_id).collect(),
-                            })
-                            .collect(),
-                    })
-                }
-            }
+                .map(|lp| ProtoInputLogProbs::Vllm(Cow::Borrowed(lp))),
+            Self::Trtllm(c) => ProtoInputLogProbs::trtllm(Cow::Borrowed(&c.prompt_logprobs)),
             // MLX and TokenSpeed do not have input_logprobs
+            Self::Mlx(_) | Self::TokenSpeed(_) => None,
+        }
+    }
+
+    /// The input/prompt logprobs moved out of this answer whole, for a holder
+    /// that outlives it; the answer keeps none.
+    pub fn take_input_logprobs(&mut self) -> Option<ProtoInputLogProbs<'static>> {
+        match self {
+            Self::Sglang(c) => c
+                .input_logprobs
+                .take()
+                .map(|lp| ProtoInputLogProbs::Sglang(Cow::Owned(lp))),
+            Self::Vllm(c) => c
+                .input_logprobs
+                .take()
+                .map(|lp| ProtoInputLogProbs::Vllm(Cow::Owned(lp))),
+            Self::Trtllm(c) => {
+                ProtoInputLogProbs::trtllm(Cow::Owned(std::mem::take(&mut c.prompt_logprobs)))
+            }
             Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
@@ -2459,6 +2439,10 @@ mod watched_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/token_tests.rs"]
 mod token_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/input_logprob_tests.rs"]
+mod input_logprob_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/output_logprob_tests.rs"]

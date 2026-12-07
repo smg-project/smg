@@ -181,7 +181,7 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
     Ok(parts.join("\n"))
 }
 
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_tools_template(&tool_schemas(tools))
 }
 
@@ -461,7 +461,7 @@ pub(crate) fn render_messages(
     if thinking_mode.is_thinking() && params.drop_thinking {
         let last_user_idx = find_last_user_index(&full_messages);
         full_messages =
-            drop_thinking_messages(&full_messages, last_user_idx, &["user", "system", "tool"]);
+            drop_thinking_messages(full_messages, last_user_idx, &["user", "system", "tool"]);
     }
 
     for idx in 0..full_messages.len() {

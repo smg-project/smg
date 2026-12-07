@@ -109,6 +109,50 @@ async fn the_hosts_own_ticket_counts_as_held_at_its_mint_and_as_full_at_the_cap(
     assert_eq!(counted(&host), full);
 }
 
+/// The host's own ticket makes no load limit of its admission: its mint
+/// reads the admission's own table. So the upkeep's pass says no warning of
+/// a load limit that counts no worker, the host's engine tells no load
+/// limit of the model, and its page shows neither series of a load limit.
+/// The ticket counts as it did. The model's load limit is made where the
+/// host's own engine decides a request of the model, and is told from there
+/// with the workers it counts.
+#[tokio::test(start_paused = true)]
+async fn the_hosts_own_ticket_makes_no_load_limit_of_its_admission() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let told = || {
+        let mut workers = Vec::new();
+        host.engine
+            .admission_load_limits(|line| workers.push(line.workers));
+        workers
+    };
+    own_ticket(&host, &mut peer, &request).await;
+    let said = logged(|| host.engine.upkeep(Instant::now()));
+    assert_eq!(said, "", "no load limit stands for the pass to say");
+    assert!(told().is_empty(), "the mint made no load limit");
+    let shown = page(&host);
+    for series in [
+        "smg_policy_admission_load_limit_use_ratio",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        assert!(!shown.contains(series), "{series}: {shown}");
+    }
+    let minted = Counted {
+        held: 1,
+        waiting: 1,
+        ..Counted::default()
+    };
+    assert_eq!(counted(&host), minted, "the ticket counts as it did");
+
+    // The host's own engine decides a request of the model: its judge
+    // asks the list, and the load limit counts the list's two workers.
+    let placement = host.engine.place(&request).expect("room");
+    assert_eq!(told(), [2], "the load limit the engine's judge reads");
+    drop(placement);
+}
+
 /// A controller's answer to the ask that states the host's own ticket
 /// ends that ticket as a `turn`: its ticket, its pick and its shed alike.
 /// The host's own hold is over there, so the gauge lets the request go,
@@ -348,21 +392,22 @@ async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
 
 /// The host's own engine counts no second answer of a request the host
 /// held on a ticket of its own: the mint counted that request `held`. A
-/// controller's answer that is given up leaves the request to the engine,
-/// whose pass counts nothing more. Where the engine's own line holds the
-/// request, the ticket it takes counts as a ticket alone, with no second
-/// `held`. Behind the close the engine's refusal counts no `closed` among
-/// the requests. A request that states no ticket counts by the engine's
+/// controller's pick that is given up leaves the request to the engine,
+/// which places it as one its controller judged and counts nothing more.
+/// Where the engine's own load limit holds a request that it judges, the
+/// ticket it takes counts as a ticket alone, with no second `held`.
+/// Behind the close the engine's refusal counts no `closed` among the
+/// requests. A request that states no ticket counts by the engine's
 /// answer.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the line's limit is two.
+    // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
     let line = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
     let batch = tight.admissions.get_mut("batch").expect("the admission");
-    batch.lines = serde_json::from_value(line).expect("a line");
+    batch.load_limits = serde_json::from_value(line).expect("a load limit");
     let host = Host::of(holds(tight), 2, &peer);
     let request = host.request();
     let stating = |own: Ticket| PlaceRequest {
@@ -371,7 +416,8 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
 
     // A pick of a row the watch never told is given up, and the engine
-    // has room for the request.
+    // places the request as one its controller judged: it books no part
+    // on the load limit.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
@@ -386,15 +432,16 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), turned, "a pass behind an answer given up");
 
-    // A request that states no ticket takes the line's last room.
+    // Two requests that state no ticket take the load limit's two rooms.
     let second = host.engine.place(&request).expect("room");
+    let third = host.engine.place(&request).expect("the last room");
     let filled = Counted {
-        passed: 1,
+        passed: 2,
         ..turned
     };
-    assert_eq!(counted(&host), filled, "a new arrival's pass");
+    assert_eq!(counted(&host), filled, "two new arrivals' passes");
 
-    // The engine's own line holds the next request the host held.
+    // The engine's own load limit holds the next request the host held.
     let own = own_ticket(&host, &mut peer, &request).await;
     let again = stating(own);
     let unasked = host
@@ -403,11 +450,11 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     let asked = unasked.await;
     let waits = asked.place(&again).map(|_| ());
     let Err(Unplaced::Held(engines)) = waits else {
-        panic!("the engine's line is full: {waits:?}");
+        panic!("the engine's load limit is full: {waits:?}");
     };
     assert_ne!(engines.id, own.id, "a ticket of the engine's own");
     let held_on = Counted {
-        passed: 1,
+        passed: 2,
         held: 2,
         ends: [2, 0, 0, 0, 0],
         waiting: 1,
@@ -423,7 +470,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     let refused = unanswered(&host, &mut peer, &last).await;
     assert!(refused.is_err(), "behind the close");
     let closed = Counted {
-        passed: 1,
+        passed: 2,
         held: 3,
         ends: [2, 0, 2, 0, 0],
         waits: 4,
@@ -431,23 +478,92 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), closed, "no `closed` among the requests");
     assert!(silent(&mut peer), "no word of the host's own tickets");
-    drop((first, second));
+    drop((first, second, third));
 }
 
-/// A spec that turns the admission to `log-only` while the host's own
+/// A ticket of the engine's own file is the engine's to take at its turn,
+/// behind a pick that the host gives up too. No word of the host's own
+/// file ends such a ticket, so its request states it to the engine still.
+/// The engine takes the request at that turn, and the ticket ends as a
+/// `turn`: no client left. The engine counts no second answer of the
+/// request, which the host's mint counted `held`.
+#[tokio::test(start_paused = true)]
+async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    // Two workers of one send each: the load limit's ceiling is two.
+    let mut tight = admitting("enforce");
+    let line = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let batch = tight.admissions.get_mut("batch").expect("the admission");
+    batch.load_limits = serde_json::from_value(line).expect("a load limit");
+    let host = Host::of(holds(tight), 2, &peer);
+    let request = host.request();
+    let stating = |own: Ticket| PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    let first = host.engine.place(&request).expect("room");
+    let second = host.engine.place(&request).expect("the last room");
+
+    // The engine's own load limit holds the request the host held.
+    let again = stating(own_ticket(&host, &mut peer, &request).await);
+    let unasked = host
+        .engine
+        .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
+    let asked = unasked.await;
+    let waits = asked.place(&again).map(|_| ());
+    let Err(Unplaced::Held(engines)) = waits else {
+        panic!("the engine's load limit is full: {waits:?}");
+    };
+    let held_on = Counted {
+        passed: 2,
+        held: 1,
+        ends: [1, 0, 0, 0, 0],
+        waiting: 1,
+        waits: 1,
+        ..Counted::default()
+    };
+    assert_eq!(counted(&host), held_on, "the engine's ticket waits");
+
+    // A room comes free, and the ticket's turn with it. The request is
+    // asked again at that turn, and its pick names a row the watch never
+    // told.
+    drop(first);
+    host.engine.upkeep(Instant::now());
+    assert_eq!(host.engine.turn(engines).await, Turn::Now);
+    let again = stating(engines);
+    let told = pick_of(&[WorkerId(999)]);
+    let (_, asked) = host.asked(&mut peer, &again, told).await;
+    let (placed, gave_up) = asked.place_saying(&again);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let third = placed.expect("the engine takes the request at its turn");
+    assert!(host.decided_itself(&third));
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+    let taken = Counted {
+        passed: 2,
+        held: 1,
+        ends: [2, 0, 0, 0, 0],
+        waits: 2,
+        ..Counted::default()
+    };
+    assert_eq!(counted(&host), taken, "the engine's ticket ends as a turn");
+    drop((second, third));
+}
+
+/// A spec that turns the admission to `count-only` while the host's own
 /// ticket waits counts its request by its own mode, where the host's own
 /// engine decides it: the requests' rows are the later mode's, as they
 /// are for a request on a ticket of the engine's own file. The ticket
 /// ends as a `turn` under the admission's name.
 #[tokio::test(start_paused = true)]
-async fn a_push_to_log_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
+async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holding(true), 2, &peer);
     let request = host.request();
     let own = own_ticket(&host, &mut peer, &request).await;
 
-    let mut next = admitting("log-only");
+    let mut next = admitting("count-only");
     next.generation = 2;
     let catalog = StageRegistry::builtin()
         .stating_priorities()

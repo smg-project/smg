@@ -3,7 +3,7 @@
 //! overload word a regime stream tells of a worker the monitor judges, and
 //! that worker's report and health in the operators' snapshot. Beside them,
 //! the prober's count on that page, with a binding's shadow series, and an
-//! admission's lines, which read each report the monitor publishes.
+//! admission's load limits, which read each report the monitor publishes.
 
 use std::{
     io::Write,
@@ -515,10 +515,9 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = RegimeRequest {
-            models: vec!["m".to_owned(), "absent".to_owned()],
-            interval_ms: 0,
-        };
+        let mut asked = RegimeRequest::default();
+        asked.models = vec!["m".to_owned(), "absent".to_owned()];
+        asked.interval_ms = 0;
         let mut frames = client
             .watch_regime(stating(Some("autoscaler"), asked))
             .await
@@ -635,14 +634,12 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = SnapshotRequest {
-            slices: vec![
-                Slice::Workers.into(),
-                Slice::Health.into(),
-                Slice::Loads.into(),
-            ],
-            ..SnapshotRequest::default()
-        };
+        let mut asked = SnapshotRequest::default();
+        asked.slices = vec![
+            Slice::Workers.into(),
+            Slice::Health.into(),
+            Slice::Loads.into(),
+        ];
         let (healthy, overloaded) = (HealthFlag::Healthy as u32, HealthFlag::Overloaded as u32);
         let started = Instant::now();
         loop {
@@ -691,16 +688,15 @@ async fn placed(
     answers: &mut Streaming<DecideAnswer>,
     id: u8,
 ) -> Result<bool, String> {
-    let frame = DecideRequest {
-        request_id: vec![b'r', id],
-        facts: Some(RequestFacts {
-            model: "m".to_owned(),
-            priority: 0,
-            budget_micros: 1_470_000,
-            ..RequestFacts::default()
-        }),
-        ..Default::default()
-    };
+    let mut frame = DecideRequest::default();
+    frame.request_id = vec![b'r', id];
+    frame.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        "m".clone_into(&mut request_facts.model);
+        request_facts.priority = 0;
+        request_facts.budget_micros = 1_470_000;
+        request_facts
+    });
     let sent = requests.send(frame).await;
     sent.map_err(|gone| format!("the decide stream: {gone}"))?;
     let answer = answers.message().await;
@@ -729,14 +725,14 @@ async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<
 }
 
 /// The serve tells its store's engine each report the load monitor
-/// publishes, so an admission's lines follow the workers' load. The spec
-/// turns an admission on under `log-only`, with one line that reads each
-/// worker's running requests against a capacity of eight. A worker's gauge
-/// page states three running requests, and a gateway's first frame enters
-/// that worker in the line: the admin page shows the line counting it, at
-/// three eighths.
+/// publishes, so an admission's load limits follow the workers' load. The
+/// spec turns an admission on under `count-only`, with one load limit that
+/// reads each worker's running requests against a capacity of eight. A
+/// worker's gauge page states three running requests, and a gateway's first
+/// frame enters that worker in the load limit: the admin page shows the
+/// load limit counting it, at three eighths.
 ///
-/// The worker's page then states six. No decision restates a line behind
+/// The worker's page then states six. No decision restates a load limit behind
 /// its list's first ask, so the page reads three quarters only where the
 /// serve told the engine the monitor's next report. A second frame still
 /// fits, and is counted `passed`.
@@ -744,7 +740,7 @@ async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<
 async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     const GATEWAY: &str = "gateway-a";
     const PATIENCE: Duration = Duration::from_secs(30);
-    const LINE: &str = "{admission=\"batch\",model=\"m\",line=\"0\"}";
+    const LINE: &str = "{admission=\"batch\",model=\"m\",load_limit=\"0\"}";
     const PASSED: &str =
         "smg_policy_admission_requests_total{admission=\"batch\",band=\"0\",result=\"passed\"} ";
 
@@ -770,13 +766,13 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: 60000\nprofiles:\n  p: {{pick: random}}\nadmissions:\n  batch:\n    enabled: true\n    priority: {{min: 0, max: 0}}\n    lines:\n      - used: {{load.running: 1, sent.requests: 1}}\n        capacity: 8\n    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: {{min: 1, max: 2}}\nbindings:\n  - profile: p\n    admission: batch\n"
+        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: 60000\nprofiles:\n  p: {{pick: random}}\nadmissions:\n  batch:\n    enabled: true\n    priority: {{min: 0, max: 0}}\n    load_limits:\n      - used: {{load.running: 1, sent.requests: 1}}\n        capacity: 8\n    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: {{min: 1, max: 2}}\nbindings:\n  - profile: p\n    admission: batch\n"
     )
     .expect("the document is written");
     controller
         .spec_file(file.path())
         .await
-        .expect("a stock controller takes an admission under log-only");
+        .expect("a stock controller takes an admission under count-only");
     let addresses = controller.addresses();
     let (admin, gateway) = (addresses.admin, addresses.of(Scope::Gateway));
     let gateway = gateway.expect("the gateway listener");
@@ -798,16 +794,15 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
             .await
             .expect("a session")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                frame: Some(gateway_frame::Frame::Hello(hello)),
-                ..GatewayFrame::default()
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the Hello");
@@ -822,19 +817,19 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
             .into_inner();
 
         let first = placed(&requests, &mut answers, 1).await;
-        assert_eq!(first, Ok(true), "log-only places");
-        let counted = format!("smg_policy_admission_line_workers{LINE} 1\n");
+        assert_eq!(first, Ok(true), "count-only places");
+        let counted = format!("smg_policy_admission_load_limit_workers{LINE} 1\n");
         let shown = page_showing(admin, &counted, PATIENCE).await;
-        shown.expect("the line counts the worker");
-        let at = |ratio: &str| format!("smg_policy_admission_line_use_ratio{LINE} {ratio}\n");
+        shown.expect("the load limit counts the worker");
+        let at = |ratio: &str| format!("smg_policy_admission_load_limit_use_ratio{LINE} {ratio}\n");
         let shown = page_showing(admin, &at("0.375"), PATIENCE).await;
         shown.expect("three of eight");
 
         running.store(6, Ordering::Relaxed);
         let shown = page_showing(admin, &at("0.75"), PATIENCE).await;
-        shown.expect("the line follows the monitor's next report");
+        shown.expect("the load limit follows the monitor's next report");
         let second = placed(&requests, &mut answers, 2).await;
-        assert_eq!(second, Ok(true), "log-only places");
+        assert_eq!(second, Ok(true), "count-only places");
         let page = page_showing(admin, PASSED, PATIENCE).await;
         let page = page.expect("the admission's count");
         let passed = page
@@ -844,7 +839,7 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
         let passed: u64 = passed
             .and_then(|count| count.parse().ok())
             .expect("a count");
-        assert!(passed >= 1, "the second frame fits the line: {page}");
+        assert!(passed >= 1, "the second frame fits the load limit: {page}");
     };
     let probe = async {
         let bounded = timeout(PATIENCE * 3, asked).await;

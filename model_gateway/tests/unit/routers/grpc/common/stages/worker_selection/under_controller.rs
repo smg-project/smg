@@ -14,6 +14,11 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
+//! Under a spec whose bindings state a routing key each, beside a match on
+//! the request, the controller places a request by the key of its own
+//! binding, which the gateway's ask states: the decode of an encode request
+//! and of a pair of the pair mode, and a single request's worker.
+//!
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
 //!
@@ -21,7 +26,27 @@
 //! The controller steps it aside from the pair it names, and judges a
 //! request for an admission at its first attempt alone.
 //!
-//! The cases stand on the two targets that build the controller's client.
+//! A request states its caller's priority band to the controller, and the
+//! controller's spec finds the request's binding by it: a single request's
+//! and a pair's.
+//!
+//! A limit of the controller's spec under `count-only` refuses no request:
+//! the controller counts what the limit would refuse.
+//!
+//! A shadow of the controller's spec is decided beside each request the
+//! controller decides: it counts each shadow decision.
+//!
+//! A canary by `tenants` of the controller's spec takes its tenant's
+//! requests and no others: the binding's shadow counts the others alone.
+//!
+//! Each side of a pair is shadowed beside each pair the controller decides,
+//! and a canary by `tenants` takes its tenant's pairs whole: a pair's own
+//! request's, and an encode request's.
+//!
+//! A canary by a header takes the requests that carry it, as one by
+//! `tenants` takes its tenant's.
+//!
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::mpsc};
@@ -32,7 +57,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{DecodePick, Digest, PlanName, PolicySpec},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -41,30 +66,40 @@ use smg_grand_central::{
 use tokio::sync::oneshot;
 
 use super::{
-    tests::{dispatch_ctx, ec_registry, grpc_wire, prepared_ctx_of, retained_plan},
+    tests::{
+        dispatch_ctx, ec_registry, grpc_wire, image_intermediate, prepared_ctx_of, retained_plan,
+    },
     *,
 };
 use crate::{
     app_context::{
         worker_follower_tests::{
-            controller_config, gateway_no_controller_answers, tell_over, until_one_waits, Refusal,
+            controller_config, counted_in, each_side_is_shadowed, gateway_no_controller_answers,
+            shadowed_pair, shadows_in, side_shadows_in, tell_over, until_one_waits, Refusal, SIDES,
         },
         AppContext,
     },
     config::{RouterConfig, RoutingMode},
+    middleware::TenantRequestMeta,
     routers::{
         common::{
-            place_request::PROFILE_HEADER,
+            place_request::{
+                callers::{asking as headers_asking, OWN_TENANT},
+                PROFILE_HEADER,
+            },
             placement::{
                 hold::{holding_spec, holding_spec_by},
-                HOLD_TIMEOUT_CODE,
+                HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
             snapshot::test_support::grpc_worker,
         },
         grpc::{backend_client::get_backend_client, context::LoadGuards},
     },
     server::http_client_builder,
+    tenant::TenantKey,
 };
+
+mod count_only_by_tenant;
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
@@ -219,24 +254,25 @@ impl Served {
         worker.expect("the object stands").load()
     }
 
-    /// The requests the controller's admissions judged, as its admin page
-    /// tells the series its engine keeps of them: the sum of that family's
-    /// rows. An admission judges a request once, at its first attempt.
-    async fn judged(&self) -> u64 {
+    /// One read of the controller's admin page: the series its engine
+    /// keeps, as the page's text. A case that holds two counts against
+    /// each other reads both off one read ([`counted_in`]).
+    async fn page(&self) -> String {
         let client = http_client_builder().no_proxy().build();
         let page = client
             .expect("a client")
             .get(format!("http://{}/metrics", self.admin));
         let page = page.send().await.expect("the admin listener answers");
-        let page = page.text().await.expect("the page's text");
-        let rows = page
-            .lines()
-            .filter(|row| row.starts_with("smg_policy_admission_requests_total{"));
-        let count = |row: &str| -> u64 {
-            let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
-            count.expect("a series row ends in its count")
-        };
-        rows.map(count).sum()
+        page.text().await.expect("the page's text")
+    }
+
+    /// The requests the controller's admissions judged, as its admin page
+    /// tells the series its engine keeps of them: the sum of that family's
+    /// rows ([`counted_in`]). An admission judges a request once, at its
+    /// first attempt.
+    async fn judged(&self) -> u64 {
+        let family = "smg_policy_admission_requests_total{";
+        counted_in(&self.page().await, family, &[])
     }
 
     /// Holds the controller's one thread still: its session stands, and it
@@ -669,6 +705,7 @@ fn fleet_wire() -> WireConstraint {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     }
 }
 
@@ -914,6 +951,232 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     served.stopped().await;
 }
 
+/// A spec whose two bindings of `plan` state a routing key each, told
+/// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
+/// by the header `x-talk`, and every other request by `x-chat`. Each
+/// binding places by `ring`, which reads the hash ring by the request's
+/// key: a `single` binding its one worker, and a pair's binding its decode,
+/// with its other workers in turn.
+fn keyed_by_size(plan: &str) -> PolicySpec {
+    let sides = if plan == "single" {
+        r#""profile":"ring""#.to_owned()
+    } else {
+        let encode = if plan == "epd" {
+            r#""encode":"turns","#
+        } else {
+            ""
+        };
+        format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"turns","decode":"ring"}}"#)
+    };
+    let binding = |size: &str, header: &str| {
+        format!(
+            r#"{{"match":{{"model":"*"{size}}},{sides},
+                "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["x-talk","x-chat"]}},
+            "profiles":{{
+                "turns":{{"filter":["healthy"],"pick":"round-robin"}},
+                "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+            "bindings":[{long},{short}]}}"#,
+        long = binding(r#","prompt_tokens":{"min":1024}"#, "x-talk"),
+        short = binding("", "x-chat"),
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// The headers of the request `n` of a row: one value under the header
+/// `kept`, the same for the whole row, and a value of the request's own
+/// under the header `varied`.
+fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
+    let mut stated = HeaderMap::new();
+    stated.insert(kept, HeaderValue::from_static("one"));
+    let own = format!("{varied}-{n}");
+    stated.insert(varied, own.parse().expect("a header value"));
+    stated
+}
+
+/// Under a controller whose spec states a routing key on each of two `epd`
+/// bindings, beside a match on the prompt's size, the controller decodes
+/// an encode request by the key of the request's own binding. The
+/// gateway's ask states that key, read under the binding's own header: the
+/// controller derives none. A long prompt is keyed by `x-talk` and a short
+/// one by `x-chat`, and every request carries both headers. Sixteen
+/// requests of one key keep one decode, whatever the other header says,
+/// and sixteen keys take more than one. Each counted request is placed by
+/// the controller's answer.
+#[tokio::test]
+async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() {
+    let document = keyed_by_size("epd");
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    served.tell(fit(9220, WorkerType::Encode).as_ref());
+    served.tell(fit(9221, WorkerType::Prefill).as_ref());
+    for port in [9222, 9223, 9224] {
+        served.tell(fit(port, WorkerType::Decode).as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 5).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+
+    let long = vec![7_u32; 1024];
+    let short = [7_u32; 8];
+    let rows = [
+        (&long[..], "x-talk", "x-chat"),
+        (&short[..], "x-chat", "x-talk"),
+    ];
+    for (tokens, own, other) in rows {
+        for (kept, varied) in [(own, other), (other, own)] {
+            let mut decodes = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(kept, varied, n);
+                let selected = the_controller_places_sized(&stage, tokens, Some(&stated)).await;
+                assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+                decodes.insert(selected.pair.1);
+            }
+            let row = format!("{} token ids, one value of {kept}", tokens.len());
+            assert_eq!(decodes.len() == 1, kept == own, "{row}: {decodes:?}");
+        }
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// One turn of `stage` for a generate request of [`MODEL`] whose prompt is
+/// `tokens` token ids and which carries `stated` ([`accepted_now`]). For a
+/// request the stage placed the answer is the worker its key places, a
+/// pair's decode or a single request's worker, and whether its controller's
+/// answer placed it ([`turn_counted`]). For one the stage refused it is the
+/// refusal's status.
+async fn keyed_turn(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    tokens: usize,
+    stated: &HeaderMap,
+) -> Result<(String, bool), StatusCode> {
+    let mut ctx = accepted_now(app);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    ctx.input.headers = Some(stated.clone());
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
+    executed.map_err(|refusal| refusal.status())?;
+    let keyed = match ctx.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Single { worker } => worker,
+        WorkerSelection::Disaggregated { decode, .. } => decode,
+    };
+    Ok((keyed.url().to_owned(), by_controller))
+}
+
+/// Asks turns of `stage` ([`keyed_turn`]) until the controller's answer
+/// places a request, [`WITHIN`] at most, and answers the worker that
+/// request's key places. An answer that comes behind the wait leaves its
+/// request to the gateway's own engine, which is no fault: the case asks
+/// again. A wait that runs out says the last turn's answer.
+async fn the_controller_places_keyed(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    tokens: usize,
+    stated: &HeaderMap,
+) -> String {
+    let mut last = None;
+    let asked = async {
+        loop {
+            match keyed_turn(stage, app, tokens, stated).await {
+                Ok((keyed, true)) => break keyed,
+                other => last = Some(other),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let placed = tokio::time::timeout(WITHIN, asked).await;
+    placed.unwrap_or_else(|_| {
+        panic!("timed out waiting for a placement of the controller's: last {last:?}")
+    })
+}
+
+/// Under a controller whose spec states a routing key on each of two
+/// bindings, beside a match on the prompt's size, the controller places a
+/// request by the key of the request's own binding, in a stage of `mode`:
+/// a pair's decode in the pair mode, and a single request's worker. The
+/// gateway's ask states the key, read under the binding's own header: the
+/// controller derives none. Sixteen requests of one key keep one worker,
+/// whatever the other header says, and sixteen keys take more than one.
+/// Each counted request is placed by the controller's answer.
+async fn a_request_is_placed_by_the_key_of_its_own_binding(mode: WorkerSelectionMode) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let document = keyed_by_size(if pair { "pd-pair" } else { "single" });
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    // The key is placed over three workers: a pair's decodes, or a single
+    // request's workers.
+    let roles: &[Role] = if pair {
+        &[Role::Prefill, Role::Decode, Role::Decode, Role::Decode]
+    } else {
+        &[Role::Single; 3]
+    };
+    let first: u16 = if pair { 9230 } else { 9240 };
+    for (port, role) in (first..).zip(roles) {
+        let url = format!("grpc://127.0.0.1:{port}");
+        let (store, holder) = (&served.store, &served.holder);
+        tell_over(store, holder, &url, *role, MODEL, WireModes::GRPC);
+    }
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        ..RouterConfig::default()
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = app.expect("the gateway starts");
+    joined(&app, roles.len()).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+
+    for (tokens, own, other) in [(1024, "x-talk", "x-chat"), (8, "x-chat", "x-talk")] {
+        for (kept, varied) in [(own, other), (other, own)] {
+            let mut keyed = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(kept, varied, n);
+                keyed.insert(the_controller_places_keyed(&stage, &app, tokens, &stated).await);
+            }
+            let row = format!("{tokens} token ids, one value of {kept}");
+            assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
+        }
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A controller decodes a pair of the pair mode by the key of the pair's
+/// own binding ([`a_request_is_placed_by_the_key_of_its_own_binding`]), as
+/// it decodes an encode request
+/// ([`a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding`]).
+#[tokio::test]
+async fn a_controller_decodes_a_pair_by_the_key_of_its_own_binding() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_is_placed_by_the_key_of_its_own_binding(mode)).await;
+}
+
+/// A controller places a single request by the key of the request's own
+/// `single` binding ([`a_request_is_placed_by_the_key_of_its_own_binding`]).
+#[tokio::test]
+async fn a_controller_places_a_single_request_by_the_key_of_its_own_binding() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_is_placed_by_the_key_of_its_own_binding(mode)).await;
+}
+
 /// A retry of an encode request is asked of its controller, as a pair's
 /// retry is. It is pinned to its retained plan's wire and selects its pair
 /// alone, by the pair's own admission: the ask states the wire as the
@@ -992,17 +1255,17 @@ async fn the_controller_places_a_retry(
         .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
 }
 
-/// One profile for an encode request's three sides, and an admission on
-/// the `epd` binding. The profile keeps the first worker that stands among
+/// One profile for an encode request's three sides, and an admission on the
+/// `epd` binding. The profile keeps the first worker that stands among
 /// those the request did not try. The admission writes no mode, so it is
-/// under `log-only`: the engine holds no request, and counts each request
-/// it judges. Its one line has room for far more sends on a prefill than a
-/// case makes.
+/// under `count-only`: the engine holds no request, and counts each request
+/// it judges. Its one load limit has room for far more sends on a prefill
+/// than a case makes.
 fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
         "admissions":{"batch":{"enabled":true,"priority":{"max":0},
-            "lines":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
+            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
             "queue_timeout_ms":60000,"queue_size":8,
             "retry_after_s":{"min":3,"max":3}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
@@ -1013,7 +1276,7 @@ fn judging_each_request() -> PolicySpec {
 
 /// A retry states its attempt to its controller: the number of the
 /// request's failed attempts, read off the engines it tried. The
-/// controller's spec names an admission under `log-only`, which judges a
+/// controller's spec names an admission under `count-only`, which judges a
 /// request at its first attempt alone, and the controller's admin page
 /// counts each request it judged. A first attempt is counted there. Its
 /// retry names the pair that attempt took. The spec's profile keeps the
@@ -1800,8 +2063,8 @@ fn accepted_now(app: &AppContext) -> RequestContext {
 /// A request that an admission holds waits in a stage of `mode` under a
 /// controller's address too. Nobody serves the address here, so no ask
 /// finds an answer, and the gateway places no request of a held band by
-/// itself: only the controller places one, and the gateway reads no line
-/// for it. The line of this spec reads a load report. The request takes
+/// itself: only the controller places one, and the gateway reads no load limit
+/// for it. The load limit of this spec reads a load report. The request takes
 /// a ticket of the gateway's own, whose turn no controller tells, waits
 /// its whole wait and is answered the hold's 429 under its own code, with
 /// the admission's retry hint, and no worker.
@@ -1842,8 +2105,8 @@ async fn a_pair_of_the_encode_mode_no_controller_answers_waits_its_whole_wait() 
 }
 
 /// A single request no controller answers waits past the stage's queue
-/// bound, with room on its line. The spec holds behind one send on the
-/// worker, a line of sends alone, and nothing is sent there: still the
+/// bound, with room on its load limit. The spec holds behind one send on the
+/// worker, a load limit of sends alone, and nothing is sent there: still the
 /// gateway places no request of a held band by itself. The request takes
 /// a ticket of the gateway's own and waits on it two seconds, past the
 /// queue bound of one. The stage moves the request's acceptance on by the
@@ -1981,6 +2244,88 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
     Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }
 
+/// A spec that holds under the plan `epd`: the pair's spec of
+/// [`holding_spec`], with its binding under the plan `epd` and an encode
+/// side by the pair's one profile. Its three sides take their workers in
+/// turn, and its one load limit reads the prefills' sends, one a worker.
+fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
+    let mut spec = holding_spec(wait_ms, true);
+    let binding = &mut spec.bindings[0];
+    binding.plan = Some(PlanName::Epd);
+    binding.profiles.insert("encode".to_owned(), "p".to_owned());
+    spec
+}
+
+/// [`select_held`] as the stage asks a request that an admission may hold.
+/// Each ask is lent the request's hold. A request that is answered a
+/// ticket waits for its turn and is asked again with the ticket, as the
+/// stage's own loop asks it. Each request carries one image.
+async fn select_at_its_turn(
+    stage: &WorkerSelectionStage,
+    policies: &Arc<PolicyRegistry>,
+    items: &[Vec<u8>],
+) -> Result<(Selected, Held), StatusCode> {
+    let mut hold = placement::RequestHold::default();
+    loop {
+        let inputs = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let selected = select_held_of(stage, inputs, items, one_image(None)).await;
+        let Some(turn) = placement::turn(hold, policies) else {
+            break selected;
+        };
+        drop(selected);
+        hold = turn.await.map_err(|refusal| refusal.status())?;
+    }
+}
+
+/// An encode request its controller's admission holds waits in the stage,
+/// and is asked of the controller again at the turn the controller tells.
+/// The controller's spec holds a request of the plan `epd` behind one send
+/// on its prefill ([`holding_epd_spec`]), and the gateway takes that spec.
+/// Each request carries one image. The request placed ahead keeps the
+/// prefill's one send, and the controller named its encoder. The next
+/// request is answered the controller's ticket and waits on it: it holds
+/// no worker ahead of its turn. Once the request ahead is let go the
+/// controller tells the turn, and its answer places the request that
+/// waited: the pair and the item's encoder.
+#[tokio::test]
+async fn an_encode_request_its_controller_holds_waits_for_its_turn() {
+    let spec = holding_epd_spec(60_000);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let told = fleet(8970);
+    for worker in &told {
+        served.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 3).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let [encoder, prefill, decode] = told.map(|worker| worker.url().to_owned());
+
+    let items = [vec![7]];
+    let policies = &app.policy_registry;
+    let turn = || Box::pin(select_at_its_turn(&stage, policies, &items));
+    let (ahead, held) = until_one_waits(turn).await;
+    let mut kept = ahead.iter().flatten();
+    let (first, _) = kept.next().expect("a request keeps the prefill's send");
+    assert!(kept.next().is_none(), "one request keeps the one send");
+    assert_eq!(first.placed, (1, 0), "the controller's answer placed it");
+    assert_eq!(first.encoder, encoder, "and named its item's encoder");
+    drop(ahead);
+    let turned = tokio::time::timeout(WITHIN, held).await;
+    let turned = turned.expect("the controller tells the turn");
+    let (selected, _let_go) = turned.expect("the request is placed at its turn");
+    assert_eq!(selected.placed, (1, 0), "the controller's answer places it");
+    assert_eq!(selected.encoder, encoder, "its item's encoder");
+    assert_eq!(selected.pair, (prefill, decode));
+    served.stopped().await;
+}
+
 /// A gateway under the controller `served`, which is told one regular gRPC
 /// worker of [`MODEL`] at `url`: the gateway follows that worker, its
 /// session stands, and its own engine runs the controller's spec, whose
@@ -2002,13 +2347,39 @@ async fn single_under(served: &Served, url: &str) -> (Arc<AppContext>, WorkerSel
     (app, stage)
 }
 
+/// One turn of `stage` for the request of `ctx`, under a recorder of its
+/// own. The stage counts where it selects, behind its wait, so each poll
+/// runs under that recorder. Answers the stage's own answer, and whether
+/// the selection series counted a controller's placement.
+async fn turn_counted(
+    stage: &WorkerSelectionStage,
+    ctx: &mut RequestContext,
+) -> (Result<(), Response>, bool) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let executed = {
+        let executed = stage.execute(ctx);
+        let mut executed = std::pin::pin!(executed);
+        let polled = std::future::poll_fn(|context| {
+            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+        });
+        polled.await
+    };
+    let counted = recorder.handle().render();
+    let mut selections = counted
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{"));
+    let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
+    (executed, by_controller)
+}
+
 /// One turn of the single stage for a generate request of [`MODEL`], a
 /// tenant's request of three token ids ([`accepted_now`]). A request that
 /// is `sized` carries the tenant limiter's cell, so its ask states its
 /// body's size under a limit of tokens: the count of those ids. For a
 /// request the stage placed the answer is whether its controller's answer
-/// placed it, as the selection series counts it. For one the stage refused
-/// it is the refusal, and the request holds no worker.
+/// placed it, as the selection series counts it ([`turn_counted`]). For
+/// one the stage refused it is the refusal, and the request holds no
+/// worker.
 async fn single_turn(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -2020,17 +2391,7 @@ async fn single_turn(
     if sized {
         ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
     }
-    // The stage counts where it selects, behind its wait: each poll runs
-    // under the turn's own recorder.
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let executed = {
-        let executed = stage.execute(&mut ctx);
-        let mut executed = std::pin::pin!(executed);
-        let polled = std::future::poll_fn(|context| {
-            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
-        });
-        polled.await
-    };
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
     if let Err(refusal) = executed {
         assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
         let code = error::extract_error_code_from_response(&refusal).to_owned();
@@ -2041,11 +2402,7 @@ async fn single_turn(
     let placed = ctx.state.workers.take();
     let single = matches!(placed, Some(WorkerSelection::Single { .. }));
     assert!(single, "a single worker");
-    let counted = recorder.handle().render();
-    let mut selections = counted
-        .lines()
-        .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    Ok(selections.any(|line| line.contains("policy=\"controller\"")))
+    Ok(by_controller)
 }
 
 /// Asks turns of the single stage ([`single_turn`]) until its controller
@@ -2257,4 +2614,703 @@ async fn an_encode_request_is_charged_once_in_a_limit_its_controller_counts() {
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+/// A gateway of `settings` under the controller `served`, with a stage of
+/// `mode` over its own registries. The gateway holds the `told` workers
+/// its controller told, its session stands, and its own engine runs the
+/// controller's spec, whose digest is `pushed`.
+async fn stage_under(
+    served: &Served,
+    settings: RouterConfig,
+    pushed: Digest,
+    told: usize,
+    mode: WorkerSelectionMode,
+) -> (AppContext, WorkerSelectionStage) {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        ..settings
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = app.expect("the gateway starts");
+    joined(&app, told).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+    (app, stage)
+}
+
+/// A spec whose one binding takes the requests of a band over `default`,
+/// a pair's where `pair`: a request of any other band is bound to nothing.
+fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
+    let plan = if pair {
+        r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#
+    } else {
+        r#""profile":"p""#
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[{{"match":{{"model":"*","priority":{{"min":1}}}},{plan}}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// One turn of `stage` for the request `ctx` holds. For a request the stage
+/// placed the answer is whether its controller's answer placed it
+/// ([`turn_counted`]). For one the stage refused it is the refusal's status
+/// and code, and the request holds no worker.
+async fn turned(
+    stage: &WorkerSelectionStage,
+    mut ctx: RequestContext,
+) -> Result<bool, (StatusCode, String)> {
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
+    match executed {
+        Ok(()) => {
+            assert!(ctx.state.workers.is_some(), "the stage placed it");
+            Ok(by_controller)
+        }
+        Err(refusal) => {
+            assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
+            let code = error::extract_error_code_from_response(&refusal).to_owned();
+            Err((refusal.status(), code))
+        }
+    }
+}
+
+/// One turn of `stage` for a generate request of [`MODEL`] under the
+/// priority header `class`: a tenant's where `caller`, as [`accepted_now`]
+/// prepares one, and else a request that states no caller. Its answer is
+/// [`turned`]'s.
+async fn turn_in_class(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    caller: bool,
+    class: Option<&'static str>,
+) -> Result<bool, (StatusCode, String)> {
+    let mut ctx = accepted_now(app);
+    if !caller {
+        ctx.input.tenant_request_meta = None;
+    }
+    ctx.input.headers = class.map(headers_asking);
+    turned(stage, ctx).await
+}
+
+/// Whose request a case asks its stage for.
+#[derive(Clone, Copy)]
+enum Asker {
+    /// A request that states nothing of its caller.
+    Nobody,
+    /// A request of the tenant of this key.
+    Tenant(&'static str),
+    /// A request that carries [`CANARY_HEADER`] under this value, and
+    /// states no caller.
+    Carrying(&'static str),
+}
+
+/// The header a canary by a header reads in these cases.
+const CANARY_HEADER: &str = "x-canary";
+
+/// One turn of `stage` for a generate request of [`MODEL`] of `asker`. Its
+/// answer is [`turned`]'s. A stage of the encode mode is asked for an
+/// encode request of that asker: the request carries one image, and the
+/// stage's own call states its caller and reads its headers, as it does
+/// for a route's request.
+async fn turn_as(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    asker: Asker,
+) -> Result<bool, (StatusCode, String)> {
+    let (caller, headers) = match asker {
+        Asker::Nobody => (None, None),
+        Asker::Tenant(key) => (Some(TenantRequestMeta::new(TenantKey::new(key))), None),
+        Asker::Carrying(value) => {
+            let mut carried = HeaderMap::new();
+            carried.insert(CANARY_HEADER, HeaderValue::from_static(value));
+            (None, Some(carried))
+        }
+    };
+    let mut ctx = accepted_now(app);
+    ctx.input.tenant_request_meta = caller;
+    ctx.input.headers = headers;
+    if stage.mode == WorkerSelectionMode::EncodePrefillDecode {
+        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+    }
+    turned(stage, ctx).await
+}
+
+/// A request under a controller is taken by the binding its caller's band
+/// names, in a stage of `mode`. The controller's spec binds the bands over
+/// `default` alone ([`binding_the_bands_over_default`]), and the gateway
+/// takes that spec. Every tenant's highest class is `system` at this
+/// gateway, so a tenant's request under the priority header `interactive`
+/// or `system` is in such a band. The gateway states the band with its ask
+/// and the controller finds the binding by it: the controller's own answer
+/// places such a request.
+///
+/// A tenant's request under no priority header or under `bulk` is bound to
+/// nothing. So is a request that states no caller: it is in band zero under
+/// any header. The stage answers each the 501 of a model with no plan
+/// bound, and the request takes no worker.
+///
+/// An answer that comes behind the stage's wait leaves its request to the
+/// gateway's own engine, which runs the same spec. So the case asks until
+/// the controller's own answer places a request, and a wait that runs out
+/// says the last answer. What is bound holds whoever decides.
+async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionMode) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = binding_the_bands_over_default(pair);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let tell = |url, role| {
+        let (store, holder) = (&served.store, &served.holder);
+        tell_over(store, holder, url, role, MODEL, WireModes::GRPC);
+    };
+    if pair {
+        tell("grpc://127.0.0.1:8482", Role::Prefill);
+        tell("grpc://127.0.0.1:8483", Role::Decode);
+    } else {
+        tell("grpc://127.0.0.1:8481", Role::Single);
+    }
+    let settings = RouterConfig {
+        priority_scheduler_default_max_class: "system".to_owned(),
+        ..RouterConfig::default()
+    };
+    let told = if pair { 2 } else { 1 };
+    let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
+    let turn = |caller, class| turn_in_class(&stage, &app, caller, class);
+
+    let mut last = None;
+    let theirs = async {
+        loop {
+            let placed = turn(true, Some("interactive")).await;
+            if placed == Ok(true) {
+                break;
+            }
+            last = Some(placed);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let theirs = tokio::time::timeout(WITHIN, theirs).await;
+    assert!(
+        theirs.is_ok(),
+        "its controller places the band: last {last:?}"
+    );
+    for class in ["interactive", "system"] {
+        let placed = turn(true, Some(class)).await;
+        assert!(placed.is_ok(), "under {class}: {placed:?}");
+    }
+    let unbound = Err((StatusCode::NOT_IMPLEMENTED, NO_PLAN_BOUND_CODE.to_owned()));
+    for (caller, class) in [
+        (true, None),
+        (true, Some("bulk")),
+        (false, Some("interactive")),
+    ] {
+        let refused = turn(caller, class).await;
+        assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_single_request_under_a_controller_is_taken_by_the_binding_its_band_names() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_under_a_controller_is_taken_by_the_binding_its_band_names() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
+}
+
+/// The stock single spec under one limit of its one admission
+/// ([`placement::hold::limited_spec`]): `amount` requests a minute by
+/// admission, under `count-only`.
+fn counting_to(amount: u32) -> PolicySpec {
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = serde_json::json!([
+        { "by": "admission", "requests_per_minute": amount, "mode": "count-only" }
+    ]);
+    placement::hold::limited_spec(document, limits)
+}
+
+/// One request of `stage`, of `asker` ([`turn_as`]), counted in `asked`.
+/// The stage must place it, whoever decides it: a refusal fails the case
+/// with the refusal's words. Says whether its controller's own answer
+/// placed it.
+///
+/// A request the gateway's own engine placed may have waited for nothing:
+/// the link refuses an ask it has no credit for before anything is sent,
+/// and one of a session that does not stand. The link's own tasks run on
+/// the case's thread. So this waits a short while behind such a request:
+/// a case that asks again and again leaves those tasks their turns, and
+/// its own wait its end.
+async fn asked_once(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    asker: Asker,
+    asked: &mut u64,
+) -> bool {
+    let placed = turn_as(stage, app, asker).await;
+    *asked += 1;
+    assert!(placed.is_ok(), "ask {asked} is refused: {placed:?}");
+    let answered = placed == Ok(true);
+    if !answered {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    answered
+}
+
+/// Asks requests of `stage`, single ones or pairs by its mode, until its
+/// controller's own answer has placed `wanted` of them, and says how many
+/// it asked. Each is a request of the asker `asker` names for it
+/// ([`asked_once`]).
+///
+/// The stage waits a short while for its controller's answer, and that
+/// wait is the ask's budget. A request whose answer comes later is placed
+/// by the gateway's own engine, which runs the same spec. The controller
+/// decides an ask that reaches it inside the budget, whatever becomes of
+/// its answer. One that reaches it later is answered busy: nothing of it
+/// is decided or counted. So a count the controller keeps of the requests
+/// it decides stands between `wanted` and the requests asked. It holds the
+/// `wanted` ones when this returns: each was decided, and counted, before
+/// its answer left.
+///
+/// A wait that runs out says how many were asked and how many the
+/// controller's answer placed.
+async fn asked_until_answered(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    wanted: u64,
+    mut asker: impl FnMut() -> Asker,
+) -> u64 {
+    let (mut asked, mut answered) = (0_u64, 0_u64);
+    let all = async {
+        while answered < wanted {
+            let placed = asked_once(stage, app, asker(), &mut asked).await;
+            answered += u64::from(placed);
+        }
+    };
+    let all = tokio::time::timeout(WITHIN, all).await;
+    assert!(
+        all.is_ok(),
+        "its controller answers {wanted} asks: {answered} of {asked} asked"
+    );
+    asked
+}
+
+/// A limit its controller counts under `count-only` refuses no gRPC
+/// request. The controller's spec takes three requests a minute by
+/// admission, under `count-only` ([`counting_to`]). The case asks until
+/// the controller's own answer has placed two requests more than that
+/// budget holds ([`asked_until_answered`]): the stage places every request
+/// and refuses none.
+///
+/// The controller's admin page tells what its limit counted
+/// (`worker_follower_tests::limit_counted`): each request the controller
+/// decided once, under `passed` while the budget had room and under
+/// `would-refuse` behind it, and none under `refused`. The budget refills
+/// evenly, one request in twenty seconds, and the asks end inside twenty.
+/// So one at least of the five requests the controller's answer placed
+/// stands under `would-refuse`.
+#[tokio::test]
+async fn a_limit_its_controller_counts_under_count_only_refuses_no_grpc_request() {
+    use crate::app_context::worker_follower_tests::limit_counted;
+
+    const BUDGET: u32 = 3;
+    const ANSWERED: u64 = 5;
+    let served = served_under(counting_to(BUDGET)).await;
+    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8444").await;
+
+    let asked = asked_until_answered(&stage, &app, ANSWERED, || Asker::Nobody).await;
+    let passed = limit_counted(served.admin, "passed").await;
+    let would = limit_counted(served.admin, "would-refuse").await;
+    assert!(passed >= u64::from(BUDGET), "the budget's room: {passed}");
+    assert!(
+        would >= 1,
+        "a request behind the budget is counted: {would}"
+    );
+    assert!(
+        (ANSWERED..=asked).contains(&(passed + would)),
+        "each request is counted once: {passed} and {would} of {asked} asked"
+    );
+    let refused = limit_counted(served.admin, "refused").await;
+    assert_eq!(refused, 0, "none is refused");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A spec whose one `single` binding names a shadow: `next`, a twin of its
+/// live profile `live`. Each takes its workers in turn.
+fn shadowed() -> PolicySpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"live":{"filter":["healthy"],"pick":"round-robin"},
+                    "next":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"live","shadow":"next"}]}"#;
+    serde_json::from_str(text).expect("a policy spec")
+}
+
+/// A shadow of its controller's spec is decided beside each gRPC request
+/// the controller decides. The controller's spec binds every request to
+/// the profile `live` and names that profile's twin as the binding's
+/// shadow ([`shadowed`]). The gateway takes that spec and asks its
+/// controller for each single request. The controller decides the shadow
+/// behind its live decision and counts it: one shadow decision of the
+/// binding's `single` side for each request it decides ([`asked_once`]).
+///
+/// One worker stands and the twin picks it too, so a shadow agrees. One
+/// the controller leaves unasked for want of budget is counted as skipped.
+/// So the case asks until the page tells five shadows that agreed, and
+/// holds that none picked another worker or made another outcome. A wait
+/// that runs out says the counts. The stage places each request, whoever
+/// decides it: a shadow serves none.
+#[tokio::test]
+async fn a_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_ask() {
+    const AGREED: u64 = 5;
+    let spec = shadowed();
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let (store, holder) = (&served.store, &served.holder);
+    let url = "grpc://127.0.0.1:8445";
+    tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
+    let mode = WorkerSelectionMode::Regular;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
+
+    let (mut asked, mut answered) = (0_u64, 0_u64);
+    let mut page = String::new();
+    let agreed = async {
+        while shadows_in(&page, Some("agreed")) < AGREED {
+            if asked_once(&stage, &app, Asker::Nobody, &mut asked).await {
+                answered += 1;
+                page = served.page().await;
+            }
+        }
+    };
+    let agreed = tokio::time::timeout(WITHIN, agreed).await;
+    let all = shadows_in(&page, None);
+    assert!(
+        agreed.is_ok(),
+        "the page tells {AGREED} shadows that agreed: {all} of {answered} answered, {asked} asked"
+    );
+    assert!(
+        (answered..=asked).contains(&all),
+        "one shadow for each request its controller decides: {all} of {asked} asked"
+    );
+    let apart = shadows_in(&page, Some("other-target")) + shadows_in(&page, Some("other-outcome"));
+    assert_eq!(apart, 0, "the twin picks the live profile's worker");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// How a case's canary names its requests: by `tenants`, or by a header.
+#[derive(Clone, Copy)]
+enum Draw {
+    Tenants,
+    Header,
+}
+
+impl Draw {
+    /// The canary's rule in a spec's words: the requests of [`OWN_TENANT`],
+    /// or the requests that carry [`CANARY_HEADER`] under `on`.
+    fn rule(self) -> serde_json::Value {
+        match self {
+            Self::Tenants => serde_json::json!({ "tenants": [OWN_TENANT] }),
+            Self::Header => serde_json::json!({
+                "header": { "name": CANARY_HEADER, "values": ["on"] },
+            }),
+        }
+    }
+
+    /// Lists the header this rule reads in the view of `spec`, a spec in
+    /// its words: a canary by a header reads one its spec's view lists.
+    fn viewed_in(self, spec: &mut serde_json::Value) {
+        if matches!(self, Self::Header) {
+            spec["view"] = serde_json::json!({ "headers": [CANARY_HEADER] });
+        }
+    }
+
+    /// A request the canary takes.
+    fn own(self) -> Asker {
+        match self {
+            Self::Tenants => Asker::Tenant(OWN_TENANT),
+            Self::Header => Asker::Carrying("on"),
+        }
+    }
+
+    /// The `turn`-th request the canary leaves, from one on: another
+    /// tenant's, or one that carries the header under another value, in
+    /// turn with one that states nothing.
+    fn other(self, turn: u32) -> Asker {
+        match (self, turn % 2 == 1) {
+            (_, false) => Asker::Nobody,
+            (Self::Tenants, true) => Asker::Tenant("auth:third"),
+            (Self::Header, true) => Asker::Carrying("off"),
+        }
+    }
+}
+
+/// A spec whose one `single` binding names a canary and a shadow. The
+/// canary's profile `next` takes the requests `by` names, and the shadow
+/// `twin` is asked beside every request the canary does not decide. Each
+/// profile takes its workers in turn.
+fn canaried(by: Draw) -> PolicySpec {
+    let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
+    let mut canary = by.rule();
+    canary["profile"] = "next".into();
+    let mut spec = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "live": in_turn(), "next": in_turn(), "twin": in_turn() },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "live",
+            "shadow": "twin",
+            "canary": canary,
+        }],
+    });
+    by.viewed_in(&mut spec);
+    serde_json::from_value(spec).expect("a policy spec")
+}
+
+/// A canary by `tenants` of its controller's spec takes its tenant's gRPC
+/// requests and no others. The controller's spec gives the requests of
+/// [`OWN_TENANT`] to a canary and names a shadow on the same binding
+/// ([`canaried`]). The gateway takes that spec and states each
+/// request's tenant with its ask. A request the canary decides asks no
+/// shadow, and the shadow is decided beside every other request the
+/// controller decides. So the controller's count of shadow decisions says
+/// who decided.
+///
+/// The tenant's requests come first, until the controller's own answer has
+/// placed four ([`asked_until_answered`]): the page tells no shadow
+/// decision beside them. Requests of another tenant and of no caller
+/// follow, until the controller's own answer has placed four: the page
+/// tells one shadow decision for each such request the controller decided,
+/// and none that picked another worker or made another outcome. The stage
+/// places each request, whoever decides it.
+///
+/// `by` says how the canary names its requests. Under a header the
+/// requests that carry it under its value stand in the tenant's place,
+/// and the others carry it under another value or state nothing
+/// ([`Draw`]). The one worker stands at `port`.
+async fn a_canary_takes_its_own_requests(by: Draw, port: u16) {
+    const ANSWERED: u64 = 4;
+    let spec = canaried(by);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let (store, holder) = (&served.store, &served.holder);
+    let url = format!("grpc://127.0.0.1:{port}");
+    tell_over(store, holder, &url, Role::Single, MODEL, WireModes::GRPC);
+    let mode = WorkerSelectionMode::Regular;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
+
+    asked_until_answered(&stage, &app, ANSWERED, || by.own()).await;
+    let beside = shadows_in(&served.page().await, None);
+    assert_eq!(beside, 0, "no shadow beside the canary's own requests");
+
+    let mut turns = 0_u32;
+    let others = || {
+        turns += 1;
+        by.other(turns)
+    };
+    let asked = asked_until_answered(&stage, &app, ANSWERED, others).await;
+    let page = served.page().await;
+    let all = shadows_in(&page, None);
+    assert!(
+        (ANSWERED..=asked).contains(&all),
+        "one shadow for each other request its controller decides: {all} of {asked} asked"
+    );
+    let apart = shadows_in(&page, Some("other-target")) + shadows_in(&page, Some("other-outcome"));
+    assert_eq!(apart, 0, "the twin picks the live profile's worker");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_requests() {
+    Box::pin(a_canary_takes_its_own_requests(Draw::Tenants, 8446)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_requests_that_carry_it() {
+    Box::pin(a_canary_takes_its_own_requests(Draw::Header, 8457)).await;
+}
+
+/// The spec of [`shadowed_pair`] for a stage of the pair mode, or of the
+/// encode mode where `epd`. Where `canary` names a draw, the binding's
+/// canary takes the pairs that draw names, and the spec's view lists what
+/// the draw reads.
+fn pair_shadowed_by_side(epd: bool, canary: Option<Draw>) -> PolicySpec {
+    let mut spec = shadowed_pair(epd, canary.map(Draw::rule));
+    if let Some(by) = canary {
+        by.viewed_in(&mut spec);
+    }
+    serde_json::from_value(spec).expect("a policy spec")
+}
+
+/// A gateway's stage of `mode`, the pair mode or the encode mode, under a
+/// controller that serves the spec of [`pair_shadowed_by_side`] for that
+/// mode. The pair mode's stage stands over the one prefill and the one
+/// decode its controller told, at `port` and the port behind it. The
+/// encode mode's stands over an encoder, a prefill and a decode at the
+/// three ports from `port` on ([`fleet`]).
+async fn pair_stage_under(
+    mode: WorkerSelectionMode,
+    canary: Option<Draw>,
+    port: u16,
+) -> (Served, AppContext, WorkerSelectionStage) {
+    let epd = mode == WorkerSelectionMode::EncodePrefillDecode;
+    let spec = pair_shadowed_by_side(epd, canary);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let (settings, told) = if epd {
+        for worker in fleet(port) {
+            served.tell(worker.as_ref());
+        }
+        (encode_config(None), 3)
+    } else {
+        let (store, holder) = (&served.store, &served.holder);
+        for (port, role) in (port..).zip([Role::Prefill, Role::Decode]) {
+            let url = format!("grpc://127.0.0.1:{port}");
+            tell_over(store, holder, &url, role, MODEL, WireModes::GRPC);
+        }
+        (RouterConfig::default(), 2)
+    };
+    let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
+    (served, app, stage)
+}
+
+/// Each side's shadow of its controller's spec is decided beside each gRPC
+/// pair the controller decides. The controller's spec binds every pair to
+/// the profile `live` on each side and names that profile's twin as each
+/// side's shadow ([`pair_shadowed_by_side`]). The gateway takes that spec
+/// and asks its controller for each pair. The controller decides each
+/// side's shadow behind the pair's decision and counts it: one shadow
+/// decision a side for each pair it decides ([`asked_once`]).
+///
+/// One prefill and one decode stand and the twin picks them too, so each
+/// side's shadow agrees. One the controller leaves unasked for want of
+/// budget is counted as skipped. So the case asks until the page tells
+/// five shadows that agreed on each side, and holds that none picked
+/// another worker or made another outcome ([`each_side_is_shadowed`]). A
+/// wait that runs out says the counts. The stage places each pair, whoever
+/// decides it: a shadow serves none.
+///
+/// The pairs are a pair's own requests in a stage of the pair mode, and
+/// encode requests of one image each in a stage of the encode mode: `mode`
+/// says which, and `port` the first port of the workers.
+async fn each_sides_shadow_is_decided_beside_each_pair(mode: WorkerSelectionMode, port: u16) {
+    const AGREED: u64 = 5;
+    let (served, app, stage) = pair_stage_under(mode, None, port).await;
+
+    let (mut asked, mut answered) = (0_u64, 0_u64);
+    let mut page = String::new();
+    let agreed = |page: &str| SIDES.map(|side| side_shadows_in(page, side, Some("agreed")));
+    let each_agreed = async {
+        while agreed(&page).into_iter().any(|told| told < AGREED) {
+            if asked_once(&stage, &app, Asker::Nobody, &mut asked).await {
+                answered += 1;
+                page = served.page().await;
+            }
+        }
+    };
+    let each_agreed = tokio::time::timeout(WITHIN, each_agreed).await;
+    assert!(
+        each_agreed.is_ok(),
+        "the page tells {AGREED} shadows that agreed on each side: {:?} of {answered} answered, {asked} asked",
+        agreed(&page)
+    );
+    each_side_is_shadowed(&page, answered, asked);
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_pair() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(each_sides_shadow_is_decided_beside_each_pair(mode, 8447)).await;
+}
+
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_encode_request() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(each_sides_shadow_is_decided_beside_each_pair(mode, 8451)).await;
+}
+
+/// A canary by `tenants` of its controller's spec takes its tenant's gRPC
+/// pairs whole and no others. The controller's spec gives each side of the
+/// pairs of [`OWN_TENANT`] to a canary and names a shadow on each side of
+/// the same binding ([`pair_shadowed_by_side`]). The gateway takes that
+/// spec and states each pair's tenant with its ask. A pair the canary
+/// decides asks no side's shadow, and each side's shadow is decided beside
+/// every other pair the controller decides. So the controller's count of a
+/// side's shadow decisions says who decided.
+///
+/// The tenant's pairs come first, until the controller's own answer has
+/// placed four ([`asked_until_answered`]): the page tells no shadow
+/// decision of either side beside them. Pairs of another tenant and of no
+/// caller follow, until the controller's own answer has placed four: the
+/// page tells one shadow decision a side for each such pair the controller
+/// decided, and none that picked another worker or made another outcome
+/// ([`each_side_is_shadowed`]). The stage places each pair, whoever
+/// decides it.
+///
+/// The pairs are a pair's own requests in a stage of the pair mode, and
+/// encode requests of one image each in a stage of the encode mode: `mode`
+/// says which, and `port` the first port of the workers. `by` says how the
+/// canary names its pairs: under a header the pairs that carry it under
+/// its value stand in the tenant's place ([`Draw`]).
+async fn a_canary_takes_its_own_pairs_whole(mode: WorkerSelectionMode, by: Draw, port: u16) {
+    const ANSWERED: u64 = 4;
+    let (served, app, stage) = pair_stage_under(mode, Some(by), port).await;
+
+    asked_until_answered(&stage, &app, ANSWERED, || by.own()).await;
+    let page = served.page().await;
+    let beside = SIDES.map(|side| side_shadows_in(&page, side, None));
+    assert_eq!(beside, [0, 0], "no shadow beside the canary's own pairs");
+
+    let mut turns = 0_u32;
+    let others = || {
+        turns += 1;
+        by.other(turns)
+    };
+    let asked = asked_until_answered(&stage, &app, ANSWERED, others).await;
+    each_side_is_shadowed(&served.page().await, ANSWERED, asked);
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_pairs() {
+    let (mode, by) = (WorkerSelectionMode::PrefillDecode, Draw::Tenants);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8449)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_encode_requests() {
+    let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Tenants);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8454)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_pairs_that_carry_it() {
+    let (mode, by) = (WorkerSelectionMode::PrefillDecode, Draw::Header);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8458)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_encode_requests_that_carry_it() {
+    let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Header);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8460)).await;
 }

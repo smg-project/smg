@@ -97,7 +97,7 @@ fn as_operator<T>(message: T) -> tonic::Request<T> {
 /// is asked what a push is not: the same text as a start's own file is
 /// refused by the profile's name.
 ///
-/// The case stands on the two targets that build the follower.
+/// The case stands on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_under_the_audits_prefix(
@@ -167,12 +167,11 @@ async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_
         let mut client = GrandCentralClient::connect(format!("http://{control}"))
             .await
             .expect("the control listener accepts");
-        let audit = ApplyRequest {
-            document: PUSHED[0].into(),
-            format: "yaml".to_owned(),
-            mode: ApplyMode::Audit.into(),
-            expected_digest: String::new(),
-        };
+        let mut audit = ApplyRequest::default();
+        audit.document = PUSHED[0].into();
+        audit.format = "yaml".to_owned();
+        audit.mode = ApplyMode::Audit.into();
+        audit.expected_digest = String::new();
         let audited = client.apply_policy_spec(as_operator(audit)).await;
         let audited = audited.expect("the apply call").into_inner();
         assert!(audited.accepted, "{audited:?}");

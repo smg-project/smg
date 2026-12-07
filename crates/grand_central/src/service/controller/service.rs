@@ -62,26 +62,31 @@ use super::{
     config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{
-        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
-        Running,
-    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
-    generations::{
-        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
-    },
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
-    membership::MembershipCalls,
+    policy::generations::{
+        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
+    },
     principal::{self, Layer, Principal},
-    replication::{Batches, Replication},
+    replication::{
+        election::{
+            self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+            Running,
+        },
+        standby::{Follower, Lag, Lapse},
+        Batches, Replication,
+    },
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag, Lapse},
-    watch_regime::{self, Regimes, Seats},
-    watch_workers::{self, Feed, Readers, Source, Start, Watching},
-    wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    wire,
+    workers::{
+        membership::MembershipCalls,
+        watch_regime::{self, Regimes, Seats},
+        watch_workers::{self, Feed, Readers, Source, Start, Watching},
+    },
+    PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::{
     document::{
@@ -268,7 +273,7 @@ pub(crate) struct Shared {
     /// far behind its leader this replica is while it follows one. The
     /// standby writes that lag, through the one writer the bind made with
     /// it, and this state reads it. The lag holds the bound a standby reads
-    /// synced under ([`synced_within`](super::standby::synced_within)): the
+    /// synced under ([`synced_within`](super::replication::standby::synced_within)): the
     /// bind makes it once, where the configuration is known. A watch of the
     /// rows holds this reader too ([`Self::watch`]).
     follows: Arc<Follows>,
@@ -433,6 +438,11 @@ impl Shared {
     /// planned hand-over at a term's mark, and a `StepDown`, the planned
     /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
+    /// The feed's task is started here too, ahead of that thread
+    /// ([`Feed::start`]), on the runtime of this call: the serve's. So it
+    /// lives at the replica's first take, and looks at an unproven list
+    /// from there whether a gateway watches or none does.
+    ///
     /// # Errors
     ///
     /// The election's thread could not be started.
@@ -441,6 +451,10 @@ impl Shared {
         mut elector: Elector,
         standing: watch::Sender<ElectionObservation>,
     ) -> io::Result<Running> {
+        // No watch is waited for: the list a first take leaves unproven
+        // settles by this task's looks, and a gateway that comes back
+        // behind them is held by none.
+        self.feed.start(self.role.clone(), Arc::clone(&self.store));
         // At a take the door is its source's again, and a replica that
         // deferred its start's document applies it at its first one, behind
         // the stamp and under the fence: a take that never leads publishes
@@ -819,9 +833,24 @@ impl LeaseHand {
     }
 
     /// The inverse rule of the pages the hand's gateway said behind its
-    /// `Hello` ([`hello_pages::release_unlisted`]).
-    pub(crate) fn release_unlisted(&self, pages: &Pages) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages);
+    /// `Hello` ([`hello_pages::release_unlisted`]). `states_all` is that
+    /// `Hello`'s word that it and its pages state all the gateway holds.
+    /// `replaced` says whether a newer session took the place of the one
+    /// that said them.
+    pub(crate) fn release_unlisted(
+        &self,
+        pages: &Pages,
+        states_all: bool,
+        replaced: impl Fn() -> bool,
+    ) {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    }
+
+    /// The word of a `Hello` that states all the hand's gateway holds and
+    /// counts nothing ([`hello_pages::release_held`]). `replaced` says
+    /// whether a newer session took the place of the one that said it.
+    pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
+        hello_pages::release_held(&self.store, &self.hand, replaced);
     }
 
     /// One step of the restore of those pages' leases at `now`

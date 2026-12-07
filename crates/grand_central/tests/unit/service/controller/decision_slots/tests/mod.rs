@@ -11,7 +11,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::load::state::{one_rank_load, LoadReceiver, LoadSnapshot};
+use smg_worker::{
+    kv_events::port::BatchOutcome,
+    load::state::{one_rank_load, LoadReceiver, LoadSnapshot},
+};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -38,7 +41,6 @@ use crate::{
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
     service::{
         controller::{
-            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads::{self, FrameLoads},
             frame_request::FrameRequest,
             gateways::{
@@ -46,11 +48,13 @@ use crate::{
                 Gateways, Vetoed,
             },
             lifecycle,
-            replication::journaled_at,
-            standby::{self, Lag, LagWriter},
-            watch_workers::Feed,
+            replication::{
+                election::{ElectionObservation, Leadership, LeasePlace},
+                journaled_at,
+                standby::{self, Lag, LagWriter},
+            },
             wire::{self, Checked},
-            worker_objects::WorkerObjects,
+            workers::{watch_workers::Feed, worker_objects::WorkerObjects},
         },
         elector::{Elector, TickOutcome, TERM_CEILING},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
@@ -59,12 +63,15 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         DecodeIssue, DecodeMark, GatewayId, LeaseState, MembershipChange, MemoryStore, Registrant,
-        WorkerFacts, WorkerPatch, WorkerStatus,
+        Signals, WorkerFacts, WorkerPatch, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL,
     },
-    worker_host::{tests::stand, Members, Objects},
+    worker_host::{
+        tests::{stand, stored_chain},
+        KvTables, Members, Objects,
+    },
 };
 
 impl DecisionSlots {
@@ -266,39 +273,39 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
 
 /// The preset `name` as generation `generation`, with an admission that
 /// holds every band under zero ([`holding_with`]), over this build's own
-/// stages. The admission has one line of one send a worker.
+/// stages. The admission has one load limit of one send a worker.
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
-    let lines = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    holding_with(document, lines, StageRegistry::builtin())
+    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    holding_with(document, load_limits, StageRegistry::builtin())
 }
 
-/// [`holding_at`] the whole share of each line's room.
+/// [`holding_at`] the whole share of each load limit's room.
 pub(crate) fn holding_with(
     document: PolicySpec,
-    lines: serde_json::Value,
+    load_limits: serde_json::Value,
     catalog: StageRegistry,
 ) -> AppliedSpec {
-    holding_at(1.0, document, lines, catalog)
+    holding_at(1.0, document, load_limits, catalog)
 }
 
-/// `document` with an admission that holds every band under zero, which
-/// its first binding names, over the stages of `catalog`. The admission
-/// has the lines `lines`, the share `share` of their room, a wait of a
-/// second and eight tickets at most. It is validated for a host that
-/// states bands and holds requests.
+/// `document` with an admission that holds every band under zero, which its
+/// first binding names, over the stages of `catalog`. The admission has the
+/// load limits `load_limits`, the share `share` of their room, a wait of a
+/// second and eight tickets at most. It is validated for a host that states
+/// bands and holds requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
-    lines: serde_json::Value,
+    load_limits: serde_json::Value,
     catalog: StageRegistry,
 ) -> AppliedSpec {
     let written = serde_json::json!({
         "enabled": true,
         "mode": "enforce",
         "share": share,
-        "lines": lines,
+        "load_limits": load_limits,
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -424,6 +431,48 @@ pub(crate) fn fleet(
         (proto::Phase::Encode, member("e0", Role::Encode)),
     ];
     (singles.to_vec(), sides)
+}
+
+/// A store under `spec` that is lent its holder's indexes of cache events,
+/// as a controller's build lends them, with one ready worker of `model`
+/// on the HTTP wire that reports cache events. That index says that the
+/// worker stored the chain of blocks `chain`, from the root. The store
+/// mints its leases under term 1. The answer is the store, the holder of
+/// its worker objects, the tables that the index reads, and the worker.
+pub(crate) fn hearing_events(
+    spec: AppliedSpec,
+    model: &str,
+    chain: &[u64],
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<KvTables>,
+    WorkerId,
+) {
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let key = "http://events:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        wire_modes: WireModes::HTTP,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let worker = written_ready(&store, &objects, facts);
+    let stored = stored_chain(&tables, worker, 1, chain);
+    assert_eq!(stored, BatchOutcome::Applied);
+    store.set_term(1);
+    (store, objects, tables, worker)
 }
 
 /// The fleet under `spec` (the unbound generation with none), a
@@ -760,6 +809,15 @@ fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
         wait_allowed: false,
         amount: proto::LimitAmount::Unspecified.into(),
     })
+}
+
+/// The rows of the sheds' family on the page of `store`'s engine, as a
+/// scrape of its controller reads them.
+pub(crate) fn sheds(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let family = |row: &&str| row.starts_with("smg_policy_sheds_total{");
+    page.lines().filter(family).map(str::to_owned).collect()
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ use crate::{
     policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     routers::{
         common::{
+            place_request::PROFILE_HEADER,
             placement::{select_single, PlacementInputs, Stated},
             snapshot::RoutingPool,
         },
@@ -606,8 +607,11 @@ async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
 /// estimated whole: the first binding's shadow is counted once for a
 /// prompt at its bound, and never for a shorter one. Once a worker's
 /// events store a prompt's first block, the estimate is what lies past
-/// that block. The field beside a binding that lets a request name its
-/// profile ends the start by the field's path, in the validator's words.
+/// that block. The start takes the field beside a binding that lets a
+/// request name its profile too, and a request that names one is placed
+/// under the binding its estimate names: a prompt at the bound is the
+/// first binding's, whose shadow counts it, and a shorter one is the last
+/// binding's, which takes its name.
 #[tokio::test]
 async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
     /// The index's block size in tokens, and the first binding's bound.
@@ -624,6 +628,7 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
             "profiles": {
                 "default": { "pick": "random" },
                 "twin": { "pick": "round-robin" },
+                "turns": { "pick": "round-robin" },
             },
             "bindings": [
                 {
@@ -709,14 +714,43 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
         assert_eq!(shadowed(&tokens), 2);
         assert_eq!(shadowed(&tokens[..BOUND + BLOCK - 1]), 2);
     }
+    // The last binding lets a request name its profile. No worker holds a
+    // block, so a prompt is estimated whole: one at the bound is the first
+    // binding's, and a shorter one names its profile under the last. The
+    // name is of a profile that no binding shadows: a shadow decides no
+    // live request.
+    let mut named = HeaderMap::new();
+    named.insert(PROFILE_HEADER.clone(), HeaderValue::from_static("turns"));
     for host in tables() {
-        let ended = refusal(estimating(true), host).await;
-        assert_eq!(
-            ended,
-            "Grand Central: bindings[0].match.uncached_tokens: a match by a request's estimated \
-             uncached tokens beside a binding that lets a request name its profile is not in \
-             this build"
-        );
+        let app = build_app_context(&ServerConfig::minimal(estimating(true)), host)
+            .await
+            .expect("the field stands beside a binding that takes a name");
+        let engine = app.policy_registry.engine().expect("the engine started");
+        register_workers(&app);
+        for prompt in [&tokens[..BOUND], &tokens[..BOUND - 1]] {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                headers: Some(&named),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            assert!(placed.is_ok(), "{} tokens", prompt.len());
+            let mut counted = 0;
+            let _ = engine.shadow_counts(|count| {
+                if count.binding == 0 {
+                    counted += count.count;
+                }
+            });
+            assert_eq!(counted, 1, "{} tokens", prompt.len());
+        }
     }
 }
 
@@ -741,12 +775,12 @@ async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
 /// The name of the one admission of these cases' specs.
 const ADMISSION: &str = "low";
 
-/// An admission, on or off: under `log-only`, with one line of four sends
+/// An admission, on or off: under `count-only`, with one load limit of four sends
 /// a worker. It holds the bands under zero.
 fn admission(enabled: bool) -> Admission {
     let admission = serde_json::json!({
         "enabled": enabled,
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 4 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 4 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -837,7 +871,7 @@ async fn the_start_takes_admissions_that_are_off_and_decides_as_without_them() {
 }
 
 /// A spec reads a request's band where an admission of it is on and
-/// states a line, under log-only too, or where a binding matches by a
+/// states a load limit, under count-only too, or where a binding matches by a
 /// priority, and the gateway reads a band's class by the priority
 /// scheduler's settings. Where they are not read the start ends ahead of
 /// the spec's own check: by the admission's name, or with none such by
@@ -887,12 +921,12 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let file = file.to_str().expect("a path in UTF-8");
     let mut config = admitting(false, serde_json::json!({ "model": "other-*" }), file);
     let limit = serde_json::json!({ "requests_per_minute": 600 });
-    let limits = serde_json::json!({ "enabled": true, "limits": [limit] });
+    let limits = serde_json::json!({ "enabled": true, "rate_limits": [limit] });
     let limits: Admission = serde_json::from_value(limits).expect("an admission");
     let document = config.policy_spec.as_mut().expect("a supplied spec");
     document.admissions.insert(ADMISSION.to_owned(), limits);
     let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
         .await
-        .expect("a gateway counts a limit of an admission that is on");
+        .expect("a gateway counts a rate limit of an admission that is on");
     assert_eq!(stated_by(&app).priority, 0);
 }

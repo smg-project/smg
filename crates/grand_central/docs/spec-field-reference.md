@@ -23,6 +23,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
+| `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
 | `bindings` | list of bindings | Not empty where the spec has several profiles | `[]` | The bindings in order; the first match wins. With none, the spec's one profile serves every request that takes one worker. |
 | `explain` | map | See below | See below | Which decisions are kept for explain. |
@@ -38,7 +39,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
-| `engines` | list of strings | At most 64, unique; each not empty | `[]` | The engine families a stage may tell apart. |
+| `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
 
 ## `index.<pattern>`
 
@@ -150,36 +151,63 @@ The `least-cost` weight is at most 1e15.
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `enabled` | boolean | | `false` | The switch. |
-| `mode` | string | `log-only` or `enforce` | `log-only` | Whether the admission holds requests, or only judges and counts. |
+| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the admission holds requests, or only judges and counts. |
 | `priority` | map of `min` and `max` | Signed 32-bit integers, both inclusive | `{ max: -1 }` | The priority bands the admission may hold. |
-| `lines` | list of lines | At most 4 | `[]` | The pressure lines of the hold. |
-| `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a line | The longest a held request waits. |
-| `queue_size` | integer | 1 to 65535 | Unset; required with a line | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
-| `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a line | The range a refusal's retry hint is drawn from, in seconds. |
-| `share` | number | Above 0, at most 1 | `1` | The part of a line's room and a limit's budget one host may use. |
-| `limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
+| `load_limits` | list of load limits | At most 4 | `[]` | The load limits of the hold. |
+| `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a load limit | The longest a held request waits. |
+| `queue_size` | integer | 1 to 65535 | Unset; required with a load limit | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
+| `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
+| `bands` | list of entries | At most 4; only with a load limit | `[]` | What a range of the held bands states of its own tickets, and the room it reserves. |
+| `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
-### `admissions.<name>.lines[]`
+### `admissions.<name>.load_limits[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the line reads. |
+| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the load limit reads. |
 | `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
 | `capacity` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
-| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the limit at which a crossed line clears. |
+| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
 
-One value name of `used` is a line's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
-Every other line refuses it.
+One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
+A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` bindings alone name its admission.
+Every other load limit refuses it.
 
-### `admissions.<name>.limits[]`
+### `admissions.<name>.bands[]`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `priority` | map of `min` and `max` | Inside the admission's `priority`; no band in two entries | Required | The entry's bands. |
+| `queue_size` | integer | 1 to the admission's `queue_size` | The admission's | The most tickets of the entry's bands at one time, beside the admission's own cap over every band. |
+| `queue_timeout_ms` | integer | 1 to 3599999 | The admission's | The longest a held request of the entry's bands waits. |
+| `reserved_share` | number | 0 to under 1; an admission's shares sum under 1; above 0 only where a held band lies under the entry | `0` | The share of every load limit's ceiling that the bands under the entry leave free, but for a starved ticket. |
+| `starvation_threshold_ms` | integer | 1 to under the longest wait of the entry's bands | Unset: no ageing | The age at which the first waiting request of the entry's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
+| `queue_order` | string | `fifo` or `first-fit`; `first-fit` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first one, or the earliest that fits where the first one does not. |
+
+A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`, and reserves nothing.
+It does not age, and its order is `fifo`.
+
+### `admissions.<name>.rate_limits[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
-| `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens a minute. |
-| `mode` | string | `log-only` or `enforce` | `log-only` | Whether the limit refuses, or only judges and counts. |
+| `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that an `epd` binding names | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that an `epd` binding names | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that an `epd` binding names | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+
+## `tenants.<id>`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
+
+The key `"*"` is every request that no id names, and a request of no tenant too.
 
 ## `plans.pd-pair`
 
@@ -215,7 +243,7 @@ Every other line refuses it.
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; a `single` or a `pd-pair` binding; where the engine estimates it: an SMG gateway, not the standalone controller; refused with `override: allowed` | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a pair's prefill. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on a `single` binding | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
 | `labels` | list of strings | Unique | `[]`: no restriction | Worker labels: the binding's requests go only to workers that carry them. |
 
 ### `bindings[].overload`

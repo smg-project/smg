@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "discovery")]
-use super::discovery::DiscoveryFlags;
+use super::workers::discovery::DiscoveryFlags;
 use super::{
     Config, ConfigError, Controller, ElectionConfig, Error, LeasePlace, Listener, Scope, Tls,
     VERSION,

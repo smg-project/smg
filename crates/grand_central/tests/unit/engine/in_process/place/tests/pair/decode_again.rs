@@ -3,7 +3,11 @@
 
 use super::*;
 use crate::{
-    engine::{decision_engine::DecodeRefused, in_process::encode::EncodeLists, view::Session},
+    engine::{
+        decision_engine::DecodeRefused,
+        in_process::{encode::EncodeLists, sheds::tests::rows as shed_rows},
+        view::Session,
+    },
     tracking::lease::TransportClass,
 };
 
@@ -604,6 +608,10 @@ fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen()
 /// was issued for it, so the stages hear nothing. The first decision's
 /// decode still stands chosen, and its caller sends it ahead of the
 /// prefill's end.
+///
+/// The call refuses no request, so its shed counts nothing among the
+/// refusals on the engine's page. A request of its own that the same lists
+/// shed is refused, and counts.
 #[test]
 fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -633,6 +641,7 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
     );
     assert!(by_name, "{answer:?}");
     assert_eq!(said(&heard), at_send, "a shed issues nothing");
+    assert!(shed_rows(engine).is_empty(), "the call refused no request");
 
     placement.sent(Side::Decode);
     placement.ended(Side::Prefill, SERVED);
@@ -647,6 +656,13 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
             word("completed Ok", decode),
         ]
     );
+
+    // A request that the same lists shed is refused, and counts once: its
+    // prefill has no partner, which the pair's own stage says.
+    let refused = engine.place(&again).map(|_| ());
+    assert!(matches!(refused, Err(Unplaced::Shed { .. })), "{refused:?}");
+    let shed = r#"smg_policy_sheds_total{reason="no-endpoints",name="partnered"} 1"#;
+    assert_eq!(shed_rows(engine), [shed]);
 }
 
 /// A ready prefill at `url`, built as [`Lists::of`] builds its own.

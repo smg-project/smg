@@ -1144,10 +1144,11 @@ impl std::str::FromStr for TransportMode {
 ///   advertises worker-side processing; otherwise preprocess on the router.
 /// - `Router`: always preprocess on the router (kill switch).
 /// - `Worker`: forward references; a request carrying per-item hints
-///   forwards them when every media-processing worker of the model applies
-///   them and the request sets no image detail, carries no audio and is not
-///   pinned to SGLang, and is preprocessed on the router, which applies them,
-///   otherwise; fail when no capable worker exists.
+///   (`max_long_side_pixel`, `fps`, or non-default `detail`) forwards them
+///   when every media-processing worker of the model applies the required
+///   hints (`mm_item_hints` / `mm_item_detail`) and the request carries no
+///   audio and is not pinned to SGLang, and is preprocessed on the router,
+///   which applies them, otherwise; fail when no capable worker exists.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]

@@ -56,7 +56,7 @@ const NO_BAND_IN_RANGE: &str =
     "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
 /// Why an admission under `enforce` is refused while the priority scheduler
 /// is on.
-const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `log-only`";
+const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `count-only`";
 /// Why an admission's cap is refused where the caps of the admissions under
 /// `enforce` reach the bound on requests in flight.
 const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
@@ -255,10 +255,8 @@ impl RouterConfig {
     /// that differs from the first, with both values.
     ///
     /// A gateway under a controller reads here the word of each document
-    /// that controller pushes, where the document takes force: on the two
-    /// targets that build the controller's client. A start reads its
-    /// supplied document's word beside the switch, in one pass.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// that controller pushes, where the document takes force. A start
+    /// reads its supplied document's word beside the switch, in one pass.
     pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
         document.shed_word().map_err(|differs| {
             overload_word_differs(
@@ -1314,7 +1312,6 @@ mod tests {
     /// The walk this gateway made of a pushed document's shed word before
     /// the document answered the question itself: the reference of the
     /// case below.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn walked(document: &PolicySpec) -> Result<bool, String> {
         let stock = OverloadSpec::default().shed_when_all_vetoed;
         let mut words = document.bindings.iter().map(|binding| {
@@ -1340,7 +1337,6 @@ mod tests {
     /// bindings differ. It is the answer this gateway's own walk gave: over
     /// the documents of the two cases above, bindings that differ on the
     /// shed word alone, and a document with no binding.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_pushed_documents_shed_word_is_the_one_the_gateways_walk_gave() {
         let mut bare = preset("round_robin");

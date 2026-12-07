@@ -1,4 +1,4 @@
-//! A request's routing key from the sources its binding names (design 4.6).
+//! A request's routing key from the sources its binding names (design 3.1).
 //!
 //! A binding lists where the key comes from, in order: request headers and
 //! the request's own id. The host reads them and the engine reads one key

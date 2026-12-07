@@ -1,9 +1,14 @@
-use std::{mem::size_of, thread};
+use std::{
+    mem::{align_of, size_of, size_of_val},
+    ptr, thread,
+};
 
-use super::*;
+use super::{charged::Again, *};
 
 mod amounts;
 mod enforced;
+mod estimated;
+mod kinds;
 mod trued;
 
 /// A second on the engine's clock.
@@ -60,12 +65,11 @@ impl Limit {
 
     /// The slots of the limit's table, over all its shards.
     fn slots(&self) -> usize {
-        let state = self.state.get().map(|state| &state.counters);
-        let Some(Counters::Tenants(tenants)) = state else {
-            return 0;
-        };
-        let slots = |shard: &Shard<2>| slots_of(shard.0.lock().counters.capacity());
-        tenants.shards.iter().map(slots).sum()
+        match self.state.get().map(|state| &state.counters) {
+            Some(Slot::Plain(counters)) => counters.slots(),
+            Some(Slot::ByKind(counters)) => counters.slots(),
+            None => 0,
+        }
     }
 
     /// The causes the limit hands the upkeep's pass now.
@@ -76,9 +80,21 @@ impl Limit {
     }
 }
 
+impl<const N: usize> Counters<N> {
+    /// The slots of a table by tenant, over all its shards: none for the
+    /// one counter of a limit by admission.
+    fn slots(&self) -> usize {
+        let Self::Tenants(tenants) = self else {
+            return 0;
+        };
+        let slots = |shard: &Shard<N>| slots_of(shard.0.lock().counters.capacity());
+        tenants.shards.iter().map(slots).sum()
+    }
+}
+
 #[test]
 fn a_counter_starts_full_and_a_charge_takes_from_it() {
-    let limit = Limit::new(LimitBy::Admission, Some(3), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(3), None, 1.0);
     for _ in 0..3 {
         assert_eq!(
             limit.charge(NOBODY, 10, 0),
@@ -100,7 +116,7 @@ fn a_counter_starts_full_and_a_charge_takes_from_it() {
 
 #[test]
 fn a_budget_fills_again_evenly_and_never_past_its_amount() {
-    let limit = Limit::new(LimitBy::Admission, Some(600), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(600), None, 1.0);
     assert_eq!(limit.passes(1_000, MINUTE), 600, "a counter starts full");
     assert_eq!(
         limit.passes(1_000, MINUTE + SECOND),
@@ -121,7 +137,7 @@ fn a_budget_fills_again_evenly_and_never_past_its_amount() {
 
 #[test]
 fn a_request_needs_room_in_both_amounts_and_one_with_none_takes_nothing() {
-    let limit = Limit::new(LimitBy::Admission, Some(10), Some(100), 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(10), Some(100), 1.0);
     assert_eq!(limit.charge(NOBODY, 80, 0), Answer::Passed);
     assert_eq!(
         limit.charge(NOBODY, 80, 0),
@@ -147,7 +163,7 @@ fn a_request_needs_room_in_both_amounts_and_one_with_none_takes_nothing() {
 
 #[test]
 fn an_amount_a_limit_does_not_state_has_no_budget() {
-    let limit = Limit::new(LimitBy::Tenant, None, Some(100), 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0);
     let one = tenant(1);
     for _ in 0..1_000 {
         assert_eq!(
@@ -172,7 +188,7 @@ fn an_amount_a_limit_does_not_state_has_no_budget() {
 
 #[test]
 fn a_share_scales_both_amounts() {
-    let limit = Limit::new(LimitBy::Admission, Some(10), Some(1_000), 0.5);
+    let limit = Limit::new(RateLimitBy::Admission, Some(10), Some(1_000), 0.5);
     let passed = |_: &usize| limit.charge(NOBODY, 100, 0) == Answer::Passed;
     assert_eq!(
         (0..100).filter(passed).count(),
@@ -183,7 +199,7 @@ fn a_share_scales_both_amounts() {
 
 #[test]
 fn a_clock_behind_the_last_refill_gives_nothing_back() {
-    let limit = Limit::new(LimitBy::Admission, Some(60), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0);
     assert_eq!(limit.passes(100, 10 * MINUTE), 60);
     assert_eq!(
         limit.passes(100, 9 * MINUTE),
@@ -199,7 +215,7 @@ fn a_clock_behind_the_last_refill_gives_nothing_back() {
 
 #[test]
 fn each_tenant_has_a_counter_of_its_own() {
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     assert_eq!(limit.charge(tenant(1), 0, 0), Answer::Passed);
     assert_eq!(limit.charge(tenant(1), 0, 0), Answer::WouldRefuse);
     assert_eq!(
@@ -212,13 +228,13 @@ fn each_tenant_has_a_counter_of_its_own() {
 
 #[test]
 fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
-    let by_tenant = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let by_tenant = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for _ in 0..3 {
         assert_eq!(by_tenant.charge(NOBODY, 0, 0), Answer::NoTenant);
     }
     assert_eq!(by_tenant.held(), 0, "no counter is kept for it");
     assert_eq!(by_tenant.counted("no-tenant"), 3);
-    let by_admission = Limit::new(LimitBy::Admission, Some(1), None, 1.0);
+    let by_admission = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
     assert_eq!(
         by_admission.charge(NOBODY, 0, 0),
         Answer::Passed,
@@ -233,7 +249,7 @@ fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
 
 #[test]
 fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() {
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
         assert_eq!(limit.charge(tenant(number), 0, MINUTE), Answer::Passed);
     }
@@ -264,7 +280,7 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
 
 #[test]
 fn the_upkeeps_pass_drops_a_counter_that_has_filled_again_and_keeps_one_that_has_not() {
-    let limit = Limit::new(LimitBy::Tenant, Some(60), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
     assert_eq!(limit.charge(tenant(1), 0, MINUTE), Answer::Passed);
     for _ in 0..60 {
         assert_eq!(limit.charge(tenant(2), 0, MINUTE), Answer::Passed);
@@ -286,7 +302,7 @@ fn the_upkeeps_pass_drops_a_counter_that_has_filled_again_and_keeps_one_that_has
 
 #[test]
 fn a_table_gives_its_slots_back_once_its_counters_are_dropped() {
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..10_000 {
         limit.charge(tenant(number), 0, MINUTE);
     }
@@ -302,11 +318,11 @@ fn a_table_gives_its_slots_back_once_its_counters_are_dropped() {
 #[test]
 fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     assert_eq!(
-        size_of::<(u64, Counter<2>)>(),
+        size_of::<(u64, Counter<PLAIN>)>(),
         32,
         "a slot holds a tenant's fingerprint and its counter"
     );
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
         limit.charge(tenant(number), 0, MINUTE);
     }
@@ -317,9 +333,71 @@ fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     assert_eq!(bytes / TENANTS, 66);
 }
 
+/// Where `part` begins inside `whole`, in bytes.
+fn begins_in<W, P>(whole: &W, part: &P) -> usize {
+    ptr::from_ref(part) as usize - ptr::from_ref(whole) as usize
+}
+
+#[test]
+fn a_charged_request_writes_one_cache_line_of_its_lock() {
+    // The slot of a limit that states a kind lies in the state too: four
+    // lines, where a state of the plain slot alone took two.
+    assert_eq!(
+        (size_of::<State>(), align_of::<State>()),
+        (256, 128),
+        "the state begins on a cache line of its own and fills its lines"
+    );
+    let state = State::new(RateLimitBy::Admission, false);
+    let Slot::Plain(Counters::Admission(lock)) = &state.counters else {
+        panic!("a limit by admission that states no kind keeps one lock");
+    };
+    let data = lock.lock();
+    let (counter, judged, _) = &*data;
+    let data_at = begins_in(&state, &*data);
+    assert!(
+        begins_in(&state, lock) < data_at,
+        "the lock's byte lies ahead of its data"
+    );
+    let written = [
+        data_at,
+        begins_in(&state, counter) + size_of_val(counter),
+        begins_in(&state, &judged.passed) + size_of_val(&judged.passed),
+    ];
+    assert!(
+        written.iter().all(|&end| end <= 64),
+        "the lock's byte, the counter and the pass count lie on the first line: {written:?}"
+    );
+    let shard = Shard::<2>::default();
+    let counted = shard.0.lock();
+    let passed = begins_in(&shard, &counted.judged.passed) + size_of_val(&counted.judged.passed);
+    assert!(
+        passed <= 64,
+        "a shard's pass count lies on its first line: {passed}"
+    );
+}
+
+#[test]
+fn a_charged_request_of_a_kinds_limit_writes_two_cache_lines_at_the_most() {
+    let state = State::new(RateLimitBy::Admission, true);
+    let Slot::ByKind(Counters::Admission(lock)) = &state.counters else {
+        panic!("a limit by admission that states a kind keeps one lock");
+    };
+    let data = lock.lock();
+    let (counter, judged, _) = &*data;
+    let written = [
+        begins_in(&state, &*data),
+        begins_in(&state, counter) + size_of_val(counter),
+        begins_in(&state, &judged.passed) + size_of_val(&judged.passed),
+    ];
+    assert!(
+        written.iter().all(|&end| end <= 128),
+        "the lock's byte, the longer counter and the pass count lie on two lines: {written:?}"
+    );
+}
+
 #[test]
 fn many_threads_never_take_more_than_the_budget_of_a_limit_by_admission() {
-    let limit = Limit::new(LimitBy::Admission, Some(500), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(500), None, 1.0);
     thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
@@ -334,7 +412,7 @@ fn many_threads_never_take_more_than_the_budget_of_a_limit_by_admission() {
 
 #[test]
 fn tenants_that_race_for_the_last_places_never_take_a_table_past_its_bound() {
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     let each = TENANTS as u64 / 4;
     thread::scope(|scope| {
         for runner in 0..8 {
@@ -357,7 +435,7 @@ fn tenants_that_race_for_the_last_places_never_take_a_table_past_its_bound() {
 
 #[test]
 fn a_limit_hands_each_cause_of_an_uncounted_request_once() {
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     assert!(limit.says().is_empty(), "nothing passed uncounted yet");
     limit.charge(NOBODY, 0, MINUTE);
     limit.charge(NOBODY, 0, MINUTE);
@@ -369,7 +447,7 @@ fn a_limit_hands_each_cause_of_an_uncounted_request_once() {
     assert_eq!(limit.says(), [Answer::PastBound]);
     limit.charge(NOBODY, 0, MINUTE);
     assert!(limit.says().is_empty(), "and not again for a later request");
-    let next = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let next = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     next.succeed(&limit);
     assert!(
         next.says().is_empty(),
@@ -385,9 +463,9 @@ fn a_limit_hands_each_cause_of_an_uncounted_request_once() {
 
 #[test]
 fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount_at_once() {
-    let standing = Limit::new(LimitBy::Admission, Some(10), None, 1.0);
+    let standing = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
     assert_eq!(standing.passes(100, MINUTE), 10);
-    let next = Limit::new(LimitBy::Admission, Some(25), None, 1.0);
+    let next = Limit::new(RateLimitBy::Admission, Some(25), None, 1.0);
     next.succeed(&standing);
     assert_eq!(
         next.passes(100, MINUTE),
@@ -400,11 +478,11 @@ fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount
         "a request still decided under that document is judged in the same counter"
     );
     assert_eq!(next.counted("passed"), 25, "the counts go on by the place");
-    let other = Limit::new(LimitBy::Tenant, Some(10), None, 1.0);
+    let other = Limit::new(RateLimitBy::Tenant, Some(10), None, 1.0);
     other.succeed(&next);
     assert_eq!(
         (other.by(), other.counted("passed")),
-        (LimitBy::Tenant, 0),
+        (RateLimitBy::Tenant, 0),
         "a limit by another key starts with its own state"
     );
 }
@@ -417,7 +495,7 @@ fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount
 /// and one a minute gives them back in thirty minutes.
 #[test]
 fn a_settled_limit_is_paid_its_idle_time_by_the_amounts_it_was_spent_under() {
-    for by in [LimitBy::Admission, LimitBy::Tenant] {
+    for by in [RateLimitBy::Admission, RateLimitBy::Tenant] {
         let charged = |limit: &Limit, now| limit.charge(tenant(1), 0, now);
         let spent = || {
             let standing = Limit::new(by, Some(60), None, 1.0);
@@ -435,7 +513,7 @@ fn a_settled_limit_is_paid_its_idle_time_by_the_amounts_it_was_spent_under() {
         let standing = spent();
         let pushed = 3 * MINUTE;
         standing.settle(pushed);
-        let kept = usize::from(by == LimitBy::Admission);
+        let kept = usize::from(by == RateLimitBy::Admission);
         assert_eq!(standing.held(), kept, "{by:?}: a counter that filled");
         let next = succeeding(&standing);
         assert_eq!(charged(&next, pushed), Answer::Passed, "{by:?}");
@@ -500,8 +578,8 @@ fn measure_a_charge_under_many_threads() {
     println!("threads\tby\tns_a_charge");
     for threads in [1_u64, 2, 8, 32, 64] {
         for (by, name) in [
-            (LimitBy::Admission, "admission"),
-            (LimitBy::Tenant, "tenant"),
+            (RateLimitBy::Admission, "admission"),
+            (RateLimitBy::Tenant, "tenant"),
         ] {
             let mut rounds = Vec::with_capacity(ROUNDS);
             for _ in 0..ROUNDS {
@@ -550,7 +628,7 @@ fn measure_the_upkeeps_pass_over_a_full_limit() {
     const PASSES: u64 = 9;
     // One request a minute: a counter that spent it fills again a minute
     // later, and not before.
-    let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
         limit.charge(tenant(number), 0, MINUTE);
     }

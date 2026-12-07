@@ -601,7 +601,7 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "load.nothing",
             "a field this build reads",
         ),
-        // An admission's line's own name: no stage's rule takes it.
+        // An admission's load limit's own name: no stage's rule takes it.
         (
             r#"{"used":{"sent.uncached_tokens":1},"capacity":10}"#,
             "used",

@@ -371,7 +371,7 @@ pub(crate) struct ResponseStreamEventEmitter {
     next_output_index: usize,
     current_message_output_index: Option<usize>,
     current_item_id: Option<String>,
-    original_request: Option<ResponsesRequest>,
+    original_request: Option<Arc<ResponsesRequest>>,
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
@@ -506,8 +506,9 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    /// Set the original request for including all fields in response.completed
-    pub fn set_original_request(&mut self, request: ResponsesRequest) {
+    /// Set the original request for including all fields in response.completed.
+    /// The emitter holds the caller's shared request for the stream, not a copy.
+    pub fn set_original_request(&mut self, request: Arc<ResponsesRequest>) {
         self.background = request.background.unwrap_or(false);
         self.original_request = Some(request);
     }
@@ -1262,7 +1263,7 @@ impl ResponseStreamEventEmitter {
             .created_at(self.created_at as i64)
             .status(status)
             .output(output)
-            .maybe_copy_from_request(self.original_request.as_ref())
+            .maybe_copy_from_request(self.original_request.as_deref())
             .maybe_usage(responses_usage);
         if let Some(details) = incomplete_details {
             builder = builder.incomplete_details(details);
@@ -1364,13 +1365,15 @@ impl ResponseStreamEventEmitter {
             "id": reasoning.item_id,
             "type": "reasoning",
             "summary": [],
-            "content": [{ "type": "reasoning_text", "text": reasoning.text }],
+            "content": [{ "type": "reasoning_text", "text": "" }],
             "status": self.message_status()
         });
         if self.include_encrypted_reasoning() {
             item["encrypted_content"] =
                 json!(super::utils::encode_reasoning_content(&reasoning.text));
         }
+        // The text is moved in, last: `json!` would serialize a copy of it.
+        item["content"][0]["text"] = serde_json::Value::String(reasoning.text);
         let mut sent = Ok(());
         for event in [&text_done, &part_done] {
             if sent.is_ok() {
@@ -1459,13 +1462,16 @@ impl ResponseStreamEventEmitter {
             };
         }
         if std::mem::take(&mut self.has_emitted_output_item_added) {
-            let item = json!({
+            let mut item = json!({
                 "id": item_id,
                 "type": "message",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": std::mem::take(&mut self.accumulated_text)}],
+                "content": [{"type": "output_text", "text": ""}],
                 "status": self.message_status(),
             });
+            // The text is moved in: `json!` would serialize a copy of it.
+            item["content"][0]["text"] =
+                serde_json::Value::String(std::mem::take(&mut self.accumulated_text));
             let item_sent = self
                 .send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
                 .await;

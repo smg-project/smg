@@ -14,9 +14,9 @@ Every word here is one the crate's own pages use.
 | Grand Central | The part of the SMG gateway that chooses a worker for each request; the same library also runs as a standalone service. | |
 | worker | One model server that can answer requests. | |
 | policy spec | The YAML or JSON document that holds Grand Central's rules. The reference and the design call it the policy document, or the document. | |
-| classic | The gateway's own routing policies, which choose the workers while Grand Central is off. The pages also call them the built-in policies. | |
+| built-in policies | The gateway's own routing policies, which choose the workers while Grand Central is off. The design and the pages on metrics, stages and embedding call them classic. | |
 | controller | The standalone service, the `smg-grand-central` program, which gateways ask for decisions over gRPC. The pages also call it the service, the stock controller or a served controller. | |
-| engine | Grand Central's decision code: it takes a spec, a request and a list of workers, and answers with a decision. | A worker's engine, which is the model server itself, and the runtime families that `view.engines` lists. |
+| engine | Grand Central's decision code: it takes a spec, a request and a list of workers, and answers with a decision. | A worker's engine, which is the model server itself. A runtime family, in `view.engines`, the first name of `view.runtimes`, and in the label value `engines`. |
 | host | A program that embeds the engine: the SMG gateway, the standalone service, or any program that links the library. | |
 | profile | One named way to choose a worker: filters, then scorers, then one picker. | |
 | binding | A rule that says which requests use which profile; the first binding that matches decides. | |
@@ -70,12 +70,13 @@ Every word here is one the crate's own pages use.
 
 ## In the gateway
 
-[Run Grand Central inside the gateway](run-in-the-gateway.md) has the gateway's three flags.
+[Run Grand Central inside the gateway](run-in-the-gateway.md) has the gateway's four flags.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| in process | Grand Central running inside the gateway's own program. | |
+| in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no file. |
 
 ## As a service
 
@@ -107,7 +108,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | generation | The spec's number; zero asks the service to number the spec. | |
-| view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and engine families a stage may read, among others. | |
+| view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request, by a fact such as its model, phase, prompt size, header, tenant or priority, except `labels`, which limits the workers. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
 | priority band | A request's class as a number, 200, 100, 0 or -100, and 0 when the request names none; the `x-smg-priority` header names the class. | |
@@ -135,7 +136,7 @@ Every word here is one the crate's own pages use.
 | holder | A worker that the index or a prediction says holds a part of a prompt's prefix. | On the embedding page, the holder of worker objects: the part of a host that keeps an object for each worker. |
 | cache events | What a worker reports of the token blocks its cache holds; the index of cache events keeps, for each block, the workers that hold it. | |
 | record of sent prefixes | Grand Central's own record of the prefixes it sent to its workers; `source: predictor` reads this record alone. | |
-| index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. | Under `source: index`, the index of cache events alone. |
+| index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. The design says tree index and hash index. | Under `source: index`, the index of cache events alone. |
 | column | In the cache stages, an entry for every worker a decision may choose: what that worker holds of the request's prefix. Rows cover only the holders, or a sample. | |
 | spill rule | The limits `spill.abs` and `spill.rel` of `prefix-affinity`: the stage favors the deepest holders that are within them. The pages also say spill gate. | |
 | KV pressure gate | A profile's limits on the spread and the peak of reported active KV occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
@@ -152,12 +153,12 @@ Every word here is one the crate's own pages use.
 | sessions rule | A binding's `sessions` block: it pins a key to a worker, and a later request of the key follows that pin where it can. | |
 | session | A routing key within one model and one phase. | `Session`, a call of the service: it carries a gateway's hello, then its dispatch, completion, release and veto frames. |
 | pin | The sessions rule's record of the worker a key goes to; a key keeps two pins at most. | |
-| cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | |
+| cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | A hold's `queue_size`, and that of an entry of `bands`: the tickets that may wait at once, which the pages call a cap too. |
 | `recovery` | The sessions rule's setting for which pin leads once both of a key's pins are usable again: `original`, the default, or `latest`. | |
 | `rule_placed` | For a request that the sessions rule placed by itself: `told`, the default, reports it to the profile's stages like any request, and `untold` leaves out its issue and dispatch. | |
 | `manual` | The picker that picks the worker the binding's sessions rule assigns or pins. | The preset `manual`, which places a new routing key at random and then keeps it there. |
 | client entry | A routing key source marked `client`: its value places a request that has no session key on a plain ring, and does nothing else. | |
-| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. | |
+| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. The pages also say target source. | |
 | `issue_session_id` | The sessions rule's setting that gives a request with no key one of its own: 32 hex digits, passed on to the client. | |
 
 ## Trying a change safely
@@ -179,17 +180,18 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
 | hold | A queue in which low-priority requests wait while workers are busy. | |
-| held band | A priority band that an admission may hold; by default, the bands below 0. | |
-| pressure line | One check of an admission's `lines`: it compares the summed load of one pool of workers with a capacity. | |
+| held band | A priority band that an admission may hold; by default, the bands below 0. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
+| `bands` | A list in an admission. An entry gives a range of the held bands its own longest wait and cap, and may reserve a share of every load limit. | |
+| load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
-| crossed | A line's state from the moment its use reaches its limit; no ticket gets a turn under a crossed line. | |
-| `reopen` | The share of a line's limit at which a crossed line clears; 0.9 by default. | |
+| crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
+| `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `log-only` | The mode of an admission or of a limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which an admission also holds, and a limit also refuses. | The apply mode `ENFORCE`. |
-| `would-hold` | A count under `log-only`: a request of a held band that the lines would hold. | |
-| `share` | The part of a line's room and of a limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
+| `count-only` | The mode of an admission or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which an admission also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
+| `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
+| `share` | The part of a load limit's room and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
 ## Rate limits
 
@@ -197,9 +199,11 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A pressure line's limit: the use at which the line is crossed. |
+| rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A load limit's ceiling: the use at which the load limit is crossed. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
+| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
 | `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
+| true up | To correct a request's charge when the request succeeds: the prompt's true count, plus the answer's tokens. The page on rate limit tenants says that the charge is corrected. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 
 ## Prefill, decode and encode
@@ -237,3 +241,25 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | not in this build | The validator's refusal of a field that the host running the spec does not support. | |
 | stage catalog | The list of stages a host offers: the built-in ones and those it registers. It also declares what the host supports, which decides whether some spec fields are accepted. | |
+
+## In the design
+
+[The design](design.md) uses these words, beside the ones above.
+
+| Term | What it means | Not to be confused with |
+|---|---|---|
+| load guard | The gateway's guard of one request on its worker (`WorkerLoadGuard`): every route keeps it for as long as the request is on that worker. | |
+| sheet | A file of recorded lines: for one set of workers and one request, the answer classic's code gave. A recorder, an ignored test beside that code, writes it. | |
+| shed word | A binding's `overload.shed_when_all_vetoed` setting. Where the overload veto refuses every usable worker, `true` sheds the request and `false` falls back to one, the default. Such a binding sheds, or steers. | |
+| held document | For a binding that says `override: allowed`: the document with that binding's profile written as a profile a request can name. The engine holds one for each such profile. | |
+| list's cell | A cell the host keeps beside each worker list it publishes, and lends with the list: the engine makes its value for the list there at the list's first ask. | |
+| route's rule | A test a host's route states with a request: whether a worker can take it, by what the route alone knows. The engine asks it of its pick. | |
+| placement map | Under a hash index, a model's map its host keeps in the trees' place and lends to a single request. Each sweep drops placements older than the entry's `ttl_s` seconds. | |
+| session table | The engine's table of the pins of every key a sessions rule placed: one table for the engine's life. | |
+| hard demand | What a request needs of the worker that takes it, such as its runtime, vision or a context window: a worker that fails one does not take the request. | |
+| claim | The pin a decision writes for a key that had no pin to follow. | |
+| term | The number a replica leads under: each take of the leader's lease stands at a term above every term its election read or was told. | |
+| pages of a hello | The `HelloPage` frames a gateway sends behind its `Hello`: they list the leases and the session pins the gateway holds, for a controller to restore. | |
+| reference client | The crate's own client of the service (`src/service/client.rs`). The design calls its link to a controller the reference link. | |
+| presence sweep | A controller's pass over its table of gateways, once a second: a tenth of a gateway's grace after a disconnect. The engine's upkeep runs at each pass. | |
+| lease event | A lease's issue, or what its host says of it after: `Dispatched`, the request was sent; `Completed`, a side ended; `Released`, it was given up before completion. | |

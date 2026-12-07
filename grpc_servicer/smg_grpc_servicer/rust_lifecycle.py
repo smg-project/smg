@@ -1822,6 +1822,37 @@ class RustLauncher:
         """Further keyword arguments of the Rust server (none by default)."""
         return {}
 
+    def engine_endpoints(
+        self,
+        args: Any,
+        knobs: LauncherKnobs,
+        facts: Mapping[str, Any],
+        *,
+        listener_ports: tuple[int | None, ...],
+    ) -> tuple[str, str, int]:
+        """Return ``(ipc_base_url, handshake_address, handshake_port)`` for the
+        Rust server. The default binds same-host ``ipc://`` data-plane sockets
+        and a loopback TCP handshake; a launcher serving engines across hosts
+        returns a reachable ``tcp://<host>:<port>`` for both."""
+        # The KV event publishers bind once the engine starts, after the Rust
+        # server bound the handshake port: the handshake draw keeps clear of
+        # their block too, which can sit inside the OS's ephemeral range on a
+        # host whose range starts low (``free_kv_events_endpoint``).
+        engine_count = facts["data_parallel_size"]
+        handshake_port = knobs.handshake_port or free_port(
+            exclude=(
+                *listener_ports,
+                *kv_events_ports(facts.get("kv_events_endpoint") or "", engine_count),
+            )
+        )
+        return (
+            # Per process, not per requested port: `--port 0` launchers would
+            # otherwise share one path and unlink each other's sockets.
+            f"ipc://{knobs.socket_dir}/{self.ipc_prefix}-{os.getpid()}",
+            f"tcp://127.0.0.1:{handshake_port}",
+            handshake_port,
+        )
+
     def launch(self, args: Any, handshake_port: int, facts: Mapping[str, Any]) -> Any:
         """Start the engine against the server's handshake port: the
         ``Popen``-shaped handle :func:`supervise` polls."""
@@ -1853,18 +1884,18 @@ class RustLauncher:
             )
 
     def announce(
-        self, server: Any, knobs: LauncherKnobs, handshake_port: int, engine_count: int
+        self, server: Any, knobs: LauncherKnobs, handshake_address: str, engine_count: int
     ) -> None:
         """The three lines an operator reads at the start: where the server
         listens and what dials its handshake, the startup bounds with the
         variables that set them, and the connected engine's silence bound with
         its prefill allowance."""
         logger.info(
-            "Rust %s servicer listening on %s (%s handshake tcp://127.0.0.1:%d, %d %s(s))",
+            "Rust %s servicer listening on %s (%s handshake %s, %d %s(s))",
             self.engine,
             server.address,
             self.started,
-            handshake_port,
+            handshake_address,
             engine_count,
             self.counted,
         )
@@ -1956,22 +1987,16 @@ class RustLauncher:
                 knob=self.warmup_env,
                 nonce=warmup_nonce,
             )
-        # The KV event publishers bind once the engine starts, after the Rust
-        # server bound the handshake port: the handshake draw keeps clear of
-        # their block too, which can sit inside the OS's ephemeral range on a
-        # host whose range starts low (``free_kv_events_endpoint``).
-        handshake_port = knobs.handshake_port or free_port(
-            exclude=(
-                *listener_ports,
-                *kv_events_ports(facts.get("kv_events_endpoint") or "", engine_count),
-            )
+        ipc_base_url, handshake_address, handshake_port = self.engine_endpoints(
+            args,
+            knobs,
+            facts,
+            listener_ports=listener_ports,
         )
         server = getattr(servicer, self.server_class)(
             bind_address=self.bind_address(args),
-            # Per process, not per requested port: `--port 0` launchers would
-            # otherwise share one path and unlink each other's sockets.
-            ipc_base_url=f"ipc://{knobs.socket_dir}/{self.ipc_prefix}-{os.getpid()}",
-            handshake_address=f"tcp://127.0.0.1:{handshake_port}",
+            ipc_base_url=ipc_base_url,
+            handshake_address=handshake_address,
             engine_count=engine_count,
             tokenizer_dir=tokenizer_dir,
             engine_startup_timeout_secs=knobs.startup_timeout_secs,
@@ -1991,7 +2016,7 @@ class RustLauncher:
             # open: the warm-up's own requests must reach the engine.
             hold_readiness(server, False)
             supervision["warmup"] = functools.partial(self.run_warmup, plan, warmup_setting, server)
-        self.announce(server, knobs, handshake_port, engine_count)
+        self.announce(server, knobs, handshake_address, engine_count)
         engine = await launch_or_stop(server, lambda: self.launch(args, handshake_port, facts))
         self.launched(engine)
         return await supervise(

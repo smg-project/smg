@@ -2,7 +2,7 @@
 //! hosts, schema, operator calls; no gateway dependency) and, in later steps
 //! behind a controller feature, the store, ingestion, gRPC API and election.
 //!
-//! This step carries the engine of the grand-central design (revision 3):
+//! This step carries the engine of the design (`docs/design.md`):
 //! one bounded view, one typed decision, one lifecycle, and a filter, score and
 //! pick framework under one versioned spec. The same code decides inside a
 //! gateway process or in the standalone controller this package's binary
@@ -10,14 +10,14 @@
 //! contracts, field for field, so a plugin host needs no second definition.
 //! Section by section:
 //!
-//! - 4.1, the view ([`engine`]): [`RequestFacts`], [`Candidate`] rows with their
-//!   [`LoadRow`], the [`AffinityFacts`] column beside the rows, [`Constraints`]
-//!   and [`PoolFacts`]. Built once per decision by the host into a reused
-//!   buffer; no handle and no callback into the host, but for the hash
-//!   ring a host may lend with a request. The values a report
+//! - 5.3 and 5.4, the view ([`engine`]): [`RequestFacts`], [`Candidate`] rows
+//!   with their [`LoadRow`], the [`AffinityFacts`] column beside the rows,
+//!   [`Constraints`] and [`PoolFacts`]. Built once per decision by the host
+//!   into a reused buffer; no handle and no callback into the host, but for
+//!   the hash ring a host may lend with a request. The values a report
 //!   states under a name the document declares stand beside the rows too
 //!   ([`load`]): a stage reads one by its [`SignalColumn`].
-//! - 4.2, the decision ([`engine`]): an ordered [`Pick`] of up to
+//! - 5.5, the decision ([`engine`]): an ordered [`Pick`] of up to
 //!   [`MAX_TARGETS`] targets, a [`Shed`] with its reason and the stage that
 //!   emptied the pool, or a [`Queue`] ticket (specified in v1; no built-in
 //!   issues one yet). A decision books nothing by itself: the pick's
@@ -25,10 +25,10 @@
 //!   host reports the lifecycle back. One issue books another target: a
 //!   pair's decode asked for later and sent with no decode call is issued
 //!   at its dispatch, on the target that dispatch took.
-//! - 4.3, the lifecycle ([`tracking`]): the [`Lease`] a decision carries and the
+//! - 6, the lifecycle ([`tracking`]): the [`Lease`] a decision carries and the
 //!   [`Lifecycle`] hooks a stateful stage learns from (issued, dispatched,
 //!   completed, released, membership, signal).
-//! - 4.4, the framework ([`engine`]): a [`Profile`] runs [`Filter`]s,
+//! - 3.5 and 5.6, the framework ([`engine`]): a [`Profile`] runs [`Filter`]s,
 //!   weighted [`Scorer`]s and one [`Picker`]; a [`Plan`] sequences profiles for
 //!   a request; the [`Engine`] resolves a request to its binding and decides.
 //!   A scorer or picker allocates nothing per decision. The consistent-hash
@@ -40,37 +40,37 @@
 //!   that is named its rows. Under a tree index a decision that is named
 //!   its rows reads and writes no record: a tree its host lends names it,
 //!   or the index of cache events, or nobody.
-//! - 4.5, the stages in code ([`stages`]): the [`StageRegistry`] of the stages
+//! - 3.5, the stages in code ([`stages`]): the [`StageRegistry`] of the stages
 //!   a build knows by name, the stock build's and the ones a host registers. A
 //!   document names either kind the same way, and the validator resolves every
 //!   name once ([`PolicySpec::validate_in`]).
-//! - 4.6, the schema ([`document`]): [`PolicySpec`] (`apiVersion: smg.policy/v1`,
+//! - 3, the schema ([`document`]): [`PolicySpec`] (`apiVersion: smg.policy/v1`,
 //!   no `kind`), its validator and the [`Needs`] summary the host reads at
 //!   apply, before any request exists. A binding names where a request's
 //!   routing key comes from, and one function derives it ([`document`]).
 //!   A gateway's routing settings mean a document too, and
 //!   [`document::RoutingSettings`] writes it.
 //!
-//! - 5.1 and appendix A, the store ingress ([`store`]): the entries through
+//! - 10.1, the store ingress ([`store`]): the entries through
 //!   which the controller's store is fed (membership, health,
 //!   leases), each the one-process
 //!   [`store::MemoryStore`]'s own, and the contract tests over it. KV
 //!   events are the worker host's: they feed the index its tables hold for
 //!   each model (`worker_host::KvTables`), which a controller lends its
 //!   engine.
-//! - 10, the election ([`service::elector`]): one [`service::elector::Elector`] over a
+//! - 10.1, the election ([`service::elector`]): one [`service::elector::Elector`] over a
 //!   [`service::elector::LeaseBackend`] (the lease file and the in-process record
 //!   here, the Kubernetes `Lease` next), terms that only grow, and the
 //!   [`service::elector::Fence`] a shard thread reads before every decision it sends.
-//! - 5.4, replication ([`service::replication`]): the log of the store's replicated
+//! - 10.3, replication ([`service::replication`]): the log of the store's replicated
 //!   writes (membership and status, a term's start), each at its
 //!   position under its term, told by the store through
 //!   [`store::Journal`]; the rejoin rule and the bounded read a standby or a watcher of
 //!   the rows is served by, and the rows' cut at one position, taken off
 //!   the worker objects (`worker_host::Objects::checkpoint`).
 //!
-//! - Section 9, the WebAssembly plugin host (the `plugins::wasm` module, behind the `wasm`
-//!   feature): user policies as components of the committed `smg:policy`
+//! - 12, the WebAssembly plugin host (the `plugins::wasm` module, behind the
+//!   `wasm` feature): user policies as components of the committed `smg:policy`
 //!   package, one kept instance per decider, every call under fuel,
 //!   bound to a profile as the framework's own stages. What every plugin
 //!   kind shares (the breaker, the counters, the stage adapters) is the
@@ -156,9 +156,14 @@
 //! path: a policy (`policies::least_load::LeastLoad`), a plugin kind
 //! (`plugins::wasm::Plugin`), a part of the service
 //! (`service::controller::Config`). So does a file whose names read only
-//! with its own: `store::pairing::key`, `service::controller::metrics::STATE`.
+//! with its own: `store::pairing::key`.
 //! Three constants of the protocol have a second path: `service::protocol`
 //! is their home, and `service::controller` names them where they stood.
+//! Four names have a newer path beside the one they had: `spec` for
+//! `document`, `plugins::grpc::PluginSpec` for `GrpcPluginSpec`,
+//! `service::link_keeper` for `service::worker_follower`, and
+//! `LinkKeeperSettings` for `WorkerFollowerSettings` in it. The older path
+//! of each stays readable for one release.
 //!
 //! [`RequestFacts`]: engine::RequestFacts
 //! [`Candidate`]: engine::Candidate
@@ -213,6 +218,10 @@ pub mod tracking;
 #[cfg(feature = "worker-host")]
 pub mod worker_host;
 
+/// The policy spec's module under the word the pages use for it. `spec` and
+/// `document` are one module: the older path stays readable for one release.
+pub use self::document as spec;
+
 /// SplitMix64 over a decision's seed: the only randomness a stage gets, so a
 /// decision replays from its trace.
 ///
@@ -244,7 +253,13 @@ pub mod worker_host;
 ///   and a list is cut at the profile's sample, the holders' draw and the
 ///   warming rows' draw;
 /// - the seed under the canary's mask: whether a binding's canary decides
-///   a request that carries no session key.
+///   a request that carries no session key;
+/// - the seed under the refused draw's mask: the seed a pair's whole pass
+///   decides under behind a draw of the pair that its host's admission
+///   refused, whose stages derive their streams from it as above. The
+///   refused draw read the seed's own stream, and that whole pass reads
+///   none of its values again. Its trace keeps the request's seed, from
+///   which the whole decision replays.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw(u64);
 

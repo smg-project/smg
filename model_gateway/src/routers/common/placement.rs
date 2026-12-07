@@ -21,8 +21,6 @@ use axum::{
     response::Response,
 };
 use rand::RngExt;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::engine::DecodeAsked;
 // What the cases beside this file read of an answer.
 #[cfg(test)]
 use smg_grand_central::engine::{ShedReason, BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
@@ -31,10 +29,10 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList, LimitAmount,
-        MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest,
-        References, Refusal as EngineRefusal, RequestHold as EngineHold, Ticket, Turn, Unplaced,
-        WorkerLists,
+        Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
+        LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
+        PlaceRequest, References, Refusal as EngineRefusal, RequestHold as EngineHold, Ticket,
+        Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -50,8 +48,6 @@ use smg_worker::{
 use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::policies::UnderController;
 use crate::{
     middleware::{shutdown_notice::shutting_down, ReportedRefusal},
     observability::{
@@ -63,7 +59,8 @@ use crate::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
-        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, WorkerRole,
+        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
+        WorkerRole,
     },
     routers::{
         common::{
@@ -100,6 +97,10 @@ pub(crate) struct WireConstraint {
     /// only a worker that applies them may take the plan; the gRPC selection
     /// helpers derive their candidate predicate from it as from the pin.
     pub hints: bool,
+    /// With `requires_media_refs`: the references carry a non-`auto` per-item
+    /// `detail` override, so only a worker that applies `detail`
+    /// (`mm_item_detail` or a prepared-input encoder) may take the plan.
+    pub detail: bool,
 }
 
 /// Which of the workers that process media references a forwarded plan may
@@ -798,8 +799,8 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
-/// ([`single_of_by_engine`]): the arm is one function, with no call
-/// between the route's statement and the engine.
+/// ([`single_of_by_engine`]), as is its closure, from a block so that it
+/// bears the attribute: no call between the route's statement and the engine.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -812,42 +813,39 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     lent: LentList<'_>,
     ring: Option<&dyn LentRing>,
     wire: Option<WireConstraint>,
-    inputs: PlacementInputs<'_>,
+    inputs: &PlacementInputs<'_>,
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
-    let places = |request: &mut PlaceRequest<'_>| {
-        // A placement counted nowhere is a realtime session's set-up. No
-        // response of the gateway bears its answer, so its request gives
-        // the lent value back and is issued no session id.
-        if !COUNTED {
-            request.issued_session = None;
+    let places = {
+        #[inline(always)]
+        |request: &mut PlaceRequest<'_>| {
+            // A placement counted nowhere is a realtime session's set-up. No
+            // response of the gateway bears its answer, so its request gives
+            // the lent value back and is issued no session id.
+            if !COUNTED {
+                request.issued_session = None;
+            }
+            let seen = cache_trace::observe(lent.workers);
+            let held: Option<AskedSingle<'k>> = answer.into();
+            // The carrier's one pointer is the crate's answer.
+            let held = held.map(|asked| *asked.0);
+            // The placement goes on behind one look at a miss: a ticket of the
+            // admission step is left for the route's hold there. A copy of
+            // this body built with no answer holds the engine's own call alone,
+            // under the profile the request names ([`place_named`]). An answer
+            // keeps the name its ask stated.
+            let placed = if held.is_some() {
+                engine.place_by(request, held).0
+            } else {
+                place_named(engine, request, inputs.headers)
+            };
+            let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
+            // A limit's refusal names its amount in the cell the request
+            // lends: the miss takes it while the request is at hand.
+            placed_of::<COUNTED>(policies, model_id, seen, placed)
+                .map_err(|miss| miss.naming(request.refusal_amount()))
         }
-        let seen = cache_trace::observe(lent.workers);
-        let held: Option<AskedSingle<'k>> = answer.into();
-        // The carrier's one pointer is the crate's answer. On a target that
-        // builds no client of the controller the carrier has no value, and
-        // no request runs that closure.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let held = held.map(|asked| *asked.0);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let held: Option<smg_grand_central::engine::Asked<'k, ModelWorkerSnapshot>> =
-            held.map(|asked| match asked.0 {});
-        // The placement goes on behind one look at a miss: a ticket of the
-        // admission step is left for the route's hold there. A copy of
-        // this body built with no answer holds the engine's own call alone,
-        // under the profile the request names ([`place_named`]). An answer
-        // keeps the name its ask stated.
-        let placed = if held.is_some() {
-            engine.place_by(request, held).0
-        } else {
-            place_named(engine, request, inputs.headers)
-        };
-        let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
-        // A limit's refusal names its amount in the cell the request
-        // lends: the miss takes it while the request is at hand.
-        placed_of::<COUNTED>(policies, model_id, seen, placed)
-            .map_err(|miss| miss.naming(request.refusal_amount()))
     };
     // The answer says the session id the call was issued, off the value the
     // request was lent ([`Placed::issuing`]): the route writes both on its
@@ -856,7 +854,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
         placed.map(|placed| placed.issuing(issued))
     };
     with_single_request::<false, _>(
-        engine, model_id, lent, ring, wire, &inputs, stated, places, says,
+        engine, model_id, lent, ring, wire, inputs, stated, places, says,
     )
 }
 
@@ -1018,7 +1016,10 @@ fn placed_of<const COUNTED: bool>(
     match answer {
         Ok(placement) if owed => {
             let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-            let side = Box::new(placement.kept().sides().0);
+            // The box is allocated first and the side written into it:
+            // boxed behind its making, a release build copied the side
+            // once more on the stack.
+            let side = Box::write(Box::new_uninit(), placement.kept().sides().0);
             Ok(Placed::by_engine(worker, Some(side), key))
         }
         Ok(Placement {
@@ -1134,7 +1135,7 @@ fn single_of_by_engine<'k, const COUNTED: bool>(
     let ring = ring.lent();
     let lent = snapshot.lent(pool);
     placed_by_engine::<COUNTED>(
-        engine, policies, model_id, lent, ring, wire, inputs, stated, answer,
+        engine, policies, model_id, lent, ring, wire, &inputs, stated, answer,
     )
 }
 
@@ -1199,14 +1200,11 @@ impl OwnPlacer {
     /// build and poll its future, also where no controller is asked.
     #[inline(always)]
     pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(engine) = self.0 {
             if let Some(under) = policies.controller() {
                 return Decider::Controller(Asking { engine, under });
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = policies;
         Decider::Here(self)
     }
 
@@ -1363,7 +1361,6 @@ fn classic_single(
 /// that the gateway's own spec holds takes a ticket of the gateway's own
 /// where no answer comes. The route of either waits on its ticket and
 /// asks again ([`turn`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
 
 /// Who decides a request a route is about to place, a single request or a
@@ -1382,13 +1379,6 @@ pub(crate) enum Decider {
     /// [`Asking::ask_pair`] and the pair placement, which is handed the
     /// answer, and a pair's decode again by [`Asking::ask_decode`] and
     /// [`Asking::decode_placed`].
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        expect(
-            dead_code,
-            reason = "only Linux and macOS build the controller's client"
-        )
-    )]
     Controller(Asking),
 }
 
@@ -1403,18 +1393,11 @@ pub(crate) enum Decider {
 /// cell is emptied at the gateway's leave
 /// ([`PolicyRegistry::controller`]), and a request that asks then
 /// still asks and reports over the link it holds here.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct Asking {
     engine: &'static InProcess,
     under: Arc<UnderController>,
 }
 
-/// No value of this type exists on a target that builds no client of the
-/// controller.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) struct Asking(std::convert::Infallible);
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Asking {
     /// The first half of the asked placement: asks the controller for the
     /// worker of a single request, over the pool's list of the model's
@@ -1496,52 +1479,6 @@ impl Asking {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl Asking {
-    /// Never called: no controller is asked.
-    pub(crate) fn ask(
-        &self,
-        _: &WorkerRegistry,
-        _: &str,
-        _: RoutingPool,
-        _: Option<WireConstraint>,
-        _: &PlacementInputs<'_>,
-        _: Stated,
-    ) -> Ask<'_> {
-        match self.0 {}
-    }
-
-    /// Never called: no controller is asked.
-    pub(crate) fn ask_realtime(
-        &self,
-        _: &WorkerRegistry,
-        _: &str,
-        _: RoutingPool,
-        _: &PlacementInputs<'_>,
-        _: Stated,
-    ) -> Ask<'_> {
-        match self.0 {}
-    }
-
-    /// Never called: no controller is asked.
-    pub(crate) fn ask_of(
-        &self,
-        _: &str,
-        _: &ModelWorkerSnapshot,
-        _: RoutingPool,
-        _: Option<WireConstraint>,
-        _: &PlacementInputs<'_>,
-        _: Stated,
-    ) -> Ask<'_> {
-        match self.0 {}
-    }
-
-    /// Never called: no controller is asked.
-    pub(crate) fn placer(&self) -> OwnPlacer {
-        match self.0 {}
-    }
-}
-
 /// The wait for a controller's answer to one single request. It holds the
 /// ask's frame and nothing of the request, so a route waits on it with the
 /// request's borrows let go. It borrows the gateway's side of its
@@ -1579,13 +1516,7 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 /// answer goes on by value down a route's selection, and most requests
 /// hold none: an option of it is one word, and a request that holds none
 /// pays one test of it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
-
-/// No value of this type exists on a target that builds no client of the
-/// controller.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
 
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
@@ -1605,7 +1536,6 @@ pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::Phantom
 /// gateway's ring gives them. The document's word is one word, read with
 /// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
 /// in a frame, and the model's own is read where the answer is placed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine and the controller's side it asks through"
@@ -2112,8 +2042,8 @@ pub(crate) const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 /// one: the first that had no room for the request
 /// ([`PlaceRequest::refusal_amount`]). The message says it by the word that
 /// a limit's series labels it by, under the same status and code. A
-/// refusal that names none keeps the message as it was: one that the
-/// gateway's controller made.
+/// refusal that names none keeps the message as it was: its controller is
+/// older than the wire's `amount`, or names one this build does not know.
 pub(crate) fn rate_limited(
     retry_after: Option<NonZeroU16>,
     amount: Option<LimitAmount>,
@@ -3015,10 +2945,6 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// while another waits: no target holds then, the answer's lease is given
 /// up as a commit that failed, and the pair is the gateway's own from
 /// there.
-///
-/// The crate declares its answer on every build, with no value where no
-/// client of a controller is built: so this type stands on every target
-/// and has no value there.
 pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 
 impl AskedPair<'_> {
@@ -3033,7 +2959,6 @@ impl AskedPair<'_> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Asking {
     /// The first half of a pair's placement for a route under a controller:
     /// the controller is asked for both workers at once, over `pairs` as
@@ -3104,28 +3029,6 @@ impl Asking {
             no_id,
         );
         Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl Asking {
-    /// Never called: no controller is asked.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the twin of the ask a target with a client builds"
-    )]
-    pub(crate) fn ask_pair<'e>(
-        &self,
-        _: &WorkerRegistry,
-        _: &PolicyRegistry,
-        _: &str,
-        _: &PdPairIndex,
-        _: Option<WireConstraint>,
-        _: PlacementInputs<'_>,
-        _: Stated,
-        _: Option<impl Into<EncodeAsk<'e>> + Copy>,
-    ) -> Option<AskPair<'_>> {
-        match self.0 {}
     }
 }
 
@@ -4177,15 +4080,8 @@ pub(crate) type AskDecode<'k> = Pin<Box<dyn Future<Output = AskedDecode<'k>> + S
 /// dropped unplaced gives the decode's side up. The controller then hears
 /// what the answer issued released, and the first decision's decode is
 /// sent with no word said of it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct AskedDecode<'k>(DecodeAsked<'k, ModelWorkerSnapshot>);
 
-/// No value of this type exists on a target that builds no client of the
-/// controller.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) struct AskedDecode<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Asking {
     /// The first half of a pair's decode asked again of the gateway's
     /// controller, behind its prefill's answer: what a route under a
@@ -4250,26 +4146,6 @@ impl Asking {
             decode_taken(engine, call, stated, ahead, claimed, placed)
         });
         decode_moved(answer)
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl Asking {
-    /// Never called: no controller is asked.
-    pub(crate) fn ask_decode(&self, _: DecodeCall<'_>, _: &Placed) -> Option<AskDecode<'_>> {
-        match self.0 {}
-    }
-
-    /// Never called: there is no answer to place.
-    pub(crate) fn decode_placed(
-        &self,
-        _: DecodeCall<'_>,
-        _: &Placed,
-        _: WorkerLoadGuard,
-        _: bool,
-        _: AskedDecode<'_>,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
-        match self.0 {}
     }
 }
 

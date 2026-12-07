@@ -139,7 +139,7 @@ const LIMITS: [Limit; 25] = [
         "The watches of a principal at a replica",
         "4",
         &[(
-            "service/controller/watch_workers.rs",
+            "service/controller/workers/watch_workers.rs",
             "pub(crate) const WATCHES_MAX: usize = 4;",
         )],
     ),
@@ -148,7 +148,7 @@ const LIMITS: [Limit; 25] = [
         "128 rows and 2 MiB of row data",
         &[
             (
-                "service/controller/watch_workers.rs",
+                "service/controller/workers/watch_workers.rs",
                 "const PAGE: usize = 128;",
             ),
             (
@@ -231,7 +231,7 @@ const LIMITS: [Limit; 25] = [
         "The watched events kept for replication",
         "4,096",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "pub(crate) const WATCHED_EVENTS: usize = 4_096;",
         )],
     ),
@@ -239,7 +239,7 @@ const LIMITS: [Limit; 25] = [
         "The snapshot restores a leader holds at once",
         "4",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "const RESTORES: usize = 4;",
         )],
     ),

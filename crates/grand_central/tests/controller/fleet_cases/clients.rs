@@ -3,8 +3,10 @@
 
 use std::{
     collections::HashMap,
+    fs::OpenOptions,
+    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use smg_grand_central::service::{
@@ -24,7 +26,7 @@ use tonic::{transport::Endpoint, Code};
 use crate::{
     ask,
     fleet::{within, Harness, Replica, ROOM},
-    keyed, linked, linked_fleet, linked_pick, nth, session_of, ASKS, CASE, MODEL,
+    keyed, linked, linked_fleet, linked_pick, nth, replicas, session_of, ASKS, CASE, MODEL,
 };
 
 /// The blocking form of the reference client asks the same started
@@ -48,10 +50,8 @@ async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own(
                         .map(|told| told.subject.clone());
                     let decided = client.decide(ask(b"blocking"))?;
                     // A resume under a term with no place is refused by its field.
-                    let unplaced = WatchWorkersRequest {
-                        resume_term: 1,
-                        ..WatchWorkersRequest::default()
-                    };
+                    let mut unplaced = WatchWorkersRequest::default();
+                    unplaced.resume_term = 1;
                     let refused = match client.watch_workers(unplaced) {
                         Err(client::Error::Status(status)) => {
                             Some((status.code(), status.message().to_owned()))
@@ -154,10 +154,12 @@ async fn a_link_answers_sixty_four_asks_and_reports_the_end_of_each_lease() {
         }
         assert_eq!(harness.leases(GATEWAY), count);
         for (lease_id, side) in leases {
-            link.queue_frame(gateway_frame::Frame::Released(Released {
-                what: Some(released::What::LeaseId(lease_id)),
-                reason: released::Reason::ClientGone.into(),
-                side,
+            link.queue_frame(gateway_frame::Frame::Released({
+                let mut built = Released::default();
+                built.what = Some(released::What::LeaseId(lease_id));
+                built.reason = released::Reason::ClientGone.into();
+                built.side = side;
+                built
             }));
         }
         leases_before_expiry(&harness, &link, GATEWAY, 0, before)
@@ -188,18 +190,22 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
         // A request in flight holds a clone of the link.
         let held = link.clone();
         let sent = |lease: Lease| {
-            gateway_frame::Frame::Dispatched(Dispatched {
-                lease_id: lease.id,
-                target_index: 0,
-                side: lease.side,
-                since_decision_micros: 0,
+            gateway_frame::Frame::Dispatched({
+                let mut dispatched = Dispatched::default();
+                dispatched.lease_id = lease.id;
+                dispatched.target_index = 0;
+                dispatched.side = lease.side;
+                dispatched.since_decision_micros = 0;
+                dispatched
             })
         };
         let ended = |lease: Lease| {
-            gateway_frame::Frame::Released(Released {
-                what: Some(released::What::LeaseId(lease.id)),
-                reason: released::Reason::ClientGone.into(),
-                side: lease.side,
+            gateway_frame::Frame::Released({
+                let mut built = Released::default();
+                built.what = Some(released::What::LeaseId(lease.id));
+                built.reason = released::Reason::ClientGone.into();
+                built.side = lease.side;
+                built
             })
         };
 
@@ -635,19 +641,23 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
             .apply("round_robin")
             .expect("a preset of this build applies");
         let stated = [
-            Some(proto::DemandFacts {
-                runtime: 7,
-                references: true,
-                host_pipeline: true,
-                window: 4_096,
-                decoding: 0,
+            Some({
+                let mut demand_facts = proto::DemandFacts::default();
+                demand_facts.runtime = 7;
+                demand_facts.references = true;
+                demand_facts.host_pipeline = true;
+                demand_facts.window = 4_096;
+                demand_facts.decoding = 0;
+                demand_facts
             }),
-            Some(proto::DemandFacts {
-                runtime: 8,
-                references: true,
-                host_pipeline: false,
-                window: 0,
-                decoding: 0,
+            Some({
+                let mut demand_facts = proto::DemandFacts::default();
+                demand_facts.runtime = 8;
+                demand_facts.references = true;
+                demand_facts.host_pipeline = false;
+                demand_facts.window = 0;
+                demand_facts.decoding = 0;
+                demand_facts
             }),
             None,
         ];
@@ -781,7 +791,7 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let lease = dir.path().join("lease");
         let mut leader = Replica::start("replica-a", Some(&lease))
             .await
@@ -814,18 +824,105 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
             "the address is the leader's gateway listener"
         );
 
-        let welcomed = tokio::time::timeout(
-            ROOM,
-            Client::connect(&format!("http://{address}"), "pair-gateway"),
-        )
-        .await
-        .expect("the leader answers inside its bound")
-        .expect("the leader welcomes the gateway its follower sent on");
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
+            .await
+            .expect("the leader welcomes the gateway its follower sent on");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");
         drop(welcomed);
 
         follower.stop().await.expect("the follower stops clean");
         leader.stop().await.expect("the leader stops clean");
+    };
+    tokio::time::timeout(CASE, case)
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// Dials `address`, the leader a follower named, until it welcomes the
+/// gateway, inside one room. A leader whose renewal has not landed inside
+/// its deadline leads no more until one lands, and names nobody meanwhile:
+/// the dial is taken again once `leader` reads as the leader. Any other
+/// answer is the wait's error at once, and so is a room that ends. That
+/// error says how many dials named nobody and what the file at `lease`
+/// held at the room's end beside the wall clock: a renewal that landed
+/// in the room moved the record's stamp, and a take moved its holder.
+async fn welcomed_at(leader: &mut Replica, address: &str, lease: &Path) -> Result<Client, String> {
+    let at = format!("http://{address}");
+    let mut named_nobody = 0_u32;
+    let asked = async {
+        loop {
+            match Client::connect(&at, "pair-gateway").await {
+                Ok(welcomed) => break Ok(welcomed),
+                Err(client::Error::NotLeader(named)) if named.is_empty() => {
+                    named_nobody += 1;
+                    leader.reaches(State::Leader).await?;
+                }
+                Err(other) => break Err(format!("{other:?}")),
+            }
+        }
+    };
+    let ended = tokio::time::timeout(ROOM, asked).await;
+    ended.unwrap_or_else(|_| {
+        let record = std::fs::read_to_string(lease).unwrap_or_else(|error| error.to_string());
+        let record = record.trim_end();
+        let clock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_micros());
+        Err(format!(
+            "the named leader's welcome: not within {ROOM:?}; dials that named nobody: {named_nobody}; at {clock} microseconds of the wall clock the lease reads {record}"
+        ))
+    })
+}
+
+/// A leader whose renewal waits on its lease's store past the renew
+/// deadline leads no more until one lands, and names nobody meanwhile: its
+/// record still names it. A client that asks again is welcomed once a
+/// renewal has landed. The case holds the lock that a write of the lease
+/// file takes, as a store that stalls does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
+    let case = async {
+        let dir = replicas::lease_dir();
+        let lease = dir.path().join("lease");
+        let mut leader = Replica::start("replica-a", Some(&lease))
+            .await
+            .expect("the replica starts");
+        leader
+            .reaches(State::Leader)
+            .await
+            .expect("the replica leads");
+        let address = leader.gateway().to_string();
+
+        let held = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("lease.lock"))
+            .expect("the lease's lock file");
+        held.lock().expect("the lock is taken");
+        // No renewal lands from here: the fence closes by itself, one renew
+        // deadline behind the last one.
+        leader
+            .reaches(State::Follower)
+            .await
+            .expect("the fence closes by itself");
+        let at = format!("http://{address}");
+        let refused = tokio::time::timeout(ROOM, Client::connect(&at, "pair-gateway"))
+            .await
+            .expect("the replica answers inside its bound");
+        match refused {
+            Err(client::Error::NotLeader(named)) => {
+                assert_eq!(named, "", "a holder behind a closed fence names nobody");
+            }
+            other => panic!("a replica whose fence is closed refuses the session: {other:?}"),
+        }
+
+        drop(held);
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
+            .await
+            .expect("the leader welcomes the gateway once a renewal has landed");
+        assert_eq!(welcomed.welcome().controller_id, "replica-a");
+        drop(welcomed);
+
+        leader.stop().await.expect("the replica stops clean");
     };
     tokio::time::timeout(CASE, case)
         .await

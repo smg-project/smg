@@ -176,7 +176,7 @@ impl SendSize {
 
     /// The estimate of a dispatch that stated no size: none for one that
     /// stated its size.
-    const fn estimate(self) -> u32 {
+    pub(crate) const fn estimate(self) -> u32 {
         if self.is_unsized() {
             self.0 & Self::MOST
         } else {
@@ -267,7 +267,7 @@ struct DispatchLane {
 
 /// A row's ended sends: the requests and the tokens of the sends whose
 /// requests ended while the row held them, and the instant they count
-/// behind ([`RankCredit::send_ended`]). An admission's line reads the
+/// behind ([`RankCredit::send_ended`]). An admission's load limit reads the
 /// row's sends less these ([`RankCredit::ended_so_far`]), and no other
 /// reader asks: a stage reads the row as it did.
 ///
@@ -621,7 +621,7 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    /// [`Self::record`] by the roads that a document with a line alone
+    /// [`Self::record`] by the roads that a document with a load limit alone
     /// takes: the row's mark comes back ([`Self::copied`]), read under
     /// the lane's lock still. A copy's read holds every lane's lock, so
     /// the send is in that copy or finds its mark. `marked` is the mark
@@ -630,19 +630,18 @@ impl RankCredit {
     /// reads zero there is in each copy's read, and reads no word of
     /// another lane's line.
     ///
-    /// `ended` says whether the send is born ended: one whose end the
-    /// count takes nothing of
+    /// `ended` says whether the send is born ended: one whose end the count
+    /// takes nothing of
     /// ([`DispatchCredit::ahead`](super::dispatch_credit::DispatchCredit::ahead)).
-    /// It is asked under the lane's lock, where a count that is handed
-    /// the send reads its own cutoff. A count that moves its cutoff
-    /// reads each row's sends as ended under every lane's lock, behind
-    /// the cutoff's store ([`Self::end_held`]): the send finds the
-    /// cutoff that stands for the row, or that read counts it among
-    /// the others. The part of a send born ended joins the row's ended
-    /// sends in the step that holds the send, on the row that holds it
-    /// and under its lane's lock. A release holds every lane's lock:
-    /// it finds the send and its part, or neither. A line reads nothing
-    /// of the send.
+    /// It is asked under the lane's lock, where a count that is handed the
+    /// send reads its own cutoff. A count that moves its cutoff reads each
+    /// row's sends as ended under every lane's lock, behind the cutoff's
+    /// store ([`Self::end_held`]): the send finds the cutoff that stands
+    /// for the row, or that read counts it among the others. The part of a
+    /// send born ended joins the row's ended sends in the step that holds
+    /// the send, on the row that holds it and under its lane's lock. A
+    /// release holds every lane's lock: it finds the send and its part, or
+    /// neither. A load limit reads nothing of the send.
     ///
     /// A send dated at or before the instant the ended sends count
     /// behind adds no part ([`Ended`]). Where a release stored the
@@ -685,7 +684,7 @@ impl RankCredit {
     }
 
     /// [`Self::record`], with `held_too` run behind the row's words and
-    /// under the lane's lock still: what a send under a line adds
+    /// under the lane's lock still: what a send under a load limit adds
     /// there ([`Self::record_told`]). Built into its callers: a
     /// record that adds nothing is the body it was.
     #[inline(always)]
@@ -694,9 +693,9 @@ impl RankCredit {
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
         // Sequentially consistent, as the read of this word is
-        // ([`Self::held_word`]). An admission's lines read the word behind
-        // the store of their table of senders, and a send reads that table
-        // behind this add: one side finds the other's word.
+        // ([`Self::held_word`]). An admission's load limits read the word
+        // behind the store of their table of senders, and a send reads that
+        // table behind this add: one side finds the other's word.
         let held = self
             .held
             .fetch_add(Self::weight(size.tokens()), Ordering::SeqCst);
@@ -796,7 +795,7 @@ impl RankCredit {
     /// the rest. Each fold leaves the row's three words in one step, as
     /// a fold a release reaches leaves them ([`Self::take_fold_out`]).
     /// A read of the held word between the two counts the second fold
-    /// still: it reads high, and never low. A line's read holds the
+    /// still: it reads high, and never low. A load limit's read holds the
     /// first lane's lock, so it never falls between them. Each step is
     /// exact past the width of the held word's count too, while fewer
     /// than 2^32 go: the fold that sums them counts in 32 bits
@@ -1064,7 +1063,7 @@ impl RankCredit {
     /// subtraction. A read hands the value to the loads of the row's other
     /// two words, and so finds each as it stood at that subtraction or
     /// later. The load also stands in one order with a record's add
-    /// ([`Self::record`]): an admission's lines rest on that.
+    /// ([`Self::record`]): an admission's load limits rest on that.
     #[inline(always)]
     fn held_word(&self) -> HeldWord {
         HeldWord(self.held.load(Ordering::SeqCst))
@@ -1277,7 +1276,7 @@ impl RankCredit {
 
     /// Reads every send the row holds as ended. Asked of a row whose
     /// sends took no end until now ([`Credits::end_held`]): which of them
-    /// ended is known to nobody. So a line reads none of them: it reads
+    /// ended is known to nobody. So a load limit reads none of them: it reads
     /// the row's sends from here on. Under every lane's lock, where no
     /// dispatch lands: the sums are the sends the row holds, and no more.
     ///
@@ -1341,11 +1340,11 @@ impl RankCredit {
     /// of its worker's last membership change: its end takes nothing.
     ///
     /// The end reads the instant and adds its part under the first
-    /// lane's lock, the lane whose line holds the ended sends. A
+    /// lane's lock, the lane whose load limit holds the ended sends. A
     /// release starts them anew under every lane's lock
     /// ([`Self::start_ended`]): the end finds the instant that release
     /// stored, or the release clears the end's part with the others.
-    /// No part is taken twice, and none is left under. A line's read
+    /// No part is taken twice, and none is left under. A load limit's read
     /// holds the same lock ([`Self::flying_through`]). The row's mark
     /// comes back, read under that lock ([`Self::copied`]) where
     /// `marked`, the mark of the row's tally, is set
@@ -1384,7 +1383,7 @@ impl RankCredit {
     }
 
     /// The row's ended sends as they stand, their requests and their
-    /// tokens. A line reads them ahead of the row's sends and behind
+    /// tokens. A load limit reads them ahead of the row's sends and behind
     /// them ([`Self::flying_through`]).
     #[cfg(feature = "in-process")]
     #[inline]
@@ -1395,7 +1394,7 @@ impl RankCredit {
     }
 
     /// The row's sends once those made at or before `through_micros`
-    /// are released, beside its ended sends: what an admission's line
+    /// are released, beside its ended sends: what an admission's load limit
     /// takes of a row. The release runs first. The sends and the ended
     /// sends are then read under the first lane's lock. A release, a
     /// settle and a start hold every lane, and an end holds this one
@@ -1421,7 +1420,7 @@ impl RankCredit {
     /// instant a release runs through ([`Self::release_held`]): the
     /// release lets go the sends made at or before it, and their ends go
     /// with them. Under every lane's lock, which the release holds: no
-    /// end and no line's read crosses a start, two starts never cross,
+    /// end and no load limit's read crosses a start, two starts never cross,
     /// and the second release through one instant starts nothing.
     ///
     /// It runs ahead of the release's own steps. The settle that the
@@ -1734,7 +1733,7 @@ impl Dropped {
 
 /// A candidate row's identity in the tally: the worker and the DP rank. A row
 /// is one worker or one rank of a data-parallel worker, and a rank's report
-/// and credit are its own (design 4.1: a rank is a candidate), so two ranks of
+/// and credit are its own (design 5.3: a rank is a candidate), so two ranks of
 /// one worker never share an entry.
 type RankKey = (WorkerId, u16);
 
@@ -1759,18 +1758,20 @@ pub(crate) struct RankSend {
 #[cfg(feature = "in-process")]
 impl RankSend {
     /// The rank the send went to and its prompt's tokens, stated or
-    /// estimated: what an admission's line counts of it, as it counts a
+    /// estimated: what an admission's load limit counts of it, as it counts a
     /// lease's dispatch ([`Lease::prompt_size`]).
     pub(crate) const fn counted(&self) -> ((WorkerId, u16), u32) {
         (self.rank, self.size.0 & SendSize::MOST)
     }
 
     /// The tokens of its prompt that the send's decision said its worker
-    /// holds, by the share it states: what a count that credits a send's
-    /// remainder reads of it, and an admission's line that reads the
-    /// tokens left to prefill.
+    /// holds, by the share it states of the send's size, stated or
+    /// estimated: what a count that credits a send's remainder reads of
+    /// it, and an admission's load limit that reads the tokens left to
+    /// prefill. A profile's count takes a send of no stated size whole all
+    /// the same ([`DispatchCredit`](super::DispatchCredit)).
     pub(crate) fn held(&self) -> u32 {
-        self.share.held_of(self.size.tokens())
+        self.share.held_of(self.size.read())
     }
 }
 
@@ -1894,7 +1895,7 @@ pub(crate) struct Credits {
     /// ([`Self::copy_told`]), and zero where none did. Written under
     /// the notes' lock, ahead of the first row a copy's walk reads. A
     /// row's entry reads it under that lock, and a send and an end
-    /// under a line read it under their lane's
+    /// under a load limit read it under their lane's
     /// ([`RankCredit::record_told`]).
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
@@ -2059,7 +2060,8 @@ impl Credits {
 
     /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
     /// what a count does whose rows took no end until now, one that an
-    /// engine's first line reads or one laid from a count that took none
+    /// engine's first load limit reads or one laid from a count that took
+    /// none
     /// ([`DispatchCredit::ends_from`](super::dispatch_credit::DispatchCredit::ends_from)).
     #[cfg(feature = "in-process")]
     pub(crate) fn end_held(&self) {
@@ -2209,7 +2211,7 @@ impl Credits {
     /// id forgets what entered under it since.
     ///
     /// Built into each caller. An engine counts a send by one of two
-    /// loops, and runs each a second time where an admission's lines
+    /// loops, and runs each a second time where an admission's load limits
     /// follow the counts. Left to the compiler, the two copies of a loop
     /// shared this function out of line: 15 instructions a dispatch,
     /// counted with Callgrind.

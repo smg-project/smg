@@ -1433,12 +1433,12 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
-/// A routing key on a pair's binding stays refused beside a match on the
-/// request, by its path: no case of this build holds a pair's two
-/// decisions to one key read by its own binding's sources. The key is
-/// refused in the pair's words under a host that keys a request by the
-/// request's own binding, and in the words of every plan over the stock
-/// catalog.
+/// A routing key on a pair's binding stands beside a match on the request
+/// under a host that keys a request by the request's own binding: on the
+/// pair's binding that asks, and on one that asks nothing. Over the stock
+/// catalog it stays refused, by its path and in the words of every plan.
+/// A target source in a key that stands is refused by the source's own
+/// path, as on a binding of one profile.
 ///
 /// A shadow on a pair's binding stands there by side, over both catalogs:
 /// on the pair's binding that asks, and on one that asks nothing. Two
@@ -1447,12 +1447,13 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 /// reads a hash ring. A pair's binding states a key and a shadow under no
 /// match, as before.
 #[test]
-fn a_pairs_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side() {
-    const KEYED: &str = "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request";
+fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
     const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+    const TARGET: &str = "a target source in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
+    const NUMBERED: &str = r#""routing_key":{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
     const SHADOW: &str = r#""shadow":{"prefill":"first"}"#;
     let lacks = |refused: SpecError| match refused {
         SpecError::NotInBuild { path, what } => (path, what),
@@ -1468,15 +1469,22 @@ fn a_pairs_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side()
         ]
     };
     for (at, bindings) in on_each(KEY).iter().enumerate() {
+        let validated = document(bindings).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &by_binding)),
-            (path.clone(), KEYED),
-            "{bindings}"
-        );
         assert_eq!(
             lacks(refusal(bindings, &stock)),
             (path, EVERY_PLAN),
+            "{bindings}"
+        );
+    }
+    // A key that stands names no target: the source is refused by its own
+    // path.
+    for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
+        let path = format!("bindings[{at}].routing_key.sources[1].target");
+        assert_eq!(
+            lacks(refusal(bindings, &by_binding)),
+            (path, TARGET),
             "{bindings}"
         );
     }

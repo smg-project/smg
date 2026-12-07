@@ -384,7 +384,7 @@ fn a_fault_at_a_charged_place_costs_its_request_alone() {
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
-          "limits":[{"by":"admission","requests_per_minute":600}]}},
+          "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = hosted(engine_of(&document));

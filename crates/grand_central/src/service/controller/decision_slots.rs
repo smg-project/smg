@@ -209,11 +209,11 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::{
-    election::Leadership,
     frame_decision::{self, DecodeUnissued, FrameBuffers},
     frame_loads::FrameLoads,
     lease_words::issuing,
     lifecycle,
+    replication::election::Leadership,
     wire::{self, Checked},
 };
 use crate::{
@@ -470,6 +470,13 @@ impl Shared {
         taken: &DecisionCall<'_, Checked>,
         order: impl FnOnce() -> Answered,
     ) -> Answered {
+        // Under a document that matches by a request's estimated uncached
+        // tokens a decision leaves what it took of its frame with this
+        // thread. Nothing of an earlier frame waits behind this take.
+        let estimates = engine.matches_by_estimate();
+        if estimates {
+            frame_decision::estimate_taken();
+        }
         let answer = order()?;
         if count.keeps(answer.0, engine, &answer.1) {
             let seats = self
@@ -484,7 +491,17 @@ impl Shared {
             let request = &taken.request;
             let mut lists = wire::Lists::default();
             let read = lists.of(request);
-            let facts = request.facts(&read, 0, 0);
+            let mut facts = request.facts(&read, 0, 0);
+            // No frame carries an estimate. Where the decision took one,
+            // the facts state it as the request made of the frame did: the
+            // record names the binding that the estimate found.
+            if estimates {
+                let (held, block) = frame_decision::estimate_taken();
+                if held != 0 {
+                    facts.held_blocks = held;
+                    facts.block_size = block;
+                }
+            }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),
                 None => engine.binding_position_of(&facts, request.phase()),
@@ -1031,8 +1048,13 @@ impl Deciding {
 
     /// Counts a decision that panicked, and writes one line for a streak
     /// of them: the decider's own catch and the engine's alike.
+    ///
+    /// The frame's filing may not have run. The word of a charge that its
+    /// decision left with this thread ends here, untrued
+    /// ([`frame_decision::faulted`]): no filing of a later frame finds it.
     fn fault_said(&self) {
         self.reads.counts.faults.fetch_add(1, Ordering::Relaxed);
+        frame_decision::faulted();
         if !self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
@@ -1123,7 +1145,10 @@ impl Deciding {
 
     /// One request's decision with the term both reads of the fence showed
     /// and, where it is a pick, the lease issued for it with what is left
-    /// of its dispatch span, or the reason its answer is `Busy`.
+    /// of its dispatch span, or the reason its answer is `Busy`. A shed
+    /// that leaves is counted on the engine's page, by its reason and by
+    /// the name it was shed under. A decode call's shed is not: it refuses
+    /// no request.
     fn decide(&mut self, request: &Checked, gateway: GatewayId, received: Instant) -> Answered {
         let Reads {
             store,
@@ -1243,10 +1268,24 @@ impl Deciding {
             };
             let Some((busy, ended)) = failed else {
                 return match filed {
-                    Ok(lease) => Ok((
+                    // No lease: a shed, or a ticket. The answer leaves from
+                    // here, so a shed is counted here, by its reason and by
+                    // the name it was shed under: one that `Busy` answers
+                    // in its stead, above and below, counts nothing. A
+                    // decode call behind a pair's held prefill counts
+                    // nothing either: its pair stands as it stood, and its
+                    // gateway keeps the decode first decided. A pick runs
+                    // none of this arm.
+                    Ok(None) => {
+                        if !matches!(entry, Entry::Decode(_)) {
+                            world.front().count_answered(&decision);
+                        }
+                        Ok((term, decision, None))
+                    }
+                    Ok(Some(lease)) => Ok((
                         term,
                         decision,
-                        lease.map(|lease| wire::Leased {
+                        Some(wire::Leased {
                             lease,
                             beside: match beside {
                                 FiledBeside::Alone => wire::Beside::Alone,
@@ -1465,7 +1504,9 @@ enum FiledBeside {
 /// ([`frame_decision::decide_encode`]) and issued as a pair is, with no
 /// lease for an encoder. It never stands alone, so no frame with items is
 /// decided without them: under a plan with no encode side the engine
-/// declines it.
+/// declines it. A frame that names its worker and that the encode pass is
+/// not laid for is its pair's there, where a side of its binding reads the
+/// number: the pair's entry decides it.
 ///
 /// Out of line: a single's decision carries no part of a pair's.
 #[inline(never)]
@@ -1665,6 +1706,10 @@ fn take_back(
         let stages = world.spec().engine();
         if stages.admitted().is_some() {
             frame_decision::decode_taken(stages, lease.id);
+            // The side stands chosen again, and the word of its pair's
+            // charge with it, under a document that states a limit of
+            // tokens: no word of the file says this take-back.
+            frame_decision::decode_unasked(stages, lease.id);
         }
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);

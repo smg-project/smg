@@ -19,6 +19,7 @@ mod pd_usage;
 mod sse_bytes;
 mod symphony_chat;
 mod symphony_choice;
+mod symphony_stop_sequence;
 mod thinking_display;
 mod usage;
 mod usage_chunk;

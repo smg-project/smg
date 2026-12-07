@@ -1,5 +1,5 @@
 //! The bounded view: the per-decision, handle-free picture of one request and
-//! its candidates (design 4.1). Built once per decision by the host into a
+//! its candidates (design 5.3, 5.4). Built once per decision by the host into a
 //! reused buffer; every row is `Copy`, and nothing here reaches back into the
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
@@ -1392,13 +1392,15 @@ pub struct RequestFacts<'a> {
     /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
     /// own placing call states it, once a call, under a document a binding
     /// of which matches by that estimate (`match.uncached_tokens`). A
-    /// pair's list is its prefill list, and a pair's decode decided again
-    /// states the count of the pair's first call. `0` under every other
-    /// document, for a request no call of the engine made, for an encode
-    /// request, and where the index names no worker of the list for the
+    /// pair's list is its prefill list, of its two lists and of an encode
+    /// request's three, and a pair's decode decided again states the count
+    /// of the pair's first call. A controller states it of a single
+    /// request's frame under such a document, by its own index: it takes
+    /// the count where it decides the frame. `0` under every other
+    /// document, for a request that neither made, for a request over no
+    /// list, and where the index names no worker of the list for the
     /// prompt. A count of blocks, since it fills the two bytes the facts
-    /// had spare: a count of tokens would grow them. In-process only: no
-    /// frame carries it.
+    /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
 }
 
@@ -1440,6 +1442,22 @@ pub const fn key_of_session(session: u64, model: u64, phase: Phase) -> u64 {
     h ^= (h >> 30) ^ (h >> 60);
     let scope = model ^ session_phase(phase).wrapping_mul(SESSION_MIX);
     h ^ scope.wrapping_mul(SESSION_MIX)
+}
+
+/// The session of the key whose fingerprint is `key` within a model and a
+/// phase: the formula of [`RequestFacts::session`], which calls it. `model`
+/// is the fingerprint of the model's name. A caller in the crate that keeps
+/// that fingerprint and makes no request states a key's session by it, and
+/// hashes no name. `key` is a present key's: no key has no session, and
+/// the caller answers that itself.
+#[inline]
+pub(crate) const fn session_of_key(key: u64, model: u64, phase: Phase) -> Session {
+    let scope = model ^ session_phase(phase).wrapping_mul(SESSION_MIX);
+    let mut h = key ^ scope.wrapping_mul(SESSION_MIX);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Session(if h == 0 { 1 } else { h })
 }
 
 impl<'a> RequestFacts<'a> {
@@ -1557,12 +1575,7 @@ impl<'a> RequestFacts<'a> {
             );
             self.model_fingerprint.0
         };
-        let scope = model ^ session_phase(self.phase).wrapping_mul(SESSION_MIX);
-        let mut h = self.session_key.hash ^ scope.wrapping_mul(SESSION_MIX);
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        Session(if h == 0 { 1 } else { h })
+        session_of_key(self.session_key.hash, model, self.phase)
     }
 }
 

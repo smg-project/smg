@@ -187,7 +187,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if engine.turns_a_set() {
-            scratch.whole(pool.whole_rows(rows));
+            pool.say_whole(rows, scratch);
         }
         let written;
         let cx = if !APART || cx.stalled.is_empty() {

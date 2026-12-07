@@ -1777,17 +1777,13 @@ async fn chat_bearing(
     named: &str,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let body: ChatCompletionRequest = serde_json::from_value(json!({
-        "model": model, "separate_reasoning": true,
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [{"type": "function", "function": {
-            "name": "lookup",
-            "parameters": {"type": "object", "properties": {"q": {"type": "integer"}}}
-        }}]
-    }))
-    .expect("chat request");
     let response = router
-        .route_chat(Some(headers), &tenant_meta, Arc::new(body), model)
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, false)),
+            model,
+        )
         .await;
     let status = response.status();
     let parser = response
@@ -1800,6 +1796,87 @@ async fn chat_bearing(
     let body = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
     (status, parser, body)
+}
+
+/// The request of [`chat`] for `model`, streamed or not.
+fn chat_request(model: &str, stream: bool) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": model, "separate_reasoning": true, "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {
+            "name": "lookup",
+            "parameters": {"type": "object", "properties": {"q": {"type": "integer"}}}
+        }}]
+    }))
+    .expect("chat request")
+}
+
+/// [`chat`] streamed: the status, the `x-smg-parser` response header, and
+/// the stream's chunks folded into the plain answer's shape (the deltas of
+/// the message joined in order, each call's name and arguments joined under
+/// its index, the last finish reason), so one set of checks reads both.
+async fn chat_streamed(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let response = router
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, true)),
+            model,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get("x-smg-parser")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let (mut thought, mut content, mut finish) = (String::new(), String::new(), json!(null));
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for data in String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+    {
+        let chunk: serde_json::Value = serde_json::from_str(data).expect("chunk json");
+        let Some(choice) = chunk["choices"].get(0) else {
+            continue;
+        };
+        let delta = &choice["delta"];
+        thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        content.push_str(delta["content"].as_str().unwrap_or_default());
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().unwrap_or_default() as usize;
+            if calls.len() <= index {
+                calls.resize_with(index + 1, Default::default);
+            }
+            let function = &call["function"];
+            calls[index]
+                .0
+                .push_str(function["name"].as_str().unwrap_or_default());
+            calls[index]
+                .1
+                .push_str(function["arguments"].as_str().unwrap_or_default());
+        }
+        if !choice["finish_reason"].is_null() {
+            finish = choice["finish_reason"].clone();
+        }
+    }
+    let tool_calls: Vec<serde_json::Value> = calls
+        .into_iter()
+        .map(|(name, arguments)| json!({"function": {"name": name, "arguments": arguments}}))
+        .collect();
+    let answer = json!({"choices": [{
+        "message": {"reasoning_content": thought, "content": content, "tool_calls": tool_calls},
+        "finish_reason": finish,
+    }]});
+    (status, parser, answer)
 }
 
 /// One Responses turn for `model` through `router` under `headers`, with
@@ -2087,6 +2164,73 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
     }
 }
 
+/// The Responses route reads the marked model by its table under each parser
+/// reading (the default, `--parser legacy`, the request's
+/// `X-SMG-Parser: legacy`), in both modes, whole and streamed: the thought
+/// leaves as the reasoning item, the call as a `function_call` item of the
+/// declared tool whose arguments are the call's, and the answer names
+/// Symphony. A stream is read by the object of its `response.completed`
+/// event, which holds every item its events streamed.
+#[tokio::test]
+async fn a_responses_turn_of_the_model_the_cards_mark_is_read_by_its_table() {
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    for (flag, headers) in [
+        (ParserChoice::Symphony, HeaderMap::new()),
+        (ParserChoice::Legacy, HeaderMap::new()),
+        (ParserChoice::Symphony, legacy),
+    ] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+            register_tokenizer_for(
+                &ctx,
+                MARKED_MODEL,
+                MARKED_CHAT_TEMPLATE,
+                (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+            )
+            .await;
+            for worker_type in roles(mode) {
+                let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                register_worker(
+                    &ctx,
+                    &format!("grpc://127.0.0.1:{port}"),
+                    *worker_type,
+                    ModelCard::new(MARKED_MODEL),
+                );
+            }
+            let router = GrpcRouter::new(&ctx, mode).expect("router");
+            for stream in [false, true] {
+                let (status, parser, body) =
+                    responses(&router, MARKED_MODEL, &headers, stream).await;
+                let case = format!("{flag:?} {headers:?} {mode:?} stream={stream}: {body}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser.as_deref(), Some("symphony"), "{case}");
+                let response: serde_json::Value = if stream {
+                    let frame = body
+                        .split("\n\n")
+                        .find(|frame| frame.starts_with("event: response.completed\n"))
+                        .unwrap_or_else(|| panic!("no completed event: {case}"));
+                    sse_event(frame, "response.completed")["response"].clone()
+                } else {
+                    serde_json::from_str(&body).expect("response json")
+                };
+                let output = response["output"].as_array().cloned().unwrap_or_default();
+                let kinds: Vec<&str> = output
+                    .iter()
+                    .map(|item| item["type"].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(kinds, ["reasoning", "function_call"], "{case}");
+                assert_eq!(output[0]["content"][0]["text"], "plan", "{case}");
+                assert_eq!(output[1]["name"], "lookup", "{case}");
+                let arguments: serde_json::Value =
+                    serde_json::from_str(output[1]["arguments"].as_str().unwrap_or_default())
+                        .unwrap_or_else(|_| json!({}));
+                assert_eq!(arguments, json!({"q": 1}), "{case}");
+            }
+        }
+    }
+}
+
 /// A Responses turn bears the session id its request was issued, under the
 /// header the chat route writes it under, on its JSON answer and on its SSE
 /// answer. The gateway's engine runs a spec whose sessions rule issues ids
@@ -2163,9 +2307,9 @@ const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ mes
                                     {% if add_generation_prompt %}<|start|>assistant{% endif %}";
 
 /// One chat completion for the marked model through a router started under
-/// `flag`, sent under `headers`, in both modes: the marked table reads the
-/// answer (the thought and the call leave apart) and the answer names
-/// Symphony.
+/// `flag`, sent under `headers`, in both modes, plain and streamed: the marked
+/// table reads the answer (the thought and the one call leave apart) and the
+/// answer names Symphony.
 async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
     assert_eq!(
         ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
@@ -2191,21 +2335,30 @@ async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
             );
         }
         let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let (status, parser, answer) = chat(&router, MARKED_MODEL, headers).await;
-        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
-        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
-        let message = &answer["choices"][0]["message"];
-        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
-        let call = &message["tool_calls"][0]["function"];
-        assert_eq!(call["name"], "lookup", "{mode:?}: {answer}");
-        let arguments: serde_json::Value =
-            serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
-                .unwrap_or_else(|_| json!({}));
-        assert_eq!(arguments["q"], 1, "{mode:?}: {answer}");
-        assert_eq!(
-            answer["choices"][0]["finish_reason"], "tool_calls",
-            "{mode:?}: {answer}"
-        );
+        for stream in [false, true] {
+            let (status, parser, answer) = if stream {
+                chat_streamed(&router, MARKED_MODEL, headers).await
+            } else {
+                chat(&router, MARKED_MODEL, headers).await
+            };
+            let at = format!("{mode:?}, stream {stream}: {answer}");
+            assert_eq!(status, StatusCode::OK, "{at}");
+            assert_eq!(parser.as_deref(), Some("symphony"), "{at}");
+            let message = &answer["choices"][0]["message"];
+            assert_eq!(message["reasoning_content"], "plan", "{at}");
+            assert_eq!(
+                message["tool_calls"].as_array().map(Vec::len),
+                Some(1),
+                "{at}"
+            );
+            let call = &message["tool_calls"][0]["function"];
+            assert_eq!(call["name"], "lookup", "{at}");
+            let arguments: serde_json::Value =
+                serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}));
+            assert_eq!(arguments["q"], 1, "{at}");
+            assert_eq!(answer["choices"][0]["finish_reason"], "tool_calls", "{at}");
+        }
     }
 }
 
@@ -2224,6 +2377,143 @@ async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
     let mut legacy = HeaderMap::new();
     legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
     the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
+}
+
+/// One Messages request for the marked model through `router`, streamed or
+/// not, with the `lookup` tool declared: the status, the `x-smg-parser`
+/// response header, and the message. A stream's events are folded into the
+/// whole message's shape (each block as its start event opens it, its
+/// thinking and text deltas joined into it, a `tool_use` block's input read
+/// from its joined `input_json_delta` parts, the stop reason of the
+/// `message_delta`), so one set of checks reads both.
+async fn marked_message(
+    router: &GrpcRouter,
+    stream: bool,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = json!({
+        "model": MARKED_MODEL, "max_tokens": 64, "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "name": "lookup",
+            "input_schema": {"type": "object", "properties": {"q": {"type": "integer"}}}
+        }]
+    });
+    let response = router
+        .route_messages(
+            None,
+            &tenant_meta,
+            Arc::new(message_request(body)),
+            MARKED_MODEL,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get("x-smg-parser")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes);
+    if !stream {
+        let message: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        return (status, parser, message);
+    }
+    let (mut content, mut inputs, mut stop_reason) = (Vec::new(), Vec::new(), json!(null));
+    for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let event: serde_json::Value = serde_json::from_str(data).expect("event json");
+        let delta = &event["delta"];
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                content.push(event["content_block"].clone());
+                inputs.push(String::new());
+            }
+            Some("content_block_delta") => {
+                let index = event["index"].as_u64().unwrap_or_default() as usize;
+                let (Some(block), Some(input)) = (content.get_mut(index), inputs.get_mut(index))
+                else {
+                    continue;
+                };
+                match delta["type"].as_str() {
+                    Some("thinking_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["thinking"].as_str().unwrap_or_default(),
+                            delta["thinking"].as_str().unwrap_or_default()
+                        );
+                        block["thinking"] = json!(joined);
+                    }
+                    Some("text_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["text"].as_str().unwrap_or_default(),
+                            delta["text"].as_str().unwrap_or_default()
+                        );
+                        block["text"] = json!(joined);
+                    }
+                    Some("input_json_delta") => {
+                        input.push_str(delta["partial_json"].as_str().unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => stop_reason = delta["stop_reason"].clone(),
+            _ => {}
+        }
+    }
+    for (block, input) in content.iter_mut().zip(&inputs) {
+        if !input.is_empty() {
+            block["input"] = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+        }
+    }
+    let message = json!({"content": content, "stop_reason": stop_reason});
+    (status, parser, message)
+}
+
+/// The Messages route reads the marked model by its table under either
+/// parser choice, in both modes, whole and streamed: the thought leaves as a
+/// thinking block, the call as a `tool_use` block whose input holds the
+/// arguments, the stop reason is `tool_use`, and the answer names Symphony.
+#[tokio::test]
+async fn a_message_of_the_model_the_cards_mark_is_read_by_its_table() {
+    for flag in [ParserChoice::Symphony, ParserChoice::Legacy] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            for stream in [false, true] {
+                let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+                register_tokenizer_for(
+                    &ctx,
+                    MARKED_MODEL,
+                    MARKED_CHAT_TEMPLATE,
+                    (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+                )
+                .await;
+                for worker_type in roles(mode) {
+                    let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                    register_worker(
+                        &ctx,
+                        &format!("grpc://127.0.0.1:{port}"),
+                        *worker_type,
+                        ModelCard::new(MARKED_MODEL),
+                    );
+                }
+                let router = GrpcRouter::new(&ctx, mode).expect("router");
+                let (status, parser, message) = marked_message(&router, stream).await;
+                let case = format!("{flag:?} {mode:?} stream={stream}: {message}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser.as_deref(), Some("symphony"), "{case}");
+                let content = &message["content"];
+                assert_eq!(content.as_array().map(Vec::len), Some(2), "{case}");
+                assert_eq!(content[0]["type"], "thinking", "{case}");
+                assert_eq!(content[0]["thinking"], "plan", "{case}");
+                assert_eq!(content[1]["type"], "tool_use", "{case}");
+                assert_eq!(content[1]["name"], "lookup", "{case}");
+                assert_eq!(content[1]["input"], json!({"q": 1}), "{case}");
+                assert_eq!(message["stop_reason"], "tool_use", "{case}");
+            }
+        }
+    }
 }
 
 /// The marked table's two stop tokens as one token each of a tokenizer, under

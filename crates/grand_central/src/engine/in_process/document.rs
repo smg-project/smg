@@ -20,9 +20,8 @@
 //! [`SpecHandle`] is the same value in a caller's hand
 //! ([`InProcess::spec`]): it reads as the document.
 //!
-//! [`Loaded::members_of`] is a decision's read of a list its request
-//! lends: the value the list's cell holds under the document's number,
-//! made into the cell first where it holds none ([`ListCell`]).
+//! [`Loaded`] itself stands in the sibling module [`super::loaded`], with
+//! a decision's read of a list its request lends.
 
 use std::{
     cell::Cell,
@@ -34,16 +33,9 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
-use super::{
-    labels,
-    lists::{LentList, ListCell},
-    next_applied, InProcess, PoolMembers,
-};
-#[cfg(feature = "controller")]
-use crate::engine::{decision_engine::RequestMaker, view::Phase};
+use super::{labels, loaded::Loaded, next_applied, InProcess};
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     engine::{
@@ -54,7 +46,7 @@ use crate::{
         },
         framework::{ShadowRows, Stood, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
-        view::{fingerprint, FixedFacts, WorkerId},
+        view::fingerprint,
     },
     names::numbered,
     stages::Lifecycle,
@@ -74,7 +66,7 @@ pub(super) enum PairBeside {
     /// counted.
     Shadows,
     /// The document turns an admission on, and none of its admissions
-    /// keeps a booking (`mode: log-only` at the whole `share`): a pair's
+    /// keeps a booking (`mode: count-only` at the whole `share`): a pair's
     /// first decision is judged ahead of it, out of line
     /// ([`admitted::pair`](super::admitted::pair)), and the pair is then
     /// decided as any pair is. The sides' shadows are asked where a
@@ -86,7 +78,7 @@ pub(super) enum PairBeside {
     /// first decision is judged as under [`Self::Judges`]. The sides'
     /// shadows are asked where a binding names one.
     ///
-    /// An admission under `log-only` at a `share` under 1 keeps a booking
+    /// An admission under `count-only` at a `share` under 1 keeps a booking
     /// as one that holds requests does
     /// ([`Hold::keeps`](crate::engine::framework::admission::Hold::keeps)),
     /// and its document takes this word too. What this module says of a
@@ -155,19 +147,19 @@ pub(in crate::engine) struct InForce {
     /// So is a request decided with none made, under the wider word
     /// beside this one ([`Self::owes_sends_unadmitted`]).
     pub(super) owes_sends_alone: bool,
-    /// [`Self::owes_sends_alone`] but for the lines of an admission
+    /// [`Self::owes_sends_alone`] but for the load limits of an admission
     /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
-    /// read once, here: a count of sends, with those lines where a binding
-    /// turns an admission on, is all that takes a word of a lease, and the
-    /// document keeps no sample. The place one pick decides then holds no
-    /// lease where the engine's own call asked, and its placement owes its
-    /// send ([`Loaded::placed_or`]). Its binding names no admission, or one
-    /// of limits alone, whose charge the pick is made behind
-    /// ([`Self::notes_charged`]). Neither does a request that call decides
-    /// with none made ([`super::single::issued_bare`]): no binding that
-    /// names an admission has such a place. The send is counted to the
-    /// lines by its worker, as a lease's dispatch is. A request that call
-    /// made keeps its lease beside an admission.
+    /// read once, here: a count of sends, with those load limits where a
+    /// binding turns an admission on, is all that takes a word of a lease,
+    /// and the document keeps no sample. The place one pick decides then
+    /// holds no lease where the engine's own call asked, and its placement
+    /// owes its send ([`Loaded::placed_or`]). Its binding names no
+    /// admission, or one of limits alone, whose charge the pick is made
+    /// behind ([`Self::notes_charged`]). Neither does a request that call
+    /// decides with none made ([`super::single::issued_bare`]): no binding
+    /// that names an admission has such a place. The send is counted to the
+    /// load limits by its worker, as a lease's dispatch is. A request that
+    /// call made keeps its lease beside an admission.
     pub(super) owes_sends_unadmitted: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
@@ -249,7 +241,7 @@ pub(in crate::engine) struct InForce {
     /// request the engine's own call states
     /// ([`single::charged`](super::single::charged)): a single place
     /// where nothing but the charge of its binding's admission stands in
-    /// the way, which states a limit and no pressure line
+    /// the way, which states a rate limit and no load limit
     /// ([`Engine::picks_charged`](crate::engine::Engine::picks_charged)),
     /// under a document that takes no word on a lease and keeps no sample
     /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
@@ -290,12 +282,22 @@ pub(in crate::engine) struct InForce {
     /// charges a request of a place of the document ahead of it: a single
     /// place where nothing but the charge of its binding's admission
     /// stands between it and its picker's draw of two rows, which states
-    /// a limit and no pressure line
+    /// a rate limit and no load limit
     /// ([`Engine::draws_charged`](crate::engine::Engine::draws_charged)).
     /// Read once, here: the call reads it behind a list's word that names
     /// no profile for the request's model, where a request ends at a
     /// whole decision under any other document.
     pub(super) draws_charged: bool,
+    /// Whether the ask of a key that the call makes first
+    /// ([`SingleFirst::Key`]) lets a request that states one follow its
+    /// key's settled pin with no request made: a single place of the
+    /// document is its sessions rule's by assignment for a request with no
+    /// key, under a rule that holds no cap of a key's requests
+    /// ([`Engine::follows_settled`](crate::engine::Engine::follows_settled)).
+    /// Read once, here: the call reads it behind a short path that left a
+    /// keyed request to its rule, and under any other document such a
+    /// request is made at once.
+    pub(super) follows_settled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -334,20 +336,29 @@ pub(in crate::engine) struct InForce {
     /// and for a first ask its host may hold for its controller alone
     /// ([`Self::holds_band`]).
     held_bands: (i32, i32),
+    /// Whether the document states a tenant's highest band (`tenants`),
+    /// read once, here. The engine then cuts each request's band to its
+    /// tenant's, once, where the request enters a call
+    /// ([`Loaded::cut_copy`], [`Loaded::made`]). A request under a document
+    /// that states none pays one test of this word there.
+    pub(super) cuts_bands: bool,
     /// Whether an admission of the document that is on states a limit of
     /// tokens
     /// ([`Admitted::trues_up`](crate::engine::framework::admission::Admitted::trues_up)),
     /// read once, here. Such a document keeps what such a limit charged a
-    /// request until its lease's end, in a host's own process, and a
-    /// request that one charged takes a road of its own for it. A request
+    /// request until its lease's end, in a host's own process and for a
+    /// single request or a pair that a controller decides, and a request
+    /// that one charged takes a road of its own for it. A request
     /// that none charged keeps the road of a document that states no
     /// limit of tokens: its binding names no admission, or one whose
     /// limits count no token. A made single request tests the word in its
     /// admission's arm ([`super::signals::decide`]): at a call's first ask
     /// behind the word that a limit stands ([`Self::charges`]), at a later
-    /// ask behind the word that an admission is on. Two more places test
+    /// ask behind the word that an admission is on. Three more places test
     /// it, each once: a pair's first decision under a document that turns
-    /// an admission on, ahead of its judge ([`super::pair::decided`]), and
+    /// an admission on, ahead of its judge, at the entry that leases the
+    /// pair ([`super::pair::decided`]) and at the one that a controller's
+    /// deciding thread asks ([`Loaded::decide_without_lease_beside`]), and
     /// the decode call of a pair behind a lease told apart, where it
     /// issues the side. A request of a document that turns no admission on
     /// tests it nowhere. A lease's word tests it behind the compare that
@@ -414,7 +425,7 @@ pub(in crate::engine) struct InForce {
     /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
     /// Whether a binding of the document names an admission that is on,
-    /// one that states a line or one that states a limit
+    /// one that states a load limit or one that states a rate limit
     /// ([`Engine::admitted`](crate::engine::Engine::admitted)), read
     /// once, here. It is read behind a test a decision makes already: a
     /// single request's of [`Self::asks_ahead`], which such a document
@@ -427,17 +438,35 @@ pub(in crate::engine) struct InForce {
     /// admission on runs no instruction of a limit, and one whose
     /// admissions state none runs this test alone.
     pub(super) charges: bool,
-    /// Whether a line of an admission of the document that is on reads
-    /// the encoders' pool, read once, here. A request that lends three
-    /// lists then has the third asked its word
-    /// ([`super::admitted::encoders_asked`]) where the lines of its own
-    /// model may read that pool, as its prefills' list says
+    /// Whether a limit of an admission of the document that is on states
+    /// the budget of an input kind
+    /// ([`Admitted::takes_estimates`](crate::engine::framework::admission::Admitted::takes_estimates)),
+    /// read once, here. A made single request of a host's own process is
+    /// then charged by the estimate of its cached part, inside its
+    /// decision ([`super::admitted::charge_looking`]). The road that keeps
+    /// the word of a charge reads it, once ([`super::signals::decide`]):
+    /// a document whose limits state no input kind pays that test and
+    /// nothing else, and one that states no limit of tokens tests it
+    /// nowhere.
+    pub(super) limits_estimate: bool,
+    /// Whether a load limit of an admission of the document that is on
+    /// reads the tokens left to prefill
+    /// ([`Admitted::sized`](crate::engine::framework::admission::Admitted::sized)),
+    /// read once, here. A pair's judge tests it once, in line
+    /// ([`super::hold::pair_inside`]): a pair of a document none of whose
+    /// load limits reads them pays that one test for the term.
+    pub(super) sizes: bool,
+    /// Whether a load limit of an admission of the document that is on
+    /// reads the encoders' pool, read once, here. A request that lends
+    /// three lists then has the third asked its word
+    /// ([`super::admitted::encoders_asked`]) where the load limits of its
+    /// own model may read that pool, as its prefills' list says
     /// ([`PoolMembers::may_gate_encoders`](super::PoolMembers::may_gate_encoders)).
-    /// A decision reads it behind its test of [`Self::admits`]. A
-    /// document whose admissions write no such line asks no encoders'
-    /// list: its encode requests are judged over their pair's two lists,
-    /// and pay this test alone.
-    pub(super) lines_encoders: bool,
+    /// A decision reads it behind its test of [`Self::admits`]. A document
+    /// whose admissions write no such load limit asks no encoders' list:
+    /// its encode requests are judged over their pair's two lists, and pay
+    /// this test alone.
+    pub(super) load_limits_encoders: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -557,9 +586,13 @@ pub(super) enum SingleFirst {
     /// ([`InForce::hears_beside_table`]), and the document keeps no sample.
     /// The table has no word for a request that states no key, so its pick
     /// is the whole of what the document asks of it, and nothing of it is
-    /// built. A request that states a key is its rule's: it is made with
-    /// the key that test derived, and decided. A request that is not plain,
-    /// or that states a route's rule, is asked a decision.
+    /// built. A request that states a key is its rule's. Where the rule's
+    /// assignment decides a request with no key and the rule holds no cap,
+    /// it follows its key's settled pin, with no request made either
+    /// ([`InForce::follows_settled`]): its placement owes the table the
+    /// request's dispatch under no lease. Any other is made with the key
+    /// that test derived, and decided. A request that is not plain, or that states a
+    /// route's rule, is asked a decision.
     ///
     /// It stands between the two words beside it: the call's out-of-line
     /// arm reads the three by one comparison with the middle one
@@ -584,12 +617,12 @@ pub(super) enum SingleFirst {
     /// its binding's admission counts as one: its request is charged
     /// ahead of its draw ([`InForce::draws_charged`]).
     Drawn,
-    /// The request's place by one pick, ahead of the request's maker,
-    /// where the place owes its send: the counts of sends, with the lines
+    /// The request's place by one pick, ahead of the request's maker, where
+    /// the place owes its send: the counts of sends, with the load limits
     /// of an admission where a binding turns one on, are all that take a
     /// word of a lease ([`InForce::owes_sends_unadmitted`]). One pick
-    /// decides a single place the document names for every request, and
-    /// the request of every other single place is made
+    /// decides a single place the document names for every request, and the
+    /// request of every other single place is made
     /// ([`Engine::singles_alone_or_made`](crate::engine::Engine::singles_alone_or_made)).
     /// So nothing of a plain request of the first kind is built: its
     /// placement owes its send, as the pick of a decision's pass owes it
@@ -663,6 +696,16 @@ pub(super) const fn holds_of(words: u8) -> bool {
     words & HOLDS != 0
 }
 
+/// The bit of [`InForce::words`] that is set where a profile of the
+/// document places by a ring.
+const RINGS: u8 = 0b100_0000;
+
+/// Whether the byte `words` says that a profile of its document places by
+/// a ring ([`InForce::words`]).
+pub(super) const fn rings_of(words: u8) -> bool {
+    words & RINGS != 0
+}
+
 /// The read depth, in block hashes, at or under which a document that
 /// reads a request's estimated uncached tokens is warned of at its start
 /// ([`InForce::warn_of_estimate_depth`]): the default of
@@ -674,7 +717,7 @@ impl InForce {
     /// estimated uncached tokens and its view reads 256 block hashes of a
     /// prompt or fewer (`view.max_block_hashes`, written or left to the
     /// default). Two readers take that estimate: a binding that matches
-    /// by it, and an admission's line that sizes a held request by the
+    /// by it, and an admission's load limit that sizes a held request by the
     /// tokens left to prefill (`sent.uncached_tokens`). The warning names
     /// which of the two the document holds. No hashed source of the
     /// estimate matches deeper, so what a worker holds of a longer prompt
@@ -683,10 +726,10 @@ impl InForce {
     /// may be learned only as the engine runs.
     ///
     /// The words name the hashed sources alone. A match reads no other.
-    /// A line's estimate may come off a tree that its host lends, which
+    /// A load limit's estimate may come off a tree that its host lends, which
     /// reads by its own bound, or stand at the whole prompt under a
     /// profile that reads no holders: the document does not say which
-    /// road its host has, so the warning is said for every such line.
+    /// road its host has, so the warning is said for every such load limit.
     ///
     /// The engine calls it where it takes a document, once for it: the
     /// documents held for its named profiles say nothing.
@@ -701,7 +744,7 @@ impl InForce {
                 depth_blocks,
                 by_match,
                 by_line,
-                "a binding's match or an admission's line reads a request's estimated uncached tokens, and a hashed source of that estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached there"
+                "a binding's match or an admission's load limit reads a request's estimated uncached tokens, and a hashed source of that estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached there"
             );
         }
     }
@@ -742,11 +785,13 @@ impl InForce {
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
+        let cuts_bands = engine.cuts_bands();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let admits = on.is_some();
         let charges = on.is_some_and(|on| on.has_limits());
-        let lines_encoders = on.is_some_and(|on| on.reads_encoders());
+        let sizes = on.is_some_and(|on| on.sized());
+        let load_limits_encoders = on.is_some_and(|on| on.reads_encoders());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
@@ -835,6 +880,7 @@ impl InForce {
             notes_charged: leases_or_samples && !samples && engine.picks_charged(),
             charges_labelled: !leases_or_samples && engine.charges_labelled(),
             draws_charged: single_first == SingleFirst::Drawn && engine.draws_charged(),
+            follows_settled: single_first == SingleFirst::Key && engine.follows_settled(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
@@ -847,6 +893,7 @@ impl InForce {
             },
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
+            cuts_bands,
             settles,
             tells_ends,
             tells_in_line: spec.generation(),
@@ -855,7 +902,9 @@ impl InForce {
             any_second,
             admits,
             charges,
-            lines_encoders,
+            limits_estimate: on.is_some_and(|on| on.takes_estimates()),
+            sizes,
+            load_limits_encoders,
             fronts_first_asks,
             samples,
             kept: Mutex::default(),
@@ -935,16 +984,17 @@ impl InForce {
         self.tells_own
     }
 
-    /// The four words of the document that an engine's host reads by one
+    /// The five words of the document that an engine's host reads by one
     /// load, in one byte ([`InProcess::pairing`],
     /// [`InProcess::keeps_sample`], [`InProcess::issues_session_ids`],
-    /// [`InProcess::takes_profile_names`]): the pairing in the bits of
-    /// [`PAIRING`], [`SAMPLES`] where the document keeps a sample
-    /// ([`Self::samples`]), [`ISSUES`] where a binding of it issues a
-    /// session id, and [`NAMES`] where a binding of it says
-    /// `override: allowed`. Under the feature `follower` the byte holds a
-    /// fifth word, which the engine reads itself: the bit `HOLDS`, where
-    /// the document may keep a request on a ticket of its host's own.
+    /// [`InProcess::takes_profile_names`], [`InProcess::needs_ring`]): the
+    /// pairing in the bits of [`PAIRING`], [`SAMPLES`] where the document
+    /// keeps a sample ([`Self::samples`]), [`ISSUES`] where a binding of it
+    /// issues a session id, [`NAMES`] where a binding of it says
+    /// `override: allowed`, and [`RINGS`] where a profile of it places by
+    /// a ring. Under the feature `follower` the byte holds a sixth word,
+    /// which the engine reads itself: the bit `HOLDS`, where the document
+    /// may keep a request on a ticket of its host's own.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
@@ -962,7 +1012,8 @@ impl InForce {
         } else {
             0
         };
-        let words = pairing | samples | issues | names;
+        let rings = if self.spec.needs().ring { RINGS } else { 0 };
+        let words = pairing | samples | issues | names | rings;
         #[cfg(feature = "follower")]
         {
             let engine = self.spec.engine();
@@ -1387,34 +1438,6 @@ impl Deref for AtEntry {
     }
 }
 
-/// The engine as one decision reads it: the engine object, and what it
-/// holds of the document the decision runs under.
-///
-/// An entry of the engine reads the document in force once
-/// ([`InProcess::in_force`]) and hands this value to every function of
-/// its decision. It is two references, copied where it is handed on. It
-/// reads as the engine for what outlives a document: the clock, the lease
-/// counter, the record of prompts. What is one document's is read in
-/// [`Self::document`], and a function of a decision reads the document
-/// nowhere else: the engine may hold another by then.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Loaded<'e, 'd> {
-    /// The engine object, for a caller that keeps it past the decision: a
-    /// request's guard holds it.
-    pub(crate) object: &'e InProcess,
-    /// What the engine holds of the document this decision runs under.
-    pub(in crate::engine) document: &'d InForce,
-}
-
-impl Deref for Loaded<'_, '_> {
-    type Target = InProcess;
-
-    #[inline(always)]
-    fn deref(&self) -> &InProcess {
-        self.object
-    }
-}
-
 impl<'d> Loaded<'_, 'd> {
     /// Whether a leased placement of the document this decision runs under
     /// tells its end ([`InForce::tells_ends`]): what the call that places
@@ -1435,248 +1458,6 @@ impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(crate) fn hearing(self, generation: u64) -> Option<Stood<'d>> {
         self.document.hearing(generation)
-    }
-
-    /// Whether a count of sends of the document this decision runs under
-    /// credits a send's remainder ([`Engine::credits_a_remainder`]). A
-    /// controller asks it where it files a pick's lease: the record keeps
-    /// what the pick states of its first target under that word alone, for
-    /// the dispatch its file tells later.
-    ///
-    /// [`Engine::credits_a_remainder`]: crate::engine::Engine::credits_a_remainder
-    #[cfg(feature = "controller")]
-    #[inline]
-    pub(crate) fn credits_a_remainder(self) -> bool {
-        self.document.spec.engine().credits_a_remainder()
-    }
-
-    /// Whether the document this value holds is the one in force on its
-    /// engine: one atomic load of the engine's number, compared with the
-    /// document's own, and no read of the engine's cell. The test an entry
-    /// makes of the document its thread kept ([`InProcess::in_force`]).
-    /// A host that holds a document beside a state it published asks it,
-    /// where it tells a word that goes by the document in force.
-    #[cfg(feature = "controller")]
-    #[inline]
-    pub(crate) fn still_in_force(self) -> bool {
-        self.object.applied.load(Ordering::Acquire) == self.document.applied
-    }
-
-    /// The document this decision runs under, as it was applied: what a
-    /// host that decides frames reads beside the front it asks, where that
-    /// front may be one held for a profile a frame names ([`Self::naming`]).
-    #[cfg(feature = "controller")]
-    #[inline]
-    pub(crate) fn deciding_spec(self) -> &'d AppliedSpec {
-        &self.document.spec
-    }
-
-    /// The front that decides a request which names the profile `name`:
-    /// this engine under the document this one holds for that name, or
-    /// this front itself where its own document decides
-    /// ([`InForce::named`]). `maker` makes the request, and `phase` is the
-    /// phase its binding is found at. No one binding answers for a model
-    /// whose first binding asks a fact of the request: the request's own
-    /// is then found by the request `maker` makes, under a document a
-    /// binding of which says the word. Under any other document the name
-    /// is ignored.
-    ///
-    /// What a controller's decider asks for a frame that names a profile,
-    /// as the placing call asks it in a host's own process
-    /// ([`InProcess::place_overriding`]). `None` where the request's
-    /// binding says `override: allowed` and cannot take the name: the
-    /// request is declined.
-    #[cfg(feature = "controller")]
-    #[cold]
-    pub(crate) fn naming(
-        self,
-        maker: &impl RequestMaker,
-        phase: Phase,
-        name: &[u8],
-    ) -> Option<Self> {
-        let document = self.document;
-        let engine = document.spec.engine();
-        let binding = match engine.binding_position(maker.model(), phase) {
-            None if engine.names_any() && engine.matches_requests() => {
-                engine.binding_position_of(&maker.make(&document.spec).facts, phase)
-            }
-            found => found,
-        };
-        let Some(binding) = binding else {
-            return Some(self);
-        };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
-            document: named,
-            ..self
-        }))
-    }
-}
-
-impl Loaded<'_, '_> {
-    /// The engine's value of a lent list under the document it decides
-    /// under: read from the list's cell, and made into the cell first where
-    /// the cell holds none under that document.
-    ///
-    /// A value the cell took first costs one read and one compare of the
-    /// document's number, in the caller's own code. One made behind it is
-    /// found out of line by a walk that starts at the cell again: one more
-    /// of both for each value up to its own.
-    /// Where the cell holds none under that document, the value is
-    /// made here, as [`InProcess::pool_members_with_fixed_facts`] makes it, of
-    /// the facts lent with the list, each worker's at its place, and of the
-    /// default where the list is lent with none. The fill reads the lent
-    /// list and its facts and asks the program nothing. Where several ask
-    /// at once for a value the cell does not hold, one of them makes it and
-    /// the others wait for it and read the same one.
-    ///
-    /// A value made under another document stays in the cell beside the new
-    /// one, where it stood: a cell asked under a second document, or by a
-    /// second engine, holds a value for each.
-    ///
-    /// The fill reads each worker's registration and writes the list's
-    /// records, so its cost grows with the list, once for each document the
-    /// list is asked under. The engine's own task pays it ahead of the
-    /// list's requests where the program handed its lists
-    /// ([`InProcess::set_lists`]). Else the request that asks first
-    /// pays it.
-    ///
-    /// # Panics
-    ///
-    /// Facts of another count than the list's workers are an error of the
-    /// program, refused in every build where the value is made: the ask
-    /// panics and the cell takes no value, so each later ask of the list
-    /// lent so is refused again, and the list lent right is filled. A
-    /// decision's entry catches the panic and answers a fault, and the
-    /// engine's task holds it and counts it
-    /// ([`InProcess::upkeep_faults`]). The check stands in the fill and
-    /// costs a read nothing: a cell that holds the value is read with no
-    /// look at the facts.
-    #[inline]
-    pub(crate) fn members_of<'a>(self, lent: LentList<'a>) -> &'a PoolMembers {
-        let number = self.document.applied;
-        let members = match lent.cell.first_under(number) {
-            // The value the cell took first is read here, in the caller.
-            Some(members) => members,
-            // One made behind it is found out of line, and one the cell
-            // does not hold is made there.
-            None => self.found_or_made(lent.workers, lent.cell, lent.facts, number),
-        };
-        debug_assert!(
-            Arc::ptr_eq(members.workers(), lent.workers),
-            "a cell is lent with the list it stands beside"
-        );
-        members
-    }
-
-    /// [`Self::members_of`] where the list's cell holds this document's
-    /// value as the one it took first: one read of the cell, which fills
-    /// nothing and so cannot fail. `None` where the cell holds no value
-    /// yet, and where this document's stands behind another's:
-    /// [`Self::members_of`] answers both.
-    #[inline]
-    pub(crate) fn members_kept<'a>(self, lent: LentList<'a>) -> Option<&'a PoolMembers> {
-        lent.cell.first_under(self.document.applied)
-    }
-
-    /// [`Self::members_of`] out of line: the value of a lent list under
-    /// the document `number`, found along the cell's chain, or made where
-    /// the chain holds none. Several may come here at once for one empty
-    /// cell: one of them makes the value and the others wait for it. It
-    /// takes the lent list's three parts: its caller writes no copy of the
-    /// list for a call it does not make.
-    #[cold]
-    #[inline(never)]
-    fn found_or_made<'a>(
-        self,
-        workers: &'a Arc<[Arc<dyn Worker>]>,
-        cell: &'a ListCell,
-        facts: Option<&'a [FixedFacts]>,
-        number: u64,
-    ) -> &'a PoolMembers {
-        let lent = LentList {
-            workers,
-            cell,
-            facts,
-        };
-        let spec = &self.document.spec;
-        cell.found_or_made(number, workers, || self.object.made_of(spec, lent))
-    }
-}
-
-impl InProcess {
-    /// The value of a lent list, made under the document `spec`: the
-    /// fill's two checks of the facts lent with the list, then the list's
-    /// records ([`Self::pool_members_with_fixed_facts`]).
-    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
-        assert!(
-            lent.facts
-                .is_none_or(|facts| facts.len() == lent.workers.len()),
-            "a list is lent with one fact a worker, or with none"
-        );
-        // The ids a program states are one id space: asked of this list,
-        // once a fill, in a build with debug assertions. A release build
-        // writes the records of what the program stated.
-        debug_assert!(
-            lent.facts.is_none_or(ids_stand),
-            "a list's facts state an id for every worker or for none, and no id twice"
-        );
-        // The entry asks once a worker, in the list's order.
-        let mut stated = lent.facts.unwrap_or_default().iter();
-        let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        self.pool_members_with_fixed_facts(spec, lent.workers, facts_of)
-    }
-
-    /// [`Loaded::members_of`] for a caller that holds its decision's
-    /// document as the generation alone, as a request's maker does: the
-    /// list's value under the number the engine holds that generation in
-    /// force under ([`AppliedSpec::held_under`]), found along the cell's
-    /// chain and made where the chain holds none, as a decision's own ask
-    /// makes it. `None` for a generation no engine holds in force: no list
-    /// has a value under it.
-    ///
-    /// Asked where a request's estimate of its uncached tokens is taken,
-    /// and nowhere else: a decision reads its list by [`Loaded::members_of`].
-    pub(super) fn members_under<'a>(
-        &self,
-        spec: &AppliedSpec,
-        lent: LentList<'a>,
-    ) -> Option<&'a PoolMembers> {
-        let number = spec.held_under();
-        if number == 0 {
-            return None;
-        }
-        let make = || self.made_of(spec, lent);
-        Some(lent.cell.found_or_made(number, lent.workers, make))
-    }
-}
-
-/// Whether the ids that one list's facts state stand: one for every worker
-/// of the list or for none, and no id twice. A zero states none.
-/// [`FixedFacts::id`] asks the first of all a program's lists. A fill sees
-/// one list, so a program that states ids on some of its lists passes it.
-fn ids_stand(facts: &[FixedFacts]) -> bool {
-    let stated = |fact: &FixedFacts| fact.id.filter(|id| *id != WorkerId(0));
-    let mut ids: Vec<WorkerId> = facts.iter().filter_map(stated).collect();
-    let count = ids.len();
-    ids.sort_unstable();
-    ids.dedup();
-    ids.len() == count && (count == 0 || count == facts.len())
-}
-
-impl InProcess {
-    /// [`Loaded::members_of`] under the document in force at the call: for
-    /// a caller that asks a list's value outside a decision of the engine,
-    /// as the engine's own task does ahead of a list's requests. Such a
-    /// caller reads one document here and at the decision it asks beside
-    /// this call only where no document is put in force between the two. A
-    /// controller's deciding thread asks the value under its world's
-    /// document, which its decision runs under ([`Loaded::members_of`]).
-    #[inline]
-    pub(crate) fn members_of<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
-        let document = self.in_force();
-        self.under(&document).members_of(lent)
     }
 }
 
@@ -1716,27 +1497,26 @@ impl InProcess {
     /// build such a stage. A stage built again under another name is no
     /// such stage: the validation refuses its document.
     ///
-    /// A count of sends stands where the standing document holds one
-    /// under its settings: whichever of its readers changed, left or
-    /// came, and where every profile is built anew. A profile built new
-    /// reads that count. A count under settings that no standing count
-    /// has is built new and takes a copy of what the standing counts
-    /// hold: how is the count's own rule
+    /// A count of sends stands where the standing document holds one under
+    /// its settings: whichever of its readers changed, left or came, and
+    /// where every profile is built anew. A profile built new reads that
+    /// count. A count under settings that no standing count has is built
+    /// new and takes a copy of what the standing counts hold: how is the
+    /// count's own rule
     /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
-    /// count takes no copy, where both documents state an admission's
-    /// line: a line's count under another report delay and no time
+    /// count takes no copy, where both documents state an admission's load
+    /// limit: a load limit's count under another report delay and no time
     /// limit. It goes on with a standing count under no time limit that
-    /// counts each send whole: the one its line read, where the push
-    /// leaves that one behind or a count that no line reads keeps its
-    /// settings, else one that the push leaves behind. In the second
-    /// place the count that keeps those settings does not stand: it is
-    /// built new and takes a copy, and each profile that reads it is
-    /// built anew, though its name and text did not change. Where a
-    /// second line's count holds the count its line read, the line's
-    /// count takes a copy of that one, and is told each word that the
-    /// standing engine is told from the copy's read on. Every other
-    /// stage starts empty, a
-    /// registered one too.
+    /// counts each send whole: the one its load limit read, where the push
+    /// leaves that one behind or a count that no load limit reads keeps its
+    /// settings, else one that the push leaves behind. In the second place
+    /// the count that keeps those settings does not stand: it is built new
+    /// and takes a copy, and each profile that reads it is built anew,
+    /// though its name and text did not change. Where a second load limit's
+    /// count holds the count its load limit read, the load limit's count
+    /// takes a copy of that one, and is told each word that the standing
+    /// engine is told from the copy's read on. Every other stage starts
+    /// empty, a registered one too.
     ///
     /// The keep stands between two documents validated over the stock
     /// table, or over one table of the host's own as it stood at both
@@ -1807,12 +1587,14 @@ impl InProcess {
     /// # Errors
     ///
     /// [`StaleGeneration`] where `spec`'s number is not above the standing
-    /// document's. Nothing changes then.
+    /// document's. Nothing changes then, but for the count of the
+    /// documents refused, which a scrape reads ([`Self::render_series`]).
     pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
         let _held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
+            self.spec_rejected();
             return Err(StaleGeneration {
                 standing: stood,
                 offered,
@@ -1870,7 +1652,7 @@ impl InProcess {
             self.applied.store(number, Ordering::Release);
         }
         // The engine that stood took words while this call did its own
-        // work behind the take-over. Under a document that states a line
+        // work behind the take-over. Under a document that states a load limit
         // the counts take over once more, the last step ahead of the
         // store, and those built new hear the list again behind it
         // ([`Engine::succeed_again`]). A count kept is the standing one
@@ -1899,6 +1681,7 @@ impl InProcess {
         // that stands now says whether it still waits.
         self.tickets
             .applied(&*self.document.load_full(), Instant::now());
+        self.spec_applied();
         Ok(())
     }
 

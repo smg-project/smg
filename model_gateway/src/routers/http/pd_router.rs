@@ -13807,7 +13807,7 @@ mod tests {
 }
 
 // A gateway under a controller. Its cases stand on the two targets that
-// build the controller's client.
+// build a controller.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/under_controller.rs"]
 mod under_controller;
@@ -13816,6 +13816,11 @@ mod under_controller;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
 mod stated_id;
+
+// The binding a pair's request takes in a gateway alone, and its key.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/own_binding.rs"]
+mod own_binding;
 
 // The handoff params a KV connector attempt splices into its decode side.
 #[cfg(test)]

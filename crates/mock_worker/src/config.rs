@@ -1110,12 +1110,18 @@ impl Config {
 
     /// The KV-event publisher of worker number `index` (gRPC workers first,
     /// then ZMQ ranks), when publishing is on and the engine is realistic.
-    /// `dp_rank` is the rank the publisher stamps on the vLLM wire: 0 for a
-    /// gRPC worker, the engine index a ZMQ rank advertises.
+    /// `dp_rank` is the rank the engine advertises: 0 for a gRPC worker, the
+    /// engine index for a ZMQ rank. The publisher names it where this process
+    /// shows an engine of several ranks: a ZMQ rank past rank 0, or one of
+    /// several ZMQ ranks of this process (a gRPC worker publishes for one rank
+    /// alone). A ZMQ rank 0 alone in its process names none, also as rank 0
+    /// of a group split over processes, which it cannot tell from an engine
+    /// of one rank.
     pub(crate) fn kv_zmq_for(&self, index: u16, dp_rank: i32) -> Option<KvZmqConfig> {
         if !self.realistic {
             return None;
         }
+        let several_ranks = index >= self.grpc_count && (dp_rank > 0 || self.zmq_count > 1);
         let base = self.kv_events_zmq_base_port?;
         let port = base.checked_add(index.checked_mul(2)?)?;
         Some(KvZmqConfig {
@@ -1124,7 +1130,7 @@ impl Config {
             replay: self.kv_events_replay,
             topic: self.kv_events_topic.clone(),
             buffer_steps: self.kv_events_buffer_steps,
-            dp_rank,
+            dp_rank: several_ranks.then_some(dp_rank),
             wire: self.kv_events_wire,
         })
     }
@@ -2144,10 +2150,10 @@ mod tests {
         let grpc = cfg
             .kv_zmq_for(1, 0)
             .expect("publisher for a realistic engine");
-        assert_eq!((grpc.port, grpc.dp_rank), (19_002, 0));
+        assert_eq!((grpc.port, grpc.dp_rank), (19_002, None));
         // A ZMQ rank publishes under the rank it advertises, not rank 0.
         let rank = cfg.kv_zmq_for(3, 2).expect("publisher for a ZMQ rank");
-        assert_eq!((rank.port, rank.dp_rank), (19_006, 2));
+        assert_eq!((rank.port, rank.dp_rank), (19_006, Some(2)));
         assert!(
             Config::default().kv_zmq_for(0, 0).is_none(),
             "no publisher for a canned worker"

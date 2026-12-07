@@ -254,6 +254,14 @@ impl crate::engine::CallAssembler for Assembler {
         quoted.advance(&piece[self.value_from.min(taken)..taken]);
     }
 
+    /// A terminal that arrives inside one of the arguments object's strings is that string's
+    /// text, as a JSON string may hold any: the object is open, so the terminal closes nothing
+    /// and the engine feeds it on as the call's bytes. Before the object, outside its strings and
+    /// behind its close, the region closes at it.
+    fn closes(&mut self, _terminal: &str) -> bool {
+        !matches!(&self.body, Some(Body::Arguments(arguments)) if arguments.in_string())
+    }
+
     /// The region's terminal (the message's close, the next call's opener) is the region's: the
     /// object closed the call at its brace.
     fn close(self: Box<Self>, _terminal: &str, out: &mut Events) -> bool {

@@ -519,6 +519,29 @@ pub(crate) async fn encode_blocking_in_batch(
     }
 }
 
+/// Decode one list of `ids` of a call's sequence as
+/// [`encode_blocking_in_batch`] encodes a text, the call's [`InPlaceBudget`]
+/// placing it at four bytes an id, as [`decode_ids_blocking`] counts a list:
+/// in place, in place once the call has yielded the worker, or on the pool,
+/// which takes the list itself.
+pub(crate) async fn decode_blocking_in_batch(
+    tokenizer: Arc<dyn Tokenizer>,
+    ids: Vec<u32>,
+    skip_special_tokens: bool,
+    budget: &mut InPlaceBudget,
+) -> anyhow::Result<String> {
+    let len = ids.len() * size_of::<u32>();
+    match budget.place(len) {
+        Placement::InPlace => tokenizer.decode(&ids, skip_special_tokens),
+        Placement::AfterYield => {
+            yield_now().await;
+            budget.next_share(len);
+            tokenizer.decode(&ids, skip_special_tokens)
+        }
+        Placement::Pool => pool(move || tokenizer.decode(&ids, skip_special_tokens)).await,
+    }
+}
+
 /// Tokenize a call's `texts` as one pass over them: each is placed once by
 /// the call's [`InPlaceBudget`]; the texts in place are encoded one after
 /// another on the calling thread, the call yielding the worker once per spent
@@ -1114,16 +1137,17 @@ pub(crate) fn empty_content(content_format: ChatTemplateContentFormat) -> Value 
     }
 }
 
-/// Media text shorter than this stays in the template value: leaving it out
-/// takes a copy of the message, which costs more than a short text does.
+/// Media text shorter than this stays in the template value: such a message
+/// is serialized whole.
 const MEDIA_TEXT_LEFT_OUT: usize = 64 << 10;
 
-/// A copy of `message` with the text of each media part (a URL, a `data:`
-/// URL, base64 audio) left empty, for a template value whose content
-/// transform drops that text: megabytes the value would otherwise copy.
-/// `None` where the media text is short, or shorter than the text the copy
-/// clones.
-fn without_media_text(message: &ChatMessage) -> Option<ChatMessage> {
+/// The template value of `message` with the text of each media part (a URL,
+/// a `data:` URL, base64 audio) left empty, for a template value whose
+/// content transform drops that text: megabytes the value would otherwise
+/// copy. The value is built part by part, so each text is copied once, into
+/// the value. `None` where the media text is short, or shorter than the
+/// message's other text.
+fn without_media_text(message: &ChatMessage) -> Option<serde_json::Result<Value>> {
     let content = match message {
         ChatMessage::System { content, .. }
         | ChatMessage::User { content, .. }
@@ -1148,26 +1172,90 @@ fn without_media_text(message: &ChatMessage) -> Option<ChatMessage> {
     if media < MEDIA_TEXT_LEFT_OUT.max(text) {
         return None;
     }
-    let mut light = message.clone();
-    if let ChatMessage::System { content, .. }
-    | ChatMessage::User { content, .. }
-    | ChatMessage::Tool { content, .. }
-    | ChatMessage::Developer { content, .. }
-    | ChatMessage::Root { content, .. } = &mut light
-    {
-        if let MessageContent::Parts(parts) = content {
-            for part in parts {
-                match part {
-                    ContentPart::ImageUrl { image_url } => image_url.url = Arc::default(),
-                    ContentPart::AudioUrl { audio_url } => audio_url.url = Arc::default(),
-                    ContentPart::VideoUrl { video_url } => video_url.url = Arc::default(),
-                    ContentPart::InputAudio { input_audio } => input_audio.data = Arc::default(),
-                    _ => {}
-                }
+    // The message with an empty parts list: every other field is named (no
+    // rest pattern), so a field a role gains fails to compile here instead of
+    // leaving the value.
+    let content = MessageContent::Parts(Vec::new());
+    let shell = match message {
+        ChatMessage::System {
+            content: _,
+            name,
+            ext,
+        } => ChatMessage::System {
+            content,
+            name: name.clone(),
+            ext: ext.clone(),
+        },
+        ChatMessage::User {
+            content: _,
+            name,
+            ext,
+        } => ChatMessage::User {
+            content,
+            name: name.clone(),
+            ext: ext.clone(),
+        },
+        ChatMessage::Tool {
+            content: _,
+            tool_call_id,
+        } => ChatMessage::Tool {
+            content,
+            tool_call_id: tool_call_id.clone(),
+        },
+        ChatMessage::Developer {
+            content: _,
+            name,
+            ext,
+        } => ChatMessage::Developer {
+            content,
+            name: name.clone(),
+            ext: ext.clone(),
+        },
+        ChatMessage::Root {
+            content: _,
+            name,
+            current_date,
+            current_location,
+        } => ChatMessage::Root {
+            content,
+            name: name.clone(),
+            current_date: current_date.clone(),
+            current_location: current_location.clone(),
+        },
+        ChatMessage::Assistant { .. } | ChatMessage::Function { .. } => return None,
+    };
+    Some(light_value(&shell, parts))
+}
+
+/// `shell` as a template value, its empty parts list then filled from
+/// `parts`: a media part as a copy whose text is left empty (the text is
+/// shared, so the copy is small), every other part as it stands.
+fn light_value(shell: &ChatMessage, parts: &[ContentPart]) -> serde_json::Result<Value> {
+    let mut value = serde_json::to_value(shell)?;
+    let parts = parts
+        .iter()
+        .map(|part| {
+            let mut light = match part {
+                ContentPart::ImageUrl { .. }
+                | ContentPart::AudioUrl { .. }
+                | ContentPart::VideoUrl { .. }
+                | ContentPart::InputAudio { .. } => part.clone(),
+                _ => return serde_json::to_value(part),
+            };
+            match &mut light {
+                ContentPart::ImageUrl { image_url } => image_url.url = Arc::default(),
+                ContentPart::AudioUrl { audio_url } => audio_url.url = Arc::default(),
+                ContentPart::VideoUrl { video_url } => video_url.url = Arc::default(),
+                ContentPart::InputAudio { input_audio } => input_audio.data = Arc::default(),
+                _ => {}
             }
-        }
+            serde_json::to_value(&light)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    if let Some(content) = value.get_mut("content") {
+        *content = Value::Array(parts);
     }
-    Some(light)
+    Ok(value)
 }
 
 /// What the table that reads a model says of an assistant turn with calls, as
@@ -1207,7 +1295,8 @@ fn process_content_format_keyed(
             let light = drops_media_text
                 .then(|| without_media_text(message))
                 .flatten();
-            let mut message_json = serde_json::to_value(light.as_ref().unwrap_or(message))
+            let mut message_json = light
+                .unwrap_or_else(|| serde_json::to_value(message))
                 .map_err(|e| format!("Failed to serialize message: {e}"))?;
 
             if let Some(obj) = message_json.as_object_mut() {

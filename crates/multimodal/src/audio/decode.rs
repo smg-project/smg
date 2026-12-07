@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
-        codecs::audio::AudioDecoderOptions,
+        codecs::audio::{AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
         io::MediaSourceStream,
@@ -145,6 +145,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     }
 
     // The clip's own buffer is the media source; nothing is copied before the first packet.
+    let clip_bytes = bytes.len();
     let cursor = Cursor::new(bytes);
     let media_source = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut format = get_probe()
@@ -175,11 +176,36 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     if let Some(rate) = sample_rate {
         ensure_sample_rate_within_bounds(rate)?;
     }
+    // A decoder sizes its buffer by the largest packet the track states and
+    // builds it before the first packet is read: that buffer is held to the
+    // decoded-size cap before the decoder is built.
+    if let Some(frames) = audio_params.max_frames_per_packet {
+        let channels = audio_params
+            .channels
+            .as_ref()
+            .map_or(1, |channels| channels.count());
+        let packet_bytes = usize::try_from(frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(channels)
+            .saturating_mul(size_of::<f32>());
+        ensure_decoded_byte_limit(packet_bytes, max_decoded_bytes)?;
+    }
+    let reserved_samples = stated_samples_bound(
+        track.num_frames,
+        audio_params,
+        clip_bytes,
+        max_decoded_bytes,
+    );
     let mut decoder = get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
         .map_err(|e| TransformError::ShapeError(format!("Symphonia decoder failed: {e}")))?;
 
     let mut mono = Vec::new();
+    mono.try_reserve_exact(reserved_samples).map_err(|error| {
+        TransformError::ShapeError(format!(
+            "failed to reserve {reserved_samples} decoded audio samples: {error}"
+        ))
+    })?;
     let mut interleaved = Vec::new();
     loop {
         ensure_symphonia_deadline(started, timeout)?;
@@ -313,6 +339,34 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
     finish_decoded_audio(samples, sample_rate).map_err(audio_decode)
+}
+
+/// The mono samples reserved before the first packet: the frame count the track
+/// states, held to what `clip_bytes` carry at the coded width and to
+/// `max_decoded_bytes`. A track that states no coded width or no channel count
+/// (a compressed codec) reserves none and grows as it decodes.
+fn stated_samples_bound(
+    stated_frames: Option<u64>,
+    params: &AudioCodecParameters,
+    clip_bytes: usize,
+    max_decoded_bytes: usize,
+) -> usize {
+    let (Some(frames), Some(bits), Some(channels)) = (
+        stated_frames,
+        params.bits_per_coded_sample,
+        params.channels.as_ref(),
+    ) else {
+        return 0;
+    };
+    let bits_per_frame = u64::from(bits).saturating_mul(channels.count() as u64);
+    if bits_per_frame == 0 {
+        return 0;
+    }
+    let carried = (clip_bytes as u64).saturating_mul(8) / bits_per_frame;
+    let bounded = frames
+        .min(carried)
+        .min((max_decoded_bytes / size_of::<f32>()) as u64);
+    usize::try_from(bounded).unwrap_or(0)
 }
 
 fn ensure_symphonia_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -760,22 +814,64 @@ mod tests {
     }
 
     #[test]
+    fn a_stated_frame_count_is_reserved_once() {
+        let wav = wav_i16_mono(16_000, &[1_000; 3_000]);
+        let decoded = decode_audio_mono_f32_symphonia(Bytes::from(wav)).unwrap();
+        assert_eq!(decoded.samples.len(), 3_000);
+        assert_eq!(decoded.samples.capacity(), 3_000);
+    }
+
+    #[test]
+    fn a_stated_frame_count_is_held_to_the_clip_bytes_and_the_decoded_bound() {
+        use symphonia::core::audio::Channels;
+
+        let mut pcm = AudioCodecParameters::new();
+        pcm.with_bits_per_coded_sample(16)
+            .with_channels(Channels::Discrete(2));
+        // 4,000 bytes of 16-bit stereo carry 1,000 frames.
+        assert_eq!(
+            stated_samples_bound(Some(1_000_000), &pcm, 4_000, usize::MAX),
+            1_000
+        );
+        assert_eq!(
+            stated_samples_bound(Some(600), &pcm, 4_000, usize::MAX),
+            600
+        );
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &pcm, 4_000, 400 * size_of::<f32>()),
+            400
+        );
+        assert_eq!(stated_samples_bound(None, &pcm, 4_000, usize::MAX), 0);
+
+        let mut compressed = AudioCodecParameters::new();
+        compressed.with_channels(Channels::Discrete(2));
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &compressed, 4_000, usize::MAX),
+            0
+        );
+    }
+
+    #[test]
     fn symphonia_enforces_decoded_byte_limit() {
-        let wav = wav_i16_mono(16_000, &[0, 1, 2]);
+        // The cap holds the largest packet the WAV reader states (1,152
+        // frames), so the clip one sample longer is refused in its decode.
+        let wav = wav_i16_mono(16_000, &[0; 1_153]);
         let error = decode_audio_mono_f32_symphonia_with_limits(
             Bytes::from(wav),
-            2 * size_of::<f32>(),
+            1_152 * size_of::<f32>(),
             Duration::from_secs(1),
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("SMG_AUDIO_MAX_DECODED_BYTES=8"));
+        assert!(error
+            .to_string()
+            .contains("SMG_AUDIO_MAX_DECODED_BYTES=4608"));
         assert!(
             matches!(
                 error,
                 TransformError::DecodedTooLarge {
-                    bytes: 12,
-                    limit: 8,
+                    bytes: 4_612,
+                    limit: 4_608,
                     ..
                 }
             ),
@@ -787,8 +883,68 @@ mod tests {
         assert_eq!(refused.code(), MediaErrorCode::TooLarge);
         assert_eq!(
             refused.to_string(),
-            "decoded audio payload would be 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
+            "decoded audio payload would be 4612 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=4608"
         );
+    }
+
+    /// A CAF clip of one channel of 16-bit PCM holding one sample, whose
+    /// description states `frames_per_packet` frames a packet.
+    fn caf_i16_mono(frames_per_packet: u32, sample: i16) -> Vec<u8> {
+        let mut caf = b"caff".to_vec();
+        caf.extend_from_slice(&1_u16.to_be_bytes());
+        caf.extend_from_slice(&0_u16.to_be_bytes());
+        caf.extend_from_slice(b"desc");
+        caf.extend_from_slice(&32_i64.to_be_bytes());
+        caf.extend_from_slice(&16_000.0_f64.to_be_bytes());
+        caf.extend_from_slice(b"lpcm");
+        // Integer samples, big endian; two bytes a packet.
+        caf.extend_from_slice(&0_u32.to_be_bytes());
+        caf.extend_from_slice(&2_u32.to_be_bytes());
+        caf.extend_from_slice(&frames_per_packet.to_be_bytes());
+        // One channel of 16 bits.
+        caf.extend_from_slice(&1_u32.to_be_bytes());
+        caf.extend_from_slice(&16_u32.to_be_bytes());
+        caf.extend_from_slice(b"data");
+        caf.extend_from_slice(&6_i64.to_be_bytes());
+        // No edits, then the sample.
+        caf.extend_from_slice(&0_u32.to_be_bytes());
+        caf.extend_from_slice(&sample.to_be_bytes());
+        caf
+    }
+
+    /// A track that states its largest packet has the decoder build a buffer
+    /// of that many frames before the first packet is read. A packet past the
+    /// decoded-size cap is the size refusal before the decoder is built; the
+    /// same clip stating a packet the cap holds decodes its one sample.
+    #[test]
+    fn a_stated_packet_past_the_decoded_cap_is_refused_before_the_decoder_is_built() {
+        let cap = 256 * size_of::<f32>();
+        let error = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(caf_i16_mono(4_096, 1)),
+            cap,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge {
+                    bytes: 16_384,
+                    limit: 1_024,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let decoded = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(caf_i16_mono(256, 1)),
+            cap,
+            Duration::from_secs(1),
+        )
+        .unwrap_or_else(|error| panic!("a packet the cap holds: {error}"));
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.samples.len(), 1);
     }
 
     #[test]

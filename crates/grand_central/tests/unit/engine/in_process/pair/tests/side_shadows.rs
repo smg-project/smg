@@ -18,7 +18,8 @@ use crate::{
         explain::shadow::{ShadowSide, Shadowed, SHADOW_FLOOR},
         framework::DecisionScope,
         in_process::{
-            place::{Made, PlaceRequest},
+            made::Made,
+            request::PlaceRequest,
             with_shadow::tests::{Heard, Rule, Takes},
         },
     },
@@ -264,6 +265,7 @@ fn said_behind(
         counted,
         room,
         false,
+        NoStep,
         &mut decision,
     );
     (decision, said)
@@ -1191,6 +1193,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             counted,
             room,
             false,
+            NoStep,
             &mut decision,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");

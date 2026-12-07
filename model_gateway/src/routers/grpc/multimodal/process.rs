@@ -766,7 +766,7 @@ fn intermediate_of(
         .zip(bindings)
         .map(|(part, bindings)| PrecomputedMultimodalIntermediate {
             preprocessed: part.preprocessed,
-            media: part.media,
+            media: assembly_media(part.media),
             bindings,
             placeholder_token_id: part.placeholder_token_id,
             field_layouts: part.field_layouts,
@@ -778,6 +778,20 @@ fn intermediate_of(
         .with_encoder_input_format(spec.encoder_input_format())
         .with_image_prompt_tokens(image_prompt_tokens)
         .with_language_model_reads_grids(spec.language_model_reads_grids()))
+}
+
+/// The media a batch carries to assembly, which reads an audio clip for its
+/// hash alone. A clip the batch alone holds gives back its upload and its
+/// samples here, so they are not held through worker selection; a clip with
+/// another holder stays whole.
+fn assembly_media(mut media: MediaBatch) -> MediaBatch {
+    if let MediaBatch::Audios(clips) = &mut media {
+        for clip in clips.iter_mut().filter_map(Arc::get_mut) {
+            clip.raw_bytes = Default::default();
+            clip.decoded.samples = Vec::new();
+        }
+    }
+    media
 }
 
 /// The tokens the expansion writes into the prompt for the request's images:
@@ -1121,7 +1135,8 @@ async fn preprocess_batch(
 }
 
 /// One decoded clip through the processor: the frames it holds, else its RGB
-/// buffers by the fast path, else the frames materialized from them.
+/// buffers by the fast path with the sampling its decoder reported, else the
+/// frames materialized from them.
 fn preprocess_clip(
     processor: &dyn VisionPreProcessor,
     video: &VideoClip,
@@ -1135,8 +1150,9 @@ fn preprocess_clip(
     }
 
     if let Some(rgb_video) = video.rgb_video() {
+        let sampling = video.sampling();
         match rgb_video.frame_refs() {
-            Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
+            Ok(refs) => match processor.preprocess_video_rgb_sampled(&refs, &clip, sampling) {
                 Ok(preprocessed) => return Ok(preprocessed),
                 // The frame path reads the same sizes through the same plan:
                 // it would refuse the same shape or ask for the same output
@@ -1381,7 +1397,9 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    let mut anchor_to_expansion = HashMap::with_capacity(expansions.len());
+    // One anchor a modality, three at most: a scan of this list costs less
+    // than a hash of every prompt token.
+    let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {
             anyhow::ensure!(
@@ -1392,13 +1410,14 @@ fn expand_tokens_for_modalities(
             );
             continue;
         };
-        if let Some(previous_idx) = anchor_to_expansion.insert(anchor_id, idx) {
+        if let Some(&(_, previous_idx)) = anchors.iter().find(|(anchor, _)| *anchor == anchor_id) {
             return Err(anyhow::anyhow!(
                 "Prompt anchor token ID {anchor_id} is shared by {} and {}; anchors must be unique",
                 expansions[previous_idx].modality,
                 expansion.modality
             ));
         }
+        anchors.push((anchor_id, idx));
         for (item_index, replacement) in expansion.replacements.iter().enumerate() {
             anyhow::ensure!(
                 replacement.modality == expansion.modality,
@@ -1420,7 +1439,7 @@ fn expand_tokens_for_modalities(
     let mut prompt_ordinal = 0usize;
 
     for (prompt_offset, &token) in token_ids.iter().enumerate() {
-        if let Some(&idx) = anchor_to_expansion.get(&token) {
+        if let Some(&(_, idx)) = anchors.iter().find(|(anchor, _)| *anchor == token) {
             let expansion = &expansions[idx];
             let item_index = replacement_indices[idx];
             let replacement = expansion.replacements.get(item_index).ok_or_else(|| {

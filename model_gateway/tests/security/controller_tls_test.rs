@@ -16,7 +16,7 @@
 //! - A block that is no certificate beside a root is passed over, as the
 //!   dial passes over it: the gateway takes the list under that root.
 //!
-//! The cases stand on the two targets that build the follower.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{

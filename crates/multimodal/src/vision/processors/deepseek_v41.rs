@@ -27,6 +27,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
+        scratch,
         transforms::{
             buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
             TransformError, TENSOR_PIXEL_BYTES,
@@ -534,11 +535,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         // Every image's patches land in the one buffer the engine reads, in
-        // order; no per-image copy.
-        let mut encoder_input = Vec::new();
-        encoder_input
-            .try_reserve_exact(output_len(&[total_patches, 3, p, p])?)
-            .map_err(refused)?;
+        // order; no per-image copy. The buffer comes from the thread's float
+        // pool, where the tensor a sent request wrote out went back.
+        let mut encoder_input =
+            scratch::try_take_f32_cap(output_len(&[total_patches, 3, p, p])?).map_err(refused)?;
         let table = value_table();
         for (image, plan) in images.iter().zip(&plans) {
             let transformed = self.transform(image, plan)?;
@@ -1053,5 +1053,25 @@ mod tests {
         assert!(DeepseekV41Processor::new()
             .calculate_num_tokens(640, 480)
             .is_ok());
+    }
+
+    #[test]
+    fn a_portrait_plan_is_held_to_the_limit_by_its_height() {
+        // The same floor and cap plan a portrait image whose float tensor
+        // passes the limit the image decoder admits for one decoded image
+        // while a square of its width fits it: the plan is read by both of
+        // its sides. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(300, 900);
+        let (width, height) = (plan.best_width as u64, plan.best_height as u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(height > width);
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(300, 900).is_err());
     }
 }

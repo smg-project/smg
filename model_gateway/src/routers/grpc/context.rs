@@ -21,7 +21,7 @@ use openai_protocol::{
     transcription::{AudioFile, TranscriptionRequest},
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
-use smg_grpc_client::RequestDeadline;
+use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
@@ -319,6 +319,12 @@ pub(crate) struct ProcessingState {
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
 
+    /// `multimodal_refs` as worker selection assembled it to key an
+    /// encode-prefill-decode request's encoders: request building sets this
+    /// list on the wire in place of assembling the plan again. `None` where
+    /// selection assembled none.
+    pub assembled_media_refs: Option<vllm::MediaRefs>,
+
     /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,
 
@@ -344,6 +350,12 @@ pub(crate) struct ProcessingState {
     /// worker that applies them may take the plan. Set in preparation with
     /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
+
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail` (`mm_item_detail`, or a
+    /// prepared-input encoder) may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_detail: bool,
 
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
@@ -438,11 +450,14 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
+    /// Capture the wire-compatibility constraints implied by `workers` and the
+    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,
         hints: bool,
+        detail: bool,
     ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
@@ -451,6 +466,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -464,6 +480,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
         }
     }
@@ -1470,6 +1487,7 @@ impl RequestContext {
                 PipelinePin::Any
             },
             self.state.media_refs_forwarded && self.state.media_refs_hints,
+            self.state.media_refs_forwarded && self.state.media_refs_detail,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())
@@ -2026,7 +2044,7 @@ pub(crate) enum ExecutionResult {
         /// `Some` only for sequential PD, where the execution stage drains the
         /// prefill stream before the streaming layer runs; parallel/fan-out PD
         /// leaves this `None` and the streaming layer drains the stream itself.
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
     },
     /// An embedding request's answers, one per input in the request's
     /// order: each a response in hand, not a stream.

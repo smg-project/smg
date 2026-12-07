@@ -454,7 +454,7 @@ impl Engine {
         // decision. The pair's default alone writes it again, by the tier
         // it paired in ([`vetoed::paired`]): each side's shadow reads there
         // whether the default made the pair ([`Self::shadow_side`]).
-        scratch.single.lifted = LiftedVeto::None;
+        scratch.single.no_lift();
         // A prefill profile that weighs load against affinity runs with the
         // overload veto lifted ([`Self::weighing_lift`]): its run, the
         // admission limit's tests and the count of its routable prefills
@@ -1133,7 +1133,7 @@ impl Engine {
             profiles: [prefill_index, decode_index],
         } = drawn;
         scratch.shed_over = None;
-        scratch.single.lifted = LiftedVeto::None;
+        scratch.single.no_lift();
         // One copy of the request's facts serves both sides, each behind
         // the other: the prefill side's fields are written over it here,
         // and the decode side's behind the prefills' run. A copy for each
@@ -1200,8 +1200,10 @@ impl Engine {
         targets.pair_under(prefill_target, *session_verdict, placed, false);
         let lifted = trace.lifted;
         *trace = prefill_pick.trace;
-        // The whole pass counts the prefills it keeps, and a pair that
-        // draws is asked only where it keeps every one of them.
+        // The whole pass counts the prefills it keeps. A pair that draws
+        // asked its host of the prefills it drew alone, and counts every
+        // row of the list: one its host would refuse is counted too where
+        // no draw named it.
         trace.survivors = Survivors::counted(prefill_rows as u32);
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;

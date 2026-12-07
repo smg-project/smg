@@ -90,6 +90,7 @@ mod decode_call;
 #[path = "candidates/demands.rs"]
 mod demands;
 mod encode;
+mod estimated;
 mod found;
 mod held;
 #[path = "candidates/labelled.rs"]

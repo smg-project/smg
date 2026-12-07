@@ -18,15 +18,14 @@ use super::{
     tests::{prepared_ctx, regular_stage, retained_plan},
     *,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::routers::common::place_request::callers::{callers_spec_behind, unmatched_engine_on};
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
     middleware::TenantRequestMeta,
     routers::{
         common::{
             place_request::callers::{
-                asking, callers_engine_on, leasing_callers_engine_on, Said, OWN_TENANT,
+                asking, callers_engine_on, callers_spec_behind, leasing_callers_engine_on,
+                unmatched_engine_on, Said, OWN_TENANT,
             },
             placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
         },
@@ -149,7 +148,6 @@ async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
 /// under the spec then in force: the tenant's own profile takes its
 /// request, and the bands' profile another tenant's in a band over
 /// `default`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();
@@ -317,8 +315,8 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
 /// [`hosting`] a spec whose one binding lists the label `tier=gold` and
-/// stands under a limit: its admission passes two requests a minute, in
-/// `enforce`, and states no line. The worker at [`GOLD`] carries the
+/// stands under a rate limit: its admission passes two requests a minute, in
+/// `enforce`, and states no load limit. The worker at [`GOLD`] carries the
 /// label, and the profile takes its workers in turn.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,

@@ -461,8 +461,12 @@ then ZMQ ranks) publishes on `base + 2i` and answers replay on `base + 2i + 1`.
 hashes (SGLang takes the first eight digest bytes signed), `BlockStored` with
 only `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
 (one per radix node: here one per contiguous run a request completed),
-`BlockRemoved` with one node's hashes (here one per evicted block), a nil
-`attn_dp_rank`, an `AllBlocksCleared` batch at startup as the scheduler
+`BlockRemoved` with one node's hashes (here one per evicted block), an
+`attn_dp_rank` that names the rank of a ZMQ rank past rank 0 or of one of
+several ZMQ ranks of the process (as SGLang names it under attention DP) and
+is nil otherwise (a gRPC worker, or a ZMQ rank 0 alone in its process, also
+as rank 0 of a group split over processes), an
+`AllBlocksCleared` batch at startup as the scheduler
 publishes, and replay replies without the topic frame (`[b"", seq, payload]`,
 then `[b"", END, b""]`).
 
@@ -841,8 +845,11 @@ what the engine says; the file replays later with no engine behind it.
   (a call that failed or was let go early keeps a line for each all the
   same, so the calls of one key hold the same count of lines; a call whose
   request the recorder did not hand on, the engine not reached or the
-  request message not read, writes none, as does one whose request does
-  not read as a request of its wire: a replay holds nothing of such a
+  request message not read, writes none, as do one the transport ends with
+  an error (what the engine would have answered is not known; a stream
+  reset with `NO_ERROR` behind the engine's headers reads as an answer
+  that ended with no gRPC status and keeps its line) and one whose request
+  does not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
   `--script` reads: `input_ids` (for a request of the SGLang wire's
@@ -922,9 +929,7 @@ what the engine says; the file replays later with no engine behind it.
   completion, unless its `recorded.complete_ids` holds a count: that
   completion came and stated `error` itself, and one with that reason is
   sent), and a call that delivered nothing is answered with the
-  status alone. The status of a call the engine reset at the recording,
-  ahead of its headers or behind them, replays with the code and the words
-  its caller read then, `the recorder's upstream` ahead of the reason.
+  status alone.
   Once a recorded line is held, a gRPC worker of the process fails a request
   that finds nothing with `INTERNAL` and the key it missed (and whether the
   prompt is recorded, asked otherwise) instead of going on to its engine: a

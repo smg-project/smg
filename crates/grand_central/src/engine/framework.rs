@@ -1,7 +1,7 @@
-//! The framework (design 4.4): profiles of filters, weighted scorers and one
-//! picker; plans that sequence profiles; the engine that resolves a request
-//! to its binding and decides. A scorer or picker allocates nothing per
-//! decision: scratch lives in the per-thread [`Scratch`] the host keeps.
+//! The framework (design 3.5 and 5.6): profiles of filters, weighted scorers
+//! and one picker; plans that sequence profiles; the engine that resolves a
+//! request to its binding and decides. A scorer or picker allocates nothing
+//! per decision: scratch lives in the per-thread [`Scratch`] the host keeps.
 //!
 //! Its child modules:
 //! - `alone`: which places of a document one pick of a picker decides.
@@ -29,6 +29,8 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use super::records::RowWords;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -87,6 +89,7 @@ mod pair_pools;
 mod places;
 mod profiles;
 mod request_match;
+mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
 mod vetoed;
@@ -96,7 +99,8 @@ pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
-pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
+pub use encode::{EncodeItems, EncodePlaced, EncodePool};
+pub use encode_classes::EncoderFacts;
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
 pub(crate) use issuing::{Holding, Issuing, Stated, Stood};
@@ -104,10 +108,10 @@ pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::{
-    BesideAPair, CountedRings, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, RingRead,
-    Tenant,
-};
+pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
+pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
+#[cfg(feature = "in-process")]
+pub(crate) use series::render_spec;
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -468,6 +472,12 @@ pub trait Scorer: Lifecycle + Debug {
     /// whole pool hands out, in its order. `0` where it places nothing by
     /// itself or its rule ran out: the profile's run decides. It reads no
     /// value of the seed's stream. The default places nothing.
+    ///
+    /// The engine reaches this hook through the one held to its most
+    /// ([`Self::own_by_place_most`]), which as provided is this one: a
+    /// scorer written before that bound keeps working, and a scorer writes
+    /// one of the two. A scorer that states this hook by the other writes
+    /// the other too: as provided, each would ask the other without end.
     fn own_by_place(
         &self,
         _facts: &RequestFacts<'_>,
@@ -476,6 +486,35 @@ pub trait Scorer: Lifecycle + Debug {
         _keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
         0
+    }
+
+    /// [`Self::own_by_place`] held to the most rows it hands out: the
+    /// engine asks this hook alone, and a scorer writes one of the two.
+    /// `most` is one or more and [`MAX_TARGETS`] at the most: one for a
+    /// caller that reads the first row handed out and no other, and
+    /// [`MAX_TARGETS`] for every other. Returns how many rows it hands
+    /// out, `most` at the most: the places `keep` kept, in the order it
+    /// was asked, the pick first and its alternates behind it. It asks
+    /// about no place behind the one that makes them `most`. They are the
+    /// first rows the profile's run over the whole pool hands out, in its
+    /// order.
+    ///
+    /// As provided it is [`Self::own_by_place`], which bounds no walk: a
+    /// scorer written before the bound keeps working, and decides as it
+    /// did. Where `most` is one and its rule names more, the engine reads
+    /// the first row it keeps and counts each row behind it as kept,
+    /// unread. A scorer that ends its walk at `most` writes this hook, and
+    /// states the other by it at [`MAX_TARGETS`].
+    fn own_by_place_most(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let _ = most;
+        self.own_by_place(facts, rows, place_of, keep)
     }
 
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the
@@ -741,7 +780,7 @@ pub const DRAW_FROM: usize = 16;
 /// The engine's own call is asked by rank under this size too on its first
 /// ask, where it reads the decision's first target and no other: one row in
 /// front is then a front, and spares the stages behind every other row.
-pub const RANK_FROM: usize = DRAW_FROM;
+pub(crate) const RANK_FROM: usize = DRAW_FROM;
 
 // A decision compares the pool's size with one floor for the draw and the
 // ranks.
@@ -1712,7 +1751,9 @@ struct Buffers {
     /// The rows as they read with no doubt, for a pass that lifts the
     /// liveness veto over rows that carry one: the all-vetoed rule's
     /// ([`vetoed::emptied`]) and the pair default's ([`vetoed::paired`]).
-    /// The first such pass sizes it, and no other decision writes it.
+    /// The first such pass sizes it, and no other decision writes it: one
+    /// operation writes the rows, lends them and puts the buffer back
+    /// ([`Self::with_undoubted`]).
     undoubted: Vec<Candidate>,
     /// The veto lifted for the rows a pass kept: the mark of its pick's
     /// trace ([`vetoed::steered`]). The all-vetoed rule writes it where it
@@ -1755,7 +1796,7 @@ struct Buffers {
 /// pass reads the word for the very rows it was said of and for no other
 /// ([`Self::of`]). The default says nothing of any rows.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WholeRows {
+struct WholeRows {
     /// Where the rows stand and how many they are.
     at: usize,
     len: usize,
@@ -1767,12 +1808,20 @@ pub(crate) struct WholeRows {
 impl WholeRows {
     /// The word of `rows` as their front wrote them, with the list's `key`.
     #[cfg(feature = "in-process")]
-    pub(crate) fn said(rows: &[Candidate], key: u64) -> Self {
+    fn said(rows: &[Candidate], key: u64) -> Self {
         Self {
             at: rows.as_ptr().addr(),
             len: rows.len(),
             key,
         }
+    }
+
+    /// Takes the word back by its count alone: a word of no rows is read
+    /// for no slice ([`Self::of`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn take_back(&mut self) {
+        self.len = 0;
     }
 
     /// The word, where it was said of `candidates`: the very slice, by its
@@ -1821,10 +1870,194 @@ impl Buffers {
         self.unread = unread;
     }
 
+    /// Takes what a front says of the rows it wrote whole, `rows` and their
+    /// list's `key`, for the decisions it asks over them with these buffers
+    /// ([`Scratch::whole`]). [`Self::whole_of`] reads the word.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn say_whole(&mut self, rows: &[Candidate], key: u64) {
+        self.whole = WholeRows::said(rows, key);
+    }
+
+    /// Takes the word of whole rows back ([`Scratch::no_whole`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn no_whole(&mut self) {
+        self.whole.take_back();
+    }
+
+    /// The word a front said of the rows it wrote whole, where it was said
+    /// of `candidates` ([`WholeRows::of`]).
+    #[inline(always)]
+    fn whole_of(&self, candidates: &[Candidate]) -> Option<WholeRows> {
+        self.whole.of(candidates)
+    }
+
+    /// Takes the places a decode's number counts, as the scratch states
+    /// them ([`Scratch::count_among`]): `places` stand as they are stated,
+    /// and the list held before leaves. [`Self::name_row`] reads them.
+    #[cfg(any(test, feature = "in-process"))]
+    fn count_among(&mut self, places: &[u32]) {
+        self.counted.clear();
+        self.counted.extend_from_slice(places);
+    }
+
     /// Whether no row is kept.
     #[inline(always)]
     fn is_empty(&self) -> bool {
         self.kept.is_empty()
+    }
+
+    /// Whether every row of a pool of `rows` is kept.
+    #[inline(always)]
+    fn kept_all(&self, rows: usize) -> bool {
+        self.kept.len() == rows
+    }
+
+    /// Whether `row` is kept.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keeps(&self, row: u32) -> bool {
+        self.kept.contains(&row)
+    }
+
+    /// How many rows are kept, as a trace counts its survivors.
+    #[inline(always)]
+    fn survivors(&self) -> Survivors {
+        Survivors::counted(self.kept.len() as u32)
+    }
+
+    /// The first row kept that `test` answers for, in the rows' order.
+    #[inline(always)]
+    fn kept_where(&self, mut test: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.kept.iter().copied().find(|&row| test(row))
+    }
+
+    /// What `of` makes of the first row kept that it makes something of,
+    /// in the rows' order.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn first_kept<T>(&self, mut of: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        self.kept.iter().find_map(|&row| of(row))
+    }
+
+    /// The least of what `of` makes of the rows kept, over the rows it
+    /// makes something of.
+    #[inline(always)]
+    fn least_kept<T: Ord>(&self, mut of: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        self.kept.iter().filter_map(|&row| of(row)).min()
+    }
+
+    /// Whether `test` answers for a row kept.
+    #[inline(always)]
+    fn any_kept(&self, mut test: impl FnMut(u32) -> bool) -> bool {
+        self.kept.iter().any(|&row| test(row))
+    }
+
+    /// Whether `test` answers for every row kept.
+    #[inline(always)]
+    fn all_kept(&self, mut test: impl FnMut(u32) -> bool) -> bool {
+        self.kept.iter().all(|&row| test(row))
+    }
+
+    /// The rows kept as a turn reads them from the first row `first`
+    /// answers for: that row with the rows behind it, then the rows ahead
+    /// of it. `None` where it answers for no row kept.
+    #[inline(always)]
+    fn turned_at(
+        &self,
+        mut first: impl FnMut(u32) -> bool,
+    ) -> Option<impl Iterator<Item = u32> + '_> {
+        let at = self.kept.iter().position(|&row| first(row))?;
+        let (before, from) = self.kept.split_at(at);
+        Some(from.iter().chain(before).copied())
+    }
+
+    /// The first `rows` rows kept alone: the rows behind them leave.
+    #[inline(always)]
+    fn keep_front(&mut self, rows: usize) {
+        self.kept.truncate(rows);
+    }
+
+    /// The scorer's own pass over a pool, into the rows kept
+    /// ([`Scorer::own`]): what the pass answers comes back. Its caller
+    /// emptied the list first ([`Self::reserve_empty`]).
+    #[inline(always)]
+    fn own_by<S: Scorer + ?Sized>(
+        &mut self,
+        stage: &S,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> bool {
+        stage.own(facts, pool, candidates, keep, &mut self.kept)
+    }
+
+    /// The picker's narrowing of the rows kept, which it writes anew
+    /// ([`Picker::narrow`]): how many rows lead as the set it compares and
+    /// how many follow them as alternates, each no more than the rows left.
+    #[inline(always)]
+    fn narrow<P: Picker + ?Sized>(
+        &mut self,
+        picker: &P,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+    ) -> (usize, usize) {
+        let narrowed = picker.narrow(facts, candidates, &mut self.kept);
+        let compared = narrowed.compared.min(self.kept.len());
+        let alternates = narrowed.alternates.min(self.kept.len() - compared);
+        (compared, alternates)
+    }
+
+    /// The set a picker compares: the first `compared` rows kept
+    /// ([`Self::narrow`]).
+    #[inline(always)]
+    fn compared(&self, compared: usize) -> &[u32] {
+        &self.kept[..compared]
+    }
+
+    /// The rows a picker passed over: `alternates` rows behind the first
+    /// `compared` ([`Self::narrow`]).
+    #[inline(always)]
+    fn alternates(&self, compared: usize, alternates: usize) -> &[u32] {
+        &self.kept[compared..compared + alternates]
+    }
+
+    /// No veto lifted for the rows kept: a decision that reads the mark
+    /// clears it first.
+    #[inline(always)]
+    fn no_lift(&mut self) {
+        self.lifted = LiftedVeto::None;
+    }
+
+    /// The overload veto lifted for the rows a pass kept.
+    #[inline(always)]
+    fn lift_overload(&mut self) {
+        self.lifted = LiftedVeto::Overload;
+    }
+
+    /// The liveness veto lifted for the rows a pass kept.
+    #[inline(always)]
+    fn lift_liveness(&mut self) {
+        self.lifted = LiftedVeto::Liveness;
+    }
+
+    /// The rows of `read` that `stands` answers for, as the rows kept of a
+    /// pass that lifts `lifted`: the set opens with the places the request
+    /// is held to ([`Self::open`]), and the mark is left with the rows.
+    #[inline(always)]
+    fn keep_lifted(
+        &mut self,
+        lifted: LiftedVeto,
+        read: &[Candidate],
+        cx: &Constraints<'_>,
+        mut stands: impl FnMut(&Candidate) -> bool,
+    ) {
+        self.keep_none();
+        self.open(read.len(), cx);
+        self.retain(|at| stands(&read[at as usize]));
+        self.lifted = lifted;
     }
 
     /// No row kept. A pass empties the list ahead of each set it writes
@@ -1895,6 +2128,20 @@ impl Buffers {
         keep_side_folded(tests, facts, candidates, classes, cx, &mut self.kept)
     }
 
+    /// [`keep_side_held`], lent the rows kept, which it writes anew: what it
+    /// answers comes back.
+    #[inline(always)]
+    fn keep_side_held(
+        &mut self,
+        tests: RowTests,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        classes: &[u32],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        keep_side_held(tests, facts, candidates, classes, cx, &mut self.kept)
+    }
+
     /// [`Self::reserve`], and no row kept: for a pass that writes the rows
     /// kept itself. A picker's draw is one ([`Self::draw_first`]), and
     /// [`engines::run_owned`] another.
@@ -1918,6 +2165,44 @@ impl Buffers {
         draw: &mut Draw,
     ) -> bool {
         picker.draw_first(facts, pool, candidates, keep, &mut self.kept, draw)
+    }
+
+    /// The picker's draw for a pool's turn, among the rows kept
+    /// ([`Picker::draw_first`]): what the draw answers comes back. The rows
+    /// it draws stand where a soft filter's rows stood ([`Self::drawn`]),
+    /// which nothing reads behind the filters, and the rows kept stay as
+    /// they are. `passes` is the draw's own test of a row; the draw takes
+    /// a row that passes it and is one of the rows kept. The rows kept name
+    /// a row once, so as many as the rows is every row.
+    #[inline(always)]
+    fn draw_turn<P: Picker + ?Sized>(
+        &mut self,
+        picker: &P,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        mut passes: impl FnMut(&Candidate) -> bool,
+        draw: &mut Draw,
+    ) -> bool {
+        let Self {
+            kept,
+            before_soft: drawn,
+            ..
+        } = self;
+        drawn.clear();
+        let all = kept.len() == candidates.len();
+        let mut keeps = |row: &Candidate| {
+            let passed = passes(row);
+            let at = candidates.element_offset(row);
+            passed && (all || at.is_some_and(|at| kept.contains(&(at as u32))))
+        };
+        picker.draw_first(facts, pool, candidates, &mut keeps, drawn, draw)
+    }
+
+    /// The rows a pool's turn drew ([`Self::draw_turn`]).
+    #[inline(always)]
+    fn drawn(&self) -> &[u32] {
+        &self.before_soft
     }
 
     /// The rows a host named join the rows kept, which a picker drew
@@ -2115,6 +2400,15 @@ impl Buffers {
         (asked, &self.stage)
     }
 
+    /// The one row a decision by rank left in front, where it left one
+    /// ([`Self::combine_ranked`], which says how many): the first of the
+    /// list in the soft filter's backup. No sum is read for it: one row is
+    /// handed to no picker.
+    #[inline(always)]
+    fn one_in_front(&self) -> u32 {
+        self.before_soft[0]
+    }
+
     /// A score of zero for every row kept: the scores of a pick under no
     /// scorer, and the ground one scorer writes over ([`Self::score_by`]).
     #[inline(always)]
@@ -2203,8 +2497,7 @@ impl Scratch {
     /// its decode by a number, and so pays one copy of the list there.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
-        self.decode.counted.clear();
-        self.decode.counted.extend_from_slice(places);
+        self.decode.count_among(places);
     }
 
     /// States whether nobody reads the best rows of a trace made with this
@@ -2241,17 +2534,18 @@ impl Scratch {
     }
 
     /// States what a front wrote of the rows it hands this scratch's
-    /// decisions from here on ([`WholeRows`]): a single request's rows,
-    /// written whole. The word stands until it is stated again, and the
-    /// borrow of a thread's buffers takes it back where it begins
-    /// ([`Self::no_whole`]), as it does [`Self::unread`]'s. Nothing takes
-    /// it back behind the front's decisions: between two borrows it
-    /// stands unread, as the scratch a front states it to is the calling
-    /// thread's, which that borrow alone hands out.
+    /// decisions from here on ([`WholeRows`]): a single request's `rows`,
+    /// written whole, and the `key` their list made of them once. The word
+    /// stands until it is stated again, and the borrow of a thread's
+    /// buffers takes it back where it begins ([`Self::no_whole`]), as it
+    /// does [`Self::unread`]'s. Nothing takes it back behind the front's
+    /// decisions: between two borrows it stands unread, as the scratch a
+    /// front states it to is the calling thread's, which that borrow alone
+    /// hands out.
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn whole(&mut self, rows: WholeRows) {
-        self.single.whole = rows;
+    pub(crate) fn whole(&mut self, rows: &[Candidate], key: u64) {
+        self.single.say_whole(rows, key);
     }
 
     /// States, a side of a pair, whether a pick made with this scratch
@@ -2298,7 +2592,7 @@ impl Scratch {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn no_whole(&mut self) {
-        self.single.whole.len = 0;
+        self.single.no_whole();
     }
 
     /// The list the last pair's decision or encode decision made with
@@ -2484,17 +2778,16 @@ fn score_and(
     targets: &mut Targets,
     pick: impl FnOnce(&[u32], &[f32], TieBand, &mut Targets),
 ) {
-    let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
-    let compared = narrowed.compared.min(buf.kept.len());
-    let alternates = narrowed.alternates.min(buf.kept.len() - compared);
+    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
     let band = buf.combine_compared(profile, facts, candidates, compared);
     let before = targets.len();
-    pick(&buf.kept[..compared], buf.scores(), band, targets);
+    pick(buf.compared(compared), buf.scores(), band, targets);
     if targets.len() == before {
         return;
     }
     // A full list keeps what it has: the walk is bounded by the list's size.
-    for &i in buf.kept[compared..compared + alternates]
+    for &i in buf
+        .alternates(compared, alternates)
         .iter()
         .take(MAX_TARGETS)
     {
@@ -2922,9 +3215,7 @@ fn rank_survivors(
     // The profile and its ranks are read here, by the index.
     let at = usize::from(index);
     let (profile, order) = (&engine.profiles[at], engine.orders[at]);
-    let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
-    let compared = narrowed.compared.min(buf.kept.len());
-    let alternates = narrowed.alternates.min(buf.kept.len() - compared);
+    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
     let (band, few) = buf.combine_ranked(profile, order, facts, candidates, compared);
 
     let mut targets = Targets::new();
@@ -2932,14 +3223,14 @@ fn rank_survivors(
         profile.picker.pick(
             facts,
             candidates,
-            &buf.kept[..compared],
+            buf.compared(compared),
             buf.scores(),
             band,
             &mut targets,
         );
     } else if few == 1 {
         // One row in front is the decision: no picker orders one row.
-        let row = buf.before_soft[0];
+        let row = buf.one_in_front();
         targets.push(target_of(&candidates[row as usize]));
     } else {
         // The rows in front are the targets: the picker compares them
@@ -2954,7 +3245,8 @@ fn rank_survivors(
         return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
     }
     // A full list keeps what it has: the walk is bounded by the list's size.
-    for &i in buf.kept[compared..compared + alternates]
+    for &i in buf
+        .alternates(compared, alternates)
         .iter()
         .take(MAX_TARGETS)
     {
@@ -2988,7 +3280,7 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// the partnered test, the `epd` plan's compatibility and vision rules, the
 /// hard filters, then each soft filter as long as it leaves something.
 /// Returns the name of the stage that emptied the pool, if one did (design
-/// 4.2: a shed names it): a pool with no candidate was emptied by no stage,
+/// 5.5: a shed names it): a pool with no candidate was emptied by no stage,
 /// a prefill whose classes hold no decode by the partners.
 ///
 /// A set opens with the places the request is held to, where its host holds
@@ -4126,7 +4418,7 @@ fn fold_side_held(
         return false;
     }
     buf.reserve(candidates.len());
-    keep_side_held(tests, facts, candidates, classes, cx, &mut buf.kept)
+    buf.keep_side_held(tests, facts, candidates, classes, cx)
 }
 
 /// What a side's run asks of its profile's fold ([`side_fold`]).
@@ -4456,15 +4748,13 @@ fn keep_first(
     first: (WorkerId, u16),
     targets: &mut Targets,
 ) -> bool {
-    let stands = buf.kept.iter().position(|&row| {
+    let Some(turned) = buf.turned_at(|row| {
         let row = &candidates[row as usize];
         (row.id, row.dp_rank) == first
-    });
-    let Some(at) = stands else {
+    }) else {
         return false;
     };
-    let (before, from) = buf.kept.split_at(at);
-    for &row in from.iter().chain(before).take(MAX_TARGETS) {
+    for row in turned.take(MAX_TARGETS) {
         targets.push(target_of(&candidates[row as usize]));
     }
     buf.score_alike();
@@ -4654,9 +4944,8 @@ fn whole_pass(
             // states one under a document without the rotation, whose
             // pass pays that one test.
             let turned = buf
-                .whole
-                .of(candidates)
-                .filter(|_| engine.set_turns[at] && buf.kept.len() == candidates.len());
+                .whole_of(candidates)
+                .filter(|_| engine.set_turns[at] && buf.kept_all(candidates.len()));
             if let Some(whole) = turned {
                 return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
             }
@@ -5320,12 +5609,13 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
 
 /// One side of a pair asked by its draw: the
 /// fixed rows of its list, the buffer a record is written into, and the
-/// writer of one record.
+/// writer of one record, which says whether the pair's host admits the
+/// record's place.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
     &'a mut [Candidate],
-    &'a mut dyn FnMut(&Candidate, &mut Candidate),
+    &'a mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
 );
 
 /// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
@@ -5562,7 +5852,7 @@ fn run_drawn_written(
                 // asks about it, but a row the draw kept, which is written.
                 let holders = named.holders.iter().map(|holder| holder.row);
                 for place in holders.chain(named.warming.iter().copied()) {
-                    if buf.kept.contains(&place) {
+                    if buf.keeps(place) {
                         continue;
                     }
                     let at = place as usize;
@@ -5733,7 +6023,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
@@ -5753,15 +6043,19 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let mut refused = false;
     // The row a draw lands on, written at its place: the written record
-    // is the one the tests are asked about.
+    // is the one the tests are asked about. Its writer asks the pair's
+    // host of that place, and a place the host refuses is kept by no test.
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
-            write(fixed, row);
+            let admitted = write(fixed, row);
             let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-            }
+            admitted
+                && match tests {
+                    Some(tests) => {
+                        tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
+                    }
+                    None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+                }
         });
         refused |= !kept;
         kept
@@ -5789,7 +6083,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     if ONE {
-        buf.kept.truncate(1);
+        buf.keep_front(1);
     }
     let band = buf.combine(profile, facts, rows);
     *room = Decision::Pick(Pick {
@@ -5969,8 +6263,8 @@ pub struct Binding {
     /// The shadow of `decode_profile`, by position.
     pub decode_shadow: Option<u16>,
     /// Sticky sessions: a keyed request stays on the worker its key was
-    /// placed on (design 4.6), under the `single` plan and on each side of
-    /// a pair the rule covers, by the side's own session. A document states
+    /// placed on (design 3.1 and 6), under the `single` plan and on each side
+    /// of a pair the rule covers, by the side's own session. A document states
     /// the rule: code outside this crate builds none ([`SessionRule`]), so
     /// a binding it makes leaves this `None`, or takes the rule of a
     /// document's binding ([`Engine::binding`]).
@@ -6810,10 +7104,16 @@ pub struct Engine {
     /// that no lease states (`Engine::credit_sent`).
     tells: Tells,
     /// The admissions of the document that are on, with what the engine
-    /// keeps of their pressure lines and of their limits
+    /// keeps of their load limits and of their rate limits
     /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
+    /// Each tenant's highest priority band, as the document's `tenants`
+    /// states it ([`Self::bound_tenants`]): none under a document that
+    /// writes no such section. The walk of the bindings holds it too
+    /// ([`ByModel::walked`]).
+    #[cfg(feature = "in-process")]
+    tenant_bands: Option<Arc<request_match::TenantBands>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -6840,6 +7140,23 @@ pub struct Engine {
     /// (`StageRegistry::own`): none for an engine made in code.
     #[cfg(feature = "in-process")]
     stage_table: Option<u64>,
+    /// The two words a front's own decision keeps of a row, made ready
+    /// (`RowWords`): whether a stage reads a worker's count of session
+    /// keys, as the needs say, and whether a row is stamped the age of its
+    /// report (`LoadRow::report_age_ms`).
+    ///
+    /// No row is stamped where nothing a decision of the document runs
+    /// can read that age: the stage table that made the stages is the
+    /// stock one, whose number is zero (`StageRegistry::own`). A table
+    /// takes another number with each stage a host adds and with each
+    /// plugin it is handed: a plugin's view shows the age, and a stage of
+    /// a host's own reads its row whole. The stock stages read the
+    /// sample's instant. Said where a document's build makes the engine
+    /// ([`Engine::built`]): one made in code says nothing, and its rows
+    /// are stamped the age as ever ([`Self::reads_report_age`]). Said
+    /// again behind each write of the needs ([`Self::rows_said`]).
+    #[cfg(feature = "in-process")]
+    front_rows: RowWords,
     /// The kinds of event the document takes, but for its counts of sends
     /// ([`Lifecycle::hears`] adds those): each stage's answer, asked once at
     /// the build, with the engine's own. A request's word may go to a
@@ -7017,7 +7334,7 @@ pub(crate) const LABELS: u8 = 16;
 /// by one test before it asks a pair what its canary answered.
 pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
-/// line ([`Engine::admit`]).
+/// load limit ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
 /// A binding of the generation matches by a request's estimated uncached
 /// tokens ([`Engine::match_requests`]): the engine's own placing call takes
@@ -7026,9 +7343,9 @@ pub(crate) const ESTIMATES: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that
-/// credits a send's remainder and the second for an admission's lines. A
+/// credits a send's remainder and the second for an admission's load limits. A
 /// document of neither and a document of the first alone each take a
-/// road that holds no instruction of the lines.
+/// road that holds no instruction of the load limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Tells {
@@ -7038,14 +7355,14 @@ enum Tells {
     /// send's decision states is read once, and each tally takes the
     /// send by it.
     Holding = 1,
-    /// The lines of an admission take the send behind the tallies, which
+    /// The load limits of an admission take the send behind the tallies, which
     /// take it whole.
     #[cfg(feature = "in-process")]
-    Lines = 2,
-    /// The lines of an admission take the send behind the tallies, which
+    LoadLimits = 2,
+    /// The load limits of an admission take the send behind the tallies, which
     /// take it by the holding its decision states.
     #[cfg(feature = "in-process")]
-    LinesHolding = 3,
+    LoadLimitsHolding = 3,
 }
 
 /// Which of a profile's leading stages are ranks, read once when the engine
@@ -7662,6 +7979,13 @@ struct ByModel {
     /// alone is ([`Engine::canary_decode`]).
     #[cfg(feature = "in-process")]
     canary_decode_by_request: bool,
+    /// Each tenant's highest priority band, under a document that states
+    /// them (`tenants`) beside a request field
+    /// ([`Engine::match_requests`]): a binding's match reads a request's
+    /// band as cut to it ([`Self::walked`]). `None` under every other
+    /// document.
+    #[cfg(feature = "in-process")]
+    bands: Option<Arc<request_match::TenantBands>>,
 }
 
 impl ByModel {
@@ -7703,6 +8027,8 @@ impl ByModel {
             decode_by_first: false,
             #[cfg(feature = "in-process")]
             canary_decode_by_request: false,
+            #[cfg(feature = "in-process")]
+            bands: None,
         }
     }
 
@@ -8835,6 +9161,8 @@ impl Engine {
             #[cfg(feature = "in-process")]
             admitted: None,
             #[cfg(feature = "in-process")]
+            tenant_bands: None,
+            #[cfg(feature = "in-process")]
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
             sent_born: Vec::new(),
@@ -8844,6 +9172,8 @@ impl Engine {
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table: None,
+            #[cfg(feature = "in-process")]
+            front_rows: RowWords::said(needs.active_sessions, true),
             hears,
             stages_hear,
         }
@@ -8904,25 +9234,29 @@ impl Engine {
     ///
     /// The apply of an engine in its host's process keeps first
     /// (`Engine::keep_from`): a count under the settings of a standing
-    /// count is that count itself, and takes nothing over here. So is
-    /// a line's count that went on with a standing count under another
-    /// report delay. A count of this engine under that standing
-    /// count's settings shares none of its rows then, and takes a
-    /// copy. A count that takes a copy there takes it once more as the
-    /// apply's last step, under a document whose admission states a
-    /// line: what the standing engine was told between the two is in
-    /// the copy then, and the limits above stand for a word told
-    /// behind that step. One copy is taken once: a line's count takes
-    /// a copy of the count its line read where a second line's count
-    /// holds that one, with its ended sends. That count hands the copy
-    /// each word the standing engine tells it from the copy's read on,
-    /// a rank's first send too (`DispatchCredit::copy_told`).
+    /// count is that count itself, and takes nothing over here. So is a
+    /// load limit's count that went on with a standing count under another
+    /// report delay. A count of this engine under that standing count's
+    /// settings shares none of its rows then, and takes a copy. A count
+    /// that takes a copy there takes it once more as the apply's last step,
+    /// under a document whose admission states a load limit: what the
+    /// standing engine was told between the two is in the copy then, and
+    /// the rate limits above stand for a word told behind that step. One
+    /// copy is taken once: a load limit's count takes a copy of the count
+    /// its load limit read where a second load limit's count holds that
+    /// one, with its ended sends. That count hands the copy each word the
+    /// standing engine tells it from the copy's read on, a rank's first
+    /// send too (`DispatchCredit::copy_told`).
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
         if let (Some(own), Some(stood)) = (&self.admitted, &standing.admitted) {
             own.succeed(stood);
         }
+        // The admissions' own counts, where the standing engine holds
+        // no admission too: each takes its ends from here.
+        #[cfg(feature = "in-process")]
+        self.succeed_untold(standing);
     }
 
     /// The counts' part of [`Self::succeed`]: each count of this engine
@@ -8976,18 +9310,17 @@ impl Engine {
     /// over ([`Self::succeed_counts`]), and the generation it takes
     /// ends on from where it takes them on.
     ///
-    /// A line's count whose line read a standing count under no time
-    /// limit that counts each send whole takes a copy of that one, and
+    /// A load limit's count whose load limit read a standing count under no
+    /// time limit that counts each send whole takes a copy of that one, and
     /// is told each word that the standing engine tells it from here on
-    /// ([`DispatchCredit::copy_told`]). That count stays with a second
-    /// line, whose settings stand or which went on with it
-    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two lines on
-    /// one count, the line whose delay changed reads on, and misses no
-    /// word of a thread that still speaks to the standing engine.
-    /// `told` names beside each standing count the count that took
-    /// such a copy last at this run: the next takes its copy of that
-    /// one, which holds the same, and the standing count hands each
-    /// word on to both.
+    /// ([`DispatchCredit::copy_told`]). That count stays with a second load
+    /// limit, whose settings stand or which went on with it
+    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two load limits
+    /// on one count, the load limit whose delay changed reads on, and
+    /// misses no word of a thread that still speaks to the standing engine.
+    /// `told` names beside each standing count the count that took such a
+    /// copy last at this run: the next takes its copy of that one, which
+    /// holds the same, and the standing count hands each word on to both.
     ///
     /// Any other count takes a copy of what the standing counts hold
     /// ([`DispatchCredit::copy_fullest`]), and carries no end.
@@ -9010,11 +9343,11 @@ impl Engine {
         Some(whole.ends_since())
     }
 
-    /// The place of the standing count that the line of `count` read:
-    /// that of the standing document's line under the same admission's
+    /// The place of the standing count that the load limit of `count` read:
+    /// that of the standing document's load limit under the same admission's
     /// name, on the same pool (`Admitted::read_before`). The count that
-    /// line holds itself, or the one it follows. `None` for a count
-    /// that no line reads, and for a line the standing document did
+    /// load limit holds itself, or the one it follows. `None` for a count
+    /// that no load limit reads, and for a load limit the standing document did
     /// not state.
     #[cfg(feature = "in-process")]
     fn read_before(&self, standing: &Engine, count: &Arc<DispatchCredit>) -> Option<usize> {
@@ -9038,28 +9371,28 @@ impl Engine {
 
     /// What `credit`, a count of this engine, takes of ends behind a
     /// take-over ([`Self::succeed_counts`]), under a document that
-    /// states a line, each time the counts take over. `stood`
+    /// states a load limit, each time the counts take over. `stood`
     /// is the generation the standing count under its two settings took
     /// ends from, where one handed it its rows, or the count that hands
     /// it each later word.
     ///
-    /// The count's rows hold the end of each of their sends where they
-    /// are the rows of the standing count under the same settings, and
-    /// the standing engine told that count each end, under a document
-    /// that stated a line too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]). So does a
-    /// line's count that took a copy of the count its line read: the
-    /// copy holds that count's ended sends, and is handed each later
-    /// word ([`Self::copy_before`]).
+    /// The count's rows hold the end of each of their sends where they are
+    /// the rows of the standing count under the same settings, and the
+    /// standing engine told that count each end, under a document that
+    /// stated a load limit too. Such a count takes ends on as the count
+    /// before it did ([`DispatchCredit::ends_carried`]). So does a load
+    /// limit's count that took a copy of the count its load limit read: the
+    /// copy holds that count's ended sends, and is handed each later word
+    /// ([`Self::copy_before`]).
     ///
     /// Any other count reads each send it holds as ended, and takes the
     /// ends of this engine's own leases and of later ones
     /// ([`DispatchCredit::ends_from`]): under a document that turns the
-    /// first line on, where no count stood, and behind any other copy.
+    /// first load limit on, where no count stood, and behind any other copy.
     /// Such a copy's rows are its own, and a word told to the standing
     /// engine behind the copy's read reaches none of them. So it keeps
-    /// no send of an older lease for a line to read, and no end of one
-    /// can be missed: its line starts with no send at the push.
+    /// no send of an older lease for a load limit to read, and no end of one
+    /// can be missed: its load limit starts with no send at the push.
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -9074,37 +9407,35 @@ impl Engine {
     /// Keeps the standing engine's profile objects where nothing they were
     /// built from changed: a profile of the same name for which `same`
     /// holds, asked by that name, and whose stages say of themselves what
-    /// the standing ones say. Such a profile's stages keep what they
-    /// hold, and a decision under either engine runs the one set of them.
-    /// What a stage says of itself is its name, in the stages' order, its
-    /// needs, the words it takes, whether it keeps load reports and
-    /// whether it needs the lifecycle's calls, and what the build read of
-    /// the profile ([`Self::read_as`]). The spec's validation and this
-    /// engine's tables were folded from the stages built for it: a
-    /// profile whose factory built it a stage that says otherwise, under
-    /// the same name and text, is built new.
-    /// A count of sends stands where the standing engine holds one under
-    /// its settings, whether a profile that reads it is kept or not:
-    /// this engine goes on with the standing count, and the count its
-    /// build made follows that one ([`DispatchCredit::follow`]). So a
-    /// reader built new and a reader kept read one set of entries, a rank
-    /// that either engine first hears of behind this call stands once,
+    /// the standing ones say. Such a profile's stages keep what they hold,
+    /// and a decision under either engine runs the one set of them. What a
+    /// stage says of itself is its name, in the stages' order, its needs,
+    /// the words it takes, whether it keeps load reports and whether it
+    /// needs the lifecycle's calls, and what the build read of the profile
+    /// ([`Self::read_as`]). The spec's validation and this engine's tables
+    /// were folded from the stages built for it: a profile whose factory
+    /// built it a stage that says otherwise, under the same name and text,
+    /// is built new. A count of sends stands where the standing engine
+    /// holds one under its settings, whether a profile that reads it is
+    /// kept or not: this engine goes on with the standing count, and the
+    /// count its build made follows that one ([`DispatchCredit::follow`]).
+    /// So a reader built new and a reader kept read one set of entries, a
+    /// rank that either engine first hears of behind this call stands once,
     /// and the end of a send finds the row that counted it, whichever
-    /// engine was told the send. A line's count of whole sends that
+    /// engine was told the send. A load limit's count of whole sends that
     /// finds none goes on under another report delay: with the standing
-    /// count its line read, where the push leaves that one behind or
-    /// the count that would go on with it is read by no line
+    /// count its load limit read, where the push leaves that one behind or
+    /// the count that would go on with it is read by no load limit
     /// ([`Self::lines_first`]), else with a standing count left behind
-    /// ([`Self::keep_left`]). A
-    /// line's count whose line read a count that a second line's count
-    /// holds takes a copy of it, and is told each later word
-    /// ([`Self::copy_before`]). A count that gives its standing
-    /// count up so is this engine's own, and a profile that reads it
-    /// is built new, whatever it was built from. Any other count under
-    /// settings that no standing count is read under is this engine's
+    /// ([`Self::keep_left`]). A load limit's count whose load limit read a
+    /// count that a second load limit's count holds takes a copy of it, and
+    /// is told each later word ([`Self::copy_before`]). A count that gives
+    /// its standing count up so is this engine's own, and a profile that
+    /// reads it is built new, whatever it was built from. Any other count
+    /// under settings that no standing count is read under is this engine's
     /// own too. A count of this engine's own takes a copy of what the
-    /// standing counts hold ([`Self::succeed`]). A profile kept keeps
-    /// the generation its object was made under ([`Engine::stood_by`]).
+    /// standing counts hold ([`Self::succeed`]). A profile kept keeps the
+    /// generation its object was made under ([`Engine::stood_by`]).
     ///
     /// A stage of a profile that is not kept holds nothing of an earlier
     /// lease, and is told no word of one. What such a stage hears for may
@@ -9162,9 +9493,9 @@ impl Engine {
         };
         let profiles = self.profiles.iter().enumerate();
         let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
-        // A line's count first: the standing count its line read stays
-        // with it, and the readers kept of the count that gives it up
-        // are built anew.
+        // A load limit's count first: the standing count its load limit
+        // read stays with it, and the readers kept of the count that gives
+        // it up are built anew.
         let (takes, gives) = self.lines_first(standing, &mut kept);
         // A count's readers, by their places. Where one of them is kept,
         // the engine goes on with the standing count that reader holds, and
@@ -9212,36 +9543,36 @@ impl Engine {
         }
     }
 
-    /// A line's count first, ahead of the walk of a keep's counts
+    /// A load limit's count first, ahead of the walk of a keep's counts
     /// ([`Self::keep_from`]). A push changes the report delay of a count
-    /// that a line reads, and another count of this engine keeps the
+    /// that a load limit reads, and another count of this engine keeps the
     /// settings before: by the walk that count would go on with the
-    /// standing count, and the line's would take a copy.
-    /// Where no line reads the other count, the standing count
-    /// stays with the line. The answer says so beside each count of
-    /// this engine: the standing count a line's count takes, and
+    /// standing count, and the load limit's would take a copy.
+    /// Where no load limit reads the other count, the standing count
+    /// stays with the load limit. The answer says so beside each count of
+    /// this engine: the standing count a load limit's count takes, and
     /// whether a count gives the standing one up. A count that gives it
     /// up is this engine's own and takes a copy
     /// ([`Self::succeed_counts`]): a stage reads it whole. Its readers
-    /// kept hold the standing count, which the line reads under its own
+    /// kept hold the standing count, which the load limit reads under its own
     /// delay from here on, so `kept` loses each: the profile is built
     /// anew over the count its build made.
     ///
-    /// The line's count and the standing one count each send whole
+    /// The load limit's count and the standing one count each send whole
     /// under no time limit, as [`Self::keep_left`] asks of a pair. The
-    /// standing count is the one the line read: that of the standing
-    /// document's line under the same admission's name, on the same
-    /// pool ([`Self::read_before`]). No profile's name is asked: the
-    /// count a line reads here counts each send whole, and no profile
-    /// reads it where the line's own profile credits a send's remainder.
-    /// The count of a line's own term credits one too, and takes no
-    /// part in this walk. A line that the standing
-    /// document did not state read none, and takes none here. A count
-    /// that a line reads gives nothing up: of two lines on one count,
-    /// the line whose delay changed takes a copy, and is told each
-    /// later word ([`Self::copy_before`]). Where the push leaves the
-    /// count the line read behind, no count gives it up: the line's
-    /// count takes it all the same, ahead of the first count left
+    /// standing count is the one the load limit read: that of the standing
+    /// document's load limit under the same admission's name, on the same
+    /// pool ([`Self::read_before`]). No profile's name is asked: the count
+    /// a load limit reads here counts each send whole, and no profile reads
+    /// it where the load limit's own profile credits a send's remainder.
+    /// The count of a load limit's own term credits one too, and takes no
+    /// part in this walk. A load limit that the standing document did not
+    /// state read none, and takes none here. A count that a load limit
+    /// reads gives nothing up: of two load limits on one count, the load
+    /// limit whose delay changed takes a copy, and is told each later word
+    /// ([`Self::copy_before`]). Where the push leaves the count the load
+    /// limit read behind, no count gives it up: the load limit's count
+    /// takes it all the same, ahead of the first count left
     /// ([`Self::keep_left`]).
     #[cfg(feature = "in-process")]
     fn lines_first(
@@ -9267,24 +9598,24 @@ impl Engine {
             let stood = readers(count).find_map(|at| read(standing, kept[at]?));
             stood.or_else(|| (0..standing.sent_credits.len()).find(read_under))
         };
-        let lined = |count: &usize| admitted.reads(&self.sent_credits[*count]);
-        for line in 0..counts {
-            let own = &self.sent_credits[line];
-            if !free(own) || !lined(&line) || finds(line, kept).is_some() {
+        let load_limited = |count: &usize| admitted.reads(&self.sent_credits[*count]);
+        for load_limit in 0..counts {
+            let own = &self.sent_credits[load_limit];
+            if !free(own) || !load_limited(&load_limit) || finds(load_limit, kept).is_some() {
                 continue;
             }
             let stood = self.read_before(standing, own);
-            // One count goes on with one: a second line's count that
+            // One count goes on with one: a second load limit's count that
             // read the same standing count takes a copy.
             let whole = |at: &usize| free(&standing.sent_credits[*at]);
             let Some(stood) = stood.filter(|at| whole(at) && !takes.contains(&Some(*at))) else {
                 continue;
             };
             let other = (0..counts).find(|&count| finds(count, kept) == Some(stood));
-            if other.is_some_and(|count| lined(&count)) {
+            if other.is_some_and(|count| load_limited(&count)) {
                 continue;
             }
-            takes[line] = Some(stood);
+            takes[load_limit] = Some(stood);
             let Some(other) = other else { continue };
             gives[other] = true;
             for at in readers(other) {
@@ -9308,32 +9639,32 @@ impl Engine {
     }
 
     /// The second walk of a keep's counts ([`Self::keep_from`]), where
-    /// this engine's document states a line and takes the place of one
-    /// that stated a line. `lone` are the places of its counts that
+    /// this engine's document states a load limit and takes the place of one
+    /// that stated a load limit. `lone` are the places of its counts that
     /// the walk before left with no standing count, and `left` those
     /// of the standing counts that none of its counts goes on with. A
-    /// count of `lone` that a line reads goes on with a count of
+    /// count of `lone` that a load limit reads goes on with a count of
     /// `left`, the first with the first, where both count each send
     /// whole under no time limit:
     /// the two differ in the report delay alone, which a read applies.
     /// So the count built reads the standing rows by its own delay, and
-    /// its line reads each earlier send there until that send ends, as
-    /// the line before read it. One count goes on with one: two counts
+    /// its load limit reads each earlier send there until that send ends, as
+    /// the load limit before read it. One count goes on with one: two counts
     /// of a document share no rows under two delays, as a read under
     /// the shorter lets go what the longer keeps.
     ///
     /// A count under a time limit took no end, so a push that lifts the
-    /// limit leaves nothing to go on with: its count takes a copy and
-    /// reads it as ended ([`Self::succeed_counts`]). So does a line's
-    /// count that finds none here where the standing document did not
-    /// state its line. Where a second line's count holds the count its
-    /// line read, the line's count takes a copy of that one and is told
-    /// each later word ([`Self::copy_before`]): where another line's
-    /// count keeps the settings before ([`Self::lines_first`]), and the
-    /// second of two where one count is left. A document held beside
+    /// limit leaves nothing to go on with: its count takes a copy and reads
+    /// it as ended ([`Self::succeed_counts`]). So does a load limit's count
+    /// that finds none here where the standing document did not state its
+    /// load limit. Where a second load limit's count holds the count its
+    /// load limit read, the load limit's count takes a copy of that one and
+    /// is told each later word ([`Self::copy_before`]): where another load
+    /// limit's count keeps the settings before ([`Self::lines_first`]), and
+    /// the second of two where one count is left. A document held beside
     /// its generation's whole one, for a profile a request names, keeps
-    /// from that one too. Its lines are that one's from its next step on
-    /// ([`Self::share_admitted`]), and the engine in force alone is told
+    /// from that one too. Its load limits are that one's from its next step
+    /// on ([`Self::share_admitted`]), and the engine in force alone is told
     /// a send: a count it goes on with here keeps no reader of its own.
     #[cfg(feature = "in-process")]
     fn keep_left(&mut self, standing: &Engine, lone: &[usize], left: &[usize]) {
@@ -9663,6 +9994,34 @@ impl Engine {
         self.rows_stand_by(|| self.pair_entry_of(facts), || false)
     }
 
+    /// Whether a front's own decision of the document stamps the age of
+    /// each row's report (`Live::of_front`): yes unless nothing it runs
+    /// can read one, which a document's build says of the stock stage
+    /// table ([`Engine::built`]). An engine made in code answers yes.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn reads_report_age(&self) -> bool {
+        self.front_rows.aged()
+    }
+
+    /// The two words a front's own decision keeps of a row, as the engine
+    /// holds them ready: one load where its reads are made
+    /// (`Live::of_front`), in the place of the load of the needs' word.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn front_rows(&self) -> RowWords {
+        self.front_rows
+    }
+
+    /// Says a front's two words on a row again: the needs' word of a count
+    /// of session keys as it stands now, and a row stamped the age of its
+    /// report where `aged`. Called behind each write of the needs, so the
+    /// byte a front loads never lags them.
+    #[cfg(feature = "in-process")]
+    fn rows_said(&mut self, aged: bool) {
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
+    }
+
     /// [`Self::rows_stand_under`] by the lookup of the decision's pair
     /// binding (`entry`), which is asked only where the document's pair
     /// bindings differ in their word.
@@ -9894,21 +10253,21 @@ impl Engine {
         self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
     }
 
-    /// [`Self::owes_sends_alone`] but for the lines of an admission:
-    /// whether a count of sends, with those lines where a binding turns an
-    /// admission on, is all that takes a word of a lease under the
-    /// document, which keeps no sample. The lines take two things of a
-    /// lease: its dispatch, by its worker and its size, and the end of what
-    /// a request they judged booked ([`Self::credit_admitted`]). A single
-    /// request whose binding names no admission books nothing, and neither
-    /// does one whose admission states limits alone. So the place one pick
-    /// decides for it holds no lease where the engine's own call asked:
-    /// its placement owes its send, and that send is counted to each tally
-    /// and then to the lines by its worker, as a dispatch is
+    /// [`Self::owes_sends_alone`] but for the load limits of an admission:
+    /// whether a count of sends, with those load limits where a binding
+    /// turns an admission on, is all that takes a word of a lease under the
+    /// document, which keeps no sample. The load limits take two things of
+    /// a lease: its dispatch, by its worker and its size, and the end of
+    /// what a request they judged booked ([`Self::credit_admitted`]). A
+    /// single request whose binding names no admission books nothing, and
+    /// neither does one whose admission states limits alone. So the place
+    /// one pick decides for it holds no lease where the engine's own call
+    /// asked: its placement owes its send, and that send is counted to each
+    /// tally and then to the load limits by its worker, as a dispatch is
     /// ([`Self::sent`]). A request that call decides with none made holds
-    /// no lease either, by the same send: the binding of such a place
-    /// names no admission. A request that call made keeps its lease beside
-    /// an admission, as a request whose admission states a line does.
+    /// no lease either, by the same send: the binding of such a place names
+    /// no admission. A request that call made keeps its lease beside an
+    /// admission, as a request whose admission states a load limit does.
     ///
     /// The word stands under a limit of tokens too ([`Self::trues_up`]):
     /// no limit charges a request whose binding names no admission, so no
@@ -9935,16 +10294,16 @@ impl Engine {
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
         let holding = self.sent_credits.iter().any(credits);
-        // An admission's lines take each send behind the tallies, out of
+        // An admission's load limits take each send behind the tallies, out of
         // line with them and on a road of their own.
-        let lines = self.seat_flags & ADMISSIONS != 0;
-        self.tells = match (lines, holding) {
+        let load_limits = self.seat_flags & ADMISSIONS != 0;
+        self.tells = match (load_limits, holding) {
             (false, false) => Tells::Whole,
             (false, true) => Tells::Holding,
             #[cfg(feature = "in-process")]
-            (true, false) => Tells::Lines,
+            (true, false) => Tells::LoadLimits,
             #[cfg(feature = "in-process")]
-            (true, true) => Tells::LinesHolding,
+            (true, true) => Tells::LoadLimitsHolding,
             // No build without the engine over worker lists turns an
             // admission on.
             #[cfg(not(feature = "in-process"))]
@@ -9956,14 +10315,14 @@ impl Engine {
                 }
             }
         };
-        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !lines;
+        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
     /// pair's decode at its issue too, under the lease that dispatch holds
     /// the pair to (`Engine::decode_issued`). Under an admission that
-    /// states a line a request's end is taken too, in either mode: a send
-    /// leaves the count its lines read where its request ends
+    /// states a load limit a request's end is taken too, in either mode: a send
+    /// leaves the count its load limits read where its request ends
     /// (`Engine::send_ended`). Under an admission that holds requests a
     /// release is taken too: a request given up ahead of its send books
     /// its part no more ([`admission::Admitted::unbook`]).
@@ -9995,8 +10354,8 @@ impl Engine {
         self.with_counts(self.hears)
     }
 
-    /// [`Self::with_sends`] but for a limit's true-up: `hears` with what
-    /// the counts of sends and a hold's lines take.
+    /// [`Self::with_sends`] but for a rate limit's true-up: `hears` with what
+    /// the counts of sends and a hold's load limits take.
     fn with_counts(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
             return hears;
@@ -10004,7 +10363,7 @@ impl Engine {
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_lines() {
+            let hears = if admitted.has_load_limits() {
                 hears.with(EventKind::Completed)
             } else {
                 hears
@@ -10583,8 +10942,8 @@ impl Engine {
     }
 
     /// What a host must feed, as rows: one for each model glob the bindings
-    /// write and each phase with something to feed, in the bindings' order
-    /// (design 5.1's needs summary). A row is an obligation and not the
+    /// write and each phase with something to feed, in the bindings' order.
+    /// A row is an obligation and not the
     /// lookup: a host that feeds, for a model and a phase, every row whose
     /// glob matches the model feeds what any decision of that model and
     /// phase reads ([`Self::needs_for`]), and copies neither the bindings'
@@ -12032,22 +12391,24 @@ impl Engine {
                 // drawn: each row of the worker is found by its id, read
                 // where the draw did not keep it, and asked the draw's
                 // test.
-                let kept = &scratch.single.kept;
+                let single = &scratch.single;
+                let kept = &single.kept;
                 let stands = if pick.trace.drew_first() {
                     let of_owner = fixed.iter().filter(|head| head.id == owner);
                     of_owner
                         .filter_map(|head| {
                             let row = rows.get_mut(head.position as usize)?;
-                            if !kept.contains(&head.position) {
+                            if !single.keeps(head.position) {
                                 once(head, row);
                             }
                             Some(*row)
                         })
                         .find(keeps)
                 } else {
-                    kept.iter()
-                        .map(|&row| rows[row as usize])
-                        .find(|row| row.id == owner)
+                    single.first_kept(|row| {
+                        let row = rows[row as usize];
+                        (row.id == owner).then_some(row)
+                    })
                 };
                 if let Some(row) = stands {
                     if Self::at_cap(rule, &row) {
@@ -12775,7 +13136,7 @@ impl Engine {
         )
     }
 
-    /// A keyed decision under a sessions rule (design 4.6 and the host's
+    /// A keyed decision under a sessions rule (design 6 and the host's
     /// keyed path before it): the profile's filters narrow the pool; the
     /// key's preferred pin, or its failover when the preferred one is
     /// unroutable, is the decision while it is under the in-flight cap; a pin
@@ -12886,8 +13247,7 @@ impl Engine {
         let owner = pins
             .iter()
             .filter(|p| **p != WorkerId(0))
-            .find_map(|p| buf.kept.iter().find(|&&i| candidates[i as usize].id == *p))
-            .copied();
+            .find_map(|p| buf.kept_where(|i| candidates[i as usize].id == *p));
         if let Some(i) = owner {
             let c = &candidates[i as usize];
             if Self::at_cap(rule, c) {
@@ -12910,7 +13270,7 @@ impl Engine {
             targets.by_rule(rule.rule_placed);
             let mut trace = Trace {
                 profile: index,
-                survivors: Survivors::counted(buf.kept.len() as u32),
+                survivors: buf.survivors(),
                 seed: facts.seed,
                 generation: pool.generation,
                 ..Trace::default()
@@ -12973,10 +13333,8 @@ impl Engine {
                     // A rule with no cap asks no walk for the pin's row.
                     let capped = rule.inflight_cap != 0
                         && buf
-                            .kept
-                            .iter()
-                            .find(|&&i| candidates[i as usize].id == first)
-                            .is_some_and(|&i| Self::at_cap(rule, &candidates[i as usize]));
+                            .kept_where(|i| candidates[i as usize].id == first)
+                            .is_some_and(|i| Self::at_cap(rule, &candidates[i as usize]));
                     if capped {
                         if let Some(handed) = self.hand_on::<KEPT>(
                             profile, index, rule, placing, facts, pool, set, cx, buf, all_vetoed,
@@ -13029,11 +13387,7 @@ impl Engine {
                             scratch.sessions_found.standing = held;
                             scratch.sessions_found.stood = true;
                         }
-                        if let Some(&i) = buf
-                            .kept
-                            .iter()
-                            .find(|&&i| candidates[i as usize].id == owner)
-                        {
+                        if let Some(i) = buf.kept_where(|i| candidates[i as usize].id == owner) {
                             let c = &candidates[i as usize];
                             if owner != first {
                                 pick.targets.lead(Target {
@@ -13156,7 +13510,7 @@ impl Engine {
                     // The fold's pass asks for the buffers' room first, as
                     // the whole pass's does.
                     buf.reserve(candidates.len());
-                    keep_folded(tests, facts, candidates, cx, &mut buf.kept)
+                    buf.keep_folded(tests, facts, candidates, cx)
                 })
         } else {
             // A side's fold, asked as the side's own run asks it
@@ -13249,7 +13603,7 @@ impl Engine {
             }
             let taken = pick.targets.first().map(|target| target.id);
             let under_the_cap = |id: WorkerId| {
-                buf.kept.iter().any(|&k| {
+                buf.any_kept(|k| {
                     let c = &candidates[k as usize];
                     c.id == id && !Self::at_cap(rule, c)
                 })
@@ -13357,8 +13711,9 @@ impl Engine {
     /// ([`Set::plain`]), whose request with no session value never draws:
     /// its sessions rotate through the survivors, as that request does.
     ///
-    /// The rows drawn stand in `buf.before_soft`, which nothing reads behind
-    /// the filters: `buf.kept` stays the survivors, which the callers read.
+    /// The rows drawn stand where a soft filter's rows stood
+    /// ([`Buffers::drawn`]), which nothing reads behind the filters: the
+    /// rows kept stay the survivors, which the callers read.
     /// A picker that takes turns draws by its rotation and reads no value of
     /// the seed's stream, so the stages are handed the request's own seed.
     /// The profile is read here, by the index, as [`run_drawn`] reads it.
@@ -13385,12 +13740,6 @@ impl Engine {
             return None;
         }
         let (profile, tests) = (&self.profiles[at], self.row_tests[at]);
-        let Buffers {
-            kept,
-            before_soft: drawn,
-            ..
-        } = buf;
-        drawn.clear();
         // A row the draw takes passes two tests, and neither says the other.
         // The draw's own, as a request with no session value is asked it:
         // the profile's fold where the build made one, else a call a
@@ -13405,19 +13754,15 @@ impl Engine {
         // draw asks beside a fold that holds the health filter, is not
         // asked again beside the fold: that filter asked it in the pass,
         // under these constraints, and no row it kept is under the mask.
-        // The survivors name a row once, so as many as the rows is every row.
-        let all = kept.len() == candidates.len();
-        let mut keeps = |row: &Candidate| {
-            let passes = match tests {
-                Some(tests) => tests.keeps(facts, row, cx),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-            };
-            let at = candidates.element_offset(row);
-            passes && (all || at.is_some_and(|at| kept.contains(&(at as u32))))
+        // The buffers ask the second test, and clear the rows drawn first
+        // ([`Buffers::draw_turn`]).
+        let passes = |row: &Candidate| match tests {
+            Some(tests) => tests.keeps(facts, row, cx),
+            None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
         };
         let mut draw = Draw::new(facts.seed);
         let picker = &profile.picker;
-        let drew = picker.draw_first(facts, pool, candidates, &mut keeps, drawn, &mut draw);
+        let drew = buf.draw_turn(&**picker, facts, pool, candidates, passes, &mut draw);
         // Asked on both arms: the stages behind a draw that keeps nobody are
         // handed the request's own seed too.
         debug_assert_eq!(draw.state(), facts.seed, "a turn reads no drawn value");
@@ -13429,7 +13774,7 @@ impl Engine {
         picker.order_drawn(
             facts,
             candidates,
-            &buf.before_soft,
+            buf.drawn(),
             buf.scores(),
             band,
             &mut targets,
@@ -13438,15 +13783,8 @@ impl Engine {
             return None;
         }
         // The pass ran before the draw: its survivors are counted.
-        let mut trace = trace_drawn(
-            index,
-            facts,
-            pool,
-            candidates,
-            &buf.before_soft,
-            buf.traced(),
-        );
-        trace.survivors = Survivors::counted(buf.kept.len() as u32);
+        let mut trace = trace_drawn(index, facts, pool, candidates, buf.drawn(), buf.traced());
+        trace.survivors = buf.survivors();
         Some(Decision::Pick(Pick {
             targets,
             trace,

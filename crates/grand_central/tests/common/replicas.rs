@@ -116,9 +116,9 @@ pub enum Lease<'a> {
 
 /// A new folder for a case's lease file, removed with the value. A lease
 /// file's write returns once the file and its folder are synced, and a case
-/// that elects under a renew deadline a fifth of the design's loses its
-/// leader's fence to one sync that a busy filesystem holds past that
-/// deadline. Such a case holds the election's order, not a filesystem's
+/// that elects loses its leader's fence to a sync that a busy filesystem
+/// holds past the renew deadline, the design's own as well as a fifth of
+/// it. Such a case holds the election's order, not a filesystem's
 /// speed: its folder stands in memory where the host has a place for one
 /// (`/dev/shm`), and a sync there waits on nothing. A host with none gets a
 /// folder under the temp folder, and its syncs stay in the case's clock.
@@ -574,17 +574,17 @@ impl Replica {
                 .map_err(|_| "no answer".to_owned())?
                 .map_err(|status| format!("{:?}", status.code()))?
                 .into_inner();
-        let hello = Hello {
-            gateway_id: gateway.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = gateway.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = term_floor;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .map_err(|_| "the stream closed".to_owned())?;

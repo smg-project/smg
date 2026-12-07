@@ -649,6 +649,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // A bare JSON list of calls, or content; no thought.
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-1b-fc-r", GenerationPrompt::Plain),
     // Command: the prompt ends at the turn opener and the model writes each part's markers itself;
     // Command R v01's template has none of them, and its answer stands bare.
     (
@@ -2171,11 +2172,6 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
         "nvidia-nemotronlabs-ai-for-media-sports-basketball",
         "parse/content-with-marker-in-code-fence",
     ),
-    // bellwether's hand-written set for Step-5-Preview holds the content cases alone (the two content
-    // probes and the turn with the switch off): its reference rejected the fourteen other common
-    // probes, the reasoning and fence probes among them.
-    ("step-5-preview", "parse/reasoning-with-marker-text"),
-    ("step-5-preview", "parse/content-with-marker-in-code-fence"),
 ];
 
 /// The reasoning probe: its reasoning holds a `</think>`, which every table with that marker

@@ -475,9 +475,24 @@ fn follows_the_opener(opener: u8, byte: u8) -> bool {
     matches!((opener, byte), (b'{', b'"' | b'}') | (b'[', b'{' | b']'))
 }
 
-/// The engine's finish reason as Symphony takes it.
-pub(crate) fn engine_finish(reason: &str) -> EngineFinish {
+/// The engine's finish reason as Symphony takes it, beside the matched stop the client is told
+/// (the stop decoder's, else the engine's). A matched string is a stop sequence of the
+/// request's, and its `stop` reaches Symphony as another finish than the model's own,
+/// `Other("stop")`, since a stop sequence never completes a call: a table's stop row closes the
+/// call it finds open at the model's stop alone (`symphony::Format::closes_at_stop`). A matched
+/// token id is the model's stop, with one exception this reads wrong: a single-token stop string
+/// that the gateway forwards to the engine as a stop id (`resolve_string_stops`, for SGLang and
+/// the token-only wires) comes back as that id, and reads as a stop sequence only where the stop
+/// decoder matched its text first; a special token `skip_special_tokens` hides reads as the
+/// model's stop. The API's reason is `stop` either way.
+pub(crate) fn engine_finish(
+    reason: &str,
+    matched_stop: Option<&serde_json::Value>,
+) -> EngineFinish {
     match reason {
+        "stop" if matched_stop.is_some_and(serde_json::Value::is_string) => {
+            EngineFinish::Other(reason.to_string())
+        }
         "stop" => EngineFinish::Stop,
         "length" => EngineFinish::Length,
         "abort" => EngineFinish::Abort,

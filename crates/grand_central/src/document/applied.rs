@@ -20,7 +20,7 @@ use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        Admission, AdmissionLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
+        Admission, AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
         OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
@@ -463,7 +463,7 @@ impl AppliedSpec {
     ///
     /// Each one's document takes this generation's admissions as well
     /// ([`Engine::share_admitted`]): a request that names its profile is
-    /// judged over the lines every request of its binding reads, and is
+    /// judged over the load limits every request of its binding reads, and is
     /// held by them.
     ///
     /// A document that kept another object for a profile is let go, and a
@@ -872,12 +872,13 @@ impl AppliedSpec {
     }
 
     /// Whether an admission of this generation that is on states a limit
-    /// of tokens, decided when the document was applied: a budget that a
-    /// request is charged against by the size of its body. A host that
-    /// hands the engine less than a body as the prompt states that size
-    /// apart (`Stated::sized`) for every request while this generation
-    /// stands, and reads a body that it would send on unread. An admission
-    /// no binding names counts too.
+    /// of tokens, decided when the document was applied: a budget of
+    /// tokens of every kind together, or of one kind. A request is charged
+    /// against it by the size of its body, and by its end's counts. A host
+    /// that hands the engine less than a body as the prompt states that
+    /// size apart (`Stated::sized`) for every request while this
+    /// generation stands, and reads a body that it would send on unread.
+    /// An admission no binding names counts too.
     ///
     /// A host that counts no limit holds no such generation: its
     /// validator refuses an admission that is on and states a limit.
@@ -955,10 +956,10 @@ impl AppliedSpec {
 }
 
 /// Whether one of `admissions` is on and states a limit of tokens: a limit
-/// that writes `tokens_per_minute`.
+/// that writes `tokens_per_minute`, or the budget of one kind of token.
 fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
-    let of_tokens = |limit: &AdmissionLimit| limit.tokens_per_minute.is_some();
-    admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
+    let of_tokens = AdmissionRateLimit::counts_tokens;
+    admissions.any(|admission| admission.enabled && admission.rate_limits.iter().any(of_tokens))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
-use aho_corasick::{AhoCorasick, Input};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, Input};
 use anyhow::Result;
 
 use crate::{
@@ -148,13 +148,7 @@ impl StopRules {
         let aho_corasick = if patterns.is_empty() {
             None
         } else {
-            // AhoCorasick::new is infallible for non-empty, pre-filtered string patterns.
-            // Failure would indicate a bug in the Aho-Corasick library itself.
-            #[expect(
-                clippy::expect_used,
-                reason = "AhoCorasick::new with pre-filtered non-empty &str patterns is practically infallible"
-            )]
-            Some(AhoCorasick::new(&patterns).expect("Failed to build Aho-Corasick automaton"))
+            Some(stop_automaton(&patterns))
         };
 
         let mut starts = [0; 4];
@@ -177,6 +171,37 @@ impl StopRules {
             visible_stop_ids: StopIds::new(&visible_stop_tokens),
         }
     }
+}
+
+/// The stop bytes in all up to which the automaton is the kind the library
+/// chooses: for a few sequences a DFA, which holds about one row a stop byte,
+/// each row as wide as the byte classes of the sequences rounded up to a power
+/// of two (at most 256 entries). The stop lists of most requests are a few
+/// short sequences, far under it.
+const CHOSEN_KIND_STOP_BYTES: usize = 256;
+
+/// The automaton over `patterns`: up to [`CHOSEN_KIND_STOP_BYTES`] in all,
+/// the kind `AhoCorasick::new` chooses; past it, a contiguous NFA, whose size
+/// follows the bytes of the patterns whatever byte values they hold. Where a
+/// build runs out of state ids, the noncontiguous NFA is built, as the
+/// automatic choice of the library builds it there. Every kind finds the same
+/// matches.
+#[expect(
+    clippy::expect_used,
+    reason = "the noncontiguous NFA of pre-filtered non-empty patterns fails only where AhoCorasick::new fails"
+)]
+fn stop_automaton(patterns: &[String]) -> AhoCorasick {
+    let stop_bytes: usize = patterns.iter().map(String::len).sum();
+    let kind = (stop_bytes > CHOSEN_KIND_STOP_BYTES).then_some(AhoCorasickKind::ContiguousNFA);
+    AhoCorasick::builder()
+        .kind(kind)
+        .build(patterns)
+        .or_else(|_| {
+            AhoCorasick::builder()
+                .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+                .build(patterns)
+        })
+        .expect("Failed to build Aho-Corasick automaton")
 }
 
 /// Decoder that handles stop sequences
@@ -691,7 +716,9 @@ impl StopIds {
 mod tests {
     use std::{collections::HashSet, sync::Arc};
 
-    use super::{SequenceDecoderStep, StopIds, INLINE_STOP_IDS};
+    use aho_corasick::{AhoCorasick, AhoCorasickKind};
+
+    use super::{SequenceDecoderStep, StopIds, StopRules, INLINE_STOP_IDS};
     use crate::{
         mock::MockTokenizer, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
@@ -1456,5 +1483,42 @@ mod tests {
         assert!(matches!(ids, StopIds::Heap(_)));
         assert!(ids.contains(0) && ids.contains(INLINE_STOP_IDS as u32 * 10));
         assert!(!ids.contains(5));
+    }
+
+    #[test]
+    fn the_stop_automaton_is_bounded_by_the_stop_bytes() {
+        let automaton = |stops: &[String]| {
+            let config = stops
+                .iter()
+                .fold(StopSequenceConfig::default(), |config, stop| {
+                    config.with_stop_sequence(stop.as_str())
+                });
+            let rules = StopRules::new(config);
+            let matcher = rules.matcher.as_deref().expect("non-empty stop sequences");
+            matcher.automaton.clone()
+        };
+        // Every character below U+00C0: 256 bytes of UTF-8 text that hold 193 byte values.
+        let block: String = (0..0xc0).filter_map(char::from_u32).collect();
+        assert_eq!(block.len(), 256);
+
+        let chosen = AhoCorasick::new([block.as_str()]).expect("one stop sequence");
+        assert_eq!(
+            automaton(std::slice::from_ref(&block)).kind(),
+            chosen.kind()
+        );
+        assert_eq!(
+            automaton(&[format!("{block}0")]).kind(),
+            AhoCorasickKind::ContiguousNFA
+        );
+
+        let stops: Vec<String> = (0..4)
+            .map(|index| format!("{index}{}", block.repeat(3)))
+            .collect();
+        let stop_bytes: usize = stops.iter().map(String::len).sum();
+        let automaton_bytes = automaton(&stops).memory_usage();
+        assert!(
+            automaton_bytes <= 64 * stop_bytes,
+            "{automaton_bytes} bytes of automaton for {stop_bytes} stop bytes"
+        );
     }
 }

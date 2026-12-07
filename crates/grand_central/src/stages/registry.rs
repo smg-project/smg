@@ -1,4 +1,4 @@
-//! The stages a build knows by name (design 4.5): the stock build's
+//! The stages a build knows by name (design 3.5): the stock build's
 //! filters, scorers and pickers, and the ones a host adds in code. A
 //! document names a stage; the validator resolves every name here, once,
 //! when the document becomes an engine. No decision reads the catalog.
@@ -511,8 +511,9 @@ type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 /// here later asks nothing of a host that was written before it.
 pub trait Callers: Send + Sync {
     /// Why no request of this host is of the tenant `id`. The validator
-    /// asks it of a binding's `match.tenant` and of each entry of a
-    /// canary's `tenants`.
+    /// asks it of a binding's `match.tenant`, of each entry of a canary's
+    /// `tenants`, and of each id of the document's own `tenants`. The key
+    /// `"*"` of that section names no tenant, and is not asked.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
         None
     }
@@ -601,6 +602,10 @@ impl StageRegistry {
     /// no tenant such a binding, or such a canary, would take no request.
     /// Over any other it also refuses a limit by tenant of an admission
     /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// A document's `tenants`, which states a tenant's highest priority
+    /// band, is taken over a catalog that says this word and the band's
+    /// ([`Self::stating_priorities`]). Over any other the section is
+    /// refused as not in this build: no band would be cut.
     /// The word is said of every plan the host places: a pair's request
     /// and an encode request state their tenant as a single request does,
     /// and a `pd-pair` or an `epd` binding matches by it.
@@ -630,9 +635,10 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero. The word is said of every plan the host places, a pair's
-    /// request and an encode request too: a `pd-pair` or an `epd` binding
-    /// matches by the band.
+    /// zero. A document's `tenants` needs this word beside the tenant's
+    /// ([`Self::stating_tenants`]). The word is said of every plan the
+    /// host places, a pair's request and an encode request too: a
+    /// `pd-pair` or an `epd` binding matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its
@@ -854,7 +860,7 @@ impl StageRegistry {
     /// ([`AppliedSpec::key_sources_for`]).
     ///
     /// The validator takes a routing key in such a document over this
-    /// catalog too, on a binding of one profile. Over any other it refuses
+    /// catalog too, on a binding of any plan. Over any other it refuses
     /// the key as not in this build, by its own path.
     ///
     /// The standalone controller says the word of itself, over every
@@ -1044,16 +1050,19 @@ impl StageRegistry {
     /// request themselves
     /// and take the estimate ahead of the request's binding, once a call,
     /// from the list the request is lent. So their sum says the word
-    /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:
-    /// a host with a maker of its own states no estimate.
+    /// ([`Self::asking_by_placing_calls`]). One host says it by itself:
+    /// the standalone controller, which takes the estimate where it
+    /// decides a single request's frame. Any other host with a maker of
+    /// its own states no estimate.
     ///
     /// The validator takes over this catalog a binding that matches by the
-    /// estimate (`match.uncached_tokens`), on a binding of the `single`
-    /// plan or of the `pd-pair` plan: a pair is estimated over its prefill
-    /// list. Over any other it refuses the field as not in this build, by
-    /// its path: under a host that states no estimate such a binding would
-    /// take no request, or every one. So it does over the standalone
-    /// controller's catalog, whose requests are made of frames
+    /// estimate (`match.uncached_tokens`), of any plan: a pair is estimated
+    /// over its prefill list, and so is an encode request, over the
+    /// prefill list of its three. Over any other it refuses the field as
+    /// not in this build, by its path: under a host that states no
+    /// estimate such a binding would take no request, or every one. Over
+    /// the catalog of a host whose requests are made of frames it takes
+    /// the field on a binding of the plan `single` alone
     /// (`Self::stating_places_by_frames`, in a build with the `controller`
     /// feature).
     #[cfg(any(test, feature = "in-process"))]
@@ -1157,11 +1166,16 @@ impl StageRegistry {
     /// word of the deciding profile's places off with it: no frame states
     /// a canary profile's.
     ///
-    /// It takes the word of a request's estimated uncached tokens off too
+    /// It says the word of a request's estimated uncached tokens with it
     /// (`Self::estimating_uncached_tokens`, in a build with the
-    /// `in-process` feature): a decision made for a frame takes no
-    /// estimate yet. So the validator refuses over this catalog a binding
-    /// that matches by the estimate, by the field's path.
+    /// `in-process` feature), whatever the catalog it was handed says. No
+    /// frame carries an estimate. Such a host takes it where it decides a
+    /// single request's frame: of the frame's block hashes, over its own
+    /// list and its own index of cache events. So the validator takes over
+    /// this catalog a match by the estimate on a binding of the plan
+    /// `single`. It refuses the field on a binding of any other plan, by
+    /// the field's path: no pair's frame and no encode request's is
+    /// estimated.
     ///
     /// Two bindings of one model that read the ring by two rules stand
     /// over this catalog, in a document that matches by a fact of the
@@ -1173,11 +1187,19 @@ impl StageRegistry {
     /// own text, a frame that names a profile states that place alone. The
     /// validator takes them as over a catalog that lends no ring, which
     /// the controller's says.
+    ///
+    /// The estimate is the one fact that the two ends do not share: a
+    /// frame is made where none is taken, or another one. Its key, its
+    /// ring places and the profile it names were read there, off the
+    /// binding that its whole prompt finds. So the validator holds over
+    /// this catalog each two bindings that the estimate tells apart to one
+    /// key and to one reading of the ring, and lets no request name its
+    /// profile on either.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;
         self.states_deciding_places = false;
-        self.estimates_uncached_tokens = false;
+        self.estimates_uncached_tokens = true;
         self
     }
 
@@ -1541,7 +1563,7 @@ fn find<'a, T: ?Sized, B, F>(
 /// name, whether it issues session ids, whether it holds a binding's
 /// labels, whether it finds a pair's binding by its request, whether it
 /// hands a later decode its pair's first decision and whether its load
-/// reports restate an admission's lines. A factory has nothing to print.
+/// reports restate an admission's load limits. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")

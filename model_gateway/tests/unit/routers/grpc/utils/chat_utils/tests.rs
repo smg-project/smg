@@ -974,6 +974,146 @@ fn the_template_value_leaves_long_media_text_out() {
     assert!(allocated < 1 << 20, "{allocated} bytes allocated");
 }
 
+/// Text beside longer media text is copied once, into the template value:
+/// the media text stays out of the value and the text is not copied twice.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn text_beside_longer_media_text_is_copied_once() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(768 << 10);
+    let url = format!("data:image/png;base64,{}", "A".repeat(1 << 20));
+    let messages = vec![ChatMessage::User {
+        ext: Default::default(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text { text: text.clone() },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: url.into(),
+                    detail: None,
+                    max_long_side_pixel: None,
+                },
+            },
+        ]),
+        name: None,
+    }];
+    let mut result = Vec::new();
+    let allocated = bytes_allocated_during(|| {
+        result = process_content_format_with_order(
+            &messages,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        result[0]["content"],
+        json!([{"type": "text", "text": text}, {"type": "image"}])
+    );
+    assert!(
+        allocated < text.len() as u64 * 5 / 4,
+        "{allocated} bytes allocated for {} bytes of text",
+        text.len()
+    );
+}
+
+/// A message whose long media text stays out of the template value has the
+/// value it serializes to with the text of each media part emptied, for
+/// every role that takes a parts list and every kind of part.
+#[test]
+fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
+    let long = Arc::new(format!(
+        "data:image/png;base64,{}",
+        "A".repeat(MEDIA_TEXT_LEFT_OUT)
+    ));
+    let parts = |emptied: bool| {
+        let media = || {
+            if emptied {
+                Arc::default()
+            } else {
+                long.clone()
+            }
+        };
+        vec![
+            ContentPart::Text {
+                text: "question".to_string(),
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: media(),
+                    detail: Some("high".to_string()),
+                    max_long_side_pixel: Some(512),
+                },
+            },
+            ContentPart::AudioUrl {
+                audio_url: AudioUrl { url: media() },
+            },
+            ContentPart::InputAudio {
+                input_audio: InputAudio {
+                    data: media(),
+                    format: "wav".to_string(),
+                },
+            },
+            ContentPart::VideoUrl {
+                video_url: VideoUrl {
+                    url: media(),
+                    detail: None,
+                    fps: Some(2.0),
+                    max_long_side_pixel: None,
+                },
+            },
+            ContentPart::Refusal {
+                refusal: "no".to_string(),
+            },
+            ContentPart::Unknown(serde_json::Map::from_iter([
+                ("type".to_string(), json!("custom")),
+                ("weight".to_string(), json!(1)),
+            ])),
+        ]
+    };
+    let roles = |emptied: bool| {
+        let content = || MessageContent::Parts(parts(emptied));
+        vec![
+            ChatMessage::System {
+                content: content(),
+                name: Some("system".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::User {
+                content: content(),
+                name: Some("user".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::Tool {
+                content: content(),
+                tool_call_id: "call_1".to_string(),
+            },
+            ChatMessage::Developer {
+                content: content(),
+                name: None,
+                ext: Default::default(),
+            },
+            ChatMessage::Root {
+                content: content(),
+                name: None,
+                current_date: Some("2026-01-01".to_string()),
+                current_location: Some("here".to_string()),
+            },
+        ]
+    };
+    for (message, emptied) in roles(false).iter().zip(roles(true)) {
+        let value = without_media_text(message)
+            .expect("long media text is left out")
+            .expect("a value");
+        assert_eq!(value, serde_json::to_value(&emptied).unwrap());
+    }
+}
+
 /// The OpenAI format writes each media part's placeholder where the part
 /// sits and leaves every other part in the message's value: a text part
 /// reaches the template uncopied, so the transform allocates the
@@ -3676,6 +3816,34 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
             .unwrap_or_else(|| panic!("no text: {turn}"));
         assert!(text.contains("first") && text.contains("second"), "{turn}");
     }
+}
+
+/// A tool result of text parts alone reaches a renderer of the openai content
+/// format as its parts: a template's render joins them (the tokenizer crate),
+/// and a native renderer reads them by its own rule; under the string format
+/// the parts are one text, joined by a newline.
+#[test]
+fn a_tool_result_of_text_parts_reaches_the_renderer_as_its_parts() {
+    let parts = json!([
+        {"type": "text", "text": "Sunny, "},
+        {"type": "text", "text": "21 C"}
+    ]);
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": parts.clone()},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "tool", "tool_call_id": "call_2", "content": [
+            {"type": "text", "text": "you see"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+        ]}
+    ]))
+    .unwrap();
+    let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
+    assert_eq!(turns[1]["content"][1]["text"], json!("21 C"));
+    assert!(turns[0]["content"].is_array(), "{}", turns[0]);
+    assert!(turns[2]["content"].is_array(), "{}", turns[2]);
+    let turns =
+        process_content_format(&messages[..2], ChatTemplateContentFormat::String, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
 }
 
 /// A root message reaches the template with its date and its location beside

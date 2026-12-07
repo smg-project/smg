@@ -8,7 +8,7 @@ use super::*;
 
 /// A limit by `by` in `enforce`, of `requests` requests and `tokens`
 /// tokens a minute, in a host that holds the whole of them.
-fn enforcing(by: LimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
+fn enforcing(by: RateLimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
     Limit::new(by, requests, tokens, 1.0).enforcing(true)
 }
 
@@ -36,7 +36,7 @@ fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
 #[test]
 fn a_limit_that_enforces_refuses_the_request_it_has_no_room_for() {
     // Six requests a minute: one comes back every ten seconds.
-    let limits = [enforcing(LimitBy::Admission, Some(6), None)];
+    let limits = [enforcing(RateLimitBy::Admission, Some(6), None)];
     for _ in 0..6 {
         assert_eq!(
             judge(&limits, NOBODY, 10, MINUTE),
@@ -71,7 +71,7 @@ fn a_limit_that_enforces_refuses_the_request_it_has_no_room_for() {
 #[test]
 fn a_request_over_a_whole_budget_is_told_that_no_retry_helps() {
     // A hundred tokens a minute.
-    let limits = [enforcing(LimitBy::Admission, None, Some(100))];
+    let limits = [enforcing(RateLimitBy::Admission, None, Some(100))];
     assert_eq!(
         judge(&limits, NOBODY, 101, MINUTE),
         Some(0),
@@ -108,8 +108,8 @@ fn a_request_over_a_whole_budget_is_told_that_no_retry_helps() {
 fn the_limits_that_enforce_answer_together_and_a_refused_request_charges_none() {
     // Three requests a minute for the admission, twenty tokens a tenant.
     let limits = [
-        enforcing(LimitBy::Admission, Some(3), None),
-        enforcing(LimitBy::Tenant, None, Some(20)),
+        enforcing(RateLimitBy::Admission, Some(3), None),
+        enforcing(RateLimitBy::Tenant, None, Some(20)),
     ];
     let (a, b, c) = (tenant(1), tenant(2), tenant(3));
     assert_eq!(judge(&limits, a, 10, MINUTE), None);
@@ -151,10 +151,10 @@ fn a_limit_that_does_not_enforce_judges_behind_those_that_do() {
     // enforced, twenty-five tokens a tenant are counted, and so are a
     // hundred requests a minute, which no request of the case lacks.
     let limits = [
-        Limit::new(LimitBy::Admission, Some(1), None, 1.0),
-        enforcing(LimitBy::Admission, None, Some(30)),
-        Limit::new(LimitBy::Tenant, None, Some(25), 1.0),
-        Limit::new(LimitBy::Admission, Some(100), None, 1.0),
+        Limit::new(RateLimitBy::Admission, Some(1), None, 1.0),
+        enforcing(RateLimitBy::Admission, None, Some(30)),
+        Limit::new(RateLimitBy::Tenant, None, Some(25), 1.0),
+        Limit::new(RateLimitBy::Admission, Some(100), None, 1.0),
     ];
     let (a, b) = (tenant(1), tenant(2));
     assert_eq!(judge(&limits, a, 10, MINUTE), None);
@@ -231,8 +231,8 @@ fn a_limit_that_does_not_enforce_judges_behind_those_that_do() {
 fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_that_enforces() {
     // One request a minute a tenant, three for the admission.
     let limits = [
-        enforcing(LimitBy::Tenant, Some(1), None),
-        enforcing(LimitBy::Admission, Some(3), None),
+        enforcing(RateLimitBy::Tenant, Some(1), None),
+        enforcing(RateLimitBy::Admission, Some(3), None),
     ];
     assert_eq!(judge(&limits, NOBODY, 0, MINUTE), None);
     assert_eq!(judge(&limits, NOBODY, 0, MINUTE), None);
@@ -261,7 +261,7 @@ fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_that_enforces() {
 #[test]
 fn a_new_tenant_past_the_bound_passes_a_limit_that_enforces_uncounted() {
     // One request and five tokens a minute a tenant.
-    let limits = [enforcing(LimitBy::Tenant, Some(1), Some(5))];
+    let limits = [enforcing(RateLimitBy::Tenant, Some(1), Some(5))];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
         assert_eq!(judge(&limits, tenant(number), 0, MINUTE), None);
@@ -290,11 +290,11 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
     let (mut with_room, mut without) = (0, 0);
     for (requests, tokens) in [(Some(3), None), (None, Some(20)), (Some(3), Some(20))] {
         // At a share of a half: a request and a half, and ten tokens.
-        let budget = Budget::of([requests, tokens], 0.5);
+        let budget = Budget::of([requests, tokens, None, None, None], 0.5);
         for halves in 0..=4_u32 {
             for quarters in 0..=44_u32 {
                 for asked in [0.0, 0.25, 1.0, 9.75, 10.0, 10.25] {
-                    let stood = Counter {
+                    let stood = Counter::<PLAIN> {
                         spent: [f64::from(halves) / 2.0, f64::from(quarters) / 4.0],
                         refilled_at: 0,
                     };
@@ -329,8 +329,8 @@ fn the_limits_of_one_request_are_held_together_at_many_threads() {
     // A thousand requests a minute for the admission, two hundred a
     // tenant. Eight tenants ask four hundred each, at one instant.
     let limits = [
-        enforcing(LimitBy::Admission, Some(1_000), None),
-        enforcing(LimitBy::Tenant, Some(200), None),
+        enforcing(RateLimitBy::Admission, Some(1_000), None),
+        enforcing(RateLimitBy::Tenant, Some(200), None),
     ];
     let passed: usize = thread::scope(|scope| {
         let asking = |number: u64| {
@@ -375,12 +375,12 @@ fn the_limits_of_one_request_are_held_together_at_many_threads() {
 /// request on, and one that enforced is counted again.
 #[test]
 fn a_limit_takes_its_documents_mode_and_keeps_what_was_spent() {
-    let standing = [Limit::new(LimitBy::Admission, Some(2), None, 1.0)];
+    let standing = [Limit::new(RateLimitBy::Admission, Some(2), None, 1.0)];
     for _ in 0..3 {
         assert_eq!(judge(&standing, NOBODY, 0, MINUTE), None, "counted alone");
     }
     assert_eq!(read(&standing), [([2, 0, 1, 0, 0], 1)]);
-    let enforced = [enforcing(LimitBy::Admission, Some(2), None)];
+    let enforced = [enforcing(RateLimitBy::Admission, Some(2), None)];
     enforced[0].succeed(&standing[0]);
     assert_eq!(
         judge(&enforced, NOBODY, 0, MINUTE),
@@ -388,7 +388,7 @@ fn a_limit_takes_its_documents_mode_and_keeps_what_was_spent() {
         "what was spent is spent"
     );
     assert_eq!(read(&enforced), [([2, 1, 1, 0, 0], 1)], "the counts go on");
-    let again = [Limit::new(LimitBy::Admission, Some(2), None, 1.0)];
+    let again = [Limit::new(RateLimitBy::Admission, Some(2), None, 1.0)];
     again[0].succeed(&enforced[0]);
     assert_eq!(judge(&again, NOBODY, 0, MINUTE), None);
     assert_eq!(read(&again), [([2, 1, 2, 0, 0], 1)]);

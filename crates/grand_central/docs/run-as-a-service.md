@@ -26,7 +26,8 @@ Both gateways follow one worker list, and the controller counts the requests it 
 With no answer in time, the gateway decides by itself, over the worker list it got from the controller.
 A copy of Grand Central runs inside each gateway for that: this page calls it the gateway's own *engine*.
 So when the controller is slow or unreachable, a gateway that has a worker list still serves its requests.
-One kind of request is an exception: a request that the spec holds in a queue.
+
+One kind of request is an exception: a low-priority request that the spec *holds* in a queue while the workers are busy.
 [Holds under the controller](#holds-under-the-controller) says how such a request waits.
 
 ## 1. Build and start the controller
@@ -54,15 +55,16 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 |---|---|---|
 | `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
-| `--replication-listen` | `0.0.0.0:30102` | Standby controllers, which copy the leader's state. |
+| `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
 
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
 Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
 A listener that is not listed refuses each call that needs a caller's name.
-A gateway presents no certificate, so list the gateway listener for your gateways.
+A gateway presents no certificate, so add `gateway` to `--identity-as-told` for your gateways.
 
 Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
+
 On Kubernetes, [the deployment chart](../../../deploy/helm/smg/README.md#grand-central) can deploy the controller, and its value `router.grandCentralAddress` puts the chart's gateway under one.
 
 ## 2. Give the controller its workers
@@ -100,8 +102,22 @@ Add two flags to each gateway's start line:
 
 The address is the controller's gateway listener, as `HOST:PORT`.
 The gateway then follows the controller's worker list, and runs the spec that the controller sends it.
-Until the first spec arrives, it runs [the spec that its own routing flags amount to](run-in-the-gateway.md#what-your-flags-already-mean).
+Until the first spec arrives, it runs its own spec: the file of `--policy-spec` where it has one, and otherwise [the spec that its own routing flags amount to](run-in-the-gateway.md#what-your-flags-already-mean).
 The start waits for no worker list: the gateway keeps dialing the controller for as long as it runs.
+
+Once the gateway has taken its own spec, its start logs one line that names the controller's address and that spec.
+With `--policy-spec policy.yaml` the line ends like this:
+
+```text
+Grand Central decides in remote mode: this gateway asks the controller at 127.0.0.1:30100, and runs the policy spec policy.yaml until that controller sends its own
+```
+
+With routing flags alone it names `the policy spec that the routing settings mean`.
+The line is logged once: no such line follows a spec that the controller sends later.
+
+A spec from the controller that the gateway puts in force is logged as `a pushed policy spec is in force`, with the controller's `generation` for it.
+One that the gateway refuses is logged as the warning `a pushed policy spec is refused: the spec in force stays`, with that number and the reason.
+A pushed spec that the gateway runs already is logged by neither line.
 
 The gateway refuses to start with the address in these cases, among others:
 
@@ -116,7 +132,10 @@ What else changes on the gateway:
 - `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: the gateway polls no worker's load.
 - `/readiness` answers 503 until the controller's first worker list has arrived.
 - The gateway's health check, load and overload settings apply to no worker of the list.
-  The controller probes and polls those workers.
+  The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
+- Give those settings to the controller.
+  The controller takes `--load-monitor-interval`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
+  A worker that a call registers states its health check settings in that call.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.
@@ -124,11 +143,32 @@ What else changes on the gateway:
   With no `HOSTNAME` it makes up a random name.
   It logs the name once at its start.
   Two gateways with one name keep ending each other's connection to the controller.
+- Run one live gateway under a name: with a second one, the controller can lose count of the requests that the first still runs.
 
 By default the gateway connects to the controller without TLS.
 With `--grand-central-ca-cert-path PATH` it uses TLS: it trusts only that root certificate, and checks the controller's certificate against the address's host.
 Start the controller with `--tls-cert` and `--tls-key` in that case.
 List the gateway listener in the controller's `--identity-as-told` in both cases.
+
+### Move a running gateway under the controller
+
+A gateway under the controller has no worker until the controller's list arrives, so move in this order:
+
+1. Start the controller with the spec that the gateway runs, and give it the gateway's workers: [step 1](#1-build-and-start-the-controller) and [step 2](#2-give-the-controller-its-workers).
+   A gateway that ran `--policy-spec FILE` gives the controller that file, and one that ran routing flags alone prints its spec with `--print-policy-spec`.
+2. The controller's start refuses a spec that it cannot run.
+   To check a spec against a controller that already runs, call `ApplyPolicySpec` in the mode `DRY_RUN` on the control listener: it changes nothing, under a spec file too.
+   The call takes a gRPC client of your own.
+3. Restart one gateway with the two flags, and without its worker URLs, its discovery flags and `--enable-mesh`.
+   Its `--policy-spec` may stay: the gateway runs that file until the controller's first spec arrives.
+4. Send that gateway requests once its `/readiness` answers 200.
+   Until the controller's first worker list has arrived it answers 503, with the reason `no worker list from the controller yet (--grand-central-address)`.
+5. Move the next gateway the same way.
+
+### Take a gateway out again
+
+Restart the gateway without `--grand-central-address` and `--grand-central-ca-cert-path`, and with its own worker URLs or discovery flags again.
+It then registers, checks and polls its workers itself, and runs its own spec from its start.
 
 ## 4. What the gateway still decides by itself
 
@@ -163,14 +203,30 @@ A controller reads its spec from one of two sources:
 
 A spec store with nothing in it starts too.
 Until the first `ApplyPolicySpec` call the controller decides no request: it answers `Busy`, and each gateway decides by itself.
+
 A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
 [Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.
 
+With a spec file, replace the file in one step: rename a new file over the old one, or swap a link as a mounted ConfigMap does.
+The controller reads a changed file once it has stood still for a second, so it reads no file half written.
+An edit in place that keeps the file's size, in the instant of the controller's last look, is seen only at the file's next change.
+
+To go back to an older spec, write the older spec to the file with no `generation` line, or with a number above the running one.
+A file that states a number under the running one is rejected as stale, and one that states the running number with changed content is rejected too.
+The controller's `smg_policy_spec_generation` shows the running number.
+
 The controller sends its running spec to each gateway that follows it.
 A gateway checks that spec with the validator and the stages it checks its own spec with at its start.
-Two rules of the start do not apply to it: the refusal of a profile under `audit/`, and the gateway's rule on the spec's `overload` blocks.
+A spec from the controller skips two of the start's checks: the refusal of a profile whose name begins with `audit/`, and the rule on the spec's `overload` blocks.
+A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit).
+
 A spec that passes takes effect on the gateway's own engine.
 A spec that fails changes nothing there: the gateway keeps the spec it ran, and the controller receives the refusal.
+
+To confirm that each gateway took a new spec, call `GetPolicySpec` on the leader's control listener, with a gRPC client of your own.
+Its answer lists one row for each connected gateway that answered a spec the controller sent: the gateway's name, the generation, whether it accepted, and the error where it refused.
+A gateway that answered nothing has no row.
+Each gateway's own page shows it too: its `smg_policy_spec_apply_total{result}` rises under `applied` where it took a pushed spec, and under `rejected` where it refused one ([Watch it](watch-it.md#what-to-alert-on)).
 
 ## 6. Run more than one controller
 
@@ -188,7 +244,9 @@ A standby copies its leader's worker list only under two conditions.
 `--identity-as-told` lists `replication`, and the controllers start without `--tls-cert`.
 Nothing is checked on that listener then, so let only the replicas reach its port.
 Otherwise a standby that takes over starts with no worker.
-Give every replica the same spec file: a standby that copies its leader runs the leader's spec, and any replica applies its own file once it leads.
+
+Give every replica the same spec file: a replica that leads applies its own file.
+Change the standbys' files first and the leader's last: a standby that starts with an older file than its leader's brings the old spec back when it takes the lead.
 
 ## 7. Watch it
 
@@ -208,16 +266,25 @@ Each of the two keeps decisions only under a spec that sets `explain.sample`: un
 
 ## Rate limits under the controller
 
-A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each caller or for all callers together.
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each tenant or for all tenants together.
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
+A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
+
+A budget for one kind of token works there too, for single requests and prefill-decode pairs.
+For an encode request it does not work there yet.
+The controller refuses a spec that sets one in an admission that is on and that an `epd` binding names.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
-A caller can then spend at most two budgets, the controller's and the gateways' together, or three in the minute of a leader's change: the new leader's counters start full.
-A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
+
+A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
+That is a rate, not a cap on one minute's spend.
+Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
+So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
 
@@ -235,8 +302,8 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
   When the ticket's turn comes, the gateway asks the controller again, with the ticket.
 - This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
   With no answer the request keeps its ticket, and the gateway asks again.
-- When its first question gets no answer, the gateway does not decide by itself a request in a priority class that its own spec holds.
-  It holds the request on its own ticket, which keeps a question still out: it waits for that answer, and asks again where none is.
+- When its first question gets no answer, the gateway does not decide by itself a request whose priority its own spec holds.
+  It holds the request on its own ticket, waits for that answer, and asks again where no question is out, until the ticket's wait ends.
 - A gateway holds at most one request fewer than its limit on requests in flight (`--max-concurrent-requests`).
   A request over that count gets a 429 `policy_hold_full` at once, with the header `Retry-After: 1`.
 - A gateway's admission metrics count a request held on the gateway's own ticket as `held`.
@@ -249,11 +316,10 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 | What | Today |
 |---|---|
-| Prove a held encode request in a gateway's own case | The controller holds an encode request for a gateway that says it holds requests. No case of the gateway's own asks it yet. |
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Count a response's tokens in a rate limit | The controller charges a request its prompt alone. A gateway also counts the answer's tokens where its route reports them, but only for a request that it decides by itself. |
+| Limit one kind of token for an encode request | The controller refuses such a budget in an admission that is on and that an `epd` binding names. A gateway with no controller keeps one. |
+| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding. It takes the field on a `single` binding. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
-| Size a held request by the tokens its worker still has to compute | A controller refuses a spec whose pressure line reads `sent.uncached_tokens`. |

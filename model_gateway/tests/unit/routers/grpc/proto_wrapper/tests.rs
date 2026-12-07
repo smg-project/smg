@@ -57,10 +57,17 @@ fn a_hinted_reference_is_refused_on_the_sglang_wire_and_kept_on_vllms() {
         smg_grpc_client::MediaItemHints {
             max_long_side_pixel: Some(504),
             fps: None,
+            detail: None,
         },
         smg_grpc_client::MediaItemHints {
             max_long_side_pixel: None,
             fps: Some(2.0),
+            detail: None,
+        },
+        smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("low".to_string()),
         },
     ] {
         let mut hinted = plain.clone();

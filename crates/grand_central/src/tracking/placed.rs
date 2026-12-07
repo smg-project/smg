@@ -187,8 +187,9 @@ impl PlacedPair {
         let runtime = prefill.metadata().spec.runtime_type;
         // Each side goes into its box out of the pair as the engine hands
         // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
+        // copied whole once more on the way. The placement names a decode
+        // worker here, so its sides are asked where a pair's are made.
+        let sides = placement.kept().pair_sides();
         let prefill_side = Box::new(sides.0);
         #[expect(
             clippy::question_mark,
@@ -221,8 +222,8 @@ impl PlacedPair {
 /// the exception: it keeps the first load's handle
 /// ([`Self::kept_by_replica_of`]). The handle is empty too where the
 /// engine's document takes no end: none of its stages takes an outcome,
-/// none of its admissions states a limit of tokens, and none states a
-/// line beside a count of sends. An empty handle holds nothing, and a
+/// none of its admissions states a rate limit of tokens, and none states a
+/// load limit beside a count of sends. An empty handle holds nothing, and a
 /// report through it says nothing.
 ///
 /// Where the handle is not empty, the engine hears the request's end once

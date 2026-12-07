@@ -3,7 +3,7 @@
 //! the controller walks its lay of that ring from them. So the controller
 //! names the worker this gateway's own engine names over the same workers.
 //!
-//! The case stands on the two targets that build the controller's client.
+//! The case stands on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::collections::BTreeSet;

@@ -4,25 +4,32 @@
 //! it. This module writes that read in the Prometheus text form
 //! ([`Engine::render_series`]), so a family is named once, here, for every
 //! host that serves a scrape: a host appends the text to its page and
-//! keeps no series of these families. The door of a gateway's own process
-//! is [`InProcess::render_series`](crate::engine::InProcess::render_series),
+//! keeps no series of these families. The spec's two are named twice:
+//! the crate's controller keeps them in its recorder too, for the spec
+//! its source keeps, and its page appends the other families alone. The
+//! door of a gateway's own process is
+//! [`InProcess::render_series`](crate::engine::InProcess::render_series),
 //! whose doc lists the families.
 //!
 //! The text is written and not handed to a host's recorder for one reason:
 //! a row is labelled by what a document names (an admission, a model, a
-//! line's place), and a row whose name leaves the document must leave the
+//! load limit's place), and a row whose name leaves the document must leave the
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the families writes nothing.
+//! the admissions' and the tenants' families writes none of them. Two
+//! writers stand under every document: [`render_spec`] writes the spec's
+//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
+//! is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
     admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
-    limits::{Counts, RESULTS},
+    limits::{Counts, KINDS, RESULTS},
     Engine,
 };
+use crate::engine::decision::ShedReason;
 
 /// Requests of a held band by their first answer, by `admission`, `band`
 /// and `result`.
@@ -51,37 +58,94 @@ const WAIT: Family = Family {
     kind: "histogram",
     help: "How long a ticket waited.",
 };
-/// A line's use over its limit in one model's pool, by `admission`,
-/// `model` and `line`.
-const LINE_USE: Family = Family {
-    name: "smg_policy_admission_line_use_ratio",
+/// A load limit's use over its ceiling in one model's pool, by `admission`,
+/// `model` and `load_limit`.
+const LOAD_LIMIT_USE: Family = Family {
+    name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
-    help: "A line's use over its limit. At 1 the line is crossed. An encoders' line with no list that holds a worker reads 0.",
+    help: "A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.",
 };
-/// The workers a line counts in that pool.
-const LINE_WORKERS: Family = Family {
-    name: "smg_policy_admission_line_workers",
+/// The workers a load limit counts in that pool.
+const LOAD_LIMIT_WORKERS: Family = Family {
+    name: "smg_policy_admission_load_limit_workers",
     kind: "gauge",
-    help: "The workers a line counts. Zero says its reports are stale.",
+    help: "The workers a load limit counts. Zero says its reports are stale.",
 };
 /// Requests at their first decision by a limit's answer, by `admission`,
-/// `limit` and `result`, and under a refusal's two results by `amount`
+/// `rate_limit` and `result`, and under a refusal's two results by `amount`
 /// too: the first amount that had no room.
 const LIMIT_REQUESTS: Family = Family {
-    name: "smg_policy_admission_limit_requests_total",
+    name: "smg_policy_admission_rate_limit_requests_total",
     kind: "counter",
-    help: "Requests at their first decision, by a limit's answer.",
+    help: "Requests at their first decision, by a rate limit's answer.",
 };
-/// The counters a limit holds now, by `admission` and `limit`.
+/// The counters a limit holds now, by `admission` and `rate_limit`.
 const LIMIT_COUNTERS: Family = Family {
-    name: "smg_policy_admission_limit_counters",
+    name: "smg_policy_admission_rate_limit_counters",
     kind: "gauge",
-    help: "The counters a limit holds now.",
+    help: "The counters a rate limit holds now.",
 };
+/// The tokens of the requests a limit charged, as their good ends told
+/// them, by `admission`, `rate_limit` and `kind`: under a limit that states a
+/// kind of token.
+const LIMIT_TOKENS: Family = Family {
+    name: "smg_policy_admission_rate_limit_tokens_total",
+    kind: "counter",
+    help: "Tokens of a rate limit's charged requests at their ends, by kind.",
+};
+/// Requests whose stated priority band stood over the highest band of
+/// their tenant (`tenants`), each at its first decision. No label: a
+/// document may name 1,024 tenants.
+const TENANT_CUTS: Family = Family {
+    name: "smg_policy_tenant_priority_cut_total",
+    kind: "counter",
+    help: "Requests whose stated priority band was cut to their tenant's highest.",
+};
+/// The generation of the policy spec an engine in its host's own process
+/// runs. No label. The number is that engine's own: under a controller it
+/// is no number of the controller's. The name is the one a controller's
+/// recorder writes of the spec its source keeps, and a scrape's own labels
+/// tell the two rows apart.
+const SPEC: Family = Family {
+    name: "smg_policy_spec_generation",
+    kind: "gauge",
+    help: "The generation of the policy spec the engine runs.",
+};
+/// The policy spec documents such an engine was handed, by `result`:
+/// `applied` where it put one in force, its start's among them, and
+/// `rejected` where one was refused and the document that stood was kept.
+/// A controller's recorder writes this name too, of its source's documents.
+const SPEC_APPLIES: Family = Family {
+    name: "smg_policy_spec_apply_total",
+    kind: "counter",
+    help: "Policy spec documents handed to the engine, by result (applied, rejected).",
+};
+/// The sheds an engine answered, by `reason` and `name`: why the request
+/// was shed ([`shed_reason`]), and the stage or the check that stopped its
+/// decision. No label names a model, a binding or a tenant.
+const SHEDS: Family = Family {
+    name: "smg_policy_sheds_total",
+    kind: "counter",
+    help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
+};
+
+/// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
+/// labels read. The contract's own words for a reason stand on the wire and
+/// in an explanation, and are not these. Every reason is named here: one
+/// added to the enum does not build until it takes a word.
+const fn shed_reason(reason: ShedReason) -> &'static str {
+    match reason {
+        ShedReason::Saturated => "saturated",
+        ShedReason::FlowLimit => "flow-limit",
+        ShedReason::NoEndpoints => "no-endpoints",
+        ShedReason::PolicyDeclined => "policy-declined",
+        ShedReason::Deadline => "deadline",
+    }
+}
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
-const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned"];
+const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned", "aged"];
 
 /// The upper bounds of the wait's buckets in seconds, as [`WAIT`] labels
 /// them: the engine's own, one for one ([`WAIT_BOUNDS_MICROS`]). The last
@@ -98,6 +162,41 @@ struct Family {
 }
 
 impl Engine {
+    /// Appends the family of the requests whose band was cut to their
+    /// tenant's highest ([`TENANT_CUTS`]) to `out`: its two head lines and
+    /// its one row, `count`. The count is its caller's: the engine over
+    /// worker lists keeps it for its life, across documents. An engine
+    /// whose document states no such band (`tenants`) leaves `out` as it
+    /// was.
+    pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
+        let Family { name, kind, help } = TENANT_CUTS;
+        if self.cuts_bands() {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            let _ = writeln!(out, "{name} {count}");
+        }
+    }
+
+    /// Appends the family of the sheds an engine answered ([`SHEDS`]) to
+    /// `out`: its two head lines, and a row for each of `sheds`, a count
+    /// with its reason and its name. The counts are its caller's: the
+    /// engine over worker lists keeps them for its life, across documents,
+    /// and tells the ones that stand above zero. With no count told `out`
+    /// is left as it was.
+    pub(crate) fn render_sheds(sheds: &[(ShedReason, &str, u64)], out: &mut String) {
+        if sheds.is_empty() {
+            return;
+        }
+        let Family { name, kind, help } = SHEDS;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, stage, count) in sheds {
+            let (reason, stage) = (shed_reason(reason), escaped(stage));
+            let _ = writeln!(
+                out,
+                "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
+            );
+        }
+    }
+
     /// Appends the series this engine keeps to `out`, a scrape's page in
     /// the Prometheus text form: the one body of every host's page. The
     /// families and their labels are listed where a gateway's own process
@@ -110,7 +209,7 @@ impl Engine {
     /// holds none.
     ///
     /// An engine whose document asks for none of the families leaves
-    /// `out` as it was. A line is read under the lock the lines are
+    /// `out` as it was. A load limit is read under the lock the load limits are
     /// restated under, so its names are copied there and its text is
     /// written behind the lock: no decision waits on a page's text.
     pub(crate) fn render_series(&self, waiting: &[(Arc<str>, u32)], out: &mut String) {
@@ -125,19 +224,19 @@ impl Engine {
                 .find(|(name, _)| **name == *tickets.admission);
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
-        let mut lines = Vec::new();
-        admitted.uses_told(|line, idle| {
-            let names = (line.admission.to_owned(), line.model.to_owned());
-            // A line of the encoders that closes nothing reads 0.
+        let mut load_limits = Vec::new();
+        admitted.uses_told(|load_limit, idle| {
+            let names = (load_limit.admission.to_owned(), load_limit.model.to_owned());
+            // A load limit of the encoders that closes nothing reads 0.
             let ratio = if idle {
                 0.0
             } else {
-                ratio(line.used, line.limit)
+                ratio(load_limit.used, load_limit.ceiling)
             };
-            lines.push((names, line.line, ratio, line.workers));
+            load_limits.push((names, load_limit.load_limit, ratio, load_limit.workers));
         });
-        for ((admission, model), line, ratio, workers) in &lines {
-            text.line((admission, model, *line), *ratio, *workers);
+        for ((admission, model), load_limit, ratio, workers) in &load_limits {
+            text.load_limit((admission, model, *load_limit), *ratio, *workers);
         }
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
@@ -146,19 +245,34 @@ impl Engine {
     }
 }
 
-/// A line's use over its limit. A line that counts no worker has no limit
-/// to stand under: it reads 1, the ratio a crossed line begins at. A line
-/// of the encoders that closes nothing is not read here: its caller
-/// writes 0 for it ([`Engine::render_series`]).
-fn ratio(used: f64, limit: f64) -> f64 {
-    if limit > 0.0 {
-        used / limit
+/// Appends the two families of the spec an engine in its host's own
+/// process runs to `out` ([`SPEC`], [`SPEC_APPLIES`]): each with its two
+/// head lines, then the gauge's one row and the counter's two, a count of
+/// zero too. The numbers are its caller's: the engine over worker lists
+/// keeps the two counts for its life, across the documents put in force.
+pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mut String) {
+    let Family { name, kind, help } = SPEC;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {generation}");
+    let Family { name, kind, help } = SPEC_APPLIES;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name}{{result=\"applied\"}} {applied}");
+    let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
+}
+
+/// A load limit's use over its ceiling. A load limit that counts no worker
+/// has no ceiling to stand under: it reads 1, the ratio a crossed load
+/// limit begins at. A load limit of the encoders that closes nothing is not
+/// read here: its caller writes 0 for it ([`Engine::render_series`]).
+fn ratio(used: f64, ceiling: f64) -> f64 {
+    if ceiling > 0.0 {
+        used / ceiling
     } else {
         1.0
     }
 }
 
-/// The rows of the admission's eight families as they are told, a family
+/// The rows of the admission's nine families as they are told, a family
 /// a text.
 #[derive(Default)]
 struct Text {
@@ -166,10 +280,11 @@ struct Text {
     tickets: String,
     held: String,
     wait: String,
-    line_use: String,
-    line_workers: String,
+    load_limit_use: String,
+    load_limit_workers: String,
     limit_requests: String,
     limit_counters: String,
+    limit_tokens: String,
 }
 
 impl Text {
@@ -183,6 +298,7 @@ impl Text {
             AdmissionResult::Held => "held",
             AdmissionResult::Full => "full",
             AdmissionResult::Closed => "closed",
+            AdmissionResult::BandFull => "band-full",
         };
         let name = REQUESTS.name;
         let _ = writeln!(
@@ -198,15 +314,24 @@ impl Text {
     /// summed upward, and the last sum is the histogram's count: as many
     /// waits as ends, one a ticket.
     ///
-    /// Under `log-only` no ticket is issued, so the rows count nothing
+    /// Under `count-only` no ticket is issued, so the rows count nothing
     /// more there: they read zero where the admission's name never held a
     /// request, and what the name counted where it did.
+    ///
+    /// The end `aged` is an ageing admission's ([`TicketCounts::ages`]).
+    /// An admission whose document states no such word writes the rows it
+    /// wrote without it, and that end only where its name counted one
+    /// under an earlier document.
     fn tickets(&mut self, tickets: &TicketCounts<'_>, waiting: u32) {
         let admission = escaped(tickets.admission);
         let name = TICKETS.name;
         for (band, ended) in tickets.ended.iter().flatten() {
             let band = band_label(*band);
-            for (end, count) in ENDS.iter().zip(ended) {
+            for (at, (end, count)) in ENDS.iter().zip(ended).enumerate() {
+                let aged = at == admission::TicketEnd::Aged as usize;
+                if aged && !tickets.ages && *count == 0 {
+                    continue;
+                }
                 let _ = writeln!(
                     self.tickets,
                     "{name}{{admission=\"{admission}\",band=\"{band}\",end=\"{end}\"}} {count}"
@@ -231,17 +356,25 @@ impl Text {
         );
     }
 
-    /// One line as it stands, by its admission, its model and its place:
-    /// its use over its limit, and the workers it counts.
-    fn line(&mut self, (admission, model, line): (&str, &str, usize), ratio: f64, workers: u32) {
+    /// One load limit as it stands, by its admission, its model and its place:
+    /// its use over its ceiling, and the workers it counts.
+    fn load_limit(
+        &mut self,
+        (admission, model, load_limit): (&str, &str, usize),
+        ratio: f64,
+        workers: u32,
+    ) {
         let labels = format!(
-            "{{admission=\"{}\",model=\"{}\",line=\"{line}\"}}",
+            "{{admission=\"{}\",model=\"{}\",load_limit=\"{load_limit}\"}}",
             escaped(admission),
             escaped(model)
         );
-        let (line_use, line_workers) = (LINE_USE.name, LINE_WORKERS.name);
-        let _ = writeln!(self.line_use, "{line_use}{labels} {ratio}");
-        let _ = writeln!(self.line_workers, "{line_workers}{labels} {workers}");
+        let (load_limit_use, load_limit_workers) = (LOAD_LIMIT_USE.name, LOAD_LIMIT_WORKERS.name);
+        let _ = writeln!(self.load_limit_use, "{load_limit_use}{labels} {ratio}");
+        let _ = writeln!(
+            self.load_limit_workers,
+            "{load_limit_workers}{labels} {workers}"
+        );
     }
 
     /// One limit as it stands, by its admission and its place in that
@@ -254,12 +387,16 @@ impl Text {
     /// ([`Counts::by_amount`]). Every other result names no amount, and
     /// its row bears no such label: a scrape reads a label that is not
     /// written as an empty one.
+    ///
+    /// A limit that states a kind of token has three rows more: the tokens
+    /// its ends told, by `kind` ([`Counts::told`]). A limit that states
+    /// none counts no token by kind, and has no such row.
     fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
         for (place, (result, count)) in RESULTS.into_iter().zip(counts.results).enumerate() {
             let row = format!(
-                "{requests}{{admission=\"{admission}\",limit=\"{limit}\",result=\"{result}\""
+                "{requests}{{admission=\"{admission}\",rate_limit=\"{limit}\",result=\"{result}\""
             );
             let Some(by_amount) = counts.by_amount(place) else {
                 let _ = writeln!(self.limit_requests, "{row}}} {count}");
@@ -273,8 +410,15 @@ impl Text {
         let counters = counts.counters;
         let _ = writeln!(
             self.limit_counters,
-            "{held}{{admission=\"{admission}\",limit=\"{limit}\"}} {counters}"
+            "{held}{{admission=\"{admission}\",rate_limit=\"{limit}\"}} {counters}"
         );
+        let tokens = LIMIT_TOKENS.name;
+        for (kind, count) in KINDS.into_iter().zip(counts.told.into_iter().flatten()) {
+            let _ = writeln!(
+                self.limit_tokens,
+                "{tokens}{{admission=\"{admission}\",rate_limit=\"{limit}\",kind=\"{kind}\"}} {count}"
+            );
+        }
     }
 
     /// The page: each family that has a row, under its two head lines.
@@ -284,10 +428,11 @@ impl Text {
             (TICKETS, self.tickets),
             (HELD, self.held),
             (WAIT, self.wait),
-            (LINE_USE, self.line_use),
-            (LINE_WORKERS, self.line_workers),
+            (LOAD_LIMIT_USE, self.load_limit_use),
+            (LOAD_LIMIT_WORKERS, self.load_limit_workers),
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
+            (LIMIT_TOKENS, self.limit_tokens),
         ] {
             if rows.is_empty() {
                 continue;

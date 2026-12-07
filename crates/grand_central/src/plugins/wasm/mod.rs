@@ -1,4 +1,4 @@
-//! The WebAssembly plugin host (design section 9): user policies as
+//! The WebAssembly plugin host (design section 12): user policies as
 //! components of the committed `smg:policy` package, run as stages of the
 //! framework.
 //!
@@ -202,8 +202,6 @@ mod view;
 
 pub use config::{Abi, LogLimit, PluginSpec};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Runtime, Stats, World};
-/// The packed form's layout, as the WIT's table names it.
-pub use view::layout;
 
 use crate::plugins::shared;
 

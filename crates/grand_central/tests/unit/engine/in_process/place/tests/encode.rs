@@ -1,19 +1,28 @@
 //! The cases of a request with an encode request's three lists.
 
+#[path = "encode/admission/admitted.rs"]
 mod admitted;
 mod budget;
+mod by_estimate;
 mod by_request;
 mod canary;
-mod encoders_line;
+#[path = "encode/admission/encoders_load_limit.rs"]
+mod encoders_load_limit;
+#[path = "encode/admission/held.rs"]
 mod held;
+#[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;
 mod overriding;
 mod ring_by_request;
 mod rows;
+#[path = "encode/rule/ruled.rs"]
 mod ruled;
 mod sessions;
 mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
+#[path = "encode/rule/turns.rs"]
 mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};

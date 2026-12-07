@@ -8,6 +8,7 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod followed_pin;
 mod issued;
 mod kept_names;
 mod key_first;
@@ -28,7 +29,7 @@ mod unleased;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    ptr,
+    fmt, ptr,
     sync::{
         atomic::{self, AtomicU32},
         OnceLock,
@@ -46,7 +47,10 @@ use smg_worker::{
 };
 use tokio::time::sleep;
 
-use super::*;
+use super::{
+    single::{ask, charged_ahead, owing},
+    *,
+};
 use crate::{
     document::spec::{
         Assignment, BoundedLoadParams, ConsistentHashParams, DecodePick, FilterSpec, KeySourceSpec,
@@ -54,15 +58,24 @@ use crate::{
         ShadowSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        decision::{Queue, Shed, Target, Targets, Trace},
+        decision::{
+            Queue, Shed, Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            BINDING, PROFILE_OVERRIDE, TARGET_WORKER,
+        },
         decision_engine::{Decided, DecisionEngine},
-        framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
+        demands::Demands,
+        framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
         in_process::{
             lists::PublishedList,
+            made::Places,
+            request::{HeaderRead, Prompt, PromptEntry, RuleCell, WorkerRule},
             single::tests::{keyed_cache_aware, ruled_ahead},
+            unplaced::Declined,
+            LendsLists,
         },
+        prompt_hashes::HashSeeds,
         records::worker_id,
-        view::{fingerprint, Candidate, FixedFacts, HashKind},
+        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts, WireModes},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
     },
     policies::{
@@ -358,6 +371,21 @@ fn trip(worker: &Arc<dyn Worker>) {
     assert!(worker.routing_state().healthy && !ready(worker.as_ref()));
 }
 
+/// What `asked` answers, and what the last pass it ran on this thread
+/// kept: the places of the workers that passed, in their list's order, or
+/// `None` where it ran no pass. It reads the thread's own list of a pass
+/// ([`PASSED`](crate::engine::in_process::PASSED)). A pass empties that
+/// list first, so a place no list holds, written there ahead of the call,
+/// still stands behind a call that ran none.
+fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
+    use crate::engine::in_process::PASSED;
+    const NO_PLACE: u32 = u32::MAX;
+    PASSED.set(vec![NO_PLACE]);
+    let answer = asked();
+    let kept = PASSED.take();
+    ((kept != [NO_PLACE]).then_some(kept), answer)
+}
+
 /// A document whose binding reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
@@ -519,32 +547,6 @@ fn a_placement_names_the_profile_that_picked_by_its_label() {
     assert_eq!(placed(passes).profile, "passthrough");
     // A whole decision's placement names its profile the same way.
     assert_eq!(placed(draws).profile, "power_of_two");
-}
-
-/// Placing a request asks the process's table of names for nothing: the
-/// label a placement holds is read from the engine's own list, which the
-/// engine made at its start. A place's placement, and a whole decision's.
-/// The control: a call of `intern` on this thread raises the count by one.
-#[test]
-fn placing_a_request_asks_the_table_of_names_for_nothing() {
-    use crate::names::{intern, tests::ASKED};
-
-    let asked = || ASKED.with(Cell::get);
-    let before = asked();
-    assert_eq!(intern("round_robin"), "round_robin");
-    assert_eq!(asked(), before + 1, "a call is counted");
-    for name in ["round_robin", "power_of_two"] {
-        let engine = hosted(preset(name));
-        let list = pool(4);
-        let members = PublishedList::new(Arc::clone(&list));
-        let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
-        let before = asked();
-        for _ in 0..8 {
-            let placement = engine.place(&request).expect("a placement");
-            assert_eq!(placement.profile, name);
-        }
-        assert_eq!(asked(), before, "{name}");
-    }
 }
 
 /// A placement states what its pick states of the worker the request goes

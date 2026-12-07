@@ -83,7 +83,7 @@ use crate::{
         json::AdminJson,
         params::{AdminPath, AdminQuery},
     },
-    app_context::{effective_max_concurrent_requests, AppContext},
+    app_context::{effective_max_concurrent_requests, AppContext, AppContextBuilder},
     config::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
@@ -2572,16 +2572,50 @@ async fn build_app_context(
     ))
 }
 
+/// What `--check-policy-spec` asks: the policy spec of `config` checked as
+/// a start checks it first ([`AppContextBuilder::spec_checked`]), over the
+/// table of policy stages the host added. Nothing is built or started, and
+/// a refusal reads as a start's own.
+pub(crate) fn policy_spec_checked(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages).map(drop)
+}
+
 /// What the start line says places this process's requests: the policy
-/// document Grand Central runs in place of the one the routing
-/// settings mean, by its path where it was read from one, and the routing
+/// spec Grand Central runs in place of the one the routing settings
+/// mean, by its path where it was read from one, and the routing
 /// settings' policy everywhere else.
 fn start_line_policy(config: &RouterConfig) -> String {
     match (&config.policy_spec, &config.policy_spec_path) {
         (None, _) => format!("{:?}", config.policy),
-        (Some(_), Some(path)) => format!("document {path}"),
-        (Some(_), None) => "a supplied document".to_owned(),
+        (Some(_), Some(path)) => format!("spec {path}"),
+        (Some(_), None) => "a supplied spec".to_owned(),
     }
+}
+
+/// What the start says once, behind the spec's taking, where Grand
+/// Central decides this process's requests
+/// ([`RouterConfig::engine_decides`]): in which mode, and by which policy
+/// spec. The controller's address reads as the configuration states it:
+/// the validator refuses one that holds a userinfo. `None` where the
+/// classic policies decide.
+fn start_line_engine(config: &RouterConfig) -> Option<String> {
+    if !config.engine_decides() {
+        return None;
+    }
+    let spec = match (&config.policy_spec, &config.policy_spec_path) {
+        (None, _) => "the policy spec that the routing settings mean".to_owned(),
+        (Some(_), Some(path)) => format!("the policy spec {path}"),
+        (Some(_), None) => "a supplied policy spec".to_owned(),
+    };
+    Some(match &config.grand_central_address {
+        None => format!("Grand Central decides in process, by {spec}"),
+        Some(address) => format!(
+            "Grand Central decides in remote mode: this gateway asks the controller at {address}, and runs {spec} until that controller sends its own"
+        ),
+    })
 }
 
 /// The refusal of what stands beside a controller's address and writes the
@@ -2840,6 +2874,11 @@ pub async fn startup_with(
     );
 
     let app_context = build_app_context(&config, extensions).await?;
+    // Said behind the spec's taking: a start that refuses its spec ended
+    // above, and says none of it.
+    if let Some(line) = start_line_engine(&config.router_config) {
+        info!("{line}");
+    }
     // The history store's size on /metrics, from the stores that can count.
     if config.prometheus_config.is_some() {
         history_metrics::spawn_sampler(Arc::clone(&app_context));
@@ -3223,7 +3262,6 @@ pub async fn startup_with(
     // the worker list was followed while the requests in flight ended, and
     // ahead of the rest of the cleanup. Its session has ended on its own
     // side before this call returns to a library host.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
@@ -3289,7 +3327,6 @@ impl ShutdownBudget {
 /// The wait is for what the reader holds: one push at most, with its check
 /// and its apply. The keeper's task ends at its word. Neither waits for
 /// the controller.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn leave_the_controller(app_context: &AppContext) {
     if let Some(follower) = &app_context.worker_follower {
         follower.stop().await;
@@ -4720,7 +4757,6 @@ mod tests {
     /// again. A push whose rule issues session ids starts the write as
     /// well, and the push that ends the rule ends it. The router is built
     /// as `build_apps` finishes one.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn under_a_controller_the_own_request_id_is_written_while_the_spec_in_force_samples() {
         use axum::body::Body;
@@ -6537,12 +6573,12 @@ mod tests {
     }
 
     /// The start line names what places requests. Under the classic
-    /// policies, and where Grand Central runs the document the
-    /// settings mean, it is the settings' policy in its debug form. A
-    /// supplied document is named in its place: by its path where it was
-    /// read from one, and without one where the caller set it.
+    /// policies, and where Grand Central runs the spec the settings mean,
+    /// it is the settings' policy in its debug form. A supplied spec is
+    /// named in its place: by its path where it was read from one, and
+    /// without one where the caller set it.
     #[test]
-    fn the_start_line_names_a_supplied_document() {
+    fn the_start_line_names_a_supplied_spec() {
         let classic = RouterConfig::default();
         assert_eq!(start_line_policy(&classic), format!("{:?}", classic.policy));
 
@@ -6564,17 +6600,74 @@ mod tests {
             policy_spec: Some(document.clone()),
             ..RouterConfig::default()
         };
-        assert_eq!(
-            start_line_policy(&read_from_a_path),
-            "document routing.yaml"
-        );
+        assert_eq!(start_line_policy(&read_from_a_path), "spec routing.yaml");
 
         let set_by_the_caller = RouterConfig {
             grand_central: true,
             policy_spec: Some(document),
             ..RouterConfig::default()
         };
-        assert_eq!(start_line_policy(&set_by_the_caller), "a supplied document");
+        assert_eq!(start_line_policy(&set_by_the_caller), "a supplied spec");
+    }
+
+    /// Behind the spec's taking the start says once which engine decides:
+    /// Grand Central, in process or in remote mode under its controller's
+    /// address, and by which policy spec, for each of the spec's three
+    /// sources. With the option off the start line reads as it did and
+    /// the new line is not said. Nor is it said in a gateway whose one
+    /// router is a provider's, where the option moves nothing.
+    #[test]
+    fn the_start_says_once_which_engine_decides_and_by_which_spec() {
+        let classic = RouterConfig::default();
+        assert_eq!(start_line_policy(&classic), format!("{:?}", classic.policy));
+        assert_eq!(start_line_engine(&classic), None);
+        let a_providers = RouterConfig {
+            grand_central: true,
+            mode: crate::config::RoutingMode::OpenAI {
+                worker_urls: Vec::new(),
+            },
+            ..RouterConfig::default()
+        };
+        assert_eq!(start_line_engine(&a_providers), None);
+
+        let document = classic
+            .policy_document()
+            .expect("the default settings mean a document");
+        let path = Some("routing.yaml".to_owned());
+        let sources = [
+            (
+                (None, None),
+                "Grand Central decides in process, by the policy spec that the routing settings mean",
+                "Grand Central decides in remote mode: this gateway asks the controller at 127.0.0.1:30100, and runs the policy spec that the routing settings mean until that controller sends its own",
+            ),
+            (
+                (Some(document.clone()), path),
+                "Grand Central decides in process, by the policy spec routing.yaml",
+                "Grand Central decides in remote mode: this gateway asks the controller at 127.0.0.1:30100, and runs the policy spec routing.yaml until that controller sends its own",
+            ),
+            (
+                (Some(document), None),
+                "Grand Central decides in process, by a supplied policy spec",
+                "Grand Central decides in remote mode: this gateway asks the controller at 127.0.0.1:30100, and runs a supplied policy spec until that controller sends its own",
+            ),
+        ];
+        for ((policy_spec, policy_spec_path), in_process, remote) in sources {
+            let alone = RouterConfig {
+                grand_central: true,
+                policy_spec,
+                policy_spec_path,
+                ..RouterConfig::default()
+            };
+            assert_eq!(start_line_engine(&alone).as_deref(), Some(in_process));
+            let under_a_controller = RouterConfig {
+                grand_central_address: Some("127.0.0.1:30100".to_owned()),
+                ..alone
+            };
+            assert_eq!(
+                start_line_engine(&under_a_controller).as_deref(),
+                Some(remote)
+            );
+        }
     }
 
     /// `minimal` leaves a library caller on the CLI's shutdown grace, not a

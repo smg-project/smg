@@ -20,7 +20,7 @@
 //! tool or whether the arguments are an object; those are the format's decisions, made with the
 //! span in hand.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use super::prefix::Prefix;
 
@@ -277,6 +277,23 @@ impl Scanner {
         (matches!(self.stage, Stage::Done) && self.found.close.is_none()).then_some(self.at)
     }
 
+    /// Whether the text so far ends inside a string of the object, a key or a value at any
+    /// depth, whose every byte up to its closing quote is the string's.
+    pub(crate) fn in_string(&self) -> bool {
+        match &self.stage {
+            Stage::Key { .. } => true,
+            Stage::Value { shape, .. } => matches!(
+                shape,
+                Shape::String { .. }
+                    | Shape::Container {
+                        in_string: true,
+                        ..
+                    }
+            ),
+            _ => false,
+        }
+    }
+
     /// Stop too where a member's value other than the arguments stops being a JSON prefix: a
     /// literal that runs into the text after an object whose brace was left off (`true</f>`), or
     /// a container that text cuts (`{"x": 1</f>`), at the byte that broke it or at the first
@@ -482,7 +499,7 @@ impl Scanner {
     fn value_ends(&mut self, text: &str, key: Member, start: usize, end: usize) {
         match key {
             Member::Name => {
-                self.found.name = decode_string(&text[start..end]);
+                self.found.name = decode_string(&text[start..end]).map(Cow::into_owned);
                 self.found.name_end = end;
             }
             Member::Arguments => {
@@ -497,9 +514,18 @@ impl Scanner {
     }
 }
 
-/// The string the quoted JSON text at `quoted` denotes, if it is a complete, valid string.
-fn decode_string(quoted: &str) -> Option<String> {
-    serde_json::from_str(quoted).ok()
+/// The string the quoted JSON text at `quoted` denotes, if it is a complete, valid string. Text
+/// between the quotes with no backslash, quote or control character denotes itself, so it is
+/// borrowed as it stands; anything else is decoded.
+fn decode_string(quoted: &str) -> Option<Cow<'_, str>> {
+    let plain = quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|inner| !inner.bytes().any(|b| matches!(b, b'"' | b'\\' | 0..=0x1f)));
+    match plain {
+        Some(inner) => Some(Cow::Borrowed(inner)),
+        None => serde_json::from_str(quoted).ok().map(Cow::Owned),
+    }
 }
 
 /// How many bytes of `rest` come before the first one `stop` takes: all of them where none does.
@@ -644,6 +670,18 @@ mod tests {
             Some("café \"x\""),
             "the name is the decoded string"
         );
+    }
+
+    #[test]
+    fn a_key_with_no_escape_is_read_where_it_stands() {
+        let quoted = r#""arguments""#;
+        let key = decode_string(quoted).expect("a whole string");
+        assert_eq!(&*key, "arguments");
+        assert_eq!(key.as_ptr(), quoted[1..].as_ptr(), "the key was copied");
+        assert_eq!(decode_string(r#""n\u0061me""#).as_deref(), Some("name"));
+        assert_eq!(decode_string(" \"name\" ").as_deref(), Some("name"));
+        assert_eq!(decode_string("\"na\u{1}me\"").as_deref(), None);
+        assert_eq!(decode_string(r#""na"me""#).as_deref(), None);
     }
 
     #[test]

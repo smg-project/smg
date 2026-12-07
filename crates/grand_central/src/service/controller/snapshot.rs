@@ -122,7 +122,7 @@
 //!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
-//! ([`Feed::rows_at_head`](super::watch_workers::Feed::rows_at_head)).
+//! ([`Feed::rows_at_head`](super::workers::watch_workers::Feed::rows_at_head)).
 //! Where another call is let in or a watch is open, the first read at a
 //! place cuts every row from the worker objects and keeps the copy, and
 //! each read that starts there shares it: calls that come together take the
@@ -233,9 +233,9 @@ use tonic::Status;
 use super::{
     decide::Streams,
     gateways::{Gateways, Seen},
-    generations::Generations,
-    watch_workers::Readers,
+    policy::generations::Generations,
     wire,
+    workers::watch_workers::Readers,
 };
 use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},

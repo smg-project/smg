@@ -91,7 +91,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   The row keeps its own word of every fact that object holds narrower.
 
 - The pair rule and the encode classes read a row's runtime name as that object does.
-  So do the controller's count of members outside the `engines` list and its registration's check of a scrape family.
+  So do the controller's count of members outside the `runtimes` list and its registration's check of a scrape family.
 
 - A name that is not empty and that the worker crate does not know is the exception.
   The object holds no runtime for it, and the four readers compare it as written.
@@ -135,7 +135,7 @@ The controller probes its workers while it leads.
 - Its binary is built with the `controller` feature, which holds the prober.
   A build without that feature holds no prober.
 
-- A row's health policy sets the check interval, the timeout and the two thresholds.
+- A row's health policy sets the probe interval, timeout and two thresholds; a zero means the default: every 60 s, 5 s timeout, 3 failures, 2 passes.
 
 - The controller counts the interval and the timeout in whole seconds, one at least.
   It counts each threshold as one at least too.

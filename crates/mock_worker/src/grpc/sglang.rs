@@ -434,7 +434,7 @@ impl SglangScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 score_ids: req.token_ids_logprob.clone(),
                 named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
-                named_score_ids: req.token_ids_logprob.clone(),
+                named_score_ids: req.token_ids_logprob,
                 pin: req.data_parallel_rank,
                 rendezvous,
                 encode_items,

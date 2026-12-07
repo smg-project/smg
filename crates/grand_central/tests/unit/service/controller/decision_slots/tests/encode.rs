@@ -60,20 +60,23 @@ pub(crate) fn encode_plan() -> AppliedSpec {
 }
 
 /// What a member of the cases states beside its role: the wires it is
-/// dialed on, the one gateway that dials it where one alone does, and
-/// whether it states its end of the encode handoff.
+/// dialed on, the one gateway that dials it where one alone does, whether
+/// it states its end of the encode handoff, and whether it takes images.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) wires: WireModes,
     pub(crate) only: Option<GatewayId>,
     pub(crate) pushes: bool,
+    pub(crate) vision: bool,
 }
 
-/// A member every gateway dials on the HTTP wire, with its end stated.
+/// A member every gateway dials on the HTTP wire, with its end stated,
+/// that takes no images.
 pub(crate) const PUSHING: Stated = Stated {
     wires: WireModes::HTTP,
     only: None,
     pushes: true,
+    vision: false,
 };
 
 /// A ready member `name` of `model` in `role` that states `stated`,
@@ -132,6 +135,7 @@ pub(crate) fn member_stating(
         max_running: Some(4),
         reachable_from: stated.only.map_or(Reachability::Any, Reachability::Gateway),
         encode,
+        vision: stated.vision,
         demand_facts: demands,
         ..WorkerFacts::default()
     };

@@ -205,6 +205,32 @@ fn built_in_code(words: bool, among: bool) -> (Engine, Arc<Asked>) {
     (engine, asked)
 }
 
+/// An engine built in code says nothing of who reads the age of a row's
+/// report ([`Engine::reads_report_age`]): its host's stages may, and a
+/// front's decision under it stamps every row as a caller's write does.
+#[test]
+fn an_engine_built_in_code_stamps_a_reports_age() {
+    let (engine, _) = built_in_code(false, false);
+    assert!(engine.reads_report_age());
+    let clock = DecisionClock::new();
+    let front = Live::of_front(&engine, &clock, Instant::now(), None, None);
+    assert!(front.stamps());
+}
+
+/// The two words a decision's reads keep in one byte stand apart
+/// ([`RowWords`]): each reads back as it was said, whatever the other, and
+/// the reads are a byte no wider than a count of sessions alone took.
+#[test]
+fn the_two_words_on_a_row_read_back_as_they_were_said() {
+    for sessions in [false, true] {
+        for aged in [false, true] {
+            let words = RowWords::said(sessions, aged);
+            assert_eq!((words.sessions(), words.aged()), (sessions, aged));
+        }
+    }
+    assert_eq!(size_of::<RowWords>(), size_of::<bool>());
+}
+
 /// The worker each of `turns` decisions of `engine` leads with, by its
 /// place in a list of eight workers, asked at the front that writes the
 /// list's every record ([`decide`]). The workers are all ready but the one

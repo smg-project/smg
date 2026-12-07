@@ -1,32 +1,34 @@
-//! The cases of an encode request under an admission of its binding, at
-//! the entries of its decision. Each entry asks the admission once a first
+//! The cases of an encode request under an admission of its binding, at the
+//! entries of its decision. Each entry asks the admission once a first
 //! decision. A request that its decision declines ahead of its pass is
 //! asked nothing, and one the lists leave to its pair is asked by its pair
 //! alone, with its encoders' list asked its word at this entry. A request
 //! under a pair's binding is asked ahead of its decline. One with no item
 //! is judged over its pair's two lists, its encoders' list asked its word.
-//! One whose own lines read no pool of the encoders asks no list of theirs.
+//! One whose own load limits read no pool of the encoders asks no list of
+//! theirs.
 
 use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission},
+    document::spec::{Admission, BindingAdmission, TenantSpec},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
-        framework::admission::{AdmissionResult, Lines},
+        framework::admission::{AdmissionResult, LoadLimits},
     },
 };
 
 /// A host of two prefills, two decodes and two encoders under the stock
 /// encode document, whose first binding names the admission `batch`. The
-/// admission is on under `log-only`, with one line of its prefills that no
-/// case fills, and one limit of `requests` a minute in `enforce`.
+/// admission is on under `count-only`, with one load limit of its prefills
+/// that no case fills, and one rate limit of `requests` a minute in
+/// `enforce`.
 fn admitting(requests: u32) -> Host {
     admitting_at(requests, 100, 1.0)
 }
 
-/// [`admitting`] with a line of `capacity` sends a prefill, at `share`.
+/// [`admitting`] with a load limit of `capacity` sends a prefill, at `share`.
 fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
     admitting_under(stock(), requests, capacity, share)
 }
@@ -39,22 +41,23 @@ fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f6
     admitting_over(document, json!([prefills]), (requests, share), 2)
 }
 
-/// A host of `encoders` encoders whose admission has two lines: one of its
-/// prefills that no case fills, and one of four queued at its encoders.
+/// A host of `encoders` encoders whose admission has two load limits: one
+/// of its prefills that no case fills, and one of four queued at its
+/// encoders.
 fn admitting_by_its_encoders(encoders: usize) -> Host {
     let mut document = stock();
     document.view.max_report_age_ms = Some(15_000);
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
     ]);
-    admitting_over(document, lines, (100, 1.0), encoders)
+    admitting_over(document, load_limits, (100, 1.0), encoders)
 }
 
 /// [`admitting_by_its_encoders`]'s admission under another model's name. A
 /// copy of the stock binding, and of each profile it names, stands ahead
 /// of the stock one under the model `model-b` and names the admission.
-/// The stock binding names none: no line that a request of the cases'
+/// The stock binding names none: no load limit that a request of the cases'
 /// model reads counts an encoder.
 fn admitting_another_model_by_its_encoders() -> Host {
     let mut document = stock();
@@ -68,11 +71,11 @@ fn admitting_another_model_by_its_encoders() -> Host {
         *live = copy;
     }
     document.bindings.insert(0, other);
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
     ]);
-    admitting_over(document, lines, (100, 1.0), 2)
+    admitting_over(document, load_limits, (100, 1.0), 2)
 }
 
 /// Whether the encoders' list of `host`, as it stands now, was asked its
@@ -80,21 +83,21 @@ fn admitting_another_model_by_its_encoders() -> Host {
 fn encoders_asked(host: &Host) -> bool {
     let own = host.engine.loaded();
     let encoders = own.members_of(host.lists[2].lent());
-    encoders.lines[Lines::ENCODERS].get().is_some()
+    encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
 }
 
-/// [`admitting_under`] with `lines` as the admission's own, over a host of
-/// `encoders` encoders.
+/// [`admitting_under`] with `load_limits` as the admission's own, over a
+/// host of `encoders` encoders.
 fn admitting_over(
     mut document: PolicySpec,
-    lines: Value,
+    load_limits: Value,
     (requests, share): (u32, f64),
     encoders: usize,
 ) -> Host {
     let written = json!({
         "enabled": true,
-        "lines": lines,
-        "limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
+        "load_limits": load_limits,
+        "rate_limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -105,7 +108,9 @@ fn admitting_over(
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Host::under(applied.expect("the document validates"), 2, 2, encoders)
 }
@@ -136,7 +141,7 @@ impl LendsLists for Banded<'_> {
 }
 
 /// What `engine` counted of the admission `batch` in the band -100: the
-/// requests that passed its lines, then those it would hold.
+/// requests that passed its load limits, then those it would hold.
 fn judged(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
@@ -145,7 +150,10 @@ fn judged(engine: &InProcess) -> (u64, u64) {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
                 // The answers of an admission that holds requests.
-                AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {}
+                AdmissionResult::Held
+                | AdmissionResult::Full
+                | AdmissionResult::Closed
+                | AdmissionResult::BandFull => {}
             }
         }
     });
@@ -229,7 +237,48 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
 }
 
-/// An admission under `log-only` at a `share` under 1 keeps a booking. At
+/// An encode request that its host hands made, over its own lists, is cut
+/// to its tenant's highest band ahead of its admission's ask, in the
+/// host's own request (`tenants`). The admission judges it in the band it
+/// was cut to, and the engine counts the call.
+#[test]
+fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
+    let mut document = stock();
+    let highest = TenantSpec {
+        max_priority: Some(-100),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    let host = admitting_under(document, 100, 100, 1.0);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut placed = EncodePlaced::new();
+    let (entry, now) = (&host.engine, Instant::now());
+    let mut request = Request {
+        id: b"",
+        facts: RequestFacts {
+            model: "model-a",
+            phase: Phase::Prefill,
+            priority: 7,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let lists = host.lists(said);
+    let decided = lists.decide(entry, None, now, &mut request, items, &mut placed);
+    assert!(decided.pick().is_some(), "no pick: {decided:?}");
+    assert_eq!(request.facts.priority, -100, "in the host's own request");
+    assert_eq!(judged(entry), (1, 0), "asked in the band it was cut to");
+    let mut page = String::new();
+    entry.render_series(&mut page);
+    let counted = "smg_policy_tenant_priority_cut_total 1\n";
+    assert!(page.contains(counted), "the call is counted: {page}");
+}
+
+/// An admission under `count-only` at a `share` under 1 keeps a booking. At
 /// an entry that issues no lease the request takes the admission's step
 /// and its booking ends at once, as a pair's does there. It is counted
 /// against the room that the kept bookings leave, and no part of it stays
@@ -267,7 +316,7 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     };
     let booked = || {
         let mut used = Vec::new();
-        entry.admission_lines(|line| used.push(line.used));
+        entry.admission_load_limits(|load_limit| used.push(load_limit.used));
         used
     };
 
@@ -359,11 +408,11 @@ fn an_encode_request_declined_ahead_of_its_pass_is_asked_nothing() {
 /// that binding's admission ahead of its decline, as a pair under a
 /// single's binding is. The ask reads the admission by the request's model
 /// and phase, whatever plan its binding states. At each entry the request
-/// is charged in the limit and judged over the line, and its decision then
-/// declines it under the binding's name. A limit in `enforce` with no room
-/// answers it the limits' shed ahead of that decline. Lines that keep a
-/// booking hold no such request: at a `share` under 1 it is counted, and
-/// books nothing.
+/// is charged in the rate limit and judged over the load limit, and its
+/// decision then declines it under the binding's name. A limit in `enforce`
+/// with no room answers it the limits' shed ahead of that decline. Load
+/// limits that keep a booking hold no such request: at a `share` under 1 it
+/// is counted, and books nothing.
 #[test]
 fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
@@ -416,7 +465,7 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
 
-    // At a `share` under 1 the lines keep a booking, and no hold takes a
+    // At a `share` under 1 the load limits keep a booking, and no hold takes a
     // request of a pair's binding. The entry that issues a lease counts it
     // against the room, and its booking ends at once: three pass in a row
     // in a room of two.
@@ -430,18 +479,18 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     }
     assert_eq!(judged(entry), (3, 0), "counted where a lease is issued");
     let mut used = Vec::new();
-    entry.admission_lines(|line| used.push(line.used));
+    entry.admission_load_limits(|load_limit| used.push(load_limit.used));
     assert_eq!(used, [0.0], "no part stays booked");
 }
 
 /// An encode request with an item whose binding is a single's is asked of
-/// that binding's admission too. Under a line that reads the tokens left
+/// that binding's admission too. Under a load limit that reads the tokens left
 /// to prefill it has no estimate, and counts at its whole prompt. The
-/// step that judges it under `log-only` at the whole `share` writes no
+/// step that judges it under `count-only` at the whole `share` writes no
 /// sum, and the one that books it at a `share` under 1 ends its booking
-/// at once, with what it moved in. So the line reads nothing behind it at
+/// at once, with what it moved in. So the load limit reads nothing behind it at
 /// either share, at the lists' own decision and at the entry that issues a
-/// lease: six requests in a row pass a line of three whole prompts.
+/// lease: six requests in a row pass a load limit of three whole prompts.
 #[test]
 fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -450,10 +499,10 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    let lines = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
+    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
     for share in [1.0, 0.5] {
         let single = PolicySpec::preset("round_robin").expect("a built-in preset");
-        let host = admitting_over(single, lines.clone(), (100, share), 2);
+        let host = admitting_over(single, load_limits.clone(), (100, share), 2);
         let mut placed = EncodePlaced::new();
         let (entry, now) = (&host.engine, Instant::now());
         for _ in 0..3 {
@@ -478,8 +527,12 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
         }
         assert_eq!(judged(entry), (6, 0), "share {share}: each one passes");
         let mut used = Vec::new();
-        entry.admission_lines(|line| used.push(line.used));
-        assert_eq!(used, [0.0], "share {share}: nothing stays on the line");
+        entry.admission_load_limits(|load_limit| used.push(load_limit.used));
+        assert_eq!(
+            used,
+            [0.0],
+            "share {share}: nothing stays on the load limit"
+        );
     }
 }
 
@@ -503,7 +556,7 @@ fn a_request_the_lists_leave_to_its_pair_is_asked_by_its_pair_alone() {
 
 /// A request with an item that the encode lists leave to its pair has its
 /// encoders' list asked its word at the encode lists' entry: its pair's
-/// own decision asks the pair's two lists alone. So a line of the
+/// own decision asks the pair's two lists alone. So a load limit of the
 /// encoders counts that list's workers from such a request on, each by
 /// its report of the snapshot the request reads.
 #[test]
@@ -518,13 +571,17 @@ fn a_request_left_to_its_pair_has_its_encoders_list_asked() {
     assert_eq!(declined_under(&decision), Some("places"), "{decision:?}");
     let mut counted = Vec::new();
     host.engine
-        .admission_lines(|line| counted.push(line.workers));
-    assert_eq!(counted, [2, 2], "each line counts its list's two workers");
+        .admission_load_limits(|load_limit| counted.push(load_limit.workers));
+    assert_eq!(
+        counted,
+        [2, 2],
+        "each load limit counts its list's two workers"
+    );
 }
 
-/// Under a model with no encoder the encoders' line counts no worker, and
-/// such a line closes nothing. So a request with no item passes at each
-/// entry of an encode request, by its pair's lines alone, as it does by
+/// Under a model with no encoder the encoders' load limit counts no worker, and
+/// such a load limit closes nothing. So a request with no item passes at each
+/// entry of an encode request, by its pair's load limits alone, as it does by
 /// the placing call, and is decided as its pair. A request with an item
 /// passes its admission too, and its decision finds it no encoder.
 #[test]
@@ -578,8 +635,8 @@ fn a_model_with_no_encoder_holds_no_request_at_an_entry() {
 }
 
 /// A request with no item has its encoders' list asked its word at an
-/// entry of its own all the same: a line of the encoders gates every
-/// request of its admission. So that line counts the list's workers from
+/// entry of its own all the same: a load limit of the encoders gates every
+/// request of its admission. So that load limit counts the list's workers from
 /// such a request on, each by its report of the snapshot the request reads.
 #[test]
 fn a_request_with_no_item_has_its_encoders_list_asked() {
@@ -591,18 +648,22 @@ fn a_request_with_no_item_has_its_encoders_list_asked() {
     assert!(decision.pick().is_some(), "as its pair: {decision:?}");
     let mut counted = Vec::new();
     host.engine
-        .admission_lines(|line| counted.push(line.workers));
-    assert_eq!(counted, [2, 2], "each line counts its list's two workers");
+        .admission_load_limits(|load_limit| counted.push(load_limit.workers));
+    assert_eq!(
+        counted,
+        [2, 2],
+        "each load limit counts its list's two workers"
+    );
 }
 
-/// A request whose own lines read no pool of the encoders asks no list of
+/// A request whose own load limits read no pool of the encoders asks no list of
 /// theirs, whatever another admission of its document writes. Its
 /// prefills' list says so from its first request on, which finds the
-/// model's lines and asks the encoders' list still. Behind it a new list
+/// model's load limits and asks the encoders' list still. Behind it a new list
 /// of the encoders is asked nothing: by a request with an item, by one
 /// with none, and by one that the lists leave to its pair.
 #[test]
-fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
+fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let mut host = admitting_another_model_by_its_encoders();
     host.loads = Some(reports(0));
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -626,12 +687,12 @@ fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
     assert!(!encoders_asked(&host), "a request left to its pair");
 }
 
-/// A request whose own lines read the encoders' pool has each new list of
+/// A request whose own load limits read the encoders' pool has each new list of
 /// the encoders asked. Its prefills' list keeps that word at its first
 /// request, and each later request reads it there: one with an item, one
 /// with none, and one that the lists leave to its pair.
 #[test]
-fn a_request_whose_lines_read_the_encoders_has_each_new_list_of_theirs_asked() {
+fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_asked() {
     let mut host = admitting_by_its_encoders(2);
     host.loads = Some(reports(0));
     let said = (&[of(1), of(1)][..], &[1, 1][..]);

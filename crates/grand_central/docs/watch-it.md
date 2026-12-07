@@ -26,6 +26,7 @@ curl -s http://GATEWAY/policy/explain/REQUEST_ID | python3 -m json.tool
 ```
 
 The request's id is the `x-request-id` header of its response.
+A refusal's response carries that header too.
 Where a request's body sets `rid` and its route reads the body, the decision is kept under that value instead.
 So for a request with a `rid`, ask by the `rid` first, and then by the header's id.
 The answer is the *decision record*:
@@ -34,6 +35,7 @@ The answer is the *decision record*:
 |---|---|
 | `decision.pick.targets[0].url` | The worker the request went to. |
 | `decision.shed.reason` | Why a refused request was refused. |
+| `decision.shed.amount` | For a rate limit's refusal, the amount that had no room, in the contract's word: `LIMIT_AMOUNT_TOKENS` for tokens. |
 | `decision.trace.top` | Up to three scored workers, with their scores. |
 | `profile_name`, `filter_names`, `scorer_names`, `picker_name` | The profile that decided, and its stages, in the spec's own names. |
 
@@ -78,13 +80,19 @@ These are new with Grand Central:
 |---|---|
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
-| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the eight families. |
+| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
+| `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
+| `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
+| `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
 `smg_manual_policy_cache_entries` counts the keys in the session table, where `sessions` rules of any kind pin each routing key to a worker.
 The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` are not written under Grand Central.
 [Run Grand Central inside the gateway](run-in-the-gateway.md#what-changes-for-your-metrics) lists all eight families that stop.
+
+To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
+The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
 
 ## Series of the controller
 
@@ -101,13 +109,13 @@ The series to watch first:
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions dropped at the last check, because too little time was left to decide or to send the request. |
 | `smg_grand_central_load_poll_failures_total{reason}` | Load polls over a connection that failed. |
 | `smg_grand_central_load_scrape_failures_total{reason}` | Load reads over HTTP that brought no report. |
-| `smg_grand_central_members_outside_list{list}` | Workers that name an engine family or a zone missing from the spec's `view.engines` or `view.zones` list. |
+| `smg_grand_central_members_outside_list{list}` | Workers that name a runtime family or a zone missing from the spec's `view.runtimes` or `view.zones` list. The label says `engines` for the runtime list. |
 | `smg_policy_spec_generation` | The running spec's number. |
 | `smg_policy_spec_apply_total{result}` | Spec changes, `applied` or `rejected`. |
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total` and the admission series.
+The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total` and the admission series.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 
@@ -119,23 +127,31 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 |---|---|
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
 | No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
-| `smg_grand_central_replication_synced` is 0 on a standby. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| `smg_grand_central_replication_synced` is 0 on a standby, where standbys copy their leader's worker list. A standby that copies nothing, as under TLS, reads 0 for good. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
-| `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
+| `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec was refused, and the old spec still runs. A gateway under a controller counts a refused spec again at each reconnect. |
+| On a gateway under a controller, `smg_policy_spec_apply_total{result="applied"}` does not rise after a spec change that the controller applied. | That gateway did not take the pushed spec, unless it ran that spec already. Its `rejected` count tells a refusal. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_policy_admission_line_workers` is 0 while `smg_policy_admission_line_use_ratio` is 1. An `encode` line that knows no encode worker reads 0 in both, and holds nothing. | A *pressure line*, one check of an admission's `lines`, counts no worker, so it reads as over its limit: under `enforce`, the admission holds its low-priority requests. |
-| `smg_policy_admission_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
+| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
+| `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
+| `smg_policy_sheds_total{reason="no-endpoints"}` rises. | Requests find no worker. The label `name` says which stage or check left none. |
 
 ### When load reports stop
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A pressure line counts only the workers with a fresh report, so with none left it reads as over its limit.
+- A load limit counts only the workers with a fresh report, so with none left it reads as over its ceiling.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries
 
+- A gateway warns once for each refusal that it answers 503 `no_available_workers`, 503 `no_media_ref_capable_worker`, 501 `no_policy_plan_for_model` or 404 `model_not_found`.
+  The line holds the request's id, the model, the pools' state and the refusal's reason, where it names one.
+- Each of the four answers writes at most 10 such lines a second for one model, and 10 for every unknown model name together.
+  A line past that is counted, and the next one written carries the count as `suppressed`.
+- A 429 of a hold or of a rate limit gets no such line: the admission series count it.
 - The controller warns once in a gateway's session when the failed requests that gateway decided by itself reach their cap for one worker.
   The warning names the gateway and the worker.
 - That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: four in a row by default.
@@ -148,4 +164,4 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 - No series has a label for a canary: a canary profile's selections count as any other profile's do, and [The selection's policy label](metrics.md#the-selections-policy-label) has each case.
 - The controller's own circuit breakers publish no metrics.
 - Four planned names have no writer yet: `smg_policy_lease_expired_total`, `smg_policy_leases`, `smg_policy_fallback_total` and `smg_policy_deadline_misses_total`.
-- The controller alone writes `smg_policy_spec_generation` and `smg_policy_spec_apply_total`: no gateway writes either yet, in process or under a controller.
+- No series tells by number whether a gateway runs its controller's spec: each numbers its specs itself, so their `smg_policy_spec_generation` gauges are not compared.

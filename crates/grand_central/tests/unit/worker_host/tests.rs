@@ -7,5 +7,7 @@ pub(crate) use super::{
         check_one_row, check_provider, check_rank_rows, check_references, check_vision,
         check_window, FindOne, HolderDoor, Rows, StoreDoor,
     },
-    objects::tests::{lay_standing, on_let_go, stand, stored_chain, JournaledReplica},
+    objects::tests::{
+        lay_standing, on_let_go, stand, stored_chain, stored_state_group, JournaledReplica,
+    },
 };
