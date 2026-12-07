@@ -117,7 +117,7 @@ const DECODE: (Side, u64) = (Side::Decode, 10);
 /// The entries of `count` pairs laid in the link's table as their askers'
 /// answers lay them: each a prefill and a decode issued beside it.
 fn held_pairs(link: &Link, count: u64) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     for lease in 1..=count {
         let request = Id::of(&lease.to_be_bytes());
         let (lease, own, decode) =
@@ -287,7 +287,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
             .collect::<Vec<_>>()
     };
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for lease in 1..=3 {
             state.decodes.get_mut(&lease).expect("the decode").side.made = lapsed;
         }
@@ -301,7 +301,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     }
     let stays = [(1, Side::Prefill), (1, Side::Decode)];
     assert_eq!(sides(&link), [&stays[..], &[(3, Side::Decode)]].concat());
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     state.decodes.get_mut(&3).expect("the decode").side.made = lapsed;
     drop(state);
     assert_eq!(sides(&link), stays);
@@ -321,7 +321,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let link = peer.link.clone();
     // The sides the table holds. No hello is made here: nothing is pruned.
     let held = |link: &Link| {
-        let state = link.shared.state.lock();
+        let state = link.shared.state();
         (state.leases.len(), state.decodes.len())
     };
     took(&mut peer, 1, pair(7, &[70], &[80], false)).await;
@@ -355,7 +355,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let old = Instant::now().checked_sub(Duration::from_secs(1));
     let old = old.expect("a clock past a second");
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for lease in [10, 11] {
             state.decodes.get_mut(&lease).expect("the decode").side.made = old;
         }
@@ -365,7 +365,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     }
     assert_eq!(held(&link), (0, 2), "an issued side and a sent one stay");
     // The side that waits counts its span from here: the sent one's date stands.
-    let made = |lease: u64| link.shared.state.lock().decodes[&lease].side.made;
+    let made = |lease: u64| link.shared.state().decodes[&lease].side.made;
     assert_ne!(made(10), old);
     assert_eq!(made(11), old);
     for lease in [10, 11] {

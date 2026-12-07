@@ -181,7 +181,7 @@ async fn opened_with(peer: &mut Peer) -> (u32, usize) {
 /// Waits until the link's table holds `count` leases.
 async fn holds(link: &Link, count: usize) {
     within(async {
-        while link.shared.state.lock().leases.len() != count {
+        while link.shared.state().leases.len() != count {
             tokio::task::yield_now().await;
         }
     })
@@ -410,7 +410,7 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
 /// The entries of `count` leases laid in the link's table as their askers'
 /// answers lay them, each of a request whose id is `id_bytes` long.
 fn held(link: &Link, count: u64, id_bytes: usize) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     for lease in 1..=count {
         let mut id = vec![7; id_bytes];
         id[..8].copy_from_slice(&lease.to_be_bytes());
@@ -573,7 +573,7 @@ async fn ended_with(peer: &mut Peer, status: Status) {
 /// hands it to the link's state so.
 fn dial_ended(link: &Link, status: &Status) {
     let why = Error::from(status.clone());
-    link.shared.state.lock().refused(&why);
+    link.shared.state().refused(&why);
 }
 
 /// A controller that refuses a hello's pages names the page: its status is
@@ -705,7 +705,7 @@ fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
         ago(span - Duration::from_secs(60)),
     );
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for (lease, made, sent) in [(1, lapsed, None), (2, lapsed, Some(0)), (3, inside, None)] {
             let held = state.leases.get_mut(&lease).expect("the lease");
             held.lease.dispatch_ttl_ms = 5_000;
@@ -718,7 +718,7 @@ fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
         (count, ids.map(|lease| lease.id).collect()),
         (3, vec![2, 3, 4])
     );
-    assert_eq!(link.shared.state.lock().leases.len(), 3);
+    assert_eq!(link.shared.state().leases.len(), 3);
 }
 
 /// A replica that does not lead ends a session that sent pages behind a
@@ -772,7 +772,7 @@ fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
         what: "the session's welcome",
         wait: ANSWER_WAIT,
     };
-    link.shared.state.lock().refused(&why);
+    link.shared.state().refused(&why);
     assert_eq!(said(&link, PAGED), listed);
 }
 
@@ -800,7 +800,7 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
 
     // The pin's idle time counts from its dispatch's report.
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         let pin = state.pins.young.get_mut(&41).expect("the key's pin");
         pin.at = pin
             .at
@@ -838,7 +838,7 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
 /// The link's pins laid as the dispatches of `keys` lay them, each on
 /// worker 70 at rank 1.
 fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     let now = Instant::now();
     for key in keys {
         state.pins.sent(key, (70, 1), now);
@@ -928,8 +928,7 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     // once, there, and it stays where the generations turn again.
     let again = generation + 1;
     link.shared
-        .state
-        .lock()
+        .state()
         .pins
         .sent(again, (71, 2), Instant::now());
     let (kept, pins) = pinned(&link, PAGED);

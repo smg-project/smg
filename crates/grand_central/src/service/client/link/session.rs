@@ -2,13 +2,15 @@
 //!
 //! [`Shared`] stands behind a [`Link`] and its clones: the lock of the
 //! link's state, the turn of a dial, the document its controller pushed
-//! last, and the keys of the workers a page can name. Its calls seat a
-//! session, start it and end it, make its hello, send the host's reports
-//! and vetoes, queue its asks, and read the session's two streams. An
-//! asker holds a record of its ask that is out on a session ([`Pending`]).
+//! last, whether its host says its breaker's vetoes, and the keys of the
+//! workers a page can name. Its calls seat a session, start it and end
+//! it, make its hello, send the host's reports and vetoes, queue its
+//! asks, and read the session's two streams. An asker holds a record of
+//! its ask that is out on a session ([`Pending`]).
 //!
 //! The state behind the lock and its records stay beside the handle, and
-//! these calls read them there.
+//! these calls read them there. The handle reads each of the five through
+//! a call.
 //!
 //! [`Link`]: super::Link
 
@@ -28,9 +30,9 @@ use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
 use tokio::{
-    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
+    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
-    time::{timeout_at, Instant},
+    time::{error::Elapsed, timeout_at, Instant},
 };
 use tokio_stream::{
     iter,
@@ -61,14 +63,14 @@ use crate::{
 
 #[derive(Debug)]
 pub(super) struct Shared {
-    pub(super) state: Mutex<State>,
+    state: Mutex<State>,
     // Held over a session's open: one dial at a time.
-    pub(super) dialing: AsyncMutex<()>,
+    dialing: AsyncMutex<()>,
     // The document the controller pushed last, for the link's holder.
-    pub(super) spec: watch::Sender<Option<Arc<SpecPush>>>,
+    spec: watch::Sender<Option<Arc<SpecPush>>>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
-    pub(super) says_breaker: AtomicBool,
+    says_breaker: AtomicBool,
     // The key of each worker a page can name, as the link's keeper told it
     // (`Link::key_row`). A lock of its own: a hello reads it and the
     // keeper writes it, and no request's road takes it.
@@ -80,7 +82,14 @@ pub(super) struct Shared {
 #[derive(Debug)]
 pub(super) struct SessionPlace<'a> {
     shared: &'a Shared,
-    pub(super) session: u64,
+    session: u64,
+}
+
+impl SessionPlace<'_> {
+    /// The session the place is of.
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
 }
 
 impl Drop for SessionPlace<'_> {
@@ -146,6 +155,52 @@ impl Shared {
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
+    }
+
+    /// The link's state, under its lock. The lock is this value's. The
+    /// state and its operations stand beside the handle.
+    #[inline]
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock()
+    }
+
+    /// A dial's turn at the link: a session's open holds it, so a second
+    /// dial opens its session behind the first.
+    pub(super) async fn turn(&self) -> AsyncMutexGuard<'_, ()> {
+        self.dialing.lock().await
+    }
+
+    /// A reader of the documents the controller pushes. It holds the last
+    /// one pushed.
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<Arc<SpecPush>>> {
+        self.spec.subscribe()
+    }
+
+    /// Turns the saying of the host's breaker vetoes on
+    /// ([`Link::say_breaker_vetoes`]). It is never turned off.
+    ///
+    /// [`Link::say_breaker_vetoes`]: super::Link::say_breaker_vetoes
+    pub(super) fn say_breaker(&self) {
+        self.says_breaker.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host turned the saying of its breaker vetoes on.
+    #[inline]
+    #[must_use]
+    pub(super) fn says_breaker(&self) -> bool {
+        self.says_breaker.load(Ordering::Relaxed)
+    }
+
+    /// One event of the keeper's watch, written to the keys of the workers
+    /// a page can name ([`Keys::row`]). One lock of the keys.
+    pub(super) fn key_row(&self, left: Option<u64>, laid: Option<(u64, u64)>) {
+        self.keys.lock().row(left, laid);
+    }
+
+    /// A snapshot of the keeper's watch, written to the keys of the
+    /// workers a page can name ([`Keys::rows`]). One lock of the keys.
+    pub(super) fn key_rows(&self, listed: FxHashMap<u64, u64>) {
+        self.keys.lock().rows(listed);
     }
 
     /// Seats the link's next session and lets go the one before it. Answers
@@ -622,6 +677,29 @@ impl Shared {
         })
     }
 
+    /// [`Self::queued`] for an ask that outlives its call: its record
+    /// holds this state by count, so its asker keeps it between two calls
+    /// ([`Kept`]). That hold alone tells it from [`Self::begin`]. In line,
+    /// as that one is.
+    ///
+    /// [`Kept`]: super::Kept
+    #[inline(always)]
+    pub(super) fn begin_kept(
+        self: &Arc<Self>,
+        request: DecideRequest,
+        deadline: Option<Instant>,
+        cut: usize,
+    ) -> Result<Pending<Arc<Self>>, DecisionUnavailable> {
+        let (session, id, answer) = self.queued(request, deadline, cut)?;
+        Ok(Pending {
+            shared: Arc::clone(self),
+            session,
+            id,
+            deadline,
+            answer,
+        })
+    }
+
     /// Registers the ask of `request` under `deadline` and queues its
     /// frame. It answers the session the ask went out on, its id and the
     /// end its answer comes to. An asker's record keeps the three under
@@ -631,7 +709,7 @@ impl Shared {
     /// either hold.
     ///
     /// [`Kept`]: super::Kept
-    pub(super) fn queued(
+    fn queued(
         &self,
         mut request: DecideRequest,
         deadline: Option<Instant>,
@@ -912,13 +990,13 @@ impl Shared {
 /// [`Kept`]: super::Kept
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
-    pub(super) shared: S,
+    shared: S,
     // The session the ask went out on.
-    pub(super) session: u64,
-    pub(super) id: Id,
+    session: u64,
+    id: Id,
     // The deadline the ask was registered under, or the earlier one the
     // asker of a kept ask held its wait to.
-    pub(super) deadline: Option<Instant>,
+    deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,
 }
 
@@ -940,6 +1018,47 @@ impl<S: Deref<Target = Shared>> Pending<S> {
             None => (&mut self.answer).await,
         };
         answer.map_err(|_| DecisionUnavailable::Ended)
+    }
+
+    /// Waits for the ask's answer to `at`, by reference: the record stands
+    /// behind the wait, for an asker that keeps it where `at` comes first
+    /// ([`Kept`]). That end is the `Err`. With no `at` the wait has no
+    /// bound.
+    ///
+    /// [`Kept`]: super::Kept
+    #[inline]
+    pub(super) async fn answered_by(
+        &mut self,
+        at: Option<Instant>,
+    ) -> Result<Result<Answer, oneshot::error::RecvError>, Elapsed> {
+        let end = &mut self.answer;
+        match at {
+            Some(at) => timeout_at(at, end).await,
+            None => Ok(end.await),
+        }
+    }
+
+    /// Holds the ask to `left` from this call, where the deadline it was
+    /// registered under comes later ([`Kept::held_to`]): the record takes
+    /// the earlier deadline, and so does its entry in the table of the
+    /// session it went out on.
+    ///
+    /// [`Kept::held_to`]: super::Kept::held_to
+    #[inline]
+    pub(super) fn held_to(&mut self, left: Duration) {
+        let Some(by) = Instant::now().checked_add(left) else {
+            return;
+        };
+        let held = self.deadline.map_or(by, |at| at.min(by));
+        self.deadline = Some(held);
+        let mut state = self.shared.state.lock();
+        // A later session's table holds nothing of this ask.
+        let own = state.session == self.session;
+        let open = state.open.as_mut().filter(|_| own);
+        let waiting = open.and_then(|open| open.pending.get_mut(self.id.as_slice()));
+        if let Some(waiting) = waiting {
+            waiting.deadline = Some(held);
+        }
     }
 }
 
