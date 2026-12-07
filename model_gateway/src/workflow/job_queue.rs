@@ -34,10 +34,11 @@ use crate::{
         create_mcp_workflow_data, create_tokenizer_workflow_data,
         create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
         create_worker_removal_workflow, create_worker_removal_workflow_data,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
-        McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
+        create_worker_update_workflow, create_worker_update_workflow_data,
+        create_worker_workflow_data, note_tokenizer_load_outcome, note_tokenizer_removed,
+        registered_entries, registered_in, McpServerConfigRequest, TokenizerConfigRequest,
+        TokenizerRemovalRequest, WasmModuleConfigRequest, WasmModuleRemovalRequest,
+        WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -472,6 +473,13 @@ fn removal_wait() -> Duration {
     run_bound(&create_worker_removal_workflow())
 }
 
+/// How long a worker update or label refresh job waits for its run. A job
+/// that gave up earlier would report a failure while its run went on to
+/// update the worker.
+fn update_wait() -> Duration {
+    run_bound(&create_worker_update_workflow())
+}
+
 /// The longest a run of `workflow` spends in its steps: each step's bound
 /// times its attempts, added up. A step counts at least once: the engine
 /// runs it once even under a policy of no attempts. The backoff between
@@ -717,7 +725,7 @@ impl JobHost for AppContext {
                     "worker update",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }
@@ -744,7 +752,7 @@ impl JobHost for AppContext {
                     "worker label refresh",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }

@@ -1,4 +1,4 @@
-//! The typed decision (design 4.2): an ordered list of targets the host walks
+//! The typed decision (design 5.5): an ordered list of targets the host walks
 //! at dispatch, a shed with its reason and the stage it is named by, or a
 //! queue ticket. A busy answer is not a decision: a remote decider gives it
 //! on its stream and the host's fallback takes over at once, so the enum

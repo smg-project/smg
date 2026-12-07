@@ -527,7 +527,7 @@ fn a_place_under_a_limit_of_tokens_takes_its_whole_decision() {
         let document = engine.in_force();
         assert!(document.settles, "{stage}");
         assert!(
-            !document.picks_charged && !document.draws_charged,
+            !document.first_ask.picks_charged && !document.first_ask.draws_charged,
             "{stage}"
         );
         assert_eq!(document.single_first, first, "{stage}");
@@ -566,7 +566,10 @@ fn a_charged_place_beside_another_is_made_and_trued_up_under_a_limit_of_tokens()
         assert_eq!(kept, 0, "the end took the word");
         let in_force = engine.in_force();
         assert!(in_force.settles);
-        let words = (in_force.picks_charged, in_force.notes_charged);
+        let words = (
+            in_force.first_ask.picks_charged,
+            in_force.first_ask.notes_charged,
+        );
         assert_eq!(words, (false, false), "no charged pick, noted or not");
     }
 }

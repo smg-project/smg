@@ -1,5 +1,5 @@
 //! A store that follows a controller's watch of its workers: a gateway's
-//! side of `WatchWorkers` (design 5.2), for a host that decides against a
+//! side of `WatchWorkers` (design 11), for a host that decides against a
 //! standalone controller and keeps what it was last told.
 //!
 //! A [`Watcher`] takes a snapshot's rows at its last page

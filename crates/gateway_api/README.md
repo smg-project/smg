@@ -7,8 +7,12 @@ from GAIE v1.6.0 on, where the gateway picks natively when unset) support for SM
 
 - `crds`: the `GatewayClass`, `Gateway`, `HTTPRoute` and `InferencePool`
   resource types, as `kube` custom resources.
-- `matcher`: the compiled routing table a request is matched against, in
-  Gateway API precedence order, with the weighted choice of a backend.
-- `compiler::rule`: the translation of an `HTTPRoute` rule's matches,
-  filters and timeouts into the routing table; anything the gateway cannot
-  honor exactly is refused, never served best effort.
+- `matcher`: compiled routing table, listener/hostname matching, Gateway API
+  precedence, and deterministic weighted backend selection.
+- `compiler`: pure fail-closed validation, route compilation, and status
+  generation; anything the gateway cannot honor exactly is refused, never
+  served best effort.
+- `snapshot` / `status`: lock-free `ArcSwap` state handle, `Leadership`
+  trait, and transition-time-preserving status merge.
+- `controller` (`kubernetes` feature): `kube::runtime` reflector watches,
+  debounced recompilation, and leader-gated status writer.

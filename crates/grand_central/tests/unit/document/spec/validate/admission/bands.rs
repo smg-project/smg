@@ -6,6 +6,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::document::QueueOrder;
 
 /// An admission that holds every band up to 100, with the entries
 /// `entries` under its `bands`.
@@ -178,6 +179,119 @@ fn an_entrys_two_words_are_held_to_their_ranges() {
         .is_ok());
 }
 
+/// An entry states the age at which its first ticket is starved: from 1
+/// to under the longest wait of its bands, which is its own where it
+/// states one and the admission's where it does not. A ticket ends at
+/// that wait, so an age at or over it is refused. The document writes the
+/// word back as it was written, and an entry that states none writes none.
+#[test]
+fn an_entrys_threshold_stands_under_the_longest_wait_of_its_bands() {
+    let entry = |wait: Option<u32>, starves: u32| {
+        let mut entry = json!({
+            "priority": { "min": 0, "max": 0 },
+            "starvation_threshold_ms": starves
+        });
+        if let Some(wait) = wait {
+            entry["queue_timeout_ms"] = json!(wait);
+        }
+        banded(json!([entry]))
+    };
+    let path = "admissions.held.bands[0].starvation_threshold_ms";
+    // Under the entry's own wait, to a millisecond.
+    let own = entry(Some(250), 249);
+    assert!(own.validate().is_ok());
+    let held = &own.admissions["held"];
+    assert_eq!(held.bands[0].starvation_threshold_ms, Some(249));
+    let written = serde_json::to_value(held).expect("JSON");
+    assert_eq!(written["bands"][0]["starvation_threshold_ms"], 249);
+    assert_eq!(refused_field(&entry(Some(250), 250)), bad(path, "250"));
+    assert_eq!(refused_field(&entry(Some(250), 251)), bad(path, "251"));
+    assert_eq!(refused_field(&entry(Some(250), 0)), bad(path, "0"));
+    // The least admission's wait is 1000: an entry that states none of
+    // its own is held to that one.
+    assert!(entry(None, 1).validate().is_ok());
+    assert!(entry(None, 999).validate().is_ok());
+    assert_eq!(refused_field(&entry(None, 1000)), bad(path, "1000"));
+    // An entry's own longer wait lifts the bound with it.
+    assert!(entry(Some(60_000), 59_999).validate().is_ok());
+
+    let unaged = banded(json!([{ "priority": { "min": 0, "max": 0 } }]));
+    let held = &unaged.admissions["held"];
+    assert_eq!(held.bands[0].starvation_threshold_ms, None);
+    let written = serde_json::to_value(held).expect("JSON");
+    assert!(written["bands"][0].get("starvation_threshold_ms").is_none());
+}
+
+/// An entry states the order of its bands' waiting tickets. `fifo` is the
+/// default, and an entry may write it with no other word. `first-fit` lets
+/// a ticket pass an earlier one, so it is taken only beside the entry's
+/// threshold. The document writes the word back as it was written, and an
+/// entry that states none writes none.
+#[test]
+fn an_entrys_order_but_fifo_needs_its_threshold() {
+    let entry = |order: &str, starves: Option<u32>| {
+        let mut entry = json!({ "priority": { "min": 0, "max": 0 }, "queue_order": order });
+        if let Some(starves) = starves {
+            entry["starvation_threshold_ms"] = json!(starves);
+        }
+        banded(json!([entry]))
+    };
+    let path = "admissions.held.bands[0].queue_order";
+    let plain = entry("fifo", None);
+    assert!(plain.validate().is_ok());
+    let stated = plain.admissions["held"].bands[0].queue_order;
+    assert_eq!(stated, Some(QueueOrder::Fifo));
+    assert!(entry("fifo", Some(500)).validate().is_ok());
+
+    let fitted = entry("first-fit", Some(500));
+    assert!(fitted.validate().is_ok());
+    let held = &fitted.admissions["held"];
+    assert_eq!(held.bands[0].queue_order, Some(QueueOrder::FirstFit));
+    let written = serde_json::to_value(held).expect("JSON");
+    assert_eq!(written["bands"][0]["queue_order"], "first-fit");
+
+    let unaged = entry("first-fit", None);
+    assert_eq!(refused_field(&unaged), bad(path, "first-fit"));
+    let words = refusal(&unaged).to_string();
+    assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+
+    let unordered = banded(json!([{ "priority": { "min": 0, "max": 0 } }]));
+    let held = &unordered.admissions["held"];
+    assert_eq!(held.bands[0].queue_order, None);
+    let written = serde_json::to_value(held).expect("JSON");
+    assert!(written["bands"][0].get("queue_order").is_none());
+}
+
+/// Three orders are listed and not built. The reader takes each word, and
+/// the validator refuses it in words that name it, beside a threshold or
+/// with none. A word that is no order at all is the reader's refusal.
+#[test]
+fn an_order_that_no_build_has_is_refused_by_its_name() {
+    let path = "admissions.held.bands[0].queue_order";
+    for order in ["best-fit", "smallest-first", "tenant-fair"] {
+        for starves in [None, Some(500)] {
+            let mut entry = json!({ "priority": { "min": 0, "max": 0 }, "queue_order": order });
+            if let Some(starves) = starves {
+                entry["starvation_threshold_ms"] = json!(starves);
+            }
+            let listed = banded(json!([entry]));
+            assert_eq!(refused_field(&listed), bad(path, order), "{order}");
+            let words = refusal(&listed).to_string();
+            let own = format!("no build has `{order}` yet");
+            assert!(words.contains(&own), "{words}");
+        }
+    }
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+        "admissions": { "held": admission(json!({
+            "bands": [{ "priority": { "max": -1 }, "queue_order": "lifo" }]
+        })) }
+    });
+    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no order");
+    assert!(refused.to_string().contains("lifo"), "{refused}");
+}
+
 /// An entry's words are the hold's: an admission with no load limit that lists
 /// one is refused at the list.
 #[test]
@@ -190,7 +304,7 @@ fn an_admission_with_no_load_limit_that_lists_an_entry_is_refused() {
     assert_eq!(refused, bad("admissions.held.bands", "1 entry"));
 }
 
-/// An entry takes no word but its four.
+/// An entry takes no word but its five.
 #[test]
 fn an_entry_takes_no_unknown_word() {
     let written = json!({

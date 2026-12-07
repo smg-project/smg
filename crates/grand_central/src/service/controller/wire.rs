@@ -274,9 +274,10 @@ impl Checked {
             session_key,
             rare,
             no_ticket: !holds,
-            // Kept as the frame states it, whatever the frame's phase: the
-            // decision of a frame over one list reads it, under a spec
-            // whose binding names a target source, and no other does.
+            // Kept as the frame states it, whatever the frame's phase: a
+            // frame's decision reads it under a spec whose binding names a
+            // target source, over one list, a pair's two or an encode
+            // request's three.
             named: request.named_worker,
             demands,
             // Kept as the frame states it, whatever the frame's phase: the
@@ -603,6 +604,23 @@ impl Checked {
         self.constraints.subset_hint
     }
 
+    /// The media the frame's request holds, in the engine's form: each
+    /// count at the record's width, and none for a frame that states no
+    /// media. A frame that names its worker reads it for the encode
+    /// pass's own test of its items, ahead of its decision.
+    #[inline]
+    pub(crate) fn media(&self) -> MediaCounts {
+        let stated = self.facts.media.as_ref();
+        stated
+            .map(|media| MediaCounts {
+                images: narrowed(media.images),
+                audio: narrowed(media.audio),
+                video: narrowed(media.video),
+                bytes: media.bytes,
+            })
+            .unwrap_or_default()
+    }
+
     /// The frame's facts in the engine's form: every fact the frame
     /// carries, its block hashes as deep as `depth` and its budget as
     /// `budget_micros`, what is left of it at the decision. The request
@@ -623,16 +641,7 @@ impl Checked {
         budget_micros: u32,
     ) -> RequestFacts<'a> {
         let facts = &self.facts;
-        let media = facts
-            .media
-            .as_ref()
-            .map(|media| MediaCounts {
-                images: narrowed(media.images),
-                audio: narrowed(media.audio),
-                video: narrowed(media.video),
-                bytes: media.bytes,
-            })
-            .unwrap_or_default();
+        let media = self.media();
         RequestFacts {
             model: &facts.model,
             namespace_seed: facts.namespace_seed,
@@ -689,9 +698,10 @@ impl Checked {
             // field states nothing: its frame reads false, and a prefix
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
-            // No frame carries what a worker holds of the prompt, and a
-            // decision made for one takes no estimate yet: no binding here
-            // matches by one.
+            // No frame carries what a worker holds of the prompt. The
+            // decider of a single request's frame takes that estimate
+            // itself, and the request it makes states it
+            // (`EntryRequest::estimated`).
             held_blocks: 0,
         }
     }
@@ -1125,7 +1135,7 @@ const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
 
 /// A redacted snapshot row, with its age at the take's clock.
 pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto::WorkerRow {
-    let mut told = super::worker_wire::row(row);
+    let mut told = super::workers::worker_wire::row(row);
     told.admitted_age_ms = super::replication::age_ms(now, row.admitted_at);
     told
 }

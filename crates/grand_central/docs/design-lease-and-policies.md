@@ -72,7 +72,7 @@ An encode request's host sends its items to their encoders first, and the pair w
 A host can say so: a `Dispatched` that names the encode side of the pair's lease.
 The file then keeps the lease while its prefill waits, and no pass ends a side of it.
 That holds with the decode issued beside the prefill, and with the decode chosen.
-The word dispatches no side, books nothing and reaches no stage.
+That `Dispatched` dispatches no side, books nothing and reaches no stage.
 
 The hold ends at the prefill's own dispatch, at a release, and with the lease's gateway.
 It has no bound of its own, as a dispatched side has none.
@@ -208,7 +208,7 @@ The session's pin still follows its dispatch, and its completion and its release
 
 The routing settings write `untold` for the sticky override's rule alone: a gateway's sticky map keeps a request it places from the gateway's policy.
 
-The engine keeps the word on the pick, and one function reads it (`lease_events::stages_hear`) wherever it is asked, among them a single's lease words, the record's two writes, a pair's two writes behind its pick, the tree's store, and the hand-over of a pin followed by its own row.
+The engine keeps that value, `told` or `untold`, on the pick, and one function reads it (`lease_events::stages_hear`) wherever it is asked, among them a single's lease words, the record's two writes, a pair's two writes behind its pick, the tree's store, and the hand-over of a pin followed by its own row.
 Such a pin that is the profile's own goes through the lookup that names a request's holders with its answer made, so its prompt is recorded as a pin's the whole decision follows, unless the record of sent prefixes was told to forget a worker, or told the workers that stand, meanwhile: the pin's worker may be gone, and the prompt is stored for no worker.
 A request is named no holder where its own profile reads none beside a profile of its model that reads them, and it has no such lookup.
 An answer made ahead for it, a pin or a ring's walk, is returned as it stands, and nothing takes its prompt.
@@ -226,7 +226,7 @@ A controller's file keeps a word for each side of a pair: the record's own for t
 So a controller tells each side of a pair by its own word, as a host that holds its decisions does.
 It takes a document whose rule states `untold` under `pd-pair`.
 No wire and no replication entry carries the word yet: a lease that a stock controller restores from a gateway's hello pages reads as one its profile was told of, each side of a pair's too.
-The store's restore door files a record as its caller wrote it, and a pair's decode side with it.
+The store's call for that restore (`MemoryStore::remember`) files a record as its caller wrote it, and a pair's decode side with it.
 
 Under the `epd` plan a rule runs on the pair's two sides the same way and places no item.
 An item is placed by its side's policy, and the encode phase takes none of the rule's needs.

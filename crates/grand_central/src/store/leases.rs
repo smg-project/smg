@@ -1,5 +1,5 @@
 //! The leases store: every issued decision, per gateway, with the term of
-//! the leader that issued it (design 4.3, 5.1 the leases row, 5.3 fencing).
+//! the leader that issued it (design 6; 10.1, the leases row and the terms).
 
 use std::{mem, time::Instant};
 

@@ -4,10 +4,12 @@
 //! force gives one tenant a profile of its own, and the bands over
 //! `default` another.
 //!
-//! The case of the module `under_controller` states a typed request's
-//! headers to a served controller. The spec's two bindings state a routing
-//! key each, and the controller places a chat by the key of the binding
-//! that takes it.
+//! The cases of the module `under_controller` state a typed request's
+//! headers to a served controller. Under a spec whose two bindings state a
+//! routing key each, the controller places a chat by the key of the binding
+//! that takes it. Under a spec that binds the bands over `default` alone,
+//! it places a chat in such a band, and a chat of another band is bound to
+//! nothing.
 
 use openai_protocol::model_card::ModelCard;
 use serde_json::json;
@@ -314,21 +316,22 @@ async fn a_handlers_taken_meta_leaves_the_request() {
     }
 }
 
-/// The case of a typed request whose headers its route states to a served
-/// controller. It stands on the two targets that build the controller's
-/// client.
+/// The cases of a typed request whose headers its route states to a served
+/// controller. They stand on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::collections::BTreeSet;
 
+    use serde_json::Value;
     use smg_grand_central::document::PolicySpec;
 
     use super::{
-        super::realtime_under_controller::{gateway, tell, under_a_controller, Served},
+        super::realtime_under_controller::{gateway, gateway_of, tell, under_a_controller, Served},
         *,
     };
     use crate::{
         app_context::worker_follower_tests::{link, until, MODEL},
+        config::types::RouterConfig,
         observability::cache_trace,
     };
 
@@ -368,11 +371,11 @@ mod under_controller {
         stated
     }
 
-    /// One chat of [`MODEL`] under `stated`, through the route: the worker
-    /// that took it, and whether its controller's answer placed it. The
-    /// chat's decision record says both. Its one row names the worker, and
-    /// the policy `controller` for a controller's placement.
-    async fn keyed_chat(router: &Router, stated: &HeaderMap) -> (String, bool) {
+    /// One chat of [`MODEL`] under `headers`, through the route: its
+    /// status, and the rows of its decision record. A row names the worker
+    /// a selection placed, and the policy `controller` for a controller's
+    /// placement.
+    async fn traced_chat(router: &Router, headers: Option<&HeaderMap>) -> (StatusCode, Vec<Value>) {
         let written = json!({
             "model": MODEL,
             "messages": [{"role": "user", "content": "hello"}],
@@ -380,30 +383,39 @@ mod under_controller {
         let request: ChatCompletionRequest =
             serde_json::from_value(written).expect("a chat request");
         let meta = caller("auth:other");
-        let chat = router.route_chat(Some(stated), &meta, Arc::new(request), MODEL);
-        cache_trace::scope(true, async {
-            drop(chat.await);
-            let rows = cache_trace::captured_selections();
-            let [row] = rows.as_slice() else {
-                panic!("a chat is placed once: {rows:?}");
-            };
-            let worker = row["worker"].as_str().expect("the worker placed");
-            (worker.to_owned(), row["policy"] == "controller")
-        })
-        .await
+        let chat = router.route_chat(headers, &meta, Arc::new(request), MODEL);
+        let traced = async { (chat.await.status(), cache_trace::captured_selections()) };
+        cache_trace::scope(true, traced).await
     }
 
-    /// Asks chats ([`keyed_chat`]) until the controller's answer places
-    /// one, [`WITHIN`] at most, and answers that chat's worker. An answer
-    /// that comes behind the wait leaves its chat to the gateway's own
-    /// engine, which is no fault: the case asks again. A wait that runs out
-    /// says the last chat's answer.
-    async fn the_controller_places(router: &Router, stated: &HeaderMap) -> String {
+    /// One chat under `stated` ([`traced_chat`]): the worker that took it,
+    /// and whether its controller's answer placed it. The chat's one row
+    /// says both.
+    async fn keyed_chat(router: &Router, stated: &HeaderMap) -> (String, bool) {
+        let (_, rows) = traced_chat(router, Some(stated)).await;
+        let [row] = rows.as_slice() else {
+            panic!("a chat is placed once: {rows:?}");
+        };
+        let worker = row["worker"].as_str().expect("the worker placed");
+        (worker.to_owned(), row["policy"] == "controller")
+    }
+
+    /// Asks chats through `chat` until the controller's answer places one,
+    /// [`WITHIN`] at most, and answers what that chat said. `chat` asks one
+    /// chat: what it said, and whether its controller's answer placed it.
+    /// An answer that comes behind the wait leaves its chat to the
+    /// gateway's own engine, which is no fault: the case asks again. A wait
+    /// that runs out says the last chat's answer.
+    async fn the_controller_places<T, F>(chat: impl Fn() -> F) -> T
+    where
+        T: std::fmt::Debug,
+        F: Future<Output = (T, bool)>,
+    {
         let mut last = None;
         let asked = async {
             loop {
-                match keyed_chat(router, stated).await {
-                    (worker, true) => break worker,
+                match chat().await {
+                    (said, true) => break said,
                     other => last = Some(other),
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -449,11 +461,85 @@ mod under_controller {
                     let mut keyed = BTreeSet::new();
                     for n in 0..16 {
                         let stated = stating(tier, kept, varied, n);
-                        keyed.insert(the_controller_places(&router, &stated).await);
+                        let chat = || keyed_chat(&router, &stated);
+                        keyed.insert(the_controller_places(chat).await);
                     }
                     let row = format!("x-tier: {tier:?}, one value of {kept}");
                     assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
                 }
+            }
+            assert!(link(&app).stands(), "the session stood throughout");
+        };
+        under_a_controller(&spec, case).await;
+    }
+
+    /// A spec whose one binding takes the chats of a band over `default`:
+    /// a chat of any other band is bound to nothing.
+    const BANDS: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*","priority":{"min":1}},"profile":"p"}]}"#;
+
+    /// One chat under the priority header `class`, or under none
+    /// ([`traced_chat`]): its status, and where a selection placed it,
+    /// whether its controller's answer did.
+    async fn banded_chat(
+        router: &Router,
+        class: Option<&'static str>,
+    ) -> (StatusCode, Option<bool>) {
+        let headers = class.map(asking);
+        let (status, rows) = traced_chat(router, headers.as_ref()).await;
+        let placed = rows.last().filter(|row| row["worker"].is_string());
+        (status, placed.map(|row| row["policy"] == "controller"))
+    }
+
+    /// A chat under a controller is taken by the binding its caller's band
+    /// names. The controller's spec binds the bands over `default` alone
+    /// ([`BANDS`]), and the gateway takes that spec. Every tenant's highest
+    /// class is `system` at this gateway, so a chat under the priority
+    /// header `interactive` or `system` is in such a band. The route states
+    /// the band with its ask and the controller finds the binding by it:
+    /// the controller's own answer places such a chat.
+    ///
+    /// A chat under no priority header or under `bulk` is bound to nothing.
+    /// The route answers it the 501 of a model with no plan bound, and no
+    /// selection places it.
+    ///
+    /// An answer that comes behind the route's wait leaves its chat to the
+    /// gateway's own engine, which runs the same spec. So the case asks
+    /// until the controller's own answer places a chat
+    /// ([`the_controller_places`]), and a wait that runs out says the last
+    /// answer. What is bound holds whoever decides.
+    #[tokio::test]
+    async fn a_chat_under_a_controller_is_taken_by_the_binding_its_band_names() {
+        let spec: PolicySpec = serde_json::from_str(BANDS).expect("a policy spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let spec = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            let chats = ["/v1/chat/completions"];
+            let (url, _hits) = fixed_status_upstream(&chats, StatusCode::OK).await;
+            tell(&served, &url, false);
+            let config = RouterConfig {
+                priority_scheduler_default_max_class: "system".to_owned(),
+                ..RouterConfig::default()
+            };
+            let (app, router) = Box::pin(gateway_of(config, served.address, 1)).await;
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let in_force = || engine.spec().digest() == Some(pushed);
+            until("the controller's spec in force", in_force).await;
+
+            let theirs = || async {
+                let said = banded_chat(&router, Some("interactive")).await;
+                (said, said.1 == Some(true))
+            };
+            the_controller_places(theirs).await;
+            for class in ["interactive", "system"] {
+                let (status, placed) = banded_chat(&router, Some(class)).await;
+                assert!(placed.is_some(), "under {class}: {status}");
+            }
+            for class in [None, Some("bulk")] {
+                let unbound = banded_chat(&router, class).await;
+                let nothing = (StatusCode::NOT_IMPLEMENTED, None);
+                assert_eq!(unbound, nothing, "under {class:?}");
             }
             assert!(link(&app).stands(), "the session stood throughout");
         };

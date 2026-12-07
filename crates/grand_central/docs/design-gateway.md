@@ -24,9 +24,9 @@ They take what a classic policy reads: the request's text or token ids, its head
 Two places choose a worker with no policy at all (a proxied GET takes the first worker; a third-party provider's router takes the first worker of its pool).
 They are not policy decisions and stay as they are.
 
-A realtime session's set-up was the third.
+A realtime session's set-up was a third such place.
 With no engine it still takes the least loaded worker that advertises the `realtime` label.
-Under an engine it is a `single` request of its model, and no word of the document tells it apart.
+Under an engine it is a `single` request of its model, and no field of the document tells it apart.
 The engine places it over the regular HTTP pool, and the label is the route's own rule for a worker.
 A set-up placed nowhere is answered as a typed request is.
 A gateway under a controller asks it for the set-up first (section 11).
@@ -89,7 +89,7 @@ request ──> route (HTTP or gRPC, any family)
   The stage's own test divides the match's numbers, which are not halved.
   So the series can count such a request in a neighbouring bucket, above or below, where the match's share lies that close to a bucket's edge.
 
-  A single request's route answers by the engine's word.
+  A single request's route answers by the engine's own answer.
   A pool nobody is in keeps its answer.
   A request the policy spec in force binds no single-request plan for is refused with a 501 under the code `no_policy_plan_for_model`, with no retry hint.
   A decision the engine itself refused reads the 500 below, judged from no pool.
@@ -103,7 +103,7 @@ request ──> route (HTTP or gRPC, any family)
   The pair router's token count is apart: it keeps its own 503 there, and writes no refusal line.
   The engine's own line keeps its whole answer: at `debug`, or at `warn` where the engine refused the decision itself.
 
-  A pair's route answers by the engine's word.
+  A pair's route answers by the engine's own answer.
   It is told to wait for a slot where the prefill side's filters leave its run nobody and a prefill with an open partner stands but for its admission limit.
   It is told so too where the pair's default takes a prefill at that limit, under a profile that lists it as a hard filter.
   The route's own test is asked before that word is said, as classic asks it.
@@ -173,7 +173,7 @@ request ──> route (HTTP or gRPC, any family)
   Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
   With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
 
-  The fourth is the encode stage's own selection **[built]**.
+  The fourth placement function is the encode stage's own selection **[built]**.
   It takes the pair of a request with no item from `select_pair`.
   A request that carries an item goes to the engine with its three lists, in one call (`encode_by_engine`), where a prefill and a decode of the model can pair.
   Each item is stated its key as the text the classic encode policy reads.
@@ -217,7 +217,7 @@ request ──> route (HTTP or gRPC, any family)
 
   Encoders that hand a prepared input on are a class the engine reads **[built]**.
   An encoder serves a prefill of its runtime that states the same contract, one text the engine compares whole (`EncodeHandoff::PreparedInput`).
-  The gateway composes that text from four words of a worker's contract: the model's revision, the processor's contract, the embedding's dtype and its backend.
+  The gateway composes that text from four fields of a worker's contract: the model's revision, the processor's contract, the embedding's dtype and its backend.
   A worker whose contract the classic rule takes on no side states none.
   The encode pass places one item among those encoders as classic's lines do, by the bounded walk.
 
@@ -446,8 +446,9 @@ The bar for that change:
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
+| `--check-policy-spec` | beside `--policy-spec FILE`: check that document as a start under this command line checks it, say the result in one line, and exit |
 
-They came back with the change (decision 9).
+The first three came back with the change (decision 9), and the fourth came later.
 No released version has them.
 
 In a gateway whose every router is a third-party provider's, `on` changes nothing: no engine starts, the classic policies stay, and the start says so in one log line.
@@ -526,7 +527,7 @@ gateway                                           controller (leader)
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
-  Until then the new leader holds the gateway's watch at its start, open and silent.
+  Until then the new leader holds the gateway's watch, its `WatchWorkers` stream, at its start, open and silent.
   From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
@@ -633,7 +634,7 @@ The gateway judges the refusal's kind by its own pool, as it does a typed reques
 The lease is dispatched at the set-up, where the session's load guard is made, and ends where the handle falls, with no outcome: it stands on the controller's file for the session's time.
 A session whose gateway the controller let go, or whose leader changed, runs on uncounted until the gateway's next hello.
 The link holds the session's lease as it holds every single lease.
-So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
+So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on ([a gateway's session](guarantees.md#a-gateways-session) names the protocols).
 The set-up writes no row of the gateway's selection metric, whoever decides it.
 It is issued no session id under any spec: its ask states none as its key, and the controller pins none for it.
 
@@ -704,8 +705,8 @@ The gateway then lets go of the link its requests ask through: a request behind 
 The reader and the keeper of the link end and are waited for, and the session ends there: the controller reads its end at the shutdown.
 A request the drain gave up keeps its own clone of the link until its last word, and the session with it.
 
-Two words a gateway's routes read of a document follow each push that goes in force: a pair's `pairing` and the overload block's `shed_when_all_vetoed`.
-They are written behind the engine's apply, the pairing first, so one request decided between can read the new document beside a word of the one before.
+Two settings a gateway's routes read of a document follow each push that goes in force: a pair's `pairing` and the overload block's `shed_when_all_vetoed`.
+They are written behind the engine's apply, the pairing first, so one request decided between can read the new document beside a setting of the one before.
 Each is the pushed document's alone: a document with no pair plan, and a binding with no block, say the document's defaults, and the gateway's own options (`--pd-pairing-mode`, `--worker-overload-shed`) are read no more.
 Until the first push the two are the start's.
 A route derives a pair's classes under the pairing it reads at the request, and a membership keeps the classes of each mode apart.
@@ -785,7 +786,7 @@ An answer held past its lease's dispatch deadline is not placed either: the leas
 A pair is asked at its prefill.
 Where the gateway's document picks the decode behind the prefill and the request asks its decode again, the pair's frame states the later decode over a session of protocol 2 or later: the controller issues the prefill alone and books the decode at its send.
 Any other pair is asked for both sides at once.
-The decode call stands in two halves too (`Placement::decode_asked`, then `Placement::decode_placed`, the same on a pair's decode side, and the two doors of an answer that keeps that side: `Placed::decode_asked`, `Placed::decode_placed`).
+The decode call stands in two halves too (`Placement::decode_asked`, then `Placement::decode_placed`, the same on a pair's decode side, and the two calls of an answer that keeps that side: `Placed::decode_asked`, `Placed::decode_placed`).
 Its frame goes over a session of protocol 2 or later alone, which the link holds as it queues the frame.
 Where the frame left unanswered, or none of the answer's decodes can be sent to, the first decision's decode is sent and counted by nobody.
 So it is where the answer is past its dispatch deadline at the second half: its side is released as abandoned.

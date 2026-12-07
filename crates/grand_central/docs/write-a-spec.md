@@ -4,7 +4,8 @@
 
 This page is for an operator who writes a policy spec by hand, or edits one the gateway printed.
 It covers the shape of the file, how bindings choose a profile for each request, and how to check a spec before it runs.
-Read [How a decision works](how-a-decision-works.md) first: it explains profiles and their stages, which are filters, scorers and pickers.
+A *binding* is the spec's rule that says which requests use which *profile*, and a profile is one way to choose a worker.
+Read [How a decision works](how-a-decision-works.md) first: it explains both, and a profile's stages, which are filters, scorers and pickers.
 
 ## A worked example
 
@@ -43,6 +44,7 @@ End with a binding of `model: "*"` if every model should be served.
 
 A refusal reaches the client as an HTTP status and a code, and the decision carries a name for what refused it.
 For `embed-1` here the status is 501, the code is `no_policy_plan_for_model` and the name is `binding`.
+The request's decision record, where the spec's `explain` keeps one, shows the name as `decision.shed.emptied_by`: read it at `/policy/explain/{id}`.
 [How a decision works](how-a-decision-works.md#the-three-outcomes) lists the statuses, the codes and the names.
 
 ## The shape of a spec
@@ -86,6 +88,18 @@ score:
 ```
 
 `pick` is required; `filter` and `score` may be empty.
+[How a decision works](how-a-decision-works.md#5-the-profile-filters-scores-and-picks) lists the five built-in filters.
+These scorers and pickers are enough for a first spec:
+
+| Stage | Kind | What it does |
+|---|---|---|
+| `least-load` | Scorer | Favors the shortest estimated wait. |
+| `least-requests` | Scorer | Favors the fewest requests in flight. |
+| `consistent-hash` | Scorer | Favors the worker that owns the request's routing key: a value of the request, such as a header's. |
+| `best` | Picker | Takes the highest score. |
+| `round-robin` | Picker | Takes the workers in turn. |
+| `random` | Picker | Draws a worker. |
+
 [The stages page](stages.md) lists every stage with its settings.
 
 A profile's name is any text of one character or more.
@@ -103,14 +117,16 @@ All but `match.labels` match a request, and a request must meet every one that t
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | The kind of worker the decision is for: a list of `single`, `prefill`, `decode` and `encode`. | Every phase |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A binding of any plan takes it, and no standalone service does: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding alone: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
-| `match.tenant` | One tenant id. | Every request |
-| `match.priority` | A priority band from `min` to `max`. | Every band |
+| `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
+| `match.priority` | A priority band from `min` to `max`: the request's class as a number, as [By tenant and priority](#by-tenant-and-priority) says. | Every band |
 
 `match.labels` matches no request: it limits the workers, as [By worker labels](#by-worker-labels) says.
-A spec with one profile and no bindings sends every request that takes one worker to that profile, whatever its model.
+A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 A spec with more than one profile and no bindings is refused.
+A binding's *plan* says how many workers one decision picks: [`single`, the default, `pd-pair` or `epd`](how-a-decision-works.md#4-the-plan-says-how-many-workers-to-pick).
+It is not the spec's `plans` field, which holds a pair's settings.
 
 ### By prompt size
 
@@ -168,7 +184,7 @@ That cap is a setting of the priority scheduler, the gateway's own queue by clas
 A tenant listed under `tenant_policies` in the file that `--priority-scheduler-config` names has the `max_class` written there.
 Every other tenant has the class of `--priority-scheduler-default-max-class`, which is `default` unless you set it.
 The gateway reads both with the scheduler on or off.
-So a match above band 0 matches no request until you raise a cap.
+So by default no request is above the class `default`, which is band 0, and a match above band 0 matches no request until you raise a cap.
 
 | Class | Band |
 |---|---|
@@ -183,6 +199,8 @@ A request with no tenant matches no `match.tenant`, and a request with no band i
 ### By worker labels
 
 `match.labels` does not choose requests: it limits the binding's requests to the workers that carry every label.
+A worker's *labels* are the `key=value` pairs that it registers with: at a gateway, the body of a `POST /workers` call carries them, as in `"labels": {"tier": "gold"}`.
+At a controller, a `RegisterWorker` call or discovery registers a worker with its labels.
 List each label under `view.labels` too, as `key` or `key=value`.
 Where no worker carries the labels, the request is refused: the gateway answers 503, and the refusal's name is `binding-labels`.
 
@@ -206,8 +224,9 @@ That flag turns on sticky sessions, which keep the requests that share a routing
 Check a spec in the program that will run it, because each program supports a different set of fields:
 
 - **The gateway.**
-  A gateway that runs Grand Central itself refuses a bad spec at its start, and says where the fault is.
-  [Run Grand Central inside the gateway](run-in-the-gateway.md) lists what it refuses.
+  Add `--check-policy-spec` to the start line of a gateway that runs Grand Central itself: it checks the file as a start would, and starts nothing.
+  A start refuses a bad spec too, and says where the fault is.
+  [Run Grand Central inside the gateway](run-in-the-gateway.md#check-the-file-before-a-start) shows both.
 - **The controller.**
   Its `ApplyPolicySpec` call, in the mode `DRY_RUN`, checks a spec and changes nothing.
 - **A starting point.**

@@ -77,45 +77,40 @@ fn a_held_requests_turn_at_rest_is_the_whole_decisions_at_every_size() {
     }
 }
 
-/// Over a list at rest no pass reads a worker for a held request's pick
-/// ([`PASS_READS`](crate::engine::in_process::PASS_READS)), from the
-/// list's first request on: the key of the rule's workers is folded from
-/// the list's rows, and the pick is that set's turn. The rule's workers
-/// still take turns: a whole number of rounds gives each the same count.
+/// Over a list at rest no pass runs for a held request's pick
+/// ([`passed_by`]), from the list's first request on: the key of the
+/// rule's workers is folded from the list's rows, and the pick is that
+/// set's turn. The rule's workers still take turns: a whole number of
+/// rounds gives each the same count.
 ///
 /// A request over a list one worker of which is overloaded is picked by
-/// the pass, which reads each place the rule takes once, as before, and
-/// the list rests again when that worker does. At 3, 16 and 64 workers,
-/// under a rule that refuses the first.
+/// the pass, which keeps each other place the rule takes once, in the
+/// list's order, and the list rests again when that worker does. At 3, 16
+/// and 64 workers, under a rule that refuses the first.
 #[test]
 fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
-    use crate::engine::in_process::PASS_READS;
     const ROUNDS: usize = 3;
     for size in [3, 16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
         let members = PublishedList::new(Arc::clone(&list));
-        let read = || {
-            PASS_READS.with(|reads| reads.set(0));
-            let at = placed_under(engine, &list, &members, Some(0));
-            (PASS_READS.with(Cell::get), at)
-        };
-        let taken = size as u32 - 1;
+        let read = || passed_by(|| placed_under(engine, &list, &members, Some(0)));
         let mut turns = vec![0; size];
         for turn in 0..ROUNDS * (size - 1) {
-            let (reads, at) = read();
-            assert_eq!(reads, 0, "{size} workers, turn {turn}: no pass");
+            let (passed, at) = read();
+            assert_eq!(passed, None, "{size} workers, turn {turn}: no pass");
             turns[at] += 1;
         }
         let mut even = vec![ROUNDS; size];
         even[0] = 0;
         assert_eq!(turns, even, "{size} workers: a turn each a round");
         assert!(list[size - 1].set_overloaded(true));
-        let (reads, at) = read();
-        assert_eq!(reads, taken, "{size} workers: the pass, each place once");
+        let (passed, at) = read();
+        let others: Vec<u32> = (1..size as u32 - 1).collect();
+        assert_eq!(passed, Some(others), "{size} workers: the pass");
         assert_ne!(at, size - 1, "{size} workers: no overloaded worker");
         assert!(list[size - 1].set_overloaded(false));
-        assert_eq!(read().0, 0, "{size} workers: the list rests again");
+        assert_eq!(read().0, None, "{size} workers: the list rests again");
     }
 }
 
@@ -125,34 +120,43 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
 /// so its pass reads those workers, as before.
 ///
 /// Over 16 and 64 workers, under a rule that takes the last worker alone:
-/// the pass reads that worker for each request. So it does behind a
-/// request whose rule refuses the first worker alone, which asks the list
-/// and reads no worker: the narrow rule takes no answer of the list.
+/// a pass runs for each request and keeps that worker. So it does behind
+/// a request whose rule refuses the first worker alone, which asks the
+/// list and runs no pass: the narrow rule takes no answer of the list.
 #[test]
 fn a_rule_that_takes_few_workers_of_a_long_list_asks_the_list_nothing() {
-    use crate::engine::in_process::PASS_READS;
     for size in [16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
         let members = PublishedList::new(Arc::clone(&list));
         let last = worker_id(list[size - 1].as_ref());
         let alone = |worker: &dyn Worker| worker_id(worker) == last;
-        // The workers a pass reads for one request: under the rule that
-        // refuses the first worker, or under the one that takes the last.
-        let reads = |wide: bool| {
-            PASS_READS.with(|reads| reads.set(0));
-            let at = if wide {
-                placed_under(engine, &list, &members, Some(0))
-            } else {
-                placed_by(engine, &list, &members, Some(&alone))
-            };
+        // What a pass kept for one request: under the rule that refuses
+        // the first worker, or under the one that takes the last.
+        let passed = |wide: bool| {
+            let (passed, at) = passed_by(|| {
+                if wide {
+                    placed_under(engine, &list, &members, Some(0))
+                } else {
+                    placed_by(engine, &list, &members, Some(&alone))
+                }
+            });
             assert!(wide || at == size - 1, "{size} workers: the last alone");
-            PASS_READS.with(Cell::get)
+            passed
         };
-        let unasked = [reads(false), reads(false)];
-        assert_eq!(unasked, [1, 1], "{size} workers: its own worker read");
-        let behind = [reads(true), reads(false), reads(false)];
-        assert_eq!(behind, [0, 1, 1], "{size} workers: no answer taken");
+        let own = Some(vec![size as u32 - 1]);
+        let unasked = [passed(false), passed(false)];
+        assert_eq!(
+            unasked,
+            [own.clone(), own.clone()],
+            "{size} workers: its own"
+        );
+        let behind = [passed(true), passed(false), passed(false)];
+        assert_eq!(
+            behind,
+            [None, own.clone(), own],
+            "{size} workers: no answer taken"
+        );
     }
 }
 

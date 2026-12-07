@@ -52,9 +52,9 @@ const WIT_NAMESPACE: &str = "smg";
 const WIT_PACKAGE: &str = "policy";
 const WIT_VERSION: &str = "1.2.0";
 
-/// The header deny-list of design section 4.6: the names no view may read
-/// and no routing-key override may key on, lowercase, in this order, each
-/// once. A name added or moved here is a contract change.
+/// The header deny-list (`docs/policy-spec.md`, "The view"): the names no view
+/// may read and no routing-key override may key on, lowercase, in this order,
+/// each once. A name added or moved here is a contract change.
 const DENIED_HEADER_NAMES: [&str; 7] = [
     "authorization",
     "proxy-authorization",

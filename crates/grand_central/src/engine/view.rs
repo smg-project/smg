@@ -1,5 +1,5 @@
 //! The bounded view: the per-decision, handle-free picture of one request and
-//! its candidates (design 4.1). Built once per decision by the host into a
+//! its candidates (design 5.3, 5.4). Built once per decision by the host into a
 //! reused buffer; every row is `Copy`, and nothing here reaches back into the
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
@@ -1394,12 +1394,13 @@ pub struct RequestFacts<'a> {
     /// of which matches by that estimate (`match.uncached_tokens`). A
     /// pair's list is its prefill list, of its two lists and of an encode
     /// request's three, and a pair's decode decided again states the count
-    /// of the pair's first call. `0` under every other document, for a
-    /// request no call of the engine made, for a request over no list, and
-    /// where the index names no worker of the list for the prompt. A count
-    /// of blocks, since it fills the two bytes the facts had spare: a
-    /// count of tokens would grow them. In-process only: no frame carries
-    /// it.
+    /// of the pair's first call. A controller states it of a single
+    /// request's frame under such a document, by its own index: it takes
+    /// the count where it decides the frame. `0` under every other
+    /// document, for a request that neither made, for a request over no
+    /// list, and where the index names no worker of the list for the
+    /// prompt. A count of blocks, since it fills the two bytes the facts
+    /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
 }
 

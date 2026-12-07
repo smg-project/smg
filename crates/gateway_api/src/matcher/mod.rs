@@ -395,7 +395,8 @@ impl HostIndex {
 /// The TLS settings of an `HTTPS` listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListenerTls {
-    /// The certificate Secrets, all in the Gateway's namespace.
+    /// The certificate Secrets, in the Gateway's namespace or permitted by a
+    /// `ReferenceGrant`.
     pub certificate_refs: Vec<ObjectKey>,
 }
 

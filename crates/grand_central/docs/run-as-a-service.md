@@ -226,6 +226,7 @@ A spec that fails changes nothing there: the gateway keeps the spec it ran, and 
 To confirm that each gateway took a new spec, call `GetPolicySpec` on the leader's control listener, with a gRPC client of your own.
 Its answer lists one row for each connected gateway that answered a spec the controller sent: the gateway's name, the generation, whether it accepted, and the error where it refused.
 A gateway that answered nothing has no row.
+Each gateway's own page shows it too: its `smg_policy_spec_apply_total{result}` rises under `applied` where it took a pushed spec, and under `rejected` where it refused one ([Watch it](watch-it.md#what-to-alert-on)).
 
 ## 6. Run more than one controller
 
@@ -265,24 +266,23 @@ Each of the two keeps decisions only under a spec that sets `explain.sample`: un
 
 ## Rate limits under the controller
 
-A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each caller or for all callers together.
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each tenant or for all tenants together.
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
+A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
 
-A budget for one kind of token works there for single requests.
-For a prefill-decode pair or an encode request it does not work there yet.
-The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` or an `epd` binding names.
+A budget for one kind of token works there too, for each request that the controller decides.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
 
-A caller's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
+A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
-A change of leader adds one full bucket once: the new leader's counters start full.
-A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
+So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
 
@@ -315,8 +315,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Count a prefill-decode pair's or an encode request's response in a rate limit | The controller charges each its prompt alone. It counts the answer's tokens of a single request, and a gateway those of a request that it decides by itself. |
-| Limit one kind of token for a prefill-decode pair or an encode request | The controller refuses such a budget in an admission that is on and that a `pd-pair` or an `epd` binding names. A gateway with no controller keeps one. |
+| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding. It takes the field on a `single` binding. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |

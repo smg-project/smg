@@ -1,4 +1,4 @@
-//! `PolicySpec` (design 4.6): the one versioned document. The view says what
+//! `PolicySpec` (design 3): the one versioned document. The view says what
 //! the host builds into every decision, the index map what the prefix index
 //! keeps per model, profiles name stages with their parameters, plans carry
 //! their rules, bindings match requests to profiles or plans, and explain
@@ -60,8 +60,9 @@ pub use self::{
 
 pub const API_VERSION: &str = "smg.policy/v1";
 
-/// Header names no allow-list may carry (design 4.6). A host adds the tenant
-/// header it is configured with through [`PolicySpec::validate_with`].
+/// Header names no allow-list may carry (`docs/policy-spec.md`, "The view"). A
+/// host adds the tenant header it is configured with through
+/// [`PolicySpec::validate_with`].
 pub const DENIED_HEADERS: [&str; 7] = [
     "authorization",
     "proxy-authorization",
@@ -1586,8 +1587,9 @@ const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
 /// under one hour.
 const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 
-/// The most limits an admission lists.
-const MAX_ADMISSION_LIMITS: usize = 4;
+/// The most limits an admission lists. The engine's word of a request's
+/// charge names each limit of a list in one bit of four.
+pub(crate) const MAX_ADMISSION_LIMITS: usize = 4;
 
 /// The most entries an admission's `bands` lists.
 const MAX_ADMISSION_BANDS: usize = 4;
@@ -1601,8 +1603,7 @@ pub enum AdmissionMode {
     /// The admission judges each request and counts what it would hold. A
     /// limit judges each request and counts what it would refuse.
     #[default]
-    #[serde(rename = "count-only")]
-    LogOnly,
+    CountOnly,
     /// The admission also holds. A limit also refuses.
     Enforce,
 }
@@ -1625,7 +1626,11 @@ pub struct AdmissionLoadLimit {
     /// is read, no coefficient is zero, and none is under zero on a
     /// `sent.` term. A load limit of the `single` side takes one name more,
     /// `sent.uncached_tokens`: a send counts there at the prompt left to
-    /// prefill, and a request at its estimate of that.
+    /// prefill, and a request at its estimate of that. A load limit of the
+    /// `prefill` or `decode` side takes it too in a host's own process,
+    /// where `pd-pair` bindings alone name its admission: the standalone
+    /// service refuses it there. A decode worker prefills nothing, so the
+    /// name reads whole tokens on that side.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,
@@ -1763,14 +1768,27 @@ impl AdmissionRateLimit {
         let mut of_tokens = self.amounts().into_iter().skip(1);
         of_tokens.any(|(_, amount)| amount.is_some())
     }
+}
 
-    /// The first budget the limit states for a kind of token, by its
-    /// name: the output's, the uncached input's or the cached input's.
-    /// `None` for a limit that states no kind.
-    pub(crate) fn first_kind(&self) -> Option<&'static str> {
-        let mut of_kinds = self.amounts().into_iter().skip(2);
-        of_kinds.find_map(|(name, amount)| amount.map(|_| name))
-    }
+/// The order in which the waiting tickets of one band take their turns
+/// where room opens, as an entry of an admission's `bands` states it.
+/// Bands stay strict among themselves, but for a starved ticket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum QueueOrder {
+    /// The earliest ticket goes, and no ticket passes it.
+    #[default]
+    Fifo,
+    /// The earliest of the band's first 32 tickets whose part fits goes.
+    /// No ticket passes a starved one.
+    FirstFit,
+    /// Listed, and not built: the validator refuses it.
+    BestFit,
+    /// Listed, and not built: the validator refuses it.
+    SmallestFirst,
+    /// Listed, and not built: the validator refuses it.
+    TenantFair,
 }
 
 /// One entry of an admission's `bands`: what the admission says of the
@@ -1797,12 +1815,28 @@ pub struct AdmissionBand {
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub queue_timeout_ms: Option<u32>,
     /// The share of every load limit's ceiling that the bands under the
-    /// entry leave free: from 0 to under 1 (default 0). An admission's
-    /// shares sum under 1, and an entry reserves only where a held band
-    /// lies under it.
+    /// entry leave free, but for a starved ticket: from 0 to under 1
+    /// (default 0). An admission's shares sum under 1, and an entry
+    /// reserves only where a held band lies under it.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
+    /// The age, in milliseconds, at which the first waiting ticket of the
+    /// entry's bands is starved: where room opens, it is tried ahead of
+    /// every higher band, against each load limit's whole ceiling: no
+    /// entry's `reserved_share` holds it back. From 1 to under the entry's
+    /// longest wait: its own `queue_timeout_ms`, or the admission's. Left
+    /// out, the entry's tickets do not age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
+    pub starvation_threshold_ms: Option<u32>,
+    /// The order of the waiting tickets of each of the entry's bands:
+    /// `fifo`, or `first-fit`, which needs the entry's
+    /// `starvation_threshold_ms`. `best-fit`, `smallest-first` and
+    /// `tenant-fair` are listed, and refused until a build has them. Left
+    /// out, it is `fifo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_order: Option<QueueOrder>,
 }
 
 /// An admission of a document's `admissions`, which its bindings name: a

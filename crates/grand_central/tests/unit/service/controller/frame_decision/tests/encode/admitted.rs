@@ -101,8 +101,14 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// holds one prefill, one decode and one encoder, in that order: as many
 /// requests as `capacity` fit a pool.
 fn holding(capacity: u32) -> (Bed, [WorkerId; 3]) {
+    holding_under(&holding_document(capacity))
+}
+
+/// [`holding`] under `document`, whose `epd` binding names an admission
+/// under `enforce`.
+fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     let served = Controller::served_catalog(StageRegistry::builtin());
-    let applied = AppliedSpec::validate_in(&holding_document(capacity), &served, &[]);
+    let applied = AppliedSpec::validate_in(document, &served, &[]);
     let store = Arc::new(MemoryStore::new());
     let applied = applied.expect("the service takes `enforce` on an `epd` binding");
     store.apply(applied).expect("above the unbound start");
@@ -303,4 +309,98 @@ fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
     assert_eq!(shed_of(&over), shed, "the third is shed");
     let (stands, _) = answered(&bed, held_frame(2, Some(tickets[0])));
     assert_eq!(ticket_of(&stands), tickets[0], "a ticket it holds stands");
+}
+
+/// The plain hash ring's preset.
+const RING: &str = "consistent_hashing";
+
+/// [`holding`] of one request a pool, under the encode plan whose pair's
+/// two sides are the presets `prefill` and `decode`. A side that is the
+/// plain hash ring's brings the binding its target source, and reads the
+/// number a frame names its worker by. The admission is the one of
+/// [`holding_document`].
+fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
+    let document = PolicySpec::epd_presets("random", prefill, decode);
+    let mut document = document.expect("presets of this build");
+    let held = holding_document(1);
+    document.generation = held.generation;
+    document.bindings[0]
+        .admission
+        .clone_from(&held.bindings[0].admission);
+    document.admissions = held.admissions;
+    holding_under(&document)
+}
+
+/// A frame that names its worker is asked of its admission as one that
+/// names none is, whichever entry decides it: each decision the frame is
+/// given states what its gateway says of the admission step. Under a
+/// binding no side of which reads the number, the frame is decided as one
+/// that names no worker. Under two hash rings a frame with a key is held
+/// to the pair its number reaches by the entry for three lists, and a
+/// frame with no key by its pair's entry. On each road one request fits a
+/// pool. The next takes a ticket and no encoder, and books no part.
+#[test]
+fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
+    for (rings, keys) in [(false, 1), (true, 1), (true, 0)] {
+        let (bed, [p, d, _]) = if rings {
+            holding_under_pair(RING, RING)
+        } else {
+            holding(1)
+        };
+        let named = |n: u8| {
+            let mut frame = encode_frame(n, keys);
+            frame.holds_requests = true;
+            frame.named_worker = Some(0);
+            frame
+        };
+        let (fits, _) = answered(&bed, named(1));
+        assert_eq!(pairs_of(&fits), [(p, d)], "{rings}, {keys}: {fits:?}");
+        let (held, placed) = answered(&bed, named(2));
+        assert!(
+            matches!(held, Decision::Queue(_)),
+            "{rings}, {keys}: {held:?}"
+        );
+        assert_eq!(encoders_of(placed.as_ref()), [], "{rings}, {keys}");
+        let booked = booked_on(&bed.0).1;
+        assert_eq!(booked, 1, "{rings}, {keys}: a held request books none");
+    }
+}
+
+/// A named frame with no key under the pair's presets `prefill` and the
+/// hash ring, whose number is left unread once its one prefill is over
+/// its thresholds: the frame is then decided as one that names no worker,
+/// by its pair's entry, over the pair's two lists. One request fits a pool
+/// while the prefill is under its thresholds. The next finds the pools
+/// full: it takes a ticket and no encoder, and books no part.
+fn left_unread_takes_a_ticket(prefill: &str) {
+    let (bed, [p, d, _]) = holding_under_pair(prefill, RING);
+    let named = |n: u8| {
+        let mut frame = encode_frame(n, 0);
+        frame.holds_requests = true;
+        frame.named_worker = Some(0);
+        frame
+    };
+    let (fits, _) = answered(&bed, named(1));
+    assert_eq!(pairs_of(&fits), [(p, d)], "one request fits: {fits:?}");
+    named::overload(&bed.1, "p0");
+    let (held, placed) = answered(&bed, named(2));
+    assert!(matches!(held, Decision::Queue(_)), "no room: {held:?}");
+    assert_eq!(encoders_of(placed.as_ref()), [], "no item, no encoder");
+    assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
+}
+
+/// A named frame the encode pass is not laid for is asked of its admission
+/// where no prefill is counted: under two hash rings, with its one prefill
+/// over its thresholds ([`left_unread_takes_a_ticket`]).
+#[test]
+fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
+    left_unread_takes_a_ticket(RING);
+}
+
+/// So is one whose pair no prefill opens: under a ring on the decode's
+/// side alone, with its one prefill over its thresholds
+/// ([`left_unread_takes_a_ticket`]).
+#[test]
+fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
+    left_unread_takes_a_ticket("round_robin");
 }

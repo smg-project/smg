@@ -1,7 +1,7 @@
-//! Who a call is from (design 5.2): the principal is transport metadata,
-//! never a field a peer fills in. A listener's layer places a [`Principal`]
-//! on the call and [`principal`] is its one reader: a call body acts for
-//! the peer that function hands it and for no other.
+//! Who a call is from (the contract's header): the principal is transport
+//! metadata, never a field a peer fills in. A listener's layer places a
+//! [`Principal`] on the call and [`principal`] is its one reader: a call body
+//! acts for the peer that function hands it and for no other.
 //!
 //! A listener has one [`Layer`]. One exists, [`as_told`], on a listener the
 //! operator named

@@ -134,8 +134,16 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
-  Every other host refuses the field, the standalone service among them: no frame carries an estimate.
-  The field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
+  The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
+  It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
+  Every other host refuses the field.
+  In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
+  The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
+  It refuses two such bindings that name two keys, or whose profiles read a hash ring by two rules or one alone: a frame's key and its ring places are read where no estimate is taken.
+  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request: a longer prompt finds no binding where its frame is made, and that frame states neither.
+  A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
+  A frame's blocks are of the size its gateway cut them at: cut at another size than the workers', none matches the service's index, and the request counts whole.
+  A frame that names its worker is matched by its whole prompt in the standalone service, and so is a frame over no list.
   A pair's estimate reads its prefill list alone, and so does an encode request's, with an item and with none.
   A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
@@ -231,7 +239,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An SMG gateway says both, with its priority scheduler on or off.
 
 - A `sent.` term on a load limit of the encoders' pool.
-  Under a controller, a limit that counts the response's tokens of a `pd-pair` or an `epd` request, and a limit's budget of one kind of token in an admission that a `pd-pair` or an `epd` binding names.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states load limits, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -252,21 +259,27 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
   The service holds an encode request of an `epd` binding so too.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
-  A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service: every other side refuses the name.
+  A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
+  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` bindings alone name its admission.
+  Every other load limit refuses the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
   It counts each limit's whole amount, once for every gateway, and reads no `share`.
   A gateway under it still counts what it decides alone, by its `share`.
   A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
-  The standalone service settles them for a single request that it decides, at the end that the request's gateway reports of its lease.
-  No limit counts the response of a `pd-pair` or an `epd` request that the standalone service decides yet.
-  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for the single requests that it decides.
-  The standalone service refuses it in an admission that a `pd-pair` or an `epd` binding names: a pair or an encode request that it decides is not trued up yet.
+  The standalone service settles them for each request that it decides, at the end that the request's gateway reports of its lease.
+  A pair's is its decode's end, and so is an `epd` request's.
+  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
   A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
+
+- A band's queue order other than `fifo` and `first-fit`: `queue_order` in an entry of an admission's `bands`.
+  The spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
+  Every host that holds requests runs `first-fit`, in an entry that states a `starvation_threshold_ms`.
+  The policy spec has [the two built orders](docs/policy-spec.md#admissions).
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.

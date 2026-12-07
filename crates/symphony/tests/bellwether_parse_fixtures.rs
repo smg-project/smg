@@ -1024,11 +1024,6 @@ impl Recorded for Table {
         let list = match self {
             Self::Qwen3 | Self::Qwen2_5 | Self::Ripple => KNOWN_DIFFERENCES,
             Self::Qwen3Tagged | Self::Qwen3TaggedDirect | Self::Step5 => KNOWN_TAGGED_DIFFERENCES,
-            // The one set that holds the case is Mistral Large 4's native set, so the entry is
-            // listed for that slug alone; the stale check below holds every list to its sets.
-            Self::MistralV13 if slug == "mistral-large-4-1t-a52b" => {
-                KNOWN_MISTRAL_LARGE_4_DIFFERENCES
-            }
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
             // Inkling, Gemma 4, LongCat, gpt-oss, Ergo, Beam and the plain table read neither of the
             // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
@@ -2214,19 +2209,6 @@ const KNOWN_REASONING_PROBE: &[KnownDifference] = &[REASONING_PROBE];
 /// markers are dropped; the reference keeps the fence as content. The reasoning probe's `</think>`
 /// is not this family's marker, so it stays reasoning text, as the reference says.
 const KNOWN_M3_DIFFERENCES: &[KnownDifference] = &[FENCE_PROBE];
-
-/// Mistral Large 4's native set holds a call whose arguments carry `[TOOL_CALLS]` inside a string.
-/// The table reads that marker as a call's start wherever it stands, so the first call's arguments
-/// end at it and their rest is read as content; the reference keeps the string whole. Both read
-/// two calls.
-const KNOWN_MISTRAL_LARGE_4_DIFFERENCES: &[KnownDifference] = &[KnownDifference {
-    id: "parse/native-argument-holds-the-calls-marker",
-    reason: "an argument string holds `[TOOL_CALLS]`, which the table reads as a call's start, so \
-             the first call's arguments end there and their rest is read as content; the reference \
-             keeps the string whole",
-    calls: 2,
-    finish: "tool_calls",
-}];
 
 /// A case a library witness reads wrongly where the reference and the parser agree, recorded in
 /// bellwether's `waivers/library_defects.toml` with the library's version: the library's reading is

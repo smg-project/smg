@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::service::controller::hello_pages::{
-    release_unlisted,
+    release_held, release_unlisted,
     tests::{counted, page, single},
 };
 
@@ -207,7 +207,7 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
         .page(&page(vec![listed], true))
         .expect("the page reads");
 
-    release_unlisted(store, &hand, &pages, || false);
+    release_unlisted(store, &hand, &pages, false, || false);
     let state = |lease: &Lease| {
         let record = MemoryStore::get(store, GATEWAY, lease.id);
         record.map(|record| record.state)
@@ -233,4 +233,64 @@ fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
     lifecycle::released(store, &hand, &a_released(own)).expect("the frame reads");
     assert_eq!(store.live(GATEWAY), 1, "the lease on file stands");
     assert_eq!(swept(store), (vec![1.0], 0), "and its send on the line");
+}
+
+/// Two requests of [`GATEWAY`] in flight on a load limit they fill, two
+/// more of its requests on tickets, and a request of [`OTHER`] on a ticket
+/// behind those two: the gateway's two tickets, then that last one.
+fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
+    in_flight(bed, hand, 1);
+    in_flight(bed, hand, 2);
+    let own = [3, 4].map(|id| ticket_of(&asked(bed, (id, GATEWAY), None, false)));
+    let theirs = ticket_of(&asked(bed, (5, OTHER), None, false));
+    assert_eq!(swept(&bed.0), (vec![2.0], 0), "both are in flight");
+    (own, theirs)
+}
+
+/// A process that starts again under its gateway's name holds no request,
+/// so no ticket of that gateway stands ahead of another's. Its `Hello`
+/// says that it holds nothing: the controller drops the gateway's two
+/// tickets, and then releases its two sends. The room they leave goes to
+/// the other gateway's held request, which is answered a worker at the
+/// upkeep behind that `Hello`. With the two tickets left on file the room
+/// would go to them: the other request would wait a lease's dispatch
+/// deadline and one upkeep more, behind two turns that nobody takes up.
+#[test]
+fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (_, theirs) = behind_two_held(&bed, &hand);
+
+    release_held(store, &hand, || false);
+    assert_eq!(store.live(GATEWAY), 0, "no lease of the gateway stands");
+    assert_eq!(swept(store), (vec![1.0], 0), "one turn: the other's");
+    let turned = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert!(
+        turned.pick().is_some(),
+        "it waits behind the tickets of a process that is gone: {turned:?}"
+    );
+}
+
+/// A session that a newer one replaced lets nothing go, whatever its
+/// `Hello` said: the newer session's requests may hold what the file
+/// holds. Both sends stand, and so do the gateway's two tickets, each in
+/// its place: the other gateway's request waits on behind them.
+#[test]
+fn a_replaced_sessions_hello_drops_no_ticket() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (own, theirs) = behind_two_held(&bed, &hand);
+
+    release_held(store, &hand, || true);
+    assert_eq!(store.live(GATEWAY), 2, "both leases stand");
+    assert_eq!(swept(store), (vec![2.0], 0), "and both sends");
+    let again = |id, gateway, ticket| ticket_of(&asked(&bed, (id, gateway), Some(ticket), false));
+    let waits = [
+        again(3, GATEWAY, own[0]),
+        again(4, GATEWAY, own[1]),
+        again(5, OTHER, theirs),
+    ];
+    assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
 }

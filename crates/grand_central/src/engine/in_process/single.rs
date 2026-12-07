@@ -432,7 +432,7 @@ pub(super) fn labelled_charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.charges_labelled && !own.document.leases_or_samples,
+        own.document.first_ask.charges_labelled && !own.document.leases_or_samples,
         "asked under a document that charges a labelled place ahead of its pick"
     );
     labelled_by(own, members, Some(word), |state| state.eligible())
@@ -509,7 +509,7 @@ pub(super) fn charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.picks_charged || own.document.notes_charged,
+        own.document.first_ask.picks_charged || own.document.first_ask.notes_charged,
         "asked under a document one pick decides a charged place of"
     );
     let position = own.pick_ahead(profile, members, |state| state.eligible())?;
@@ -1118,7 +1118,7 @@ pub(super) fn decide(
     // other document the word costs this one test.
     let first_alone =
         document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
-    let live = records::Live::at(spec.engine(), &own.clock, now, loads, key)
+    let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
@@ -1840,7 +1840,7 @@ fn leased_by<const KEPT: bool>(
 ///
 /// Under a document where the counts of sends, with the load limits of an
 /// admission where a binding turns one on, are all that take a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// lease, and that keeps no sample ([`FirstAsk::owes_sends_unadmitted`]),
 /// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
@@ -1861,7 +1861,7 @@ fn leased_by<const KEPT: bool>(
 /// state of it, the two a lease would carry ([`Dated`]): the placement's
 /// send reads them there.
 ///
-/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
+/// [`FirstAsk::owes_sends_unadmitted`]: super::first_ask::FirstAsk
 /// [`Dated`]: super::made::Dated
 #[inline(always)]
 pub(super) fn issued_bare(
@@ -1872,7 +1872,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_unadmitted {
+    if !own.document.first_ask.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     made.dated.keep(now, request.facts.now_micros);

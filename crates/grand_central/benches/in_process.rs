@@ -30,7 +30,11 @@
 //! such a list has loads to steer by. `--new-keys 1` has each request of
 //! the keyed placing call (`--entry place_keyed`) state a key of its own,
 //! its seed's digits: past the list's untimed first requests each is its
-//! session's first. `--unready N` takes the list's last `N` workers out of
+//! session's first. `--key-body 1` has each request of that call state the
+//! size of its body, as a gateway does under a limit of tokens: a limit
+//! that states an input kind then charges it by an estimate, which reads
+//! the naming that a key's pin spares a request of no stated size.
+//! `--unready N` takes the list's last `N` workers out of
 //! service: the list then holds a worker that publishes a veto, so it does
 //! not rest, and a decision reads every worker it asks about. A single
 //! request's cell alone takes the switch, and a run under an `N` over 0
@@ -66,11 +70,17 @@
 //! band of theirs. `--admission enforced-issue` and `--admission
 //! enforced-turn` time a ticket under such an admission, whose one load
 //! limit a single request fills: a request that takes a ticket and gives it
-//! up, and a ticket's turn taken up. One caller asks the one call (`--entry
+//! up, and a ticket's turn taken up. `--admission enforced-stopped` times
+//! an order that is woken while that load limit is full, and stops at its
+//! first ticket. One caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list an entry of `bands` for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
-//! and is counted under its entry. `--reserve 1` has an admission that
+//! and is counted under its entry. `--bands 2` has that entry state the age
+//! at which its first ticket is starved too: no ticket of the run waits so
+//! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
+//! filing takes a look at its part, and an order that stops reads on
+//! through its first ticket's band. `--reserve 1` has an admission that
 //! holds the requests' band list an entry of `bands` over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
@@ -170,6 +180,14 @@
 //! the head for every worker. `--callers` threads each make `--decisions`
 //! timed decisions behind untimed first ones. The result is one line.
 //!
+//! `--seconds S` has the callers ask their turns by the clock: each of the
+//! run's two stretches ends `S` seconds behind the callers' common start,
+//! and the line says the middle and the 99th percentile of one decision's
+//! time beside the decisions a second. `--tenants N` has the requests of
+//! such a run under a limit by tenant take turns among `N` tenants, and
+//! `--admission enforced-mix` has the callers take the tickets of one load
+//! limit (the bench's `threads` file).
+//!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
 //! catalog: what such a stage costs beside the preset's own cell, with the
@@ -236,6 +254,10 @@ mod place;
 mod ruled;
 #[path = "in_process/signals.rs"]
 mod signals;
+#[path = "../tests/common/spans.rs"]
+mod spans;
+#[path = "in_process/threads.rs"]
+mod threads;
 #[path = "in_process/worded.rs"]
 mod worded;
 
@@ -389,6 +411,21 @@ const CELLS: &[Cell] = &[
         behind: conversations::lends,
         caller: Some(conversations::caller),
         fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware` cell whose turns each state the size of their body,
+    // as a gateway states it under a limit of tokens. The one call alone
+    // takes that word (`--entry place`). Under a limit that states an input
+    // kind (`--limit admission --limit-kinds 1`) each turn is charged inside
+    // its decision, by the estimate of its cached part: the count beside the
+    // same run with no `--limit-kinds` is what the estimate costs a turn.
+    Cell {
+        name: "cache_aware_body",
+        document: || preset("cache_aware"),
+        behind: conversations::lends,
+        caller: Some(conversations::caller_sized),
+        fits: fits_the_one_call,
         words: conversations::words,
         ..Cell::PLAIN
     },
@@ -549,6 +586,22 @@ const CELLS: &[Cell] = &[
         name: "cache_aware_sessions",
         document: || sessions_over("cache_aware", RulePlaced::Untold),
         behind: sessions,
+        request: session,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_sessions` cell on a host that lends a token tree. A
+    // pinned key's request is kept from the profile there too, and named
+    // no holder. By the keyed call with `--key-body 1`, under a limit that
+    // states an input kind (`--limit admission --limit-kinds 1`), it is
+    // charged by the estimate of its cached part: that reads the tree's
+    // match of its prompt, the naming its pin spares it otherwise.
+    Cell {
+        name: "cache_aware_sessions_lent",
+        document: || sessions_over("cache_aware", RulePlaced::Untold),
+        behind: |engine| {
+            sessions(engine);
+            conversations::lends(engine);
+        },
         request: session,
         ..Cell::PLAIN
     },
@@ -921,9 +974,11 @@ const CELLS: &[Cell] = &[
     // A pair whose two sides draw under `random`. Each side's draw is its
     // pass's, so a request that states nothing beside its two lists is
     // decided by its draws where its records rest. With `--no-room 1`, a
-    // place its host's gate refuses, or `--classes 2`, two partner classes
-    // a side, no draw decides the pair: what such a pair pays for the
-    // draw's question is its count on a change less its count on main.
+    // place its host's gate refuses, the draws decide the pair where they
+    // name no record of that place, and the whole pass decides it behind
+    // a draw that does. With `--classes 2`, two partner classes a side, no
+    // draw decides the pair: what such a pair pays for the draw's question
+    // is its count on a change less its count on main.
     Cell {
         name: "pair_random",
         document: || pair::of("random"),
@@ -1925,6 +1980,12 @@ struct Run {
     /// of `bands` for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
+    /// Whether that entry states the age at which its first ticket is
+    /// starved, too (`--bands 2`).
+    ages: bool,
+    /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
+    /// under `--bands 2`.
+    first_fit: bool,
     /// Where the cell's admission lists an entry of `bands` that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
@@ -1949,6 +2010,9 @@ struct Run {
     /// with no conversation stored; `0` stores every conversation, and the
     /// head for every worker: the bench's `conversations` file reads it.
     holders: usize,
+    /// Whether each request of the keyed placing call states the size of
+    /// its body.
+    key_body: bool,
     /// How many workers of the list share one that carries the label the
     /// cell's binding lists, the first of each so many; `0` lists none.
     labels: usize,
@@ -1999,7 +2063,14 @@ struct Run {
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
     refused: pair::Refused,
+    /// The seconds each stretch of a run by the clock lasts; `0`, the
+    /// default, has each caller make `decisions` of them: the bench's
+    /// `threads` file reads it.
+    seconds: u64,
     shadow: Shadowed,
+    /// How many tenants the requests of a run under a limit by tenant take
+    /// turns among; `0`, the default, leaves them the bench's 1,024.
+    tenants: u64,
     /// How many workers at the end of the list are out of service; `0`
     /// leaves every worker ready, and the list at rest.
     unready: usize,
@@ -2022,6 +2093,8 @@ fn run() -> Run {
         elsewhere: false,
         elsewhere_encoders: false,
         bands: false,
+        ages: false,
+        first_fit: false,
         reserve: 0,
         callers: 1,
         canary: 0,
@@ -2032,6 +2105,7 @@ fn run() -> Run {
         engines: 1,
         entry: "decide_at".to_owned(),
         holders: 0,
+        key_body: false,
         labels: 0,
         labels_at: None,
         limit: None,
@@ -2049,7 +2123,9 @@ fn run() -> Run {
         overloaded: false,
         publish_ms: 0,
         refused: pair::Refused::No,
+        seconds: 0,
         shadow: Shadowed::No,
+        tenants: 0,
         unready: 0,
         upkeep_thread: true,
         workers: 64,
@@ -2070,15 +2146,17 @@ fn run() -> Run {
                 run.elsewhere = value.starts_with("elsewhere");
                 run.elsewhere_encoders = value == "elsewhere-encoders";
                 run.admission = match value.as_str() {
-                    "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
-                        Some(true)
-                    }
+                    "held" | "enforced" | "shared" => Some(true),
+                    _ if run.ticketed != admitted::Ticketed::No => Some(true),
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     "elsewhere" | "elsewhere-encoders" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }
-            "--bands" => run.bands = number() != 0,
+            "--bands" => {
+                let entry = number();
+                (run.bands, run.ages, run.first_fit) = (entry != 0, entry >= 2, entry == 3);
+            }
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
@@ -2095,6 +2173,7 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--key-body" => run.key_body = number() != 0,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
@@ -2121,12 +2200,17 @@ fn run() -> Run {
                 );
                 run.reserve = reserve as u8;
             }
+            "--seconds" => run.seconds = number(),
             "--shadow" => {
                 run.shadow = match value.as_str() {
                     "twin" => Shadowed::Twin,
                     "other" => Shadowed::Other,
                     other => panic!("no shadow {other}"),
                 };
+            }
+            "--tenants" => {
+                run.tenants = number();
+                assert!(run.tenants != 0, "--tenants: one tenant at the least");
             }
             "--unready" => run.unready = number() as usize,
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
@@ -2137,6 +2221,10 @@ fn run() -> Run {
     assert!(
         !run.new_keys || run.entry == place::KEYED,
         "--new-keys at the entry `place_keyed`: the key is that call's"
+    );
+    assert!(
+        !run.key_body || (run.entry == place::KEYED && !run.new_keys),
+        "--key-body at the entry `place_keyed`, with its sessions' keys"
     );
     run
 }
@@ -2365,6 +2453,7 @@ fn warm_stack() {
 fn main() {
     let run = run();
     admitted::fits(&run);
+    threads::fits(&run);
     // `--lists 2` is a single request's cell's. A pair's cell and an encode
     // request's are run by their own files below, which turn between no
     // lists, and such a run would print the switch all the same.
@@ -2531,6 +2620,16 @@ fn main() {
             "a pair's cell alone takes place_alone"
         );
         assert!(run.lists == 1, "--lists 2 at the engine's own entry alone");
+        // The callers of `enforced-mix` keep requests between their turns,
+        // so their turns are their own (the bench's `threads` file): the
+        // list's first requests here each pass and end.
+        if run.ticketed == admitted::Ticketed::Mix {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                threads::passed(&host)
+            });
+            return;
+        }
         if let Some(turn) = admitted::turn_of(&run) {
             measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
@@ -2570,6 +2669,14 @@ fn main() {
             });
             return;
         }
+        if run.entry == place::KEYED && run.key_body {
+            // Each request states its body's size too.
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::keyed_sized(&host, session_key(seed))
+            });
+            return;
+        }
         if run.entry == place::KEYED {
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
@@ -2586,6 +2693,17 @@ fn main() {
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)
+            });
+            return;
+        }
+        if admitted::states_tenants(&run) && run.tenants != 0 {
+            // Chosen ahead of the run: a turn among the bench's own
+            // tenants divides by no stated number.
+            assert!(run.entry == "place", "--tenants at the entry `place`");
+            let tenants = run.tenants;
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::of_tenants(&host, seed, tenants)
             });
             return;
         }
@@ -2707,6 +2825,13 @@ fn measure(
         assert!(decide(mix(turn)).is_some(), "a worker takes it");
     }
 
+    // A run by the clock: its callers and its line are the `threads`
+    // file's.
+    if run.seconds != 0 {
+        threads::measured(run, host, &decide);
+        return;
+    }
+
     // Each caller makes its first decisions untimed; all start together.
     let start = Barrier::new(run.callers + 1);
     let (busy_nanos, placed, allocations) =
@@ -2793,6 +2918,9 @@ fn measure(
     // timed request is its session's first.
     if run.new_keys {
         print!(" new_keys=1");
+    }
+    if run.key_body {
+        print!(" key_body=1");
     }
     // A run beside other models says so too: its times are of the
     // document that holds them.

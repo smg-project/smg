@@ -2044,7 +2044,7 @@ pub(crate) enum ExecutionResult {
         /// `Some` only for sequential PD, where the execution stage drains the
         /// prefill stream before the streaming layer runs; parallel/fan-out PD
         /// leaves this `None` and the streaming layer drains the stream itself.
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
     },
     /// An embedding request's answers, one per input in the request's
     /// order: each a response in hand, not a stream.

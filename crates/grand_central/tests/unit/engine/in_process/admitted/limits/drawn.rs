@@ -32,7 +32,10 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     };
     let free = hosted(&stock("power_of_two"));
     assert_eq!(free.in_force().single_first, SingleFirst::Drawn);
-    assert!(!free.in_force().draws_charged, "no place is charged");
+    assert!(
+        !free.in_force().first_ask.draws_charged,
+        "no place is charged"
+    );
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits.clone()));
     assert_eq!(way(engine), way(free), "the stage, as under no admission");
     assert_ne!(way(engine), InTheWay::Admission);
@@ -42,7 +45,7 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert!(asked.drawn_charged_for(MODEL, Phase::Single).is_some());
     assert!(asked.draws_charged() && asked.singles_drawn());
     assert!(!asked.picks_charged() && !asked.singles_alone());
-    assert!(document.draws_charged && !document.picks_charged);
+    assert!(document.first_ask.draws_charged && !document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Drawn);
     // A load limit beside the rate limit: the admission judges, and no draw
     // decides.
@@ -56,7 +59,7 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     let asked = document.spec.engine();
     assert!(asked.drawn_charged_for(MODEL, Phase::Single).is_none());
     assert!(!asked.draws_charged() && !asked.singles_drawn());
-    assert!(!document.draws_charged);
+    assert!(!document.first_ask.draws_charged);
     assert_eq!(document.single_first, SingleFirst::Decision);
 }
 
@@ -148,7 +151,10 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
     let engine = hosted(&document);
     let in_force = engine.in_force();
     assert_eq!(in_force.single_first, SingleFirst::Drawn);
-    assert!(in_force.draws_charged, "one place of the two is charged");
+    assert!(
+        in_force.first_ask.draws_charged,
+        "one place of the two is charged"
+    );
     let asked = in_force.spec.engine();
     assert!(asked.alone_for("free", Phase::Single).is_some());
     assert!(asked.drawn_charged_for("free", Phase::Single).is_none());
@@ -180,7 +186,7 @@ fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
     let engine = hosted(&document);
     let in_force = engine.in_force();
     assert_eq!(in_force.single_first, SingleFirst::Decision);
-    assert!(!in_force.draws_charged, "no draw is asked first");
+    assert!(!in_force.first_ask.draws_charged, "no draw is asked first");
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());

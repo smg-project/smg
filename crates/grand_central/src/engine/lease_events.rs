@@ -68,7 +68,7 @@ use super::{
     view::{Session, WorkerId},
 };
 use crate::tracking::{
-    lease::{Lease, Said, Side},
+    lease::{Lease, ReleaseReason, Said, Side},
     rank_credit::RankSend,
 };
 
@@ -433,8 +433,9 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 /// side itself was issued under. `None` where the pick's first target names
 /// no pair.
 ///
-/// Inlined at each of its two places: a pair's every word builds this
-/// lease, and it pays no call for it.
+/// Inlined at each place that reads it: a pair's word builds this lease
+/// where it reads it, and pays no call for it. A prefill's dispatch reads
+/// none, and neither does its end where no count of sends hears one.
 #[inline(always)]
 fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
@@ -520,7 +521,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
     micros: impl Fn(Instant) -> u64,
 ) {
     let prefill = held.lease;
-    let decode = decode_lent(held);
     let chosen = held.decode.chosen;
     match said {
         Said::Dispatched(dispatch, at) => {
@@ -535,7 +535,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     },
                 ),
                 Side::Decode => {
-                    let (Some(decode), Some(pair)) = (decode, taken.pair) else {
+                    let (Some(decode), Some(pair)) = (decode_lent(held), taken.pair) else {
                         return;
                     };
                     let target = Target {
@@ -660,7 +660,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             if hearers.sends.ends_sends()
                 && ends_a_send(&hearers.dispatched, held.decision, outcome.side)
             {
-                pair_send_ended(hearers.sends, held, said, decode);
+                pair_send_ended(hearers.sends, held, said, decode_lent(held));
             }
             match (hearers.issuing, outcome.side) {
                 (Some(engine), Side::Prefill) => {
@@ -680,7 +680,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     engine.completed(prefill, &outcome);
                 }
                 (Some(engine), Side::Decode) => {
-                    let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
+                    let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) else {
                         return;
                     };
                     if chosen {
@@ -696,54 +696,73 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                 (None, _) | (_, Side::Single | Side::Encode) => {}
             }
         }
-        Said::Released(side, reason) => {
-            // A release can end a decode's send: the counts are told
-            // first here too, under the same test.
-            if hearers.sends.ends_sends() {
-                pair_send_ended(hearers.sends, held, said, decode);
-            }
-            let Some(engine) = hearers.issuing else {
-                return;
-            };
-            let ends_prefill = matches!(side, None | Some(Side::Prefill));
-            // A decode that stood chosen leaves with its prefill too, or
-            // with a release that names it alone.
-            let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);
-            let decode = decode.filter(|_| ends_decode);
-            if I::BOOKS {
-                // Each side the release ends books no part from here. The
-                // booking ends ahead of the stages' words: a stage that
-                // panics at one leaves none.
-                if ends_prefill && !ends_decode {
-                    // The prefill's release alone, of a pair whose decode
-                    // does not stand chosen. The decodes' part leaves as
-                    // at the prefill's end ([`Issuing::left`]): one given
-                    // up by name while it stood chosen was said by no
-                    // word, and its part goes here. A decode that was
-                    // issued and that its sessions rule keeps from the
-                    // profile is still to go: its part stays until its
-                    // send or its release.
-                    engine.unbooked(held, FIRST_POOL);
-                    engine.left(held);
-                } else {
-                    let first = if ends_prefill { FIRST_POOL } else { 0 };
-                    let second = if ends_decode { DECODE_POOL } else { 0 };
-                    engine.unbooked(held, first | second);
-                }
-            }
-            if ends_prefill {
-                engine.released_table(prefill, reason);
-            }
-            if let Some(decode) = &decode {
-                engine.released_table(decode, reason);
-            }
-            if ends_prefill {
-                engine.released_stages(prefill, reason);
-            }
-            if let Some(decode) = decode.filter(|_| !chosen) {
-                engine.released_stages(&decode, reason);
-            }
+        Said::Released(side, reason) => pair_released(hearers, held, said, side, reason),
+    }
+}
+
+/// A pair's release, told to those who hear it: the arm of the rule of a
+/// pair's words ([`pair`]) for a side given up, or for both where the
+/// word names none. Cold and out of line: a pair ends by its sides'
+/// completions, and a release is the end of a request given up. So the
+/// words of a pair that runs to its end, and a single's words beside
+/// them in the same door, pay nothing for this arm's size.
+#[cold]
+#[inline(never)]
+fn pair_released<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
+    hearers: &Hearers<'_, I, L, D>,
+    held: &HeldDecision<'_>,
+    said: Said,
+    side: Option<Side>,
+    reason: ReleaseReason,
+) {
+    let prefill = held.lease;
+    let chosen = held.decode.chosen;
+    let decode = decode_lent(held);
+    // A release can end a decode's send: the counts are told
+    // first here too, under the same test.
+    if hearers.sends.ends_sends() {
+        pair_send_ended(hearers.sends, held, said, decode);
+    }
+    let Some(engine) = hearers.issuing else {
+        return;
+    };
+    let ends_prefill = matches!(side, None | Some(Side::Prefill));
+    // A decode that stood chosen leaves with its prefill too, or
+    // with a release that names it alone.
+    let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);
+    let decode = decode.filter(|_| ends_decode);
+    if I::BOOKS {
+        // Each side the release ends books no part from here. The
+        // booking ends ahead of the stages' words: a stage that
+        // panics at one leaves none.
+        if ends_prefill && !ends_decode {
+            // The prefill's release alone, of a pair whose decode
+            // does not stand chosen. The decodes' part leaves as
+            // at the prefill's end ([`Issuing::left`]): one given
+            // up by name while it stood chosen was said by no
+            // word, and its part goes here. A decode that was
+            // issued and that its sessions rule keeps from the
+            // profile is still to go: its part stays until its
+            // send or its release.
+            engine.unbooked(held, FIRST_POOL);
+            engine.left(held);
+        } else {
+            let first = if ends_prefill { FIRST_POOL } else { 0 };
+            let second = if ends_decode { DECODE_POOL } else { 0 };
+            engine.unbooked(held, first | second);
         }
+    }
+    if ends_prefill {
+        engine.released_table(prefill, reason);
+    }
+    if let Some(decode) = &decode {
+        engine.released_table(decode, reason);
+    }
+    if ends_prefill {
+        engine.released_stages(prefill, reason);
+    }
+    if let Some(decode) = decode.filter(|_| !chosen) {
+        engine.released_stages(&decode, reason);
     }
 }
 
@@ -880,11 +899,19 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
         index,
     } = sent;
     if stages_hear(decision, side) {
-        let holding = || match side {
-            Side::Decode => 0,
-            Side::Single | Side::Prefill | Side::Encode => held_at(decision, lease, index),
+        // What the send's worker held of its prompt is read where a count
+        // gives a remainder back, and by no other end: one test of the
+        // engine's byte, and a plain number to the call.
+        let stated = match side {
+            Side::Decode => false,
+            Side::Single | Side::Prefill | Side::Encode => sends.ends_by_holding(),
         };
-        sends.send_ended(lease, went, side, holding);
+        let held = if stated {
+            held_at(decision, lease, index)
+        } else {
+            0
+        };
+        sends.send_ended(lease, went, side, held);
     } else {
         sends.untold_ended(lease, went, side);
     }

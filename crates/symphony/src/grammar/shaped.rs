@@ -66,7 +66,7 @@ use serde_json::Value;
 
 use super::{
     calls, json,
-    schema::{self, shape as typed, Definitions},
+    schema::{self, shape as typed, Definitions, Required},
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
 use crate::{
@@ -371,10 +371,11 @@ impl<'l> Parameters<'l> {
             .and_then(Value::as_array)
             .map(|names| names.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        let required = Required::from(required);
         let definitions = Definitions::of(parameters);
         let mut pairs: Vec<(Grammar, bool)> = Vec::new();
         for (key, property) in properties {
-            let required = required.contains(&key.as_str());
+            let required = required.holds(key);
             let Some((before, after)) = layout.parameter_for(shape, key) else {
                 if required {
                     return None;
@@ -1419,5 +1420,27 @@ mod tests {
             ),
             value!({"content": null, "calls": [f, f]})
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let format = named().with_layout(named_layout());
+        let tools = |required: Vec<&str>| {
+            [tool(
+                "lookup",
+                value!({"type": "object", "properties": {
+                    "q": {"type": "string"}, "n": {"type": "integer"}, "on": {"type": "boolean"},
+                }, "required": required}),
+            )]
+        };
+        let comparisons = || schema::REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = payload(&format, &tools(vec!["q"; 64]), options(true, true)).expect("a tag");
+        let compared = comparisons();
+        let once = payload(&format, &tools(vec!["q"]), options(true, true)).expect("a tag");
+        assert!(compared >= 3, "every property is looked up");
+        assert_eq!(compared, comparisons(), "one comparison a property");
+        assert_eq!(repeated, once);
     }
 }

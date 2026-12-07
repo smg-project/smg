@@ -4,8 +4,11 @@
 //! it. This module writes that read in the Prometheus text form
 //! ([`Engine::render_series`]), so a family is named once, here, for every
 //! host that serves a scrape: a host appends the text to its page and
-//! keeps no series of these families. The door of a gateway's own process
-//! is [`InProcess::render_series`](crate::engine::InProcess::render_series),
+//! keeps no series of these families. The spec's two are named twice:
+//! the crate's controller keeps them in its recorder too, for the spec
+//! its source keeps, and its page appends the other families alone. The
+//! door of a gateway's own process is
+//! [`InProcess::render_series`](crate::engine::InProcess::render_series),
 //! whose doc lists the families.
 //!
 //! The text is written and not handed to a host's recorder for one reason:
@@ -14,7 +17,10 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the families writes nothing.
+//! the admissions' and the tenants' families writes none of them. Two
+//! writers stand under every document: [`render_spec`] writes the spec's
+//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
+//! is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
@@ -23,6 +29,7 @@ use super::{
     limits::{Counts, KINDS, RESULTS},
     Engine,
 };
+use crate::engine::decision::ShedReason;
 
 /// Requests of a held band by their first answer, by `admission`, `band`
 /// and `result`.
@@ -94,10 +101,51 @@ const TENANT_CUTS: Family = Family {
     kind: "counter",
     help: "Requests whose stated priority band was cut to their tenant's highest.",
 };
+/// The generation of the policy spec an engine in its host's own process
+/// runs. No label. The number is that engine's own: under a controller it
+/// is no number of the controller's. The name is the one a controller's
+/// recorder writes of the spec its source keeps, and a scrape's own labels
+/// tell the two rows apart.
+const SPEC: Family = Family {
+    name: "smg_policy_spec_generation",
+    kind: "gauge",
+    help: "The generation of the policy spec the engine runs.",
+};
+/// The policy spec documents such an engine was handed, by `result`:
+/// `applied` where it put one in force, its start's among them, and
+/// `rejected` where one was refused and the document that stood was kept.
+/// A controller's recorder writes this name too, of its source's documents.
+const SPEC_APPLIES: Family = Family {
+    name: "smg_policy_spec_apply_total",
+    kind: "counter",
+    help: "Policy spec documents handed to the engine, by result (applied, rejected).",
+};
+/// The sheds an engine answered, by `reason` and `name`: why the request
+/// was shed ([`shed_reason`]), and the stage or the check that stopped its
+/// decision. No label names a model, a binding or a tenant.
+const SHEDS: Family = Family {
+    name: "smg_policy_sheds_total",
+    kind: "counter",
+    help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
+};
+
+/// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
+/// labels read. The contract's own words for a reason stand on the wire and
+/// in an explanation, and are not these. Every reason is named here: one
+/// added to the enum does not build until it takes a word.
+const fn shed_reason(reason: ShedReason) -> &'static str {
+    match reason {
+        ShedReason::Saturated => "saturated",
+        ShedReason::FlowLimit => "flow-limit",
+        ShedReason::NoEndpoints => "no-endpoints",
+        ShedReason::PolicyDeclined => "policy-declined",
+        ShedReason::Deadline => "deadline",
+    }
+}
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
-const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned"];
+const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned", "aged"];
 
 /// The upper bounds of the wait's buckets in seconds, as [`WAIT`] labels
 /// them: the engine's own, one for one ([`WAIT_BOUNDS_MICROS`]). The last
@@ -122,9 +170,30 @@ impl Engine {
     /// was.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
-        if self.tenant_bands().is_some() {
+        if self.cuts_bands() {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
             let _ = writeln!(out, "{name} {count}");
+        }
+    }
+
+    /// Appends the family of the sheds an engine answered ([`SHEDS`]) to
+    /// `out`: its two head lines, and a row for each of `sheds`, a count
+    /// with its reason and its name. The counts are its caller's: the
+    /// engine over worker lists keeps them for its life, across documents,
+    /// and tells the ones that stand above zero. With no count told `out`
+    /// is left as it was.
+    pub(crate) fn render_sheds(sheds: &[(ShedReason, &str, u64)], out: &mut String) {
+        if sheds.is_empty() {
+            return;
+        }
+        let Family { name, kind, help } = SHEDS;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, stage, count) in sheds {
+            let (reason, stage) = (shed_reason(reason), escaped(stage));
+            let _ = writeln!(
+                out,
+                "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
+            );
         }
     }
 
@@ -176,6 +245,21 @@ impl Engine {
     }
 }
 
+/// Appends the two families of the spec an engine in its host's own
+/// process runs to `out` ([`SPEC`], [`SPEC_APPLIES`]): each with its two
+/// head lines, then the gauge's one row and the counter's two, a count of
+/// zero too. The numbers are its caller's: the engine over worker lists
+/// keeps the two counts for its life, across the documents put in force.
+pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mut String) {
+    let Family { name, kind, help } = SPEC;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {generation}");
+    let Family { name, kind, help } = SPEC_APPLIES;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name}{{result=\"applied\"}} {applied}");
+    let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
+}
+
 /// A load limit's use over its ceiling. A load limit that counts no worker
 /// has no ceiling to stand under: it reads 1, the ratio a crossed load
 /// limit begins at. A load limit of the encoders that closes nothing is not
@@ -214,6 +298,7 @@ impl Text {
             AdmissionResult::Held => "held",
             AdmissionResult::Full => "full",
             AdmissionResult::Closed => "closed",
+            AdmissionResult::BandFull => "band-full",
         };
         let name = REQUESTS.name;
         let _ = writeln!(
@@ -232,12 +317,21 @@ impl Text {
     /// Under `count-only` no ticket is issued, so the rows count nothing
     /// more there: they read zero where the admission's name never held a
     /// request, and what the name counted where it did.
+    ///
+    /// The end `aged` is an ageing admission's ([`TicketCounts::ages`]).
+    /// An admission whose document states no such word writes the rows it
+    /// wrote without it, and that end only where its name counted one
+    /// under an earlier document.
     fn tickets(&mut self, tickets: &TicketCounts<'_>, waiting: u32) {
         let admission = escaped(tickets.admission);
         let name = TICKETS.name;
         for (band, ended) in tickets.ended.iter().flatten() {
             let band = band_label(*band);
-            for (end, count) in ENDS.iter().zip(ended) {
+            for (at, (end, count)) in ENDS.iter().zip(ended).enumerate() {
+                let aged = at == admission::TicketEnd::Aged as usize;
+                if aged && !tickets.ages && *count == 0 {
+                    continue;
+                }
                 let _ = writeln!(
                     self.tickets,
                     "{name}{{admission=\"{admission}\",band=\"{band}\",end=\"{end}\"}} {count}"

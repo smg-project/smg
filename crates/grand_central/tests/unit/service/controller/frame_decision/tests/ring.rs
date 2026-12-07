@@ -420,7 +420,9 @@ fn a_decode_calls_frame_places_its_decode_by_its_pairs_place() {
 /// the two texts the contract records as the hex of a content hash go to
 /// their owners, in the keys' order, whatever the request's seed. A key
 /// stated as a hash states no place, and the encode stage's own ring
-/// places it: one encoder for the one hash.
+/// places it: one encoder for the one hash. Every second frame names its
+/// worker, under a binding no side of which reads the number: its items
+/// are placed the same way.
 #[test]
 fn an_items_key_that_carries_its_text_takes_the_encoder_the_ring_gives_it() {
     let document = r#"{
@@ -459,6 +461,7 @@ fn an_items_key_that_carries_its_text_takes_the_encoder_the_ring_gives_it() {
             keys: keys.collect(),
             ..proto::EncodeItems::default()
         });
+        frame.named_worker = n.is_multiple_of(2).then_some(0);
         let (_, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
         encoders_of(placed.as_ref())
     };

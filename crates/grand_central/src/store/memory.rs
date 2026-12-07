@@ -2504,11 +2504,7 @@ struct Loads {
 /// order their dispatch deadlines fall due in.
 struct Leases {
     term: u64,
-    #[cfg(not(test))]
     records: FxHashMap<Key, Held>,
-    // A case counts a lease's lookups through this hasher.
-    #[cfg(test)]
-    records: HashMap<Key, Held, super::tests::LeaseHashes>,
     /// The decode side of each pair's lease on file: a place for each
     /// record that carries the mark of a pair's lease
     /// ([`LeaseRecord::decode`]) and for no other, named by the record's
@@ -5294,12 +5290,12 @@ impl MemoryStore {
     /// The sides of `gateway`'s leases on file that stand dispatched: what
     /// a served controller's restore asks ahead of its pages' inverse
     /// rule. A single's lease is named with no side. With `pairs`, each
-    /// dispatched side of a pair's lease is named too: the caller's pages
-    /// list a pair's side, so its gateway's build lists pairs. Without it
-    /// a pair's lease is none of them, since such a gateway's pages list
-    /// none. A side that waits for its dispatch is none either: its
-    /// deadline ends it. A file that holds no lease in flight of the
-    /// gateway is not walked.
+    /// dispatched side of a pair's lease is named too: the caller read
+    /// that its gateway's build lists each pair it holds. Without it a
+    /// pair's lease is none of them, since such a gateway's pages can
+    /// leave out a pair it holds. A side that waits for its dispatch is
+    /// none either: its deadline ends it. A file that holds no lease in
+    /// flight of the gateway is not walked.
     ///
     /// **This read takes the turn a decision takes**, a file at a time.
     /// One hold reads [`on_file::SIDES_A_TURN`] records at most, and the

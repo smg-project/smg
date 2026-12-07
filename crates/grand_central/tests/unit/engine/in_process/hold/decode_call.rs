@@ -136,7 +136,7 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
 /// call fills this host's share of the decodes' room: the next pair is
 /// counted `would-hold`, and placed at once with no part booked.
 #[tokio::test(start_paused = true)]
-async fn under_log_only_at_a_share_under_one_the_part_booked_again_is_counted() {
+async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     // Two decodes of one send each: this host's half of their room is one.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = logging(presets, 1, load_limits(1), 0.5);

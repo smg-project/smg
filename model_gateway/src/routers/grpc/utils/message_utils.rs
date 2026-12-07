@@ -577,6 +577,11 @@ fn system_messages_after_the_first_as_user_turns(messages: &mut [Value]) {
 /// User messages may contain mixed content: text, images, and tool results.
 /// Tool results are split into separate "tool" role messages (the chat template
 /// expects tool results as their own messages, not embedded in user content).
+///
+/// The messages follow the order of the blocks: a run of blocks renders as one
+/// user message of the content it gathered, then the tool messages of its
+/// results; a text, image or document block behind a tool result starts the
+/// next run, so it renders behind that result, as the request orders it.
 fn convert_user_message(
     index: usize,
     content: &InputContent,
@@ -592,7 +597,24 @@ fn convert_user_message(
         InputContent::Blocks(blocks) => {
             let mut user_parts = Vec::new();
             let mut tool_msgs = Vec::new();
+            // The runs that a block behind a tool result closed, in block
+            // order. They render once every block is read, so a refused block
+            // is still named ahead of a missing image placeholder.
+            let mut closed = Vec::new();
             for (position, block) in blocks.iter().enumerate() {
+                if !tool_msgs.is_empty()
+                    && matches!(
+                        block,
+                        InputContentBlock::Text(_)
+                            | InputContentBlock::Image(_)
+                            | InputContentBlock::Document(_)
+                    )
+                {
+                    closed.push((
+                        std::mem::take(&mut user_parts),
+                        std::mem::take(&mut tool_msgs),
+                    ));
+                }
                 match block {
                     InputContentBlock::Text(t) => {
                         user_parts.push(json!({"type": "text", "text": t.text}));
@@ -618,10 +640,10 @@ fn convert_user_message(
                         }));
                         // A tool result may carry images (a screenshot a
                         // browser or shell tool returned). They join the
-                        // user content here, in block order, so the model
-                        // sees them; `media_plan_messages` lists them at
-                        // the same position, which keeps the plan aligned
-                        // with the placeholders this message renders.
+                        // user content of the run, in block order, so the
+                        // model sees them; `media_plan_messages` lists them
+                        // at the same position, which keeps the plan aligned
+                        // with the placeholders the turn renders.
                         for image in tool_result_image_blocks(tr) {
                             file_image_refusal(image, index, position)?;
                             user_parts.push(json!({"type": "image"}));
@@ -651,16 +673,18 @@ fn convert_user_message(
                 }
             }
 
-            if !user_parts.is_empty() {
-                let content = format_content_parts(
-                    user_parts,
-                    content_format,
-                    placeholder_tokens,
-                    media_order,
-                )?;
-                result.push(json!({"role": "user", "content": content}));
+            for (user_parts, tool_msgs) in closed.into_iter().chain([(user_parts, tool_msgs)]) {
+                if !user_parts.is_empty() {
+                    let content = format_content_parts(
+                        user_parts,
+                        content_format,
+                        placeholder_tokens,
+                        media_order,
+                    )?;
+                    result.push(json!({"role": "user", "content": content}));
+                }
+                result.extend(tool_msgs);
             }
-            result.extend(tool_msgs);
         }
     }
     Ok(())

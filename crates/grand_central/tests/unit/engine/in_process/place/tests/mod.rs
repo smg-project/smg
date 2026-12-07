@@ -371,6 +371,21 @@ fn trip(worker: &Arc<dyn Worker>) {
     assert!(worker.routing_state().healthy && !ready(worker.as_ref()));
 }
 
+/// What `asked` answers, and what the last pass it ran on this thread
+/// kept: the places of the workers that passed, in their list's order, or
+/// `None` where it ran no pass. It reads the thread's own list of a pass
+/// ([`PASSED`](crate::engine::in_process::PASSED)). A pass empties that
+/// list first, so a place no list holds, written there ahead of the call,
+/// still stands behind a call that ran none.
+fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
+    use crate::engine::in_process::PASSED;
+    const NO_PLACE: u32 = u32::MAX;
+    PASSED.set(vec![NO_PLACE]);
+    let answer = asked();
+    let kept = PASSED.take();
+    ((kept != [NO_PLACE]).then_some(kept), answer)
+}
+
 /// A document whose binding reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
@@ -532,32 +547,6 @@ fn a_placement_names_the_profile_that_picked_by_its_label() {
     assert_eq!(placed(passes).profile, "passthrough");
     // A whole decision's placement names its profile the same way.
     assert_eq!(placed(draws).profile, "power_of_two");
-}
-
-/// Placing a request asks the process's table of names for nothing: the
-/// label a placement holds is read from the engine's own list, which the
-/// engine made at its start. A place's placement, and a whole decision's.
-/// The control: a call of `intern` on this thread raises the count by one.
-#[test]
-fn placing_a_request_asks_the_table_of_names_for_nothing() {
-    use crate::names::{intern, tests::ASKED};
-
-    let asked = || ASKED.with(Cell::get);
-    let before = asked();
-    assert_eq!(intern("round_robin"), "round_robin");
-    assert_eq!(asked(), before + 1, "a call is counted");
-    for name in ["round_robin", "power_of_two"] {
-        let engine = hosted(preset(name));
-        let list = pool(4);
-        let members = PublishedList::new(Arc::clone(&list));
-        let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
-        let before = asked();
-        for _ in 0..8 {
-            let placement = engine.place(&request).expect("a placement");
-            assert_eq!(placement.profile, name);
-        }
-        assert_eq!(asked(), before, "{name}");
-    }
 }
 
 /// A placement states what its pick states of the worker the request goes

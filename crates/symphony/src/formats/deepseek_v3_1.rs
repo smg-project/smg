@@ -817,4 +817,35 @@ mod tests {
             }
         );
     }
+
+    /// An argument string may spell the table's markers: inside one of the object's strings the
+    /// call's end, the calls' end and the next call's opener are that string's text, whole and
+    /// cut inside the marker, and the call ends at its own end behind the object's close.
+    #[test]
+    fn a_marker_inside_an_argument_string_is_that_strings_text() {
+        for marker in [
+            "<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>",
+        ] {
+            let arguments = format!("{{\"note\": \"a {marker} b\"}}");
+            let output = format!(
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>save_note<｜tool▁sep｜>{arguments}\
+                 <｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+            );
+            let at = output
+                .find(&format!("{marker} b"))
+                .expect("the marker in the string")
+                + 1;
+            for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+                let events = run(CHAT, &pieces);
+                assert_eq!(content(&events), "", "{pieces:?}");
+                assert_eq!(
+                    calls(&events),
+                    [("save_note".to_string(), arguments.clone())],
+                    "{pieces:?}"
+                );
+            }
+        }
+    }
 }

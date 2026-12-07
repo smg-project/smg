@@ -98,7 +98,7 @@ pub(super) fn owing(
 /// An ask's answer where the place `pick` names is its request's whole
 /// answer ([`ask_seeded`]), under a document whose counts of sends take a
 /// lease's dispatch
-/// ([`InForce::owes_sends_unadmitted`](super::super::document::InForce)): the
+/// ([`FirstAsk::owes_sends_unadmitted`](super::super::first_ask::FirstAsk)): the
 /// placement on the worker at the place, which owes its send ([`owing`]).
 /// The send names the worker as the lease of a noted pick names it
 /// ([`single::noted`](super::super::single::noted)): by the id the list's records
@@ -221,7 +221,7 @@ pub(super) fn place_ahead<'a>(
         // other pick's answer in this frame, the word's pick paid six
         // instructions more, counted with Callgrind.
         Ahead::Bare | Ahead::Charged | Ahead::Made => {
-            return if engine.document.picked_by_request {
+            return if engine.document.first_ask.picked_by_request {
                 picked_by_request(engine, request, list, began)
             } else {
                 behind_pick(engine, request, list, began, None)
@@ -286,9 +286,9 @@ pub(super) fn owing_ahead<'a>(
 /// ([`charged_ahead`]). The document's counts of sends take a lease's
 /// dispatch, and under a lease's event no place is charged ahead of its
 /// pick here
-/// ([`InForce::picks_charged`](super::super::document::InForce::picks_charged)).
+/// ([`FirstAsk::picks_charged`](super::super::first_ask::FirstAsk::picks_charged)).
 /// A charged place's pick stands inside a decision's pass there
-/// ([`InForce::notes_charged`](super::super::document::InForce::notes_charged)),
+/// ([`FirstAsk::notes_charged`](super::super::first_ask::FirstAsk::notes_charged)),
 /// and this decision asks its pass no pick: it charges its own request.
 ///
 /// Out of line, behind [`owing_ahead`].
@@ -304,7 +304,7 @@ fn behind_word<'a>(
     if request.admits.is_some() || !unpicked {
         return owing_pick(engine, request, list, Some(members));
     }
-    debug_assert!(!engine.document.picks_charged, "no charge ahead");
+    debug_assert!(!engine.document.first_ask.picks_charged, "no charge ahead");
     let mut call = Call {
         began: (request.budget_micros != 0).then(Instant::now),
         ..Call::default()
@@ -392,7 +392,7 @@ fn owing_pick<'a>(
 /// The pick of a plain single request over `list` whose list's word
 /// named none ([`place_ahead`]), under a document that picks each of its
 /// single places but for its binding's match
-/// ([`InForce::picked_by_request`](super::super::document::InForce::picked_by_request)).
+/// ([`FirstAsk::picked_by_request`](super::super::first_ask::FirstAsk::picked_by_request)).
 /// A model whose requests find their bindings by their own facts has no
 /// word of its list. The binding is found by what a match reads of the
 /// request, with no request made ([`matched_of`]), by the one lookup a
@@ -474,7 +474,7 @@ enum ByRequest {
 /// path.
 ///
 /// Under a document that names a charged place
-/// ([`InForce::picks_charged`](super::super::document::InForce::picks_charged))
+/// ([`FirstAsk::picks_charged`](super::super::first_ask::FirstAsk::picks_charged))
 /// the pick ahead named no place of such a model, and its charge and its
 /// pick stand here ([`charged_ahead`]): one test of the document's word,
 /// which a request of any other document pays on this road alone. A
@@ -501,7 +501,7 @@ fn behind_pick<'a>(
         began,
         ..Call::default()
     };
-    if engine.document.picks_charged {
+    if engine.document.first_ask.picks_charged {
         match charged_ahead(engine, request, list)? {
             Charged::Picked(pick) => {
                 let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
@@ -600,7 +600,7 @@ pub(super) fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
 /// The charge of a call's plain request at a place whose draw is charged,
 /// ahead of that draw ([`drawn_ahead`]): behind a list's bare word that
 /// named no profile, under a document that names such a place
-/// ([`InForce::draws_charged`](super::super::document::InForce::draws_charged)).
+/// ([`FirstAsk::draws_charged`](super::super::first_ask::FirstAsk::draws_charged)).
 /// `facts` are the ones that find the request's binding ([`matched_of`]),
 /// and they are given the budget and the seed a draw's facts state. The
 /// request is charged by the step that charges a whole decision
@@ -709,7 +709,7 @@ enum ChargedDraw {
 /// A model whose requests find their bindings by their own facts has no
 /// word of its list. Under a document that draws each of its single
 /// places but for its binding's match
-/// ([`InForce::drawn_by_request`](super::super::document::InForce::drawn_by_request)),
+/// ([`FirstAsk::drawn_by_request`](super::super::first_ask::FirstAsk::drawn_by_request)),
 /// such a request is drawn under the binding it finds. The binding is
 /// found by what a match reads of the request, with no request made
 /// ([`matched_of`]), by the one lookup a decision of those facts runs.
@@ -764,7 +764,7 @@ pub(super) fn drawn_ahead<'a>(
                 ..RequestFacts::default()
             };
             profile
-        } else if engine.document.drawn_by_request {
+        } else if engine.document.first_ask.drawn_by_request {
             // Behind a word that says none, and there alone, the binding
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
@@ -777,7 +777,7 @@ pub(super) fn drawn_ahead<'a>(
             facts.seed = fresh_seed();
             now = Instant::now();
             profile
-        } else if engine.document.draws_charged {
+        } else if engine.document.first_ask.draws_charged {
             // Behind a word that says none under a document that names a
             // place whose draw is charged: the request is charged over
             // the facts that find its binding, and drawn over them.
@@ -850,7 +850,7 @@ enum KeyAnswer {
 ///
 /// A request that states a key is its rule's. Under a document that names
 /// a place whose rule lets a key's pin be followed
-/// ([`InForce::follows_settled`](super::super::document::InForce::follows_settled)),
+/// ([`FirstAsk::follows_settled`](super::super::first_ask::FirstAsk::follows_settled)),
 /// it follows its key's pin behind the short path's answer, while the key
 /// stands settled and the pin's worker reads eligible
 /// ([`Loaded::follow_ahead`](super::super::Loaded::follow_ahead)): the worker its
@@ -907,7 +907,7 @@ pub(super) fn key_ahead<'a>(
             super::super::single::alone_by(engine, request.model, plain, members, states_key);
         // A request left to its rule follows its key's settled pin, under
         // a document that names a place whose rule lets it.
-        if matches!(ahead, Ahead::Made) && engine.document.follows_settled {
+        if matches!(ahead, Ahead::Made) && engine.document.first_ask.follows_settled {
             let follow = || {
                 let (derived, _) = said??;
                 engine.follow_ahead(request.model, derived.key, members)
@@ -1044,7 +1044,7 @@ where
             // ([`placed_owing`]). One test of the document's word for a
             // place of any other document: nothing of it takes that
             // dispatch.
-            if engine.document.owes_sends_unadmitted {
+            if engine.document.first_ask.owes_sends_unadmitted {
                 let key = made.key();
                 return placed_owing::<RULE>(engine, request, list, call, pick, key, dated);
             }
@@ -1101,7 +1101,7 @@ where
             // where a send is owed, of the one cell and nothing else of the
             // request's making, whose call lends its misses to the walk.
             let owes = |rank| {
-                if engine.document.owes_sends_unadmitted {
+                if engine.document.first_ask.owes_sends_unadmitted {
                     owing(engine, request, now, made.dated.micros_at(now), rank)
                 } else {
                     Encoders::default()

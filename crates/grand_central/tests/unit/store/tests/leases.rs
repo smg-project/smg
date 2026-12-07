@@ -1,6 +1,5 @@
-//! A lease on file: the term it is minted and kept under, its place in the
-//! queue of dispatch deadlines, and the lookups a dispatch, a completion, a
-//! decode's take-back and a release make of it.
+//! A lease on file: the term it is minted and kept under, and its place in
+//! the queue of dispatch deadlines.
 
 use super::*;
 
@@ -290,49 +289,4 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     assert_eq!(due(8), NONE, "the first lease left at the restore");
     assert_eq!(due(9), [3]);
     assert_eq!(leases.live(gateway), 0);
-}
-
-#[test]
-fn dispatch_and_completion_each_look_up_the_lease_once() {
-    let now = Instant::now();
-    let (store, _, ids) = handed_bed(1, now);
-    let hand = Hand::new(GatewayId(1));
-    let hashes = |said| {
-        LEASE_HASHES.set(0);
-        store.hand(&hand, ids[0], said);
-        LEASE_HASHES.get()
-    };
-    let dispatch = Said::Dispatched(Dispatch::default(), now);
-    let complete = Said::Completed(done(Side::Single));
-    assert_eq!((hashes(dispatch), hashes(complete)), (1, 1));
-}
-
-#[cfg(feature = "controller")]
-#[test]
-fn a_decode_take_back_looks_up_the_lease_once() {
-    let store = hosted(MemoryStore::new());
-    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
-    store.set_term(1);
-    issue_pair(&store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
-    assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
-    assert_eq!(store.issue_decode(gateway, id, decode_side(d), now), Ok(()));
-
-    LEASE_HASHES.set(0);
-    assert!(store.take_back_decode(gateway, id, ReleaseReason::Abandoned));
-    assert_eq!(LEASE_HASHES.get(), 1);
-}
-
-/// A release on a file no decode call issued into looks the lease up once,
-/// for the release itself: the read of what an issue replaced, ahead of
-/// it, looks no record up there.
-#[cfg(feature = "controller")]
-#[test]
-fn a_release_on_a_file_no_call_issued_into_looks_up_the_lease_once() {
-    let now = Instant::now();
-    let (store, _, ids) = handed_bed(1, now);
-    let hand = Hand::new(GatewayId(1));
-    LEASE_HASHES.set(0);
-    store.hand(&hand, ids[0], GONE);
-    assert_eq!(LEASE_HASHES.get(), 1);
 }

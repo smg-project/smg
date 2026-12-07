@@ -9,11 +9,12 @@ use crate::engine::framework::admission::BandTerms;
 
 /// One entry: the bands from `bands.0` to `bands.1`, a cap of `cap`
 /// tickets and a longest wait of `wait_ms` milliseconds. It reserves
-/// nothing.
+/// nothing and does not age.
 fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: wait_ms,
+        starvation_threshold_ms: 0,
         queue_size: cap,
         reserved_share: 0.0,
     }
@@ -88,7 +89,8 @@ fn a_bands_own_wait_stands_beside_the_wait_a_request_has_left() {
 /// At its entry's cap a band is refused the next ticket, by the
 /// admission's own refusal and hint, while a band that no entry names
 /// still takes one. The admission's cap bounds the tickets of every band
-/// together, and no ticket is put out.
+/// together, and no ticket is put out. The answer says which cap refused:
+/// the entry's alone, or the admission's.
 #[test]
 fn a_band_at_its_own_cap_is_refused_while_another_band_takes_a_ticket() {
     let spec = banded(&[entry((-100, -100), 1, 10_000)]);
@@ -98,20 +100,26 @@ fn a_band_at_its_own_cap_is_refused_while_another_band_takes_a_ticket() {
     assert_eq!(
         full,
         Admitted::Full {
-            retry_after_secs: 4
+            retry_after_secs: 4,
+            band_alone: true,
         }
     );
 
     held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
     held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
     let over = tickets.admit(&asked(-10, 4), spec.pool(), &spec, now);
-    assert!(matches!(over, Admitted::Full { .. }), "{over:?}");
+    let admissions = Admitted::Full {
+        retry_after_secs: 2,
+        band_alone: false,
+    };
+    assert_eq!(over, admissions, "the admission's three");
     assert_eq!(stands(&tickets, first), None, "no ticket was put out");
     assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 3)]);
 }
 
 /// The admission's cap stands over its entries: three tickets of two
-/// entries fill it, though neither entry holds its own cap.
+/// entries fill it, though neither entry holds its own cap. The refusal
+/// is the admission's then, and no entry's.
 #[test]
 fn the_admissions_cap_bounds_the_bands_of_every_entry_together() {
     let spec = banded(&[entry((-100, -51), 3, 10_000), entry((-50, -1), 3, 10_000)]);
@@ -121,8 +129,48 @@ fn the_admissions_cap_bounds_the_bands_of_every_entry_together() {
     held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
     for band in [-100, -10] {
         let over = tickets.admit(&asked(band, 4), spec.pool(), &spec, now);
-        assert!(matches!(over, Admitted::Full { .. }), "{band}: {over:?}");
+        let admissions = matches!(
+            over,
+            Admitted::Full {
+                band_alone: false,
+                ..
+            }
+        );
+        assert!(admissions, "{band}: {over:?}");
     }
+}
+
+/// An entry's cap refuses alone while the admission's hold has room, for a
+/// request whose host holds requests. Where the admission's cap stands
+/// reached too the refusal is the admission's: a larger cap of the entry's
+/// would not have held the request. A request of a host that holds none is
+/// refused as at the admission's cap, whatever its band's entry says.
+#[test]
+fn an_entrys_cap_refuses_alone_while_the_admissions_hold_has_room() {
+    let spec = banded(&[entry((-100, -100), 2, 10_000)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let alone = |admitted: Admitted| match admitted {
+        Admitted::Full { band_alone, .. } => band_alone,
+        other => panic!("no refusal: {other:?}"),
+    };
+    held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    // The entry holds its two tickets, and the admission two of its three.
+    let over = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
+    assert!(alone(over), "the entry's cap, with room in the admission's");
+    let unheld = Asked {
+        holds: false,
+        ..asked(-100, 4)
+    };
+    let refused = tickets.admit(&unheld, spec.pool(), &spec, now);
+    assert!(!alone(refused), "its host holds no request");
+
+    // A third ticket, of a band that no entry names, fills the admission.
+    held(tickets.admit(&asked(-10, 5), spec.pool(), &spec, now));
+    let both = tickets.admit(&asked(-100, 6), spec.pool(), &spec, now);
+    assert!(!alone(both), "both caps stand reached");
+    let other = tickets.admit(&asked(-10, 7), spec.pool(), &spec, now);
+    assert!(!alone(other), "the admission's cap");
 }
 
 /// A ticket that waits no more gives its band's place back: one that its

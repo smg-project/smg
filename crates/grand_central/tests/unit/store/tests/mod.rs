@@ -377,19 +377,3 @@ fn told_ids() -> Vec<(u64, Said)> {
     told.map(|(record, said)| (record.lease.id.0 & 0xffff_ffff, said))
         .collect()
 }
-
-thread_local! {
-    static LEASE_HASHES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[derive(Default)]
-pub(super) struct LeaseHashes;
-
-impl std::hash::BuildHasher for LeaseHashes {
-    type Hasher = rustc_hash::FxHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        LEASE_HASHES.set(LEASE_HASHES.get() + 1);
-        Self::Hasher::default()
-    }
-}

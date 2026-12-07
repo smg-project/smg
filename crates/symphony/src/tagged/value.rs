@@ -366,13 +366,34 @@ fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     schema.get("$ref").is_none().then_some(schema)
 }
 
+/// The schema of the parameter `segment` of a function whose whole `parameters` schema is
+/// `root`: a property of the object a call's arguments are, never a list's items, so a root
+/// declared as a list declares no parameter by name.
+pub(crate) fn parameter_below<'a>(root: &'a Value, segment: &str) -> Option<&'a Value> {
+    let admitted = Types::admitted(root, root);
+    if admitted.has(Types::ARRAY) {
+        return None;
+    }
+    below_admitting(root, root, segment, admitted)
+}
+
 /// The schema one level below `schema` at `segment`: an array's items, or an object's property
 /// `segment`. A schema that admits the array or the object through `anyOf` or `oneOf` (Pydantic
 /// writes `Optional[List[T]]` so, with the array inline, and `Optional[Model]` with a `$ref` into
 /// `$defs`) is looked into for the member that has the items or the properties, since the wrapper
 /// itself has neither; a `$ref` is followed into `root` wherever it stands.
 pub(crate) fn below<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
-    let admitted = Types::admitted(root, schema);
+    below_admitting(root, schema, segment, Types::admitted(root, schema))
+}
+
+/// [`below`] with the types `schema` admits already read, so a caller that tests them first
+/// reads them once.
+fn below_admitting<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    segment: &str,
+    admitted: Types,
+) -> Option<&'a Value> {
     let (array, object) = (admitted.has(Types::ARRAY), admitted.has(Types::OBJECT));
     if array && object {
         // A schema that admits an array and an object alike says nothing about what is below:

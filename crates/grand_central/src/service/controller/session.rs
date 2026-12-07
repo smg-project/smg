@@ -545,8 +545,10 @@ async fn session(
     if holds_nothing(&hello, protocol) && !seat.replaced() {
         hand.release_held(|| seat.replaced());
     }
+    // Behind pages the same word lets their silence on pairs read as none:
+    // a build that says it lists each pair its gateway holds.
     if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
-        hand.release_unlisted(pages, || seat.replaced());
+        hand.release_unlisted(pages, hello.resume, || seat.replaced());
         let mut keys = KeysRead::default();
         while !seat.replaced() && hand.follow_keys(pages, &mut keys) {
             tokio::task::yield_now().await;

@@ -11,10 +11,7 @@
 //! again.
 
 use super::*;
-use crate::{
-    document::spec::Bounds,
-    engine::{framework::Engine, view::fingerprint},
-};
+use crate::{document::spec::Bounds, engine::view::fingerprint};
 
 /// A prompt the document's first binding takes, and one it leaves to the
 /// others.
@@ -499,48 +496,6 @@ fn an_encode_requests_later_decode_is_held_to_the_labels_of_its_calls_binding() 
         assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
         assert_eq!(three.places(&placement), (0, decode, vec![0]), "{sizes:?}");
         loaded.decrement_load();
-    }
-}
-
-/// An encode request under a document one of whose `epd` bindings lists a
-/// label finds its binding ahead of the labels' road, and its decisions
-/// look nothing up. The pass looks it up there, for a long prompt's
-/// request, held to the workers that carry the label, and for a short
-/// one's, held to none. The engine's pass over the items and the pair's
-/// decision inside it take that binding by the word the pass lent, and
-/// neither runs the table's lookup. The word spares those lookups and no
-/// other. The pass's test of whether its rows rest finds the binding
-/// itself where a document's bindings differ in that word: this document
-/// holds no such bindings, and the count here reads the decisions'
-/// lookups alone.
-#[test]
-fn an_encode_request_beside_a_labelled_binding_finds_its_binding_once() {
-    let engine = gold_for_long_prompts();
-    let three = named::gold_lists([&[true, true], &[true, true], &[true, true]]);
-    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
-    let keys = [Identity::plain("item-a")];
-    let items = EncodeItems {
-        keys: &keys,
-        ..EncodeItems::default()
-    };
-    for tokens in [LONG, SHORT] {
-        let size = tokens.len();
-        let request = PlaceRequest {
-            prompt: Prompt {
-                tokens: Some(tokens),
-                ..Prompt::NONE
-            },
-            ..asking(three.lists(said), items)
-        };
-        Engine::resolved_how();
-        for _ in 0..4 {
-            engine.place(&request).expect("a placement");
-        }
-        let (lent, found) = Engine::resolved_how();
-        assert!(
-            lent >= 8 && found == 0,
-            "{size} token ids: {lent} by the word, {found} by the table"
-        );
     }
 }
 

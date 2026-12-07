@@ -25,7 +25,7 @@ use crate::{
 const MODEL: &str = "model-a";
 /// The words of an admission under `count-only`: it issues no ticket, so it
 /// states no ticket's terms.
-const LOG_ONLY: Hold = Hold {
+const COUNT_ONLY: Hold = Hold {
     enforce: false,
     share: 1.0,
     queue_timeout_ms: 0,
@@ -43,7 +43,7 @@ fn admitted() -> (Admitted, Arc<LoadLimits>) {
 
 /// [`admitted`], with its one load limit on the pool `pool`.
 fn admitted_over(pool: usize) -> (Admitted, Arc<LoadLimits>) {
-    admitted_holding(pool, LOG_ONLY)
+    admitted_holding(pool, COUNT_ONLY)
 }
 
 /// [`admitted`], whose admission lists one entry of `bands` that reserves
@@ -57,7 +57,7 @@ fn admitted_reserving() -> (Admitted, Arc<LoadLimits>) {
     };
     let hold = Hold {
         entries: BandEntries::of([entry]),
-        ..LOG_ONLY
+        ..COUNT_ONLY
     };
     admitted_holding(0, hold)
 }
@@ -88,8 +88,17 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
 /// what it can hold, in the place of `was`: `None` where the pool counts
 /// the worker no more.
 fn restated(load_limits: &LoadLimits, was: &mut Option<(f64, f64)>, now: Option<(f64, f64)>) {
-    load_limits.sums[0].restated(was, now);
+    summed(load_limits, was, now);
     load_limits.latched();
+}
+
+/// [`restated`] with no pass behind it: the sums alone move. No part of
+/// these cases states a send of its host, so the sums' third word stays
+/// at zero.
+fn summed(load_limits: &LoadLimits, was: &mut Option<(f64, f64)>, now: Option<(f64, f64)>) {
+    let stated = |(used, bound)| (used, bound, 0.0);
+    load_limits.sums[0].restated(&mut was.map(stated), now.map(stated));
+    *was = now;
 }
 
 /// The turns `load_limits` tells since `said`.
@@ -187,7 +196,7 @@ fn a_request_under_a_reserve_marks_the_crossing_of_its_own_band() {
     assert_eq!(told(&load_limits, &mut said), []);
     // The worker's part reaches the lower bands' ceiling, and no pass sets
     // the latch yet.
-    load_limits.sums[0].restated(&mut worker, Some((2.0, 4.0)));
+    summed(&load_limits, &mut worker, Some((2.0, 4.0)));
     let request = RequestFacts {
         model: MODEL,
         priority: -100,
@@ -224,7 +233,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_leaves_the_telling_to_the_ne
     restated(&load_limits, &mut worker, Some((1.0, 4.0)));
     assert_eq!(told(&load_limits, &mut said), []);
     // The worker's part reaches the ceiling, and no pass sets the latch yet.
-    load_limits.sums[0].restated(&mut worker, Some((4.0, 4.0)));
+    summed(&load_limits, &mut worker, Some((4.0, 4.0)));
     let request = RequestFacts {
         model: MODEL,
         priority: -100,

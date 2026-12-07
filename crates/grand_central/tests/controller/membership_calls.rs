@@ -1,4 +1,4 @@
-//! The membership door end to end (design 5.1 and 5.2): the control scope's
+//! The membership door end to end (design 10.1): the control scope's
 //! three registration calls against this package's binary as a process, two
 //! replicas over one lease file, and against the same serve in the case's
 //! own process, where the store's handle is read back.

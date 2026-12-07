@@ -152,7 +152,7 @@ It keeps the value in a cell that the host lends:
 
 - In a build that follows a controller, a cell also holds the places of its list's workers by the address of their objects, for a list of more than 21 workers.
   A host under a controller makes them at the first answer it places over the list, and finds an answer's workers by them.
-  The cell is four words in such a build and two in every other.
+  The cell is four machine words in such a build and two in every other.
 
 - A host that puts a document in force while its lists stand publishes them again behind it.
   The gateway does so behind each document a worker's label puts in force (section 3.3).
@@ -257,9 +257,12 @@ A draw, the one held prefill of a decode decided again and a decode its host cou
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
 A snapshot's reports are converted once for a list and cached.
 Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
+The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
+A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.
 
 A pair's decision and an encode request's fill their records with no read of a worker object where every worker of their lists has published that it is available and nothing the decision runs reads a count: the records are written ready (`PoolRecords::stands`).
-That word is the binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the shadow each names, its rule's placing assignment, and the encode side's profile too for a request that side lays its pass for.
+That answer is the binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the shadow each names, its rule's placing assignment, and the encode side's profile too for a request that side lays its pass for.
 Of the crate's own stages, the pickers `random`, `round-robin` and `passthrough` read none, and `manual` reads none under a rule that assigns at random.
 The hash ring with no load bound reads none on a pair's side under the `best` picker.
 Neither does `bucket` there: it leads a prefill by its own book of the tokens it booked, and of a record it reads the worker's id and its place.
@@ -364,7 +367,7 @@ A side the demand leaves nobody sheds the request under that demand's stage, the
 
 One list alone is no pair.
 A pair one of whose two lists holds no worker is shed with no endpoint under the stage `none`, ahead of its demand.
-The door that lends the decision its lists makes that shed (`PairLists::decide`).
+The call that lends the decision its lists makes that shed (`PairLists::decide`).
 The shed names that list's side, the prefills' first.
 The refusals a pair's decision makes before it reads a list stand ahead of that shed: among them the decline of a model with no pair plan bound (`binding`).
 
@@ -688,7 +691,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   It does so where one pick decides every single place of the document, no binding names a target source (a key source whose header names a worker by a number), no stage, count of sends or session table takes a lease's events and no sample is kept.
    A place whose admission states a limit of tokens is answered no pick there: its request is built, and takes its whole decision.
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
@@ -783,10 +786,16 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under 16 it draws only where no filter refuses a worker: the request names no worker tried or excluded, is held to no places and stands under no veto of its host, and every worker of the list publishes its routing state available; a request with a session key is not drawn under 16, and neither is a list that holds the ranks of a data-parallel engine.
    Every other decision under 16 has every record written and is the whole pass's.
    The two workers such a draw hands out are the two the whole pass hands out for that seed, in that order; a worker whose state moved since the list said so ends the draw at once where the draw asks about it, and the whole pass decides as if nothing had been drawn.
-   A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written, and the pair is the one the whole pass names for that seed.
-   A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object, and the decision's targets and trace are the whole pass's.
-   Its host's admission answers ahead of those records, so both lists are asked again behind it: a worker that turned not available meanwhile leaves the pair to the whole pass.
-   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the host's admission refuses no place of either list; and where the document names no shadow and reads neither signal cells nor affinity.
+   A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written.
+   A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object.
+   A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
+   Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
+   A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
+   A drawn place the host refuses ends the draws: the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
+   That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
+   The trace of that decision keeps the request's seed, from which the whole decision replays.
+   A drawn pair of either kind asks both lists again behind its draws, whose host's answers take their own time: a worker that turned not available meanwhile leaves the pair to the whole pass.
+   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the host's admission refuses no place its draws name; and where the document names no shadow and reads neither signal cells nor affinity.
    Every other pair has every record of both lists written.
    Behind a draw its host's admission refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
    A request whose session key holds no pin is decided on a draw too, where its sessions rule leaves a new key to a profile whose picker takes turns and whose filters are one test of a worker's record.

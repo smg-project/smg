@@ -1733,7 +1733,7 @@ impl Dropped {
 
 /// A candidate row's identity in the tally: the worker and the DP rank. A row
 /// is one worker or one rank of a data-parallel worker, and a rank's report
-/// and credit are its own (design 4.1: a rank is a candidate), so two ranks of
+/// and credit are its own (design 5.3: a rank is a candidate), so two ranks of
 /// one worker never share an entry.
 type RankKey = (WorkerId, u16);
 

@@ -158,6 +158,10 @@ Some fields have rules of their own:
   A text request states its own window, in bytes.
   Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 
+- **`block_size` under a controller.**
+  Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
+  With another size no block of a prompt matches the controller's index of cache events, for any stage.
+
 - **`boundaries`.**
   A `hash` index entry requires at least one.
   Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most.
@@ -437,6 +441,7 @@ It places the request at once.
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
+An SMG gateway answers that shed 429 under `policy_rate_limit_exceeded`, with the hint as `Retry-After` unless it is zero.
 The engine counts each request by each limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
 
 The standalone service charges a request at the ask it decides, by the size the ask states.
@@ -463,6 +468,12 @@ A band at its entry's cap is shed the same way, while the other bands still take
 An entry's `reserved_share` keeps that share of every load limit free of the bands under the entry.
 Such a band is held at its own ceiling, while a request of the entry's bands is still placed.
 
+An entry may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
+No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
+
+An entry that ages may also state `queue_order`.
+Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
+
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
@@ -471,7 +482,7 @@ It holds an encode request of an `epd` binding the same way, with an item or wit
 A request that passes books its part on the load limits until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
 Such a request is in no load limit from that decision to its send.
-The counts are `passed`, `held`, `full` and `closed`.
+The counts are `passed`, `held`, `full` and `closed`, and `band-full` under an admission that lists `bands`.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
@@ -525,13 +536,18 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 | `priority` | The entry's bands, from `min` to `max`, inside the admission's `priority`. Write one bound or both. | Required |
 | `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
-| `reserved_share` | The share of every load limit's ceiling that the bands under the entry leave free, from 0 to under 1. Above 0 only where a held band lies under it. | `0` |
+| `reserved_share` | The share of every load limit that bands under the entry leave free, but for a starved ticket, from 0 to under 1. Above 0 only over a held band. | `0` |
+| `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under their longest wait. | Unset: no ageing |
+| `queue_order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` in an entry that ages. | `fifo` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
 
 - A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
+
+- A load limit of the `prefill` or `decode` side takes the name too in a host's own process, where `pd-pair` bindings alone name its admission.
+  On the `decode` side it reads whole tokens: a decode worker prefills nothing.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
@@ -558,7 +574,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 
 - The admission's `queue_size` still bounds the tickets of every band together.
   The entries' sizes may sum to more than the admission's.
-  A band at its entry's `queue_size` is refused as at a full hold: the same shed, retry hint and count.
+  A band at its entry's `queue_size` is refused as at a full hold, and counted as `band-full` while the hold has room.
 
 - Under a controller an entry's `queue_size` is the fleet's, as the admission's is.
   Where its controller gives no answer, a gateway bounds its own tickets by each entry's `queue_size` too.
@@ -570,7 +586,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
 - A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
-  Under `enforce` it waits for a larger pool or its ticket's end, and under `count-only` it is placed and counted `would-hold`.
+  Under `enforce` it waits for a larger pool, its entry's threshold or its ticket's end, and under `count-only` it counts as `would-hold`.
   So keep each band's ceiling over its largest request.
 
 - Under a controller a band's ceiling is one number for the fleet.
@@ -580,12 +596,36 @@ An entry of `bands` states what the hold keeps for a range of its bands:
   The later entries count the tickets that wait, each by its band.
   A band over its later `queue_size` takes no new ticket until enough of them leave.
 
+- Once the first ticket of an entry's bands has waited the entry's `starvation_threshold_ms`, it is starved.
+  Only that ticket is asked its age: a ticket behind it in the entry waits.
+  Where room opens, the starved tickets are tried first, the lowest band's before the others.
+
+- A starved ticket that fits takes its turn ahead of every higher band, and ahead of a request that arrives.
+  Where none fits, the order goes on without them.
+  A starved turn that is taken up counts as `aged` among the tickets' ends.
+
+- A starved ticket is tried against each load limit's whole ceiling: no `reserved_share` holds it back.
+  So a request larger than its band's ceiling gets its turn once it is starved, where the whole ceiling takes it.
+
+- An entry that states no threshold does not age, and neither does a band that no entry names.
+  A threshold stands under the longest wait of its entry's bands, since a ticket ends at that wait.
+
+- Under `queue_order: first-fit` a band's turn reads on where its first ticket does not fit.
+  It reads the band's first 32 tickets at the most, and each one that fits takes its turn.
+
+- No ticket passes one that waited the entry's `starvation_threshold_ms`: past that age the band is `fifo` again.
+  So an entry that says `first-fit` states a threshold, and the validator refuses one that states none.
+
+- Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
+  A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
+
+- `queue_order` lists `best-fit`, `smallest-first` and `tenant-fair` too.
+  The validator refuses each by its name until a build has it.
+
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process, and under a controller for single requests: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
-
-- A controller refuses such a budget in an admission that is on and that a `pd-pair` or an `epd` binding names.
+- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -943,13 +983,41 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 Only a host whose engine takes the estimate takes the field.
 The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
 An SMG gateway says that sum.
+The standalone controller takes the estimate too, of a `single` request alone.
 Every other host refuses the field as not in this build.
-The standalone controller is one: no frame carries an estimate.
 
-The field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
+In a host's own process the field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
 
-The field stands beside `override: allowed`.
+There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
+
+Under the standalone controller the field stands on a `single` binding alone.
+No frame carries an estimate, so the controller takes one where it decides the frame.
+It reads the frame's block hashes in its own index of cache events, over its own list of the model's workers.
+
+- The controller refuses the field on a `pd-pair` and on an `epd` binding, by the field's path.
+  No frame of a pair or of an encode request is estimated.
+
+- A frame is made where no estimate is taken.
+  Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
+
+- So two bindings that the estimate tells apart name the same key sources, and their profiles read a hash ring alike or not at all.
+  The controller refuses a spec where they differ, by the later binding's `routing_key`, `sessions` or `profile`.
+
+- Neither of two such bindings says `override: allowed`.
+  The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
+
+- A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
+  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading on that binding.
+
+- A block is of the size the frame states, which is its gateway's.
+  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With another size no block matches the controller's index, and the estimate is the whole prompt.
+
+- A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.
+  That index hears no worker of the controller's list, so the request counts whole there.
+
+- A held request keeps its depth with its ticket there too, and a kept decision record names the binding that the estimate found.
 
 The match's estimate reads the index of cache events alone in this build.
 It reads no record of sent prefixes and no tree that a host lends.
@@ -1055,7 +1123,7 @@ Each refusal names the field's path, its value and the reason.
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
 The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that reads a band.
+Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that holds or matches by a band.
 Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
 The refusal names that field, the setting, its file and the reason.
 
@@ -1215,7 +1283,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
-`match.uncached_tokens` needs a host whose engine takes the estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
+`match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -1919,7 +1987,17 @@ bindings:
 - Where the decode's side alone reads the number, a request with an item, or one whose decode needs to take images, is shed under `target-worker`.
   Its decision counts no number yet.
 
-- A standalone controller reads no number for such a request yet.
+- A standalone controller counts such a request's number as it counts a pair's, under no route's rule.
+  Where the prefill's side reads the number, a number that reaches a worker on each side that reads it gets one decision, held to those workers.
+
+- Where the prefill's side reads the number and a prefill is counted, a controller sheds a request whose number reaches no worker on a side, with no decision.
+  Where that side reads it and no prefill is counted, the request is decided as one that names no worker.
+
+- A frame that tells the controller its decode is sent later has that decode chosen, not booked.
+  A later call that states the number is refused where the decode's side reads it, and the host sends the decode first named.
+  One that leaves the number out is decided again.
+
+- A frame that states a later decode and whose decode must take images is declined, with a number that reaches a pair as with none.
 
 **What a source may be.**
 
@@ -2699,7 +2777,7 @@ The validator checks each reserved field for shape and refuses its active use.
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
-| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
 | `match.labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |

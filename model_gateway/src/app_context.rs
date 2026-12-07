@@ -14,11 +14,10 @@ use smg_data_connector::{
     StorageFactoryConfig,
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::worker_follower::{LinkKeeper, PemFile, Tls};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
+    service::worker_follower::{LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
 use smg_mcp::McpOrchestrator;
@@ -108,13 +107,11 @@ impl std::error::Error for AppContextBuildError {}
 /// keeps the reader of the policy specs the controller pushes over it
 /// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
 /// without a wait, and empties the cell the gateway's requests ask
-/// through. The crate's client builds on Linux and macOS (the
-/// manifest says why). On any other target no such thing exists, and the
-/// validator refuses a controller's address there.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// through. The type builds on every target. On one that is neither Linux
+/// nor macOS the validator refuses a controller's address, so no gateway
+/// there holds a follower.
 pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
     /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
@@ -140,9 +137,6 @@ impl ListFollower {
         keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
     }
 }
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) type ListFollower = std::convert::Infallible;
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -450,7 +444,6 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
 /// binds, so that two of those state two names. A controller keeps one
 /// session under a name, so two gateways that state one name end each
 /// other's session. The port keeps two gateways of one host apart.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn gateway_name(hostname: Option<String>, port: u16) -> String {
     hostname
         .filter(|host| !host.is_empty() && port != 0)
@@ -461,7 +454,6 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
 
 /// The flag that names the root of the dial to a controller, as a failed
 /// read says it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 
 /// The TLS of this gateway's dial to its controller: the one root file its
@@ -478,7 +470,6 @@ const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 /// dial's root store takes no certificate, is refused, in words that name
 /// the flag and the path and nothing of the file. A start that went on
 /// would fail at every dial and hold no worker.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
     let Some(path) = &config.grand_central_ca_cert_path else {
         return Ok(None);
@@ -488,6 +479,9 @@ fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
         .map_err(|unusable| format!("Grand Central: {unusable}"))?;
     Ok(Some(Tls::of(root, None)))
 }
+
+/// A policy spec in force with its checked form, as a start's check leaves it.
+type SpecInForce = (PolicySpec, AppliedSpec);
 
 impl AppContextBuilder {
     pub fn new() -> Self {
@@ -891,11 +885,8 @@ impl AppContextBuilder {
         // host registered: ahead of the stores, the storage hooks and every
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
-        // checked here. A host's table is made the gateway's first, with
-        // this gateway's own words (`RouterConfig::stage_table`): it lends
-        // its ring, states a request's caller and says what a caller can be.
-        let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
-        let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
+        // checked here.
+        let (policy, policy_stages) = Self::spec_checked(&router_config, policy_stages)?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
@@ -908,15 +899,6 @@ impl AppContextBuilder {
             (_, true) => (None, policy_stages),
             (false, false) => (None, None),
         };
-        // The overload veto's two words are read once below, where the
-        // registration settings are made and the registry's shed word is set.
-        // A supplied document this gateway refuses for them ends the start
-        // here, behind the document's own check and in the same form. Under
-        // a controller each pushed spec sets the shed word again, and the
-        // pairing word with it (`PolicyRegistry::put_pushed`).
-        router_config
-            .supplied_overload_words()
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         // A served model aliased under a vendor name keeps that vendor's
         // contract profile after the alias is resolved into the served name.
         ProviderProfile::register_model_aliases(
@@ -1334,6 +1316,35 @@ impl AppContextBuilder {
         Ok(Some((document, spec)))
     }
 
+    /// A start's whole check of its policy spec, and nothing else of a
+    /// start: the spec in force with its checked form
+    /// ([`Self::policy_in_force`]), then the overload veto's two words. A
+    /// host's table is made the gateway's first, with this gateway's own
+    /// words (`RouterConfig::stage_table`): it lends its ring, states a
+    /// request's caller and says what a caller can be. The table comes back
+    /// for the maker of later specs.
+    ///
+    /// The veto's two words are read again where the registration settings
+    /// are made and the registry's shed word is set. A supplied document
+    /// this gateway refuses for them is refused here, behind the document's
+    /// own check and in the same form. Under a controller each pushed spec
+    /// sets the shed word again, and the pairing word with it
+    /// (`PolicyRegistry::put_pushed`).
+    ///
+    /// A start runs this first, and `--check-policy-spec` runs it alone: a
+    /// spec passes that switch exactly where a start takes it.
+    pub(crate) fn spec_checked(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+    ) -> Result<(Option<SpecInForce>, Option<StageRegistry>), String> {
+        let stages = stages.map(|own| config.stage_table(Some(own)));
+        let policy = Self::policy_in_force(config, stages.as_ref())?;
+        config
+            .supplied_overload_words()
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        Ok((policy, stages))
+    }
+
     /// Starts Grand Central over `policy`, where the configuration runs
     /// Grand Central: the document [`Self::policy_in_force`]
     /// answered, with its checked form. It is the last step of the start,
@@ -1507,14 +1518,6 @@ impl AppContextBuilder {
     /// dial is plain. The address is held to the validator's refusals here
     /// too, for a configuration that was never validated. Nothing is
     /// started without an address.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        expect(
-            unused_mut,
-            unused_variables,
-            reason = "no follower builds on this target, where the validator refuses an address"
-        )
-    )]
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
@@ -1527,7 +1530,6 @@ impl AppContextBuilder {
         let Some(address) = &config.grand_central_address else {
             return Ok(self);
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use smg_grand_central::{
                 service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
@@ -3544,7 +3546,7 @@ pub(crate) mod testing {
     }
 
     /// The follower of a case that needs no context: on the two targets
-    /// that build one.
+    /// that build a controller, which such a case serves.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod follower {
         use std::sync::Arc;
@@ -3576,7 +3578,7 @@ pub(crate) mod testing {
 }
 
 // The follower's cases: their file holds itself to the two targets that
-// build the follower. Another file's case that serves a controller takes
+// build a controller. Another file's case that serves a controller takes
 // the controller's shape from them.
 #[cfg(test)]
 #[path = "../tests/unit/app_context/worker_follower_tests.rs"]

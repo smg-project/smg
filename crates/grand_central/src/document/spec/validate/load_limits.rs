@@ -33,14 +33,14 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionBand, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, PolicySpec, SpecError, MAX_ADMISSION_BANDS,
+        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_BANDS,
     },
     engine::framework::{
         admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
         limits::Limit,
     },
     load::signals::SignalColumn,
-    stages::cost_terms::Coefficients,
+    stages::cost_terms::{Coefficients, CostTerm},
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
@@ -139,6 +139,21 @@ pub(super) fn admitted_of(
                 super::profile::capacity_of(&load_limit.capacity, signals, &at)?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = load_limit.pool.as_deref().unwrap_or("single");
+            // A decode worker prefills nothing: a request is sized whole on
+            // a load limit of the decodes, and a decode's send counts whole.
+            // The load limit's own term reads the side's whole tokens there,
+            // one count with `sent.tokens`, and the first pool alone keeps
+            // the tokens left to prefill.
+            if side == "decode" && uncached != 0.0 {
+                let whole = terms
+                    .iter_mut()
+                    .find(|(term, _)| matches!(term, CostTerm::SentTokens));
+                match whole {
+                    Some((_, coefficient)) => *coefficient += uncached,
+                    None => terms.push((CostTerm::SentTokens, uncached)),
+                }
+                uncached = 0.0;
+            }
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
             if side == "encode" && counts {
                 deferred.note(at.field("used"), ENCODE_LOAD_LIMIT_COUNTS_SENDS);
@@ -220,23 +235,28 @@ pub(super) fn admitted_of(
             let queue_timeout_ms = admission.queue_timeout_ms.unwrap_or(0);
             let queue_size = admission.queue_size.unwrap_or(0);
             // An entry of `bands` reads the admission's word where it
-            // states none of its own.
+            // states none of its own. The admission states no age and no
+            // order: an entry that states none does not age, and is `fifo`.
             let entry = |entry: &AdmissionBand| BandTerms {
                 bands: (
                     entry.priority.min.unwrap_or(i32::MIN),
                     entry.priority.max.unwrap_or(i32::MAX),
                 ),
                 queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
+                starvation_threshold_ms: entry.starvation_threshold_ms.unwrap_or(0),
                 queue_size: entry.queue_size.unwrap_or(queue_size),
                 reserved_share: entry.reserved_share,
             };
+            let entries = BandEntries::of(admission.bands.iter().map(entry));
+            let orders = admission.bands.iter().map(|entry| entry.queue_order);
+            let orders = orders.map(|order| order == Some(QueueOrder::FirstFit));
             let hold = Hold {
                 enforce,
                 share: if reads_share { admission.share } else { 1.0 },
                 queue_timeout_ms,
                 queue_size,
                 retry_after_s: (least, most.max(least)),
-                entries: BandEntries::of(admission.bands.iter().map(entry)),
+                entries: entries.choosing(orders),
             };
             admitted.admit(name, bands, rules, hold, places());
         }

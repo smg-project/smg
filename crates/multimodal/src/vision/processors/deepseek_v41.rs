@@ -1054,4 +1054,24 @@ mod tests {
             .calculate_num_tokens(640, 480)
             .is_ok());
     }
+
+    #[test]
+    fn a_portrait_plan_is_held_to_the_limit_by_its_height() {
+        // The same floor and cap plan a portrait image whose float tensor
+        // passes the limit the image decoder admits for one decoded image
+        // while a square of its width fits it: the plan is read by both of
+        // its sides. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(300, 900);
+        let (width, height) = (plan.best_width as u64, plan.best_height as u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(height > width);
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(300, 900).is_err());
+    }
 }

@@ -16,8 +16,8 @@ use crate::{
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
-            membership::tests::Logged, spec_store::SpecStore, Config, ConfigError, Controller,
-            ElectionConfig, Error, LeasePlace, Scope, SpecRejected, StoreRefused,
+            spec_store::SpecStore, workers::membership::tests::Logged, Config, ConfigError,
+            Controller, ElectionConfig, Error, LeasePlace, Scope, SpecRejected, StoreRefused,
         },
         elector::ElectionSettings,
     },

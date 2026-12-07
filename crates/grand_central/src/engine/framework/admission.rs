@@ -80,6 +80,15 @@
 //! keeps from the profile leaves its load limit as any send does: the
 //! admissions' own count took it, and takes its end.
 //!
+//! **A host's share.** A host books within its share of a load limit's
+//! room ([`LoadLimits::book`]), and the room is the ceiling less what the
+//! reports hold. A worker's part states the host's own sends beside its
+//! report's values, so each load limit keeps the sum of those sends apart
+//! ([`LoadLimitSums::whole_and_sent`]). A restate moves a send from what
+//! the host added since into that sum, and the send stays on the host's
+//! side of the rule: until a report states it, or its request ends. At
+//! the whole `share` the rule reads no such sum.
+//!
 //! **The store that tightens goes first.** A request is judged under no
 //! lock, while a restate writes. Where a change takes two stores of one
 //! load limit, a judgment between them reads the tighter state: more use, less
@@ -98,11 +107,12 @@
 //!   is counted first, and the part leaves behind it.
 //! - *A worker's part is restated*, by a report or by the upkeep. A
 //!   worker joins the sums or leaves them there too, as it turns ready
-//!   or its report grows stale. What the workers hold and their ceiling
-//!   are one pair, written whole ([`LoadLimitSums::whole`]). The sends that
-//!   the new part states leave the pool's sum behind it.
+//!   or its report grows stale. What the workers hold, their ceiling and
+//!   the host's own sends among what they hold are three words, written
+//!   whole ([`LoadLimitSums::whole`]). The sends that the new part states
+//!   leave the pool's sum behind it.
 //! - *A worker leaves its pool*, as its list falls. Its part and its
-//!   capacity leave as that pair, and its sends leave behind them.
+//!   capacity leave as those words, and its sends leave behind them.
 //! - *A worker is replaced, or registers again at its address.* No sum
 //!   moves: the entry keeps its parts until its new object is restated.
 //! - *A load limit crosses, or its pool empties.* The sums move first, and
@@ -268,6 +278,16 @@
 //!   told to the engine that stood behind this step lands in that
 //!   engine's count alone: the use reads low by it until its request
 //!   ends, and that end takes nothing of the next count.
+//! - *A send on the host's side twice.* Between a restate's new part and
+//!   its taking of the pool's sum, the share's rule reads a send in what
+//!   the host added since and in its worker's part: the host's side
+//!   reads high, for that instant.
+//! - *A send that the count lets go with no report*, by its time limit,
+//!   or at its far bound under a count that takes no end, leaves the
+//!   host's side at its worker's next restate and stands on neither
+//!   side of the share's rule. Under a count that takes ends, a send
+//!   that the far bound let go stays in the use and on the host's side
+//!   until its request ends, or as the item on such a send says.
 //!
 //! **An admission's rate limits.** An admission that states rate limits has
 //! them kept here too, apart from its load limits ([`Limited`]): one that
@@ -511,6 +531,11 @@ impl LoadLimitRule {
     /// gives back there what its send put in, the remainder. A term
     /// never reads under zero.
     ///
+    /// The third value is the host's own sends in the first: what the
+    /// counts of sends added over the worker's ranks, as the use has
+    /// them. The share's rule keeps it on the host's side
+    /// ([`LoadLimits::book`]).
+    ///
     /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
         &self,
@@ -520,8 +545,12 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
+        // The host's own sends in the use: the same products, summed
+        // apart. The use is not made of this sum, so no rounding of it
+        // moves the use.
+        let mut sends = 0.0;
         if self.loads {
             let (row, sampled_at_micros) = report?;
             if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
@@ -566,21 +595,25 @@ impl LoadLimitRule {
                 };
                 if whole {
                     self.terms.add_sent(&mut used, counted);
+                    self.terms.add_sent(&mut sends, counted);
                 }
                 if left {
-                    used += counted.tokens as f64 * self.uncached;
+                    let remainder = counted.tokens as f64 * self.uncached;
+                    used += remainder;
+                    sends += remainder;
                 }
             }
         }
         if !self.signals.is_empty() || self.capacity.is_some() {
-            return self.by_signals(used, cells, now_micros);
+            return self.by_signals((used, sends), cells, now_micros);
         }
-        Some((used, self.bound))
+        Some((used, self.bound, sends))
     }
 
     /// [`Self::part`] of a load limit that names a signal, in its sum or as its
-    /// capacity: `used` closed by the signals' terms, and the worker's
-    /// bound. `None` where a signal the load limit names holds no fresh value
+    /// capacity: `used` closed by the signals' terms, the worker's bound,
+    /// and the host's own sends in `used`, which no signal moves. `None`
+    /// where a signal the load limit names holds no fresh value
     /// among `cells`. Fresh is the signal's own maximum age, counted from
     /// the value's own sample: the view's age reaches a report's fields
     /// alone, as in `has-room`. Under a signal's capacity the bound is
@@ -591,10 +624,10 @@ impl LoadLimitRule {
     /// wait for.
     fn by_signals(
         &self,
-        mut used: f64,
+        (mut used, sends): (f64, f64),
         cells: &[SignalCell],
         now_micros: u64,
-    ) -> Option<(f64, f64)> {
+    ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
@@ -603,10 +636,10 @@ impl LoadLimitRule {
             used += signal.among(cells, signal.oldest(&facts))? * coefficient;
         }
         let Some(signal) = &self.capacity else {
-            return Some((used, self.bound));
+            return Some((used, self.bound, sends));
         };
         let capacity = signal.among(cells, signal.oldest(&facts))?;
-        (capacity > 0.0).then_some((used, self.bound * capacity))
+        (capacity > 0.0).then_some((used, self.bound * capacity, sends))
     }
 
     /// What `part` adds to the load limit's use.
@@ -620,10 +653,11 @@ impl LoadLimitRule {
 #[derive(Debug)]
 struct LoadLimitSums {
     /// What the counted workers hold, as each one's last restate left it,
-    /// and what they can hold: two `f64`s' bits, kept twice. The lowest
-    /// bit of `turn` names the pair that stands. A restate writes the
-    /// other pair whole and moves `turn` behind it.
-    pairs: [[AtomicU64; 2]; 2],
+    /// what they can hold, and the host's own sends in what they hold
+    /// ([`LoadLimitRule::part`]): three `f64`s' bits, kept twice. The
+    /// lowest bit of `turn` names the three that stand. A restate writes
+    /// the other three whole and moves `turn` behind them.
+    words: [[AtomicU64; 3]; 2],
     turn: AtomicUsize,
     /// The workers the load limit counts.
     workers: AtomicU32,
@@ -641,18 +675,20 @@ impl LoadLimitSums {
     /// the ceiling that stood would pass a request that the pool passes
     /// neither ahead of the removal nor behind it. So a read that a
     /// restate overtakes is taken again. It waits for no restate: while
-    /// one writes, the pair that stood is whole.
+    /// one writes, the words that stood are whole.
     fn whole(&self) -> (f64, f64) {
         loop {
-            // The turn's read acquires the pair written ahead of it. A
+            // The turn's read acquires the words written ahead of it. A
             // word's read that finds a later write acquires the turn that
             // moved ahead of that write, so the turn's second read finds
             // it moved.
             let turn = self.turn.load(Acquire);
-            let [held, ceiling] = &self.pairs[turn & 1];
+            let [held, ceiling, _] = &self.words[turn & 1];
             let held = f64::from_bits(held.load(Acquire));
+            // A case's step runs here, between the reads of the first two
+            // words.
             #[cfg(test)]
-            between();
+            tests::run_the_set_step();
             let ceiling = f64::from_bits(ceiling.load(Acquire));
             if self.turn.load(Acquire) == turn {
                 return (held, ceiling);
@@ -660,8 +696,34 @@ impl LoadLimitSums {
         }
     }
 
-    /// Puts `new` in the place of `old`, one worker's part and capacity.
-    fn restated(&self, old: &mut Option<(f64, f64)>, new: Option<(f64, f64)>) {
+    /// [`Self::whole`] with the host's own sends in what the workers hold
+    /// ([`LoadLimitRule::part`]), as one restate left the three: the
+    /// share's rule reads them ([`LoadLimits::book`]). One pass of its
+    /// own, in the order [`Self::whole`] reads by: the turn, the three
+    /// words that stand, the turn again. A restate writes the three that
+    /// do not stand and moves the turn behind them, so a turn that the
+    /// second read finds unmoved names three words of one restate. Where
+    /// the turn moved, the read is made again.
+    fn whole_and_sent(&self) -> (f64, f64, f64) {
+        loop {
+            let turn = self.turn.load(Acquire);
+            let [held, ceiling, sent] = &self.words[turn & 1];
+            let held = f64::from_bits(held.load(Acquire));
+            // A case's step runs here, between the reads of the first two
+            // words.
+            #[cfg(test)]
+            tests::run_the_set_step();
+            let ceiling = f64::from_bits(ceiling.load(Acquire));
+            let sent = f64::from_bits(sent.load(Acquire));
+            if self.turn.load(Acquire) == turn {
+                return (held, ceiling, sent);
+            }
+        }
+    }
+
+    /// Puts `new` in the place of `old`: one worker's part, its capacity
+    /// and the host's own sends in that part.
+    fn restated(&self, old: &mut Option<(f64, f64, f64)>, new: Option<(f64, f64, f64)>) {
         let workers = match (old.is_some(), new.is_some()) {
             (false, true) => {
                 let workers = self.workers.fetch_add(1, Relaxed) + 1;
@@ -680,7 +742,7 @@ impl LoadLimitSums {
         };
         let (was, is) = (old.unwrap_or_default(), new.unwrap_or_default());
         let turn = self.turn.load(Relaxed);
-        let (stands, next) = (&self.pairs[turn & 1], &self.pairs[!turn & 1]);
+        let (stands, next) = (&self.words[turn & 1], &self.words[!turn & 1]);
         // A load limit that counts nobody holds nothing: no rounding is left.
         let sum = |at: usize, change: f64| {
             let sum = f64::from_bits(stands[at].load(Relaxed)) + change;
@@ -688,31 +750,14 @@ impl LoadLimitSums {
             next[at].store(sum.to_bits(), Release);
         };
         sum(0, is.0 - was.0);
+        // A case's step runs here, between the writes of the first two
+        // words.
         #[cfg(test)]
-        between();
+        tests::run_the_set_step();
         sum(1, is.1 - was.1);
+        sum(2, is.2 - was.2);
         self.turn.store(turn.wrapping_add(1), Release);
         *old = new;
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What a case runs between the two words of a load limit's sums, at each
-    /// read of them and at each write, and between a send's read of its
-    /// table and its adds: it judges inside a restate, restates inside a
-    /// judgment, or lets a member leave under a send.
-    static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Runs the case's step, where one is set. The step is taken out while it
-/// runs, so a read or a write of its own runs none.
-#[cfg(test)]
-fn between() {
-    if let Some(mut step) = BETWEEN.with(std::cell::RefCell::take) {
-        step();
-        BETWEEN.with(|between| *between.borrow_mut() = Some(step));
     }
 }
 
@@ -729,19 +774,27 @@ pub(crate) enum Judged {
     /// Under `enforce`: it took a ticket.
     Held,
     /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed.
+    /// the request was shed. A request of a host that holds none is
+    /// counted here too, where it would have been held.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed.
     Closed,
+    /// Under `enforce`: the entry of the request's band held its own
+    /// `queue_size` tickets while the admission's hold had room, and the
+    /// request was shed. Where both stand at their caps the request is
+    /// counted as [`Self::Full`]: a larger cap of the entry's would not
+    /// have held it. The last, so that each earlier answer keeps its cell.
+    BandFull,
 }
 
 /// The answers a count is kept by, in [`Judged`]'s order.
-const RESULTS: [AdmissionResult; 5] = [
+const RESULTS: [AdmissionResult; 6] = [
     AdmissionResult::Passed,
     AdmissionResult::WouldHold,
     AdmissionResult::Held,
     AdmissionResult::Full,
     AdmissionResult::Closed,
+    AdmissionResult::BandFull,
 ];
 
 /// How a ticket ended: one end a ticket, in the order its counts are kept
@@ -759,10 +812,16 @@ pub(crate) enum TicketEnd {
     Client,
     /// Its turn came, and no ask took it up within the turn's bound.
     Abandoned,
+    /// The ask that followed its turn took the turn up, and the turn came
+    /// to it starved: past the age its entry of `bands` states
+    /// (`starvation_threshold_ms`), whether or not another ticket waited
+    /// ahead of it. It stands in the place of [`Self::Turn`] for such a
+    /// ticket.
+    Aged,
 }
 
 /// How many ends a ticket has ([`TicketEnd`]).
-pub(crate) const ENDS: usize = 5;
+pub(crate) const ENDS: usize = 6;
 
 /// The upper bounds of the buckets a ticket's wait is counted by, in
 /// microseconds: 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600
@@ -912,7 +971,7 @@ impl LoadLimits {
         let reserves = if hold.entries.reserves() { RESERVES } else { 0 };
         // Each word starts at zero: the bits of `0.0`.
         let sums = rules.iter().map(|_| LoadLimitSums {
-            pairs: Default::default(),
+            words: Default::default(),
             turn: AtomicUsize::new(0),
             workers: AtomicU32::new(0),
             crossed: AtomicU32::new(every),
@@ -986,7 +1045,9 @@ impl LoadLimits {
     /// booked parts are read first. A dispatch counts its send and then
     /// ends its booking ([`Sums::end`]), so a read that finds the booking
     /// gone finds the send: a request reads a part once or twice, and
-    /// never in neither.
+    /// never in neither. A send that a restate took out of here stands in
+    /// its worker's part from there, and the load limit keeps the sum of
+    /// such sends apart ([`LoadLimitSums::whole_and_sent`]).
     fn added(&self, rule: &LoadLimitRule) -> f64 {
         let (since, booked) = (&self.since[rule.pool], &self.booked[rule.pool]);
         let ahead = (booked.requests.load(Acquire), booked.tokens.load(Acquire));
@@ -1140,6 +1201,74 @@ impl LoadLimits {
             }
         }
     }
+
+    /// Each load limit's rule beside its sums, in the document's order.
+    fn limits(&self) -> impl Iterator<Item = (&LoadLimitRule, &LoadLimitSums)> {
+        self.rules.iter().zip(&self.sums)
+    }
+
+    /// What a member holds of each load limit ahead of its first restate:
+    /// nothing, one place a load limit.
+    fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
+        vec![None; self.rules.len()]
+    }
+
+    /// Counts the `part` of one send to a worker of `pool` since the
+    /// worker's last restate.
+    #[inline]
+    fn add_since(&self, pool: usize, part: Part) {
+        self.since[pool].add(part);
+    }
+
+    /// Counts the tokens `left` to prefill of one send beside its part
+    /// ([`Self::add_since`]), under load limits that read them
+    /// ([`Self::sized`]).
+    #[inline]
+    fn add_left_since(&self, left: i64) {
+        self.left.since.fetch_add(left, Release);
+    }
+
+    /// Takes a member's sends since its last restate out of the sum of
+    /// `pool`: `taken`, as the member's own sums held them
+    /// ([`Sums::take`]).
+    fn less_since(&self, pool: usize, taken: (i64, i64)) {
+        self.since[pool].less(taken);
+    }
+
+    /// Takes the tokens `left` to prefill of those sends out of the load
+    /// limits' sum of them ([`Self::add_left_since`]).
+    fn less_left_since(&self, left: i64) {
+        self.left.since.fetch_sub(left, Release);
+    }
+
+    /// Whether no pool of these load limits ever held a list: each count
+    /// is its zero, under the word that no list stands or not.
+    fn never_listed(&self) -> bool {
+        let mut counts = self.members.iter();
+        counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
+    }
+
+    /// States the workers of `pool` at a whole pass: `stand` of them, where
+    /// a list of the pool stands. A pool none of whose lists stands keeps
+    /// its count: one never asked its zero, and one between two lists of
+    /// its host the last list's, under the word that has the next list
+    /// asked ([`Self::unlisted`]). Load limits no request asked (`unasked`)
+    /// say that word too: a ticket of theirs has a list asked. A pool never
+    /// asked beside one that was says none: no request of its model asks
+    /// it.
+    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
+        let members = &self.members[pool];
+        let Some(stand) = stand else {
+            if members.load(Relaxed) & !UNLISTED != 0 || unasked {
+                members.fetch_or(UNLISTED, Relaxed);
+            } else {
+                members.fetch_and(!UNLISTED, Relaxed);
+            }
+            return;
+        };
+        let stand = u32::try_from(stand).unwrap_or(u32::MAX);
+        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+    }
 }
 
 /// A member's sends since its last restate, beside the pool's sum that
@@ -1161,7 +1290,7 @@ struct Since {
 impl Since {
     /// Takes the sends added so far out of the pool's sum.
     fn settle(&self) {
-        self.load_limits.since[self.pool].less(self.sums.take());
+        self.load_limits.less_since(self.pool, self.sums.take());
         self.settle_left();
     }
 
@@ -1170,7 +1299,7 @@ impl Since {
     fn settle_left(&self) {
         if self.load_limits.sized() {
             let taken = self.left.swap(0, Acquire);
-            self.load_limits.left.since.fetch_sub(taken, Release);
+            self.load_limits.less_left_since(taken);
         }
     }
 }
@@ -1188,12 +1317,18 @@ struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
-    parts: Vec<Option<(f64, f64)>>,
+    parts: Vec<Option<(f64, f64, f64)>>,
 }
 
 /// A worker object as a count of sends names its first row: its id and its
 /// first rank. Two objects of one address, a rank each, are two.
 type Key = (WorkerId, u16);
+
+/// A worker object by where it stands in memory: what tells the object a
+/// list names from another that registered under its address.
+fn object(worker: &Arc<dyn Worker>) -> *const () {
+    Arc::as_ptr(worker).cast()
+}
 
 /// One worker object some load limit counts, as the restates keep it.
 #[derive(Debug)]
@@ -1271,11 +1406,7 @@ impl Held {
             let left = load_limits
                 .sized()
                 .then(|| member.since.left.swap(0, Acquire));
-            let rules = load_limits
-                .rules
-                .iter()
-                .zip(&load_limits.sums)
-                .zip(&mut member.parts);
+            let rules = load_limits.limits().zip(&mut member.parts);
             for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
                 let part_now = || {
                     rule.part(
@@ -1289,11 +1420,78 @@ impl Held {
                 };
                 sums.restated(part, ready.then(part_now).flatten());
             }
-            load_limits.since[pool].less(taken);
+            load_limits.less_since(pool, taken);
             if let Some(left) = left {
-                load_limits.left.since.fetch_sub(left, Release);
+                load_limits.less_left_since(left);
             }
         }
+    }
+
+    /// Whether the entry holds the object `worker`.
+    fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
+        Arc::ptr_eq(&self.worker, worker)
+    }
+
+    /// The object held, by its address ([`object`]).
+    fn object(&self) -> *const () {
+        object(&self.worker)
+    }
+
+    /// Takes the object `worker` in the place of the one held, in the same
+    /// pools: its report is read anew.
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>) {
+        let of = std::mem::take(&mut self.of);
+        *self = Self {
+            of,
+            ..Self::of(worker)
+        };
+    }
+
+    /// Joins `pool` of `load_limits` where the worker stands in it not
+    /// yet: with no send counted since and no part in a load limit.
+    fn join(&mut self, load_limits: &Arc<LoadLimits>, pool: usize) {
+        let stands =
+            |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
+        if !self.of.iter().any(stands) {
+            let since = Since {
+                load_limits: Arc::clone(load_limits),
+                pool,
+                sums: Sums::default(),
+                left: AtomicI64::new(0),
+            };
+            self.of.push(Member {
+                load_limits: Arc::clone(load_limits),
+                pool,
+                since: Arc::new(since),
+                parts: load_limits.no_parts(),
+            });
+        }
+    }
+
+    /// Keeps the pools the worker still stands in by `stands`, and hands
+    /// out its members of the pools it leaves.
+    fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
+        let (stay, leave) = self.of.drain(..).partition(stands);
+        self.of = stay;
+        leave
+    }
+
+    /// Whether the worker stands in a pool.
+    fn in_a_pool(&self) -> bool {
+        !self.of.is_empty()
+    }
+
+    /// Each rank the object stands for, from `first`, beside the sums of
+    /// its sends in every pool it stands in: where a send to that rank is
+    /// counted.
+    fn senders(
+        &self,
+        (id, first): Key,
+    ) -> impl Iterator<Item = ((WorkerId, u16), Arc<[Arc<Since>]>)> {
+        let pools = self.of.iter().map(|member| Arc::clone(&member.since));
+        let pools: Arc<[_]> = pools.collect();
+        let ranks = first..first.saturating_add(self.ranks);
+        ranks.map(move |rank| ((id, rank), Arc::clone(&pools)))
     }
 }
 
@@ -1356,6 +1554,9 @@ struct Limited {
     /// Whether a limit of the list states a kind's budget
     /// ([`Limit::counts_by_kind`]): said once, as the word above is.
     by_kind: bool,
+    /// Whether a limit of the list states the budget of an input kind
+    /// ([`Limit::takes_estimate`]): said once, as the words above are.
+    estimates: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -1445,8 +1646,28 @@ impl Admitted {
             enforces: limits.iter().any(Limit::enforces),
             trues,
             by_kind: limits.iter().any(Limit::counts_by_kind),
+            estimates: limits.iter().any(Limit::takes_estimate),
             limits: limits.into(),
         });
+    }
+
+    /// Whether a limit of an admission that is on states the budget of an
+    /// input kind ([`Limit::takes_estimate`]). A request of such a list is
+    /// charged by the estimate of its cached part, where its decision
+    /// takes one ([`Self::estimates_at`]).
+    pub(crate) fn takes_estimates(&self) -> bool {
+        self.limited.iter().any(|limited| limited.estimates)
+    }
+
+    /// Whether a limit of the admission at `place`, among those that state
+    /// a limit ([`Self::limited_place_of`]), states the budget of an input
+    /// kind ([`Limit::takes_estimate`]): what the limits' step reads of a
+    /// list under a document that takes estimates, beside what it reads
+    /// of every list ([`Self::kept_of`]). A list with no such limit
+    /// charges a request's whole body as it did.
+    pub(crate) fn estimates_at(&self, place: usize) -> bool {
+        let limited = self.limited.get(place);
+        limited.is_some_and(|limited| limited.estimates)
     }
 
     /// The limits of the admission the binding at `at` names, where that
@@ -1788,35 +2009,15 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
-            if !Arc::ptr_eq(&held.worker, worker) {
+            if !held.holds(worker) {
                 // The address registered again: the list asked last holds
                 // the object that stands, and its report is read anew. A
                 // list asked behind its successor holds it only while it
                 // stands: a whole pass gives the entry of a list that fell
                 // the object a standing list names.
-                let of = std::mem::take(&mut held.of);
-                *held = Held {
-                    of,
-                    ..Held::of(worker)
-                };
+                held.stand_as(worker);
             }
-            let stands = |member: &Member| {
-                member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits)
-            };
-            if !held.of.iter().any(stands) {
-                let since = Since {
-                    load_limits: Arc::clone(load_limits),
-                    pool,
-                    sums: Sums::default(),
-                    left: AtomicI64::new(0),
-                };
-                held.of.push(Member {
-                    load_limits: Arc::clone(load_limits),
-                    pool,
-                    since: Arc::new(since),
-                    parts: vec![None; load_limits.rules.len()],
-                });
-            }
+            held.join(load_limits, pool);
         }
         known.lists[pool].push((Arc::downgrade(workers), keys));
         self.restated(&mut kept, loads, clock, now, true);
@@ -1885,33 +2086,14 @@ impl Admitted {
                 // document stands on such load limits.
                 let mut every = known.lists.iter().flatten();
                 let listed = every.any(|(list, _)| list.strong_count() != 0);
-                let mut counts = known.load_limits.members.iter();
-                let never = counts.all(|count| count.load(Relaxed) & !UNLISTED == 0);
-                let unasked = !listed && never;
+                let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
-                    // A pool none of whose lists stands keeps its count:
-                    // one never asked its zero, and one between two lists
-                    // of its host the last list's, under the word that has
-                    // the next list asked ([`LoadLimits::unlisted`]). Load
-                    // limits no request asked say that word too: a ticket
-                    // of theirs has a list asked. A pool never asked beside
-                    // one that was says none: no request of its model asks
-                    // it.
-                    let members = &known.load_limits.members[pool];
-                    if lists.is_empty() {
-                        if members.load(Relaxed) & !UNLISTED != 0 || unasked {
-                            members.fetch_or(UNLISTED, Relaxed);
-                        } else {
-                            members.fetch_and(!UNLISTED, Relaxed);
-                        }
-                    } else {
-                        let stand = u32::try_from(standing.len() - before).unwrap_or(u32::MAX);
-                        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
-                    }
+                    let stand = (!lists.is_empty()).then(|| standing.len() - before);
+                    known.load_limits.staff(pool, stand, unasked);
                 }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
@@ -1926,7 +2108,6 @@ impl Admitted {
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
                 .collect();
-            let object = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).cast::<()>();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
                 places.filter_map(move |place| list.get(place)).map(object)
@@ -1937,9 +2118,8 @@ impl Admitted {
                     let at = at_of(&member.load_limits);
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
-                let (stay, leave): (Vec<_>, Vec<_>) = held.of.drain(..).partition(stands);
-                held.of = stay;
-                if !named.contains(&object(&held.worker)) {
+                let leave = held.leaving(stands);
+                if !named.contains(&held.object()) {
                     // The address registered again and the list of the
                     // object held here fell: the entry takes the object a
                     // list that stands names, and reads its report anew.
@@ -1948,11 +2128,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let of = std::mem::take(&mut held.of);
-                        *held = Held {
-                            of,
-                            ..Held::of(stands)
-                        };
+                        held.stand_as(stands);
                     }
                 }
                 // A member that leaves is in no sum from here on. Its part
@@ -1963,20 +2139,17 @@ impl Admitted {
                 // from before this pass lands on the member's sums still:
                 // they settle it when the last such table falls.
                 for mut member in leave {
-                    let sums = member.load_limits.sums.iter().zip(&mut member.parts);
-                    sums.for_each(|(sums, part)| sums.restated(part, None));
+                    let sums = member.load_limits.limits().zip(&mut member.parts);
+                    sums.for_each(|((_, sums), part)| sums.restated(part, None));
                     member.since.settle();
                 }
             }
-            workers.retain(|_, held| !held.of.is_empty());
+            workers.retain(|_, held| held.in_a_pool());
             // A send names the rank it went to: each rank an object stands
             // for leads to the object's pools.
             let mut senders = Senders::default();
-            for (&(id, first), held) in workers.iter() {
-                let pools = held.of.iter().map(|member| Arc::clone(&member.since));
-                let pools: Arc<[_]> = pools.collect();
-                let ranks = first..first.saturating_add(held.ranks);
-                senders.extend(ranks.map(|rank| ((id, rank), Arc::clone(&pools))));
+            for (key, held) in workers.iter() {
+                senders.extend(held.senders(*key));
             }
             // The hand-over of a send against a worker that joins: this
             // store and each member's read of the count of sends, at its
@@ -2030,19 +2203,20 @@ impl Admitted {
     #[inline(always)]
     fn sent_as(&self, worker: WorkerId, rank: u16, part: Part, held: Option<u32>) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
+            // A case's step runs here, between the table's read and the adds.
             #[cfg(test)]
-            between();
+            tests::run_the_set_step();
             for since in &**pools {
                 // The pool's sum first, the member's second: a restate
                 // lessens the pool by what the member's sum held, so it
                 // takes this part only once the pool has it.
-                since.load_limits.since[since.pool].add(part);
+                since.load_limits.add_since(since.pool, part);
                 since.sums.add(part);
                 // The first pool's load limits alone name their own term.
                 let load_limits = &since.load_limits;
                 if let Some(held) = held.filter(|_| since.pool == 0 && load_limits.sized()) {
                     let left = i64::from(load_limits.left(part.tokens, held));
-                    load_limits.left.since.fetch_add(left, Release);
+                    load_limits.add_left_since(left);
                     since.left.fetch_add(left, Release);
                 }
             }
@@ -2100,31 +2274,6 @@ impl Admitted {
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             count.send_ended(0, went, lease, side, 0);
         }
-    }
-
-    /// How many counts of sends the admissions keep as their own.
-    #[cfg(test)]
-    pub(crate) fn untold_counts(&self) -> usize {
-        self.untold.len()
-    }
-
-    /// The sends the admissions' own counts of `pool` hold of `row`.
-    #[cfg(test)]
-    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
-        let facts = RequestFacts::default();
-        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
-        counts
-            .map(|(_, count)| count.read(&facts, row).requests)
-            .sum()
-    }
-
-    /// Whether one of the admissions' own counts holds an entry of any
-    /// row: a row enters at its first send.
-    #[cfg(test)]
-    pub(crate) fn untold_holds(&self) -> bool {
-        let facts = RequestFacts::default();
-        let mut counts = self.untold.iter();
-        counts.any(|(_, count)| count.pass(&facts).holds_any())
     }
 
     /// The admissions' own counts hear a change of membership, as the
@@ -2241,10 +2390,17 @@ impl Admitted {
             let kept = admission.counts.load();
             for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
                 // An admission under `count-only` gives two answers, and one
-                // that holds requests the others.
-                let told = |result: &AdmissionResult| {
-                    let logged = matches!(result, AdmissionResult::WouldHold);
-                    *result == AdmissionResult::Passed || logged != admission.hold.enforce
+                // that holds requests the others. The answer of an entry's
+                // own cap is told where the admission lists an entry: a
+                // document without `bands` reads no row of it.
+                let hold = &admission.hold;
+                let told = |result: &AdmissionResult| match result {
+                    AdmissionResult::Passed => true,
+                    AdmissionResult::WouldHold => !hold.enforce,
+                    AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {
+                        hold.enforce
+                    }
+                    AdmissionResult::BandFull => hold.enforce && !hold.entries.is_empty(),
                 };
                 let results = RESULTS.into_iter().zip(counts);
                 for (result, count) in results.filter(|(result, _)| held && told(result)) {
@@ -2283,6 +2439,7 @@ impl Admitted {
             }
             each(TicketCounts {
                 admission: &admission.name,
+                ages: admission.hold.entries.ages(),
                 ended,
                 waits: counts.waits.each_ref().map(|cell| cell.load(Relaxed)),
                 waited_micros: counts.waited_micros.load(Relaxed),
@@ -2320,9 +2477,7 @@ impl Admitted {
                 continue;
             };
             let load_limits = &known.load_limits;
-            for (load_limit, (rule, sums)) in
-                load_limits.rules.iter().zip(&load_limits.sums).enumerate()
-            {
+            for (load_limit, (rule, sums)) in load_limits.limits().enumerate() {
                 let (used, ceiling) = load_limits.used(rule, sums);
                 let workers = sums.workers.load(Relaxed);
                 let idle = workers == 0
@@ -2461,6 +2616,11 @@ impl Engine {
 pub(crate) struct TicketCounts<'a> {
     /// The admission's name in its document.
     pub(crate) admission: &'a str,
+    /// Whether an entry of the admission's `bands` ages
+    /// ([`BandEntries::ages`]): its tickets may end as
+    /// [`TicketEnd::Aged`]. An admission whose document states no such
+    /// word shows that end only where its name counted one.
+    pub(crate) ages: bool,
     /// For each band that is told, the contract's four by number and the
     /// others as `None`: its tickets that ended, by their end in
     /// [`TicketEnd`]'s order. `None` in the place of a band that is not
@@ -2498,6 +2658,12 @@ pub enum AdmissionResult {
     /// Under `enforce`: the step was closed, and the request was shed
     /// under `admission-closed`.
     Closed,
+    /// Under `enforce`: the entry of the request's band in `bands` held
+    /// its own `queue_size` tickets while the admission's hold had room,
+    /// and the request was shed under `admission`. A request that finds
+    /// both at their caps is counted as [`Self::Full`]. An admission that
+    /// lists no entry tells no count of it.
+    BandFull,
 }
 
 /// One count of an admission's requests of a held band

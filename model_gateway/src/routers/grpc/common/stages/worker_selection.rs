@@ -6249,8 +6249,8 @@ mod tests {
     }
 
     /// The regular stage of a gateway under a controller, on the two targets
-    /// that build a controller's client. Each case runs the stage's own
-    /// entry, so the read of who decides a request is the stage's.
+    /// that build a controller. Each case runs the stage's own entry, so
+    /// the read of who decides a request is the stage's.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod under_controller {
         use std::sync::mpsc;

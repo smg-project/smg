@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, LiftedVeto, Pick, Placing, Survivors, Targets, Trace},
+        decision::{Decision, LiftedVeto, Pick, Placing, Targets, Trace},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role},
     },
@@ -181,7 +181,7 @@ impl Engine {
         let buf = &mut scratch.single;
         // The rule's own mark of this decision, read back below: none until
         // one of its tiers picks.
-        buf.lifted = LiftedVeto::None;
+        buf.no_lift();
         // Over a pool whose host lists its engines the ring places the key
         // by its walk, the veto lifted in it as in the pass: the rows it
         // hands are the whole pass's, and `buf` holds the rows it kept.
@@ -296,8 +296,8 @@ pub(super) fn all_vetoed(
     buf: &mut Buffers,
 ) -> bool {
     let candidates = set.candidates;
-    let stands = |&row: &u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
-    !buf.kept.iter().any(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
+    let stands = |row: u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
+    !buf.any_kept(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
 }
 
 /// Whether the veto of the stage `veto` stood in the pass the stage
@@ -410,14 +410,14 @@ pub(super) fn emptied(
         // answer here. A profile that lists no such filter has none that
         // stood aside. With no tried list the pass is the one below, and
         // is not run.
-        let untried = |&at: &u32| NotTried.keep(facts, &candidates[at as usize], &pass);
+        let untried = |at: u32| NotTried.keep(facts, &candidates[at as usize], &pass);
         let listed = || profile.filters.iter().any(|f| f.name() == NotTried.name());
         if set.class.is_some()
             && !facts.tried.is_empty()
             && filter(profile, facts, &pass, buf, set.shedding()).is_none()
-            && (!listed() || buf.kept.iter().all(untried))
+            && (!listed() || buf.all_kept(untried))
         {
-            buf.lifted = LiftedVeto::Overload;
+            buf.lift_overload();
             return emptied_by;
         }
         let whole = RequestFacts {
@@ -426,7 +426,7 @@ pub(super) fn emptied(
         };
         match overload_pass(profile, &whole, &pass, buf, set.shedding()) {
             None => {
-                buf.lifted = LiftedVeto::Overload;
+                buf.lift_overload();
                 return emptied_by;
             }
             Some(stage) => ended = stage,
@@ -516,21 +516,19 @@ fn doubted(
     };
     let pass = lifted_cx(cx, set.vetoed == AllVetoed::Steer, true);
     let stage = if own {
-        let mut rows = std::mem::take(&mut buf.undoubted);
-        undoubted(set.candidates, &mut rows);
-        let lifted = Set {
-            candidates: &rows,
-            ..set.shedding()
-        };
-        let stage = filter(profile, &whole, &pass, buf, lifted);
-        buf.undoubted = rows;
-        stage
+        buf.with_undoubted(set.candidates, |buf, rows| {
+            let lifted = Set {
+                candidates: rows,
+                ..set.shedding()
+            };
+            filter(profile, &whole, &pass, buf, lifted)
+        })
     } else {
         filter(profile, &whole, &pass, buf, set.shedding())
     };
     match stage {
         None => {
-            buf.lifted = LiftedVeto::Liveness;
+            buf.lift_liveness();
             emptied_by
         }
         Some(stage) => stage,
@@ -560,6 +558,26 @@ fn lifted_cx<'a>(cx: &Constraints<'a>, steers: bool, doubt: bool) -> Constraints
 fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
     rows.clear();
     rows.extend(candidates.iter().map(with_no_doubt));
+}
+
+impl Buffers {
+    /// `pass`, lent these buffers and the rows of `candidates` as they read
+    /// with no doubt ([`undoubted`]): what it answers comes back. The rows
+    /// are written into the buffer these buffers keep for them, which is
+    /// taken out for the pass and put back behind it. So the pass writes
+    /// every other buffer freely, and the next such pass finds the room
+    /// this one sized.
+    fn with_undoubted<R>(
+        &mut self,
+        candidates: &[Candidate],
+        pass: impl FnOnce(&mut Self, &[Candidate]) -> R,
+    ) -> R {
+        let mut rows = std::mem::take(&mut self.undoubted);
+        undoubted(candidates, &mut rows);
+        let answer = pass(self, &rows);
+        self.undoubted = rows;
+        answer
+    }
 }
 
 /// A row as it reads with no doubt: its stalled bit cleared where its
@@ -909,16 +927,15 @@ impl<'a> Half<'a> {
         let pass = lifted_cx(self.cx, steers, doubt);
         // The rows are written again only where one carries a doubt.
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
-        let mut rows = std::mem::take(&mut buf.undoubted);
+        // The mark is left with the rows the pass keeps.
+        let keep = |buf: &mut Buffers, read: &[Candidate]| {
+            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
+        };
         if own {
-            undoubted(self.rows, &mut rows);
+            buf.with_undoubted(self.rows, keep);
+        } else {
+            keep(buf, self.rows);
         }
-        let read = if own { &rows[..] } else { self.rows };
-        buf.keep_none();
-        buf.open(read.len(), self.cx);
-        buf.retain(|at| self.stands(&read[at as usize], &pass));
-        buf.undoubted = rows;
-        buf.lifted = lifted;
     }
 
     /// The side's row that `at` names: an index of the side's rows, as a
@@ -1099,19 +1116,19 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         // Each usable prefill with the fewest requests among its usable
         // partners. The prefills of the least pair stay. A pair's rows hold
         // their own counts: they are read off the rows.
-        let (prefills, decodes) = (&mut scratch.single.kept, &scratch.decode.kept);
-        let loads = |at: &u32| {
-            let row = prefill.at(*at);
+        let (prefills, decodes) = (&mut scratch.single, &scratch.decode.kept);
+        let loads = |at: u32| {
+            let row = prefill.at(at);
             let classes = table.of(&row.pair_class);
             let partners = decodes.iter().map(|&at| decode.at(at));
             let partners = partners.filter(|partner| classed(classes, partner.pair_class));
             let fewest = partners.map(|partner| partner.in_flight).min()?;
             Some((row.in_flight, fewest))
         };
-        let Some(least) = prefills.iter().filter_map(loads).min() else {
+        let Some(least) = prefills.least_kept(loads) else {
             continue;
         };
-        let usable = Survivors::counted(prefills.len() as u32);
+        let usable = prefills.survivors();
         prefills.retain(|at| loads(at) == Some(least));
         let buf = &mut scratch.single;
         let Decision::Pick(mut taken) = prefill.steered(pool, buf) else {

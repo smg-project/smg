@@ -3,11 +3,13 @@ mod leases;
 
 use std::{
     future::Future,
+    mem,
     pin::{pin, Pin},
     task::{Context, Poll, Waker},
 };
 
 use prost::{length_delimiter_len, Message as _};
+use rustc_hash::FxHashSet;
 use tokio::{
     task::JoinHandle,
     time::{advance, timeout},
@@ -21,13 +23,14 @@ use crate::{
     service::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
-            busy, controller_frame, decide_answer, released, Completed, ControllerFrame, Credit,
-            DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage, Identity,
-            Lease, NotLeader, Phase as FramePhase, Principal as Echoed, Queue, Released,
-            RequestFacts, Side, SpecAck, Target,
+            busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
+            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
+            Queue, Released, RequestFacts, Side, SpecAck, Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
+    tracking::lease::REMEMBERED_FOR,
 };
 
 mod asked_again;
@@ -110,7 +113,7 @@ impl Peer {
         let (decide, decisions) = mpsc::unbounded_channel();
         let shared = &link.shared;
         let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
-        let number = seat.session;
+        let number = seat.session();
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
@@ -1506,7 +1509,7 @@ fn opening_under(
     let shared = &link.shared;
     let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
     let first = shared.hello(GATEWAY, floor, offered);
-    let frames = Box::pin(shared.session_frames(seat.session, first, reports));
+    let frames = Box::pin(shared.session_frames(seat.session(), first, reports));
     (seat, frames)
 }
 

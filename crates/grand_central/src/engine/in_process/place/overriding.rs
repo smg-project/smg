@@ -85,6 +85,9 @@ impl InProcess {
     /// The named profile's document makes its own value of a list once, at
     /// its first request over the list, as a document put in force does.
     ///
+    /// A shed this call answers is counted once, as [`Self::place`] counts
+    /// one: by its reason and by the name the call answers it under.
+    ///
     /// # Errors
     ///
     /// [`Unplaced`], as [`Self::place`] answers it. The request is also
@@ -119,7 +122,10 @@ impl InProcess {
             return self.place(request);
         }
         let document = self.in_force();
-        let (named, held) = self.named_under(&document, request, profile)?;
+        // The call answers its own refusals from here, and counts the shed
+        // of each where it is made: three arms, each a refusal's own.
+        let named = self.named_under(&document, request, profile);
+        let (named, held) = named.inspect_err(|unplaced| self.count_unplaced(unplaced))?;
         let (decides, kept) = match named {
             // No binding takes the request, or its binding is locked: the
             // document read above decides it, by the road [`Self::place`]
@@ -138,7 +144,9 @@ impl InProcess {
                 // keeps, so a pair whose name has no number is declined.
                 // No later decision of a single request reads the name.
                 if pair.is_some() && number.is_none() {
-                    return Err(declined(PROFILE_OVERRIDE));
+                    let declined = declined(PROFILE_OVERRIDE);
+                    self.count_unplaced(&declined);
+                    return Err(declined);
                 }
                 let sides = pair.map(|pair| [pair.prefill, pair.decode]);
                 let lists = one.into_iter().chain(sides.into_iter().flatten());
@@ -152,10 +160,21 @@ impl InProcess {
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
         let own = self.under(decides);
-        let mut placement = match held {
+        let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
-        }?;
+        };
+        // One match takes the placement out, as the `?` it stands for did.
+        // The call's answer is final on its other arm, where a shed is
+        // counted by what it states: a request that is placed runs none of
+        // that arm.
+        let mut placement = match placed {
+            Ok(placement) => placement,
+            Err(unplaced) => {
+                self.count_unplaced(&unplaced);
+                return Err(unplaced);
+            }
+        };
         placement.named = kept;
         Ok(placement)
     }

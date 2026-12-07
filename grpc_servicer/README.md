@@ -235,9 +235,10 @@ the worker's `--mm-processor off` accepts the router's prepared tensors.
 SMG downmixes and resamples to 16 kHz, expands each `<|audio|>` placeholder,
 and sends padded `audio_signal` rows with their true CPU `audio_signal_length`
 values. Mel extraction stays in the model's audio tower. This path supports
-`input_audio` and `audio_url` content parts, including multiple clips; it does
-not add an `/v1/audio/transcriptions` endpoint. The Rust worker's `smg` mode
-still has the audio-reference limitation described below.
+`input_audio` and `audio_url` content parts, including multiple clips.
+`/v1/audio/transcriptions` serves the model too (not on a PD or EPD router),
+as a chat request with the uploaded file in an `input_audio` part. The Rust
+worker's `smg` mode still has the audio-reference limitation described below.
 
 On the router side, `--mm-processing` selects `auto` (default: forward when
 every registered worker of the model — or, on an EPD router whose encode

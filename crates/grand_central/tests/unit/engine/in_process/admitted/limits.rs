@@ -695,7 +695,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let word = |model| asked.alone_for(model, Phase::Single).map(|word| word.1);
     assert_eq!(word(MODEL), Some(AloneAsks::Charged), "the list's one word");
     assert!(asked.picks_charged() && asked.singles_alone());
-    assert!(document.picks_charged);
+    assert!(document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Place);
     assert_eq!(asked.seat_flags() & ADMISSIONS, 0, "no load limit");
     assert_eq!(asked.asks_of_callers(), (false, false));
@@ -715,7 +715,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let asked = document.spec.engine();
     assert!(asked.alone_for(MODEL, Phase::Single).is_none());
     assert!(!asked.picks_charged() && !asked.singles_alone());
-    assert!(!document.picks_charged);
+    assert!(!document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Decision);
     // A place of another kind beside the charged one: the call asks a
     // decision first, and the list's word names the charged place.
@@ -725,7 +725,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let word = |model| asked.alone_for(model, Phase::Single).map(|word| word.1);
     let words = (word(MODEL), word("whole"));
     assert_eq!(words, (Some(AloneAsks::Charged), None));
-    assert!(document.picks_charged && !asked.singles_alone());
+    assert!(document.first_ask.picks_charged && !asked.singles_alone());
     assert_eq!(document.single_first, SingleFirst::Decision);
     // Beside a place whose stage takes a word on a lease, no pick is the
     // whole of an answer, by the first word. The second says that the
@@ -734,7 +734,10 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     // that keeps a sample its request is made, as before.
     let words = |document: &PolicySpec| {
         let document = hosted(document).in_force();
-        (document.picks_charged, document.notes_charged)
+        (
+            document.first_ask.picks_charged,
+            document.first_ask.notes_charged,
+        )
     };
     assert_eq!(words(&heard(by("admission"))), (false, true));
     let bucket = limiting(stock("bucket"), 1, by("admission"));
@@ -874,9 +877,12 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
 {
     let engine = hosted(&capped_beside_a_load_limit());
     let in_force = engine.loaded().document;
-    assert!(in_force.owes_sends_unadmitted && !in_force.owes_sends_alone);
+    assert!(in_force.first_ask.owes_sends_unadmitted && !in_force.owes_sends_alone);
     assert_eq!(
-        (in_force.picks_charged, in_force.notes_charged),
+        (
+            in_force.first_ask.picks_charged,
+            in_force.first_ask.notes_charged
+        ),
         (false, true),
         "the count of sends takes a word on a lease"
     );
@@ -972,7 +978,10 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
     let engine = hosted(&document);
     let in_force = engine.loaded().document;
     assert_eq!(in_force.single_first, SingleFirst::Owing);
-    let charged = (in_force.picks_charged, in_force.notes_charged);
+    let charged = (
+        in_force.first_ask.picks_charged,
+        in_force.first_ask.notes_charged,
+    );
     assert_eq!(charged, (false, true), "as with no third binding");
     let list = pool(2);
     let ids = || engine.leases.0.load(Ordering::Relaxed);
@@ -1070,7 +1079,10 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     let words = in_force.spec.engine();
     assert!(words.picks_charged(), "the second binding's place");
     assert!(!words.singles_alone() && !words.singles_alone_by_request());
-    assert!(!in_force.picked_by_request, "no pick by a request's facts");
+    assert!(
+        !in_force.first_ask.picked_by_request,
+        "no pick by a request's facts"
+    );
     assert_eq!(in_force.single_first, SingleFirst::Decision);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1153,8 +1165,10 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    assert_eq!(page.matches("# TYPE ").count(), 2, "{page}");
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2, "{page}");
+    // The limit's two, and the spec's two behind them.
+    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
+    // The spec's two heads of two lines, its gauge's row and its two counts.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries
@@ -1226,8 +1240,8 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     );
     // The labels stand beside the charge, and no pick decides every worker.
     let document = engine.in_force();
-    assert!(!document.spec.engine().picks_charged() && !document.picks_charged);
-    assert!(document.picks_labelled && document.charges_labelled);
+    assert!(!document.spec.engine().picks_charged() && !document.first_ask.picks_charged);
+    assert!(document.picks_labelled && document.first_ask.charges_labelled);
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     // The list keeps the place's word apart from an uncharged place's.
@@ -1282,7 +1296,7 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
         }
         assert_eq!(limits_of(engine), [([2, 0, 1, 0, 0], 1)], "{pick}");
         let document = engine.in_force();
-        assert!(document.picks_labelled && document.charges_labelled);
+        assert!(document.picks_labelled && document.first_ask.charges_labelled);
         let own = engine.loaded().members_of(members.lent());
         let whole = own.load_limits[0].get().is_some();
         assert!(!whole, "{pick}: no whole decision ran");
@@ -1315,7 +1329,7 @@ fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
     let document = engine.in_force();
     assert!(!document.spec.engine().charges_labelled());
-    assert!(!document.charges_labelled);
+    assert!(!document.first_ask.charges_labelled);
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_some(), "a whole decision ran");
     assert!(own.labelled_charged(&document.spec, MODEL).is_none());

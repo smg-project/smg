@@ -42,9 +42,6 @@ pub(crate) mod admin;
 pub(crate) mod config;
 mod decide;
 mod decision_slots;
-#[cfg(feature = "discovery")]
-mod discovery;
-pub(crate) mod election;
 mod floor;
 mod frame_decision;
 mod frame_loads;
@@ -52,12 +49,8 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod hello_pages;
-#[cfg(test)]
-#[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
-mod kv_feed;
 mod lease_words;
 mod lifecycle;
-mod membership;
 pub(crate) mod metrics;
 mod policy;
 mod principal;
@@ -68,13 +61,9 @@ mod service;
 mod session;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
-mod standby;
 pub(crate) mod tls;
-mod watch_regime;
-mod watch_workers;
 pub(crate) mod wire;
-mod worker_objects;
-pub(crate) mod worker_wire;
+pub(crate) mod workers;
 
 use std::{
     convert::Infallible, future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, sync::Arc,
@@ -96,20 +85,22 @@ pub(crate) use self::admin::VERSION;
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
-    election::{ElectionConfig, LeaseError, LeasePlace},
     readiness::{Readiness, State},
+    replication::election::{ElectionConfig, LeaseError, LeasePlace},
     run::run,
     spec_store::StoreRefused,
     tls::TlsError,
 };
 use self::{
-    election::ElectionObservation,
     policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
+    replication::{
+        election::ElectionObservation,
+        standby::{Lag, LagWriter, Standby},
+    },
     service::{Service, Shared},
     spec_store::SpecStore,
-    standby::{Lag, LagWriter, Standby},
 };
 // The protocol's two versions and the principal's entry stand in
 // `service::protocol`, where a build with no controller reads them too.
@@ -179,19 +170,19 @@ pub struct Controller {
     admin_addr: SocketAddr,
     /// The replica's worker objects: one object of the worker crate a row
     /// of the store, followed by one task of the serve.
-    workers: Arc<worker_objects::WorkerObjects>,
+    workers: Arc<workers::worker_objects::WorkerObjects>,
     kv_feed: KvFeed<Members>,
     /// The health probes of the replica's workers: one task of the serve,
     /// which probes while this replica leads.
-    prober: worker_objects::Prober,
+    prober: workers::worker_objects::Prober,
     /// The load reports of the replica's workers: one task of the serve,
     /// which polls while this replica leads. The deciding threads hold its
     /// channel from the bind.
-    monitor: worker_objects::LoadMonitor,
+    monitor: workers::worker_objects::LoadMonitor,
     /// Worker discovery, where the configuration names a provider: one task
     /// of the serve, which runs the provider while this replica leads.
     #[cfg(feature = "discovery")]
-    discovery: Option<Box<discovery::Discovery>>,
+    discovery: Option<Box<workers::discovery::Discovery>>,
 }
 
 /// Sets an accepted socket to send at once. An answer is a few small writes
@@ -475,10 +466,20 @@ impl Controller {
     /// stage's own ring where the frame states none. A host's own process
     /// places it by the canary profile's own word, and may pick another
     /// worker. So the validator refuses through it a canary whose profile
-    /// reads a ring by a place of its own. A decision made for a frame
-    /// takes no estimate of a request's uncached tokens yet either, so the
-    /// validator refuses through it a binding that matches by that
-    /// estimate (`match.uncached_tokens`).
+    /// reads a ring by a place of its own.
+    ///
+    /// It says with that word that it takes a request's estimated uncached
+    /// tokens. No frame carries an estimate: the decision of a single
+    /// request's frame takes it, of the frame's block hashes over the
+    /// controller's own list and its own index of cache events. So the
+    /// validator takes through it a match by that estimate
+    /// (`match.uncached_tokens`) on a binding of the plan `single`, and
+    /// refuses it on a pair's binding and on an encode request's. A frame
+    /// is made where no estimate is taken: its key, its ring places and
+    /// the profile it names were read off the binding that its whole
+    /// prompt finds. So the validator holds each two bindings that the
+    /// estimate tells apart to one key and to one reading of the ring, and
+    /// lets no request name its profile on either.
     ///
     /// It takes through it two bindings of one model that read a ring by
     /// two rules, in a document that matches by a fact of the request. A
@@ -633,8 +634,8 @@ impl Controller {
             .map(|bound| bound.addr)
             .ok_or(ConfigError::ScopeUnmounted(Scope::Gateway))?;
         let address = config.election.address(gateway)?;
-        let identity = election::identity(&config.controller_id, address.as_deref());
-        let elector = election::elector(&config.election, identity.clone())
+        let identity = replication::election::identity(&config.controller_id, address.as_deref());
+        let elector = replication::election::elector(&config.election, identity.clone())
             .await
             .map_err(Error::Lease)?;
         let settings = elector.settings();
@@ -661,8 +662,8 @@ impl Controller {
             .map(DiscoverySettings::found_dial)
             .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
-        let found = worker_objects::FoundDial::default();
-        let workers = Arc::new(worker_objects::WorkerObjects::stating(
+        let found = workers::worker_objects::FoundDial::default();
+        let workers = Arc::new(workers::worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
             found,
@@ -674,7 +675,8 @@ impl Controller {
         journal.0.lend_cache_indexes(workers.cache_indexes());
         // The load monitor is built stopped, ahead of the deciding threads:
         // each takes its channel at its start, and the serve runs its task.
-        let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
+        let monitor =
+            workers::worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
         // The feed takes the monitor's two parts ahead of its first stream.
         // The load records on the workers' streams go to the monitor while
         // this replica leads. The monitor says whose loads are wanted, so a
@@ -688,11 +690,16 @@ impl Controller {
         // The standby's lag, made once from the configured interval, with
         // its one writer: the serve hands the writer to the standby it
         // runs, and `Shared` and the readiness hold the lag to read it.
-        let (lag_writer, lag) = Lag::new(standby::synced_within(config.load_poll_interval));
+        let (lag_writer, lag) = Lag::new(replication::standby::synced_within(
+            config.load_poll_interval,
+        ));
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
-        let prober =
-            worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
+        let prober = workers::worker_objects::Prober::new(
+            Arc::clone(&workers),
+            elector.fence(),
+            Arc::clone(&lag),
+        );
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
@@ -728,12 +735,12 @@ impl Controller {
                 // The replica's own writes are admitted as a control call's
                 // are: under the term its store leads, read at each write.
                 let own = Service::new(Vec::new(), Arc::clone(&shared));
-                let door = membership::ReplicaMembershipWriter::new(
+                let door = workers::membership::ReplicaMembershipWriter::new(
                     Arc::clone(&shared.door),
                     principal::Principal::replica(&config.controller_id),
                     move || own.leading(std::time::Instant::now()),
                 );
-                discovery::Discovery::registering(
+                workers::discovery::Discovery::registering(
                     settings,
                     &workers.holder(),
                     Arc::new(door),

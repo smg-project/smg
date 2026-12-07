@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
@@ -59,6 +60,26 @@ impl InProcess {
     /// It is never freed.
     pub(crate) fn standing_spec(&self) -> &'static AppliedSpec {
         &self.loaded().document.spec
+    }
+
+    /// The engine as it holds its document where the process had no number
+    /// left for a name when it took it: no profile a request may name bears
+    /// one. The process numbers 65,535 names, and every case shares them,
+    /// so no case spends them. No spec could spend them either: each such
+    /// profile holds a document of its own. The numbers are taken from the
+    /// engine's own document instead. The caller holds the engine alone,
+    /// and so the engine holds its document alone.
+    pub(crate) fn with_no_number(self) -> Self {
+        let mut document = self.document.into_inner();
+        let held = Arc::get_mut(&mut document);
+        let held = held.expect("an engine no thread shares holds its document alone");
+        for named in &mut held.named {
+            named.number = None;
+        }
+        Self {
+            document: ArcSwap::new(document),
+            ..self
+        }
     }
 
     /// [`Loaded::decide_without_lease`] under the document in force, for a

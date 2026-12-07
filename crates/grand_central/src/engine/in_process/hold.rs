@@ -55,13 +55,24 @@
 //! decode never went. A decode call that takes no decode leaves the word
 //! with the chosen ones again, as it leaves the pair's part. Such a
 //! document keeps the word here whether or not an admission of it keeps a
-//! booking. A single request that a controller decides keeps no word
-//! under a key here: the word waits with the thread that decided it
-//! ([`charged_unfiled`]), and that thread's filing keeps it under the
-//! lease that it files ([`take_unfiled`]). A seed is its gateway's to
-//! state, so a word that waited under one could be taken by another
-//! request of that seed. A pair's ask and an encode request's that a
-//! controller decides keep none: no end trues such a request up.
+//! booking. A request that a controller decides keeps no word under a key
+//! here: the word waits with the thread that decided it, a single
+//! request's ([`charged_unfiled`]) and a pair's ([`Unfiled`]), and that
+//! thread's filing keeps it under the lease that it files
+//! ([`take_unfiled`]). A seed is its gateway's to state, so a word that
+//! waited under one could be taken by another request of that seed. An
+//! encode request that a controller decides keeps its word the same way,
+//! as its pair's ([`Unfiled`]): its pick is filed its pair's lease.
+//!
+//! **A charge by the estimate.** Under a limit that states an input kind,
+//! a made single request is charged inside its decision, where the part
+//! of its body that a worker holds is estimated, and its admission step
+//! follows behind that charge ([`single_estimated`]): the limits, the
+//! hold, the profile, as under every admission. It is the step that
+//! load limits of the tokens left to prefill take inside a decision, and one
+//! function takes both ([`single_sized`]). A request that takes a ticket
+//! there was charged, and its ticket keeps the part that was charged as
+//! cached for the word of its turn.
 //!
 //! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
@@ -70,7 +81,10 @@
 //! placing call: a decision the call makes again passes with no part
 //! booked, as a retry does. A request of an admission that keeps no
 //! booking is judged by the step inside that judge, and is decided on
-//! the road every other request takes.
+//! the road every other request takes. Under load limits that read the
+//! tokens left to prefill, a pair whose own profile reads who holds the
+//! prompt at the prefill phase takes its step inside its first decision,
+//! under either kind of admission ([`pair_inside`]).
 //!
 //! Of a host's own calls the placing calls alone take a ticket back. A
 //! request that its host decides by a maker of its own passes the same
@@ -112,7 +126,10 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, Pick, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
+        affinity_feed::Feed,
+        decision::{
+            Decision, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED,
+        },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
@@ -122,7 +139,7 @@ use crate::{
             limits::Charged,
         },
         lease_events,
-        view::{Constraints, RequestFacts},
+        view::{AffinityFacts, Constraints, Phase, RequestFacts},
     },
     store::GatewayId,
     tracking::lease::{Lease, LeaseId, Side},
@@ -395,12 +412,31 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
 }
 
 thread_local! {
-    /// The word of what the limits charged the single request that the
-    /// calling thread decided last for a host that files leases itself, a
-    /// controller, until the thread files that request's pick
-    /// ([`charged_unfiled`], [`take_unfiled`]). The word of no limit where
+    /// The word of what the limits charged the request that the calling
+    /// thread decided last for a host that files leases itself, a
+    /// controller, until the thread files that request's pick: a single
+    /// request's ([`charged_unfiled`]) or a pair's ([`Unfiled::keep`]),
+    /// taken at the filing ([`take_unfiled`]). The word of no limit where
     /// none waits.
     static UNFILED: Cell<Charged> = const { Cell::new(Charged::NONE) };
+}
+
+/// Leaves `word` with the calling thread ([`UNFILED`]), for the filing
+/// that the thread runs behind its decision.
+///
+/// The cell stands empty at each put: the thread's filing took its last
+/// word, or the thread took it where it counted a frame's fault
+/// ([`take_unfiled`]). A debug build asserts that. A road that decided a
+/// charged request and then neither filed its pick nor took the word would
+/// leave it for the thread's next filing, which would keep it under
+/// another request's lease: such a road fails its cases here.
+fn leave_unfiled(word: Charged) {
+    debug_assert!(
+        !UNFILED.get().any(),
+        "a word waits unfiled with this thread at a put: {:?}",
+        UNFILED.get()
+    );
+    UNFILED.set(word);
 }
 
 /// [`charged`] for a single request that a controller decides: `word` is
@@ -417,18 +453,18 @@ thread_local! {
 /// A decision that picks no worker leaves no word, as under [`charged`].
 /// The test is the filing's own: a pick that names a first target. So a
 /// word is left for no decision that its host files nothing for. The word
-/// is left as the last step of the request's road.
+/// is left as the last step of the request's road ([`leave_unfiled`]).
 pub(super) fn charged_unfiled(decision: &Decision, word: Charged) {
     let files = |pick: &Pick| pick.targets.first().is_some();
     if decision.pick().is_some_and(files) {
-        UNFILED.set(word);
+        leave_unfiled(word);
     }
 }
 
 /// Takes the word that the calling thread's last decision of a
-/// controller's single request left with it ([`charged_unfiled`]), once:
-/// none waits behind the take. The word of no limit where the decision
-/// left none.
+/// controller's request left with it, a single request's
+/// ([`charged_unfiled`]) or a pair's ([`Unfiled::keep`]), once: none waits
+/// behind the take. The word of no limit where the decision left none.
 ///
 /// A controller's filing takes it for each pick under a document that
 /// states a limit of tokens, whether the store files the pick a lease or
@@ -481,6 +517,68 @@ pub(super) fn keep_pair_charged(
     }
     if let Some(admitted) = own.document.spec.engine().admitted().filter(|_| later) {
         admitted.stands_chosen(key);
+    }
+}
+
+/// What the admission of a pair leaves for behind the pair's decision, at
+/// the entry of a host that files the pair's lease itself, a controller
+/// ([`Loaded::decide_without_lease_beside`]): the part that the hold booked
+/// for the pair, and under a document that states a limit of tokens the
+/// word of what the limits charged it. An encode request's entry at that
+/// host leaves the same for behind its own decision, under such a document
+/// ([`Loaded::decide_encode_without_lease`]): its pick is filed its pair's
+/// lease.
+///
+/// One value holds the two, so the entry tests once behind the decision
+/// for both ([`Self::keep`]). A pair that booked no part and that no limit
+/// of tokens charged has none ([`Self::of`]): it pays that one test, as it
+/// paid it for the booking alone.
+pub(super) struct Unfiled<'m> {
+    /// The pair's part on its admission's load limits.
+    booking: Option<Booking<'m>>,
+    /// What the limits charged the pair: the word of no limit where no
+    /// limit of tokens charged it.
+    word: Charged,
+}
+
+impl<'m> Unfiled<'m> {
+    /// What `booking` and `word` leave for behind the pair's decision:
+    /// none where the pair booked no part and no limit of tokens charged
+    /// it. A pair whose judge keeps no word hands none.
+    pub(super) fn of(booking: Option<Booking<'m>>, word: Option<Charged>) -> Option<Self> {
+        let word = word.unwrap_or(Charged::NONE);
+        (booking.is_some() || word.any()).then_some(Self { booking, word })
+    }
+
+    /// Behind the pair's `decision`. The booking is kept under the
+    /// request's seed, as under any document ([`Booking::keep_unfiled`]).
+    /// The word waits with the calling thread under no key, as a single
+    /// request's does ([`charged_unfiled`]).
+    ///
+    /// The thread files the pair's lease in the same turn and takes the
+    /// word there ([`take_unfiled`]). Its host keeps it under the lease's
+    /// number from then on, and says there that a decode which its request
+    /// sends later stands chosen ([`Admitted::stands_chosen`]). The words
+    /// that its file tells of the lease end the word of the charge.
+    ///
+    /// A decision that picks no pair leaves no word. The test is the
+    /// pair's filing's own: a pick whose first target names its decode. So
+    /// a word is left for no decision that its host files nothing for.
+    ///
+    /// [`Admitted::stands_chosen`]: crate::engine::framework::admission::Admitted::stands_chosen
+    pub(super) fn keep(self, own: Loaded<'_, '_>, decision: &mut Decision) {
+        let Self { booking, word } = self;
+        if let Some(booking) = booking {
+            booking.keep_unfiled(own, decision);
+        }
+        let files = |pick: &Pick| {
+            pick.targets
+                .first()
+                .is_some_and(|first| first.pair.is_some())
+        };
+        if word.any() && decision.pick().is_some_and(files) {
+            leave_unfiled(word);
+        }
     }
 }
 
@@ -548,9 +646,10 @@ pub(super) fn keep_pair_charged(
 /// ([`LoadLimits::left`]), so what its booking moves in, its end moves out. A
 /// pair, or a request with an item, that a binding of the `single` plan
 /// covers is asked of such load limits ahead of its decline. A single request
-/// of such load limits takes the step with its estimate ([`single_sized`]). A
-/// caller that read the load limits' word ahead of the step reads it once: the
-/// step is in line there.
+/// of such load limits takes the step with its estimate ([`single_sized`]),
+/// and so does a pair that is sized by its prefills' column
+/// ([`pair_step`]). A caller that read the load limits' word ahead of the
+/// step reads it once: the step is in line there.
 ///
 /// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 #[inline(always)]
@@ -577,9 +676,9 @@ pub(super) fn step<'m>(
 /// The one body of the step ([`step`]). `left` is the load limits' second
 /// word ([`LoadLimits::sized`]), read by the caller as the first is: under
 /// load limits that read the tokens left to prefill, the request's estimate
-/// of them ([`estimate`]) or its whole prompt where it has none ([`step`]),
-/// and none under any other load limits. In line at each caller, with both
-/// words settled there.
+/// of them ([`load_limited_step`]) or its whole prompt where it has none
+/// ([`step`]), and none under any other load limits. In line at each
+/// caller, with both words settled there.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -857,7 +956,15 @@ fn filed<'m>(
             trace,
         }))
     };
-    match own.tickets.admit(&asked, &**load_limits, own.document, now) {
+    // Under an entry that says `first-fit` the order may choose a ticket
+    // behind its filing: the same ask, with that pass out of line.
+    let room = &**load_limits;
+    let admitted = if room.hold().entries.chooses() {
+        own.tickets.admit_choosing(&asked, room, own.document, now)
+    } else {
+        own.tickets.admit(&asked, room, own.document, now)
+    };
+    match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
         tickets::Admitted::Arrived { booked } => passed(
@@ -898,9 +1005,19 @@ fn filed<'m>(
                 trace,
             }))
         }
-        tickets::Admitted::Full { retry_after_secs } => {
+        tickets::Admitted::Full {
+            retry_after_secs,
+            band_alone,
+        } => {
+            // One refusal to the client under either cap. The count says
+            // which cap refused: the entry's own, or the admission's.
             let reason = ShedReason::FlowLimit;
-            refused(Judged::Full, reason, ADMISSION, retry_after_secs)
+            let judged = if band_alone {
+                Judged::BandFull
+            } else {
+                Judged::Full
+            };
+            refused(judged, reason, ADMISSION, retry_after_secs)
         }
         tickets::Admitted::Closed { retry_after_secs } => {
             let reason = ShedReason::PolicyDeclined;
@@ -946,9 +1063,11 @@ pub(super) fn single<'a>(
     said: &mut Option<Beside>,
 ) -> Decision {
     if load_limits.sized() {
+        let load_limits = Some(load_limits);
         return single_sized(
             own,
             load_limits,
+            None,
             request,
             members,
             maker,
@@ -984,46 +1103,216 @@ pub(super) fn single<'a>(
     decision
 }
 
-/// The tokens of its prompt that `load_limits` take a request to leave to
-/// prefill, ahead of its pick: its prompt's tokens less what its deepest
-/// holder holds of them ([`overlap::deepest`]), by the rule and under the
-/// floor of the count that the load limits' own term reads
-/// ([`LoadLimits::left`]). `facts` are the request's as its decision is
-/// made over them, with the rows its binding's profile named, and `cx` its
-/// constraints, which state the workers it can go to.
+/// The share of its prompt that the deepest holder of a request holds,
+/// among the workers it can go to, ahead of its pick
+/// ([`overlap::deepest`]): what a request is sized by where its step is
+/// taken inside its decision ([`single_sized`]). `facts` are the request's
+/// as its decision is made over them, with the rows its binding's profile
+/// named, and `cx` its constraints, which state the workers it can go to.
 ///
-/// The whole prompt where no estimate is to be had: the facts name no
-/// holder among those workers, or the request's own profile reads none,
-/// so that its pick states no holding and its send counts whole.
-fn estimate(
+/// None where no estimate is to be had: the request's own profile reads
+/// no holders, so that its pick states no holding and its send counts
+/// whole. `owed` says that the request owes a charge by this estimate.
+/// Only a profile that reads the holders is owed one
+/// ([`admitted::charge_looking`]), so the profile is not asked again.
+///
+/// One caller, the step's closure, ahead of the split between the step
+/// that owes no charge and the step that owes one: the holders are read
+/// once for either, and that read is compiled in line there.
+fn holders_share(
     own: Loaded<'_, '_>,
-    load_limits: &LoadLimits,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
-) -> u32 {
+    owed: bool,
+) -> Option<Share> {
     let spec = &own.document.spec;
-    let stated = facts.prompt_size();
-    let reads = spec
-        .engine()
-        .profile_reads_affinity(facts.model, facts.phase);
-    let held = if reads {
+    let reads = owed
+        || spec
+            .engine()
+            .profile_reads_affinity(facts.model, facts.phase);
+    reads.then(|| {
         let blocks = facts.blocks(spec.block_size());
-        let deepest = overlap::deepest(facts.feed(), cx.places, blocks);
-        deepest.share().held_of(stated)
-    } else {
-        0
-    };
-    load_limits.left(stated, held)
+        overlap::deepest(facts.feed(), cx.places, blocks).share()
+    })
 }
 
-/// [`single()`] under load limits that read the tokens left to prefill
-/// ([`LoadLimits::sized`]), of an admission that keeps a booking or of one that
-/// keeps none. The request's part is one request and its estimate
-/// ([`estimate`]), so its step is taken where its decision is handed the
-/// rows its binding's profile named: the road is stated the step
-/// ([`single::SteppedBy`]), and the form that decides runs behind it. A
-/// request the step answers has no stage asked, and its naming stores
-/// nothing: it leaves its ticket or its refusal, and its count.
+/// The charge that a request owes inside its decision
+/// ([`admitted::charge_owed`]), made at its step: `share` is what its
+/// deepest holder holds of its prompt, and none where the decision reached
+/// no naming. The word of the charge is left in `word`. Answers the shed
+/// of a request that a limit refuses.
+///
+/// Cold and out of line: a request that owes no charge here, one of load limits
+/// that read the tokens left to prefill and of no such rate limit, runs none of
+/// it.
+#[cold]
+#[inline(never)]
+fn charge_inside(
+    own: Loaded<'_, '_>,
+    owed: &admitted::Owed<'_>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    share: Option<Share>,
+    word: &Cell<Charged>,
+) -> Option<Decision> {
+    let cached = share.map_or(0, |share| share.held_of(owed.body_tokens()));
+    match admitted::charge_owed(own, owed, facts, late, cached) {
+        Ok(charged) => {
+            word.set(charged);
+            None
+        }
+        Err(refused) => Some(refused),
+    }
+}
+
+/// Keeps on the ticket that `step` answers the part that the limits
+/// charged its request as cached (`word`), for the word of its turn
+/// ([`Tickets::charged_cached`]). Nothing where the step answers no
+/// ticket, and nothing for a charge that holds no cached part. Cold and
+/// out of line, as [`charge_inside`] is.
+///
+/// [`Tickets::charged_cached`]: super::tickets::Tickets::charged_cached
+#[cold]
+#[inline(never)]
+fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
+    if let Step::Answer(Decision::Queue(queue)) = step {
+        let cached = word.cached();
+        if cached != 0 {
+            own.tickets.charged_cached(queue.ticket, cached);
+        }
+    }
+}
+
+/// What the step that owes a charge reads and writes ([`owing_step`]):
+/// the charge that the request owes inside its decision
+/// ([`admitted::Looked::Owed`]), and the word of that charge. The step
+/// writes the word, and the request's pick keeps it
+/// ([`charged_behind`]).
+struct Owing<'o, 'd> {
+    owed: &'o admitted::Owed<'d>,
+    word: Cell<Charged>,
+}
+
+/// The step of a request that is sized by its estimate and owes no charge
+/// inside its decision ([`single_sized`]): the admission's step by
+/// `load_limits` that read the tokens left to prefill, under no rate limit
+/// by an input kind. `share` is what the request's deepest holder holds of
+/// its prompt ([`holders_share`]): none where no estimate is to be had, and
+/// behind a decision that reached no naming. The load limits take the
+/// request to leave to prefill its prompt's tokens less what that holder
+/// holds of them, by the rule and under the floor of the count that their
+/// own term reads ([`LoadLimits::left`]), and its whole prompt with no
+/// share.
+///
+/// In line at its two callers. It is the step those load limits took before a
+/// rate limit charged by an estimate: its body holds no test of a charge and
+/// no word of one.
+#[inline(always)]
+fn load_limited_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    share: Option<Share>,
+) -> Step<'m> {
+    let keeps = load_limits.hold().keeps();
+    let stated = facts.prompt_size();
+    let held = share.map_or(0, |share| share.held_of(stated));
+    let left = Some(load_limits.left(stated, held));
+    step_as(
+        own,
+        load_limits,
+        facts,
+        FIRST,
+        late,
+        asker,
+        now,
+        keeps,
+        left,
+    )
+}
+
+/// The step of a request that owes a charge inside its decision
+/// ([`single_sized`]): the rate limits' charge first ([`charge_inside`]), and
+/// then the admission's step where `load_limits` hold the request, by its
+/// estimate where they read the tokens left to prefill. `share` is what
+/// the request's deepest holder holds of its prompt ([`holders_share`]):
+/// none behind a decision that reached no naming, where no estimate is
+/// to be had.
+///
+/// A limit's refusal answers the request, and the hold takes no step. A
+/// ticket that the hold answers keeps the part that was charged as cached
+/// ([`ticket_keeps`]).
+///
+/// Cold and out of line: a request that owes no charge tests for this
+/// step, and runs none of it.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the step of a made single request reads: its load limits, the charge it owes with the word of that charge, its host's word of the step and what its decision named"
+)]
+fn owing_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: Option<&'m Arc<LoadLimits>>,
+    owing: &Owing<'_, '_>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    share: Option<Share>,
+) -> Step<'m> {
+    if let Some(refused) = charge_inside(own, owing.owed, facts, late, share, &owing.word) {
+        return Step::Answer(refused);
+    }
+    let Some(load_limits) = load_limits else {
+        return Step::Go;
+    };
+    let keeps = load_limits.hold().keeps();
+    let left = load_limits.sized().then(|| {
+        let stated = facts.prompt_size();
+        load_limits.left(stated, share.map_or(0, |share| share.held_of(stated)))
+    });
+    let step = step_as(
+        own,
+        load_limits,
+        facts,
+        FIRST,
+        late,
+        asker,
+        now,
+        keeps,
+        left,
+    );
+    ticket_keeps(own, &step, owing.word.get());
+    step
+}
+
+/// [`single()`] for a request that is sized by its estimate: its step is
+/// taken where its decision is handed the rows its binding's profile
+/// named. The road is stated the step ([`single::SteppedBy`]), and the
+/// form that decides runs behind it. Two things size a request so, and
+/// one request may meet both:
+///
+/// - `load_limits` that read the tokens left to prefill
+///   ([`LoadLimits::sized`]), of an admission that keeps a booking or of
+///   one that keeps none. The request's part is one request and its
+///   estimate ([`load_limited_step`]).
+/// - Limits that charge the request by the estimate of its cached part,
+///   `owing` ([`admitted::charge_looking`]). They charge the part of its
+///   body that its deepest holder holds to their cached budgets, and the
+///   rest to their uncached ones ([`admitted::charge_owed`]). The
+///   admission's step follows behind that charge, where `load_limits` hold the
+///   request, whatever they read: the rate limits, the hold, the profile.
+///
+/// A request the step answers has no stage asked, and its naming stores
+/// nothing: it leaves its ticket or its refusal, and its count. One that
+/// a limit refuses is answered the limit's shed, and the hold takes no
+/// step. One that the hold answers keeps its charge: no lease tells its
+/// end. Its ticket keeps the part that was charged as cached, for the
+/// word of its turn ([`Tickets::charged_cached`]).
 ///
 /// Behind a step that passes, a keyed request is answered by the rows its
 /// key names where they answer ([`single::BehindStep`]), as under load
@@ -1032,17 +1321,34 @@ fn estimate(
 ///
 /// The step is taken once ([`once`]). A decision that reaches no naming,
 /// which declines the request ahead of its rows, takes the step behind it
-/// at the whole prompt, so every first ask is judged and counted once. A
-/// request that is owed no step is decided as ever ([`step`]).
+/// with no estimate: its whole body as uncached, and its whole prompt on
+/// the load limits. So every first ask is charged, judged and counted once, in
+/// that order. A request that is owed no step is decided as ever
+/// ([`step`]).
+///
+/// The word of a charge made here is kept behind the request's pick,
+/// under its seed ([`charged_behind`]).
+///
+/// One function for both, and one step, so the road is compiled once for
+/// the two. The holders are read once, ahead of the step
+/// ([`holders_share`]). A request that owes no charge tests for the other
+/// step where its step is taken and once more behind its decision, and
+/// runs none of it: its step is the one that load limits that read the tokens
+/// left to prefill took before a rate limit charged by an estimate
+/// ([`load_limited_step`]). The step that owes a charge stands out of line
+/// ([`owing_step`]).
+///
+/// [`Tickets::charged_cached`]: super::tickets::Tickets::charged_cached
 #[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a made single request takes, its load limits, its host's word of the step and the word its shadow said"
+    reason = "what the decision of a made single request takes, its load limits, the charge it owes, its host's word of the step and the word its shadow said"
 )]
 fn single_sized<'a>(
     own: Loaded<'_, '_>,
-    load_limits: &Arc<LoadLimits>,
+    load_limits: Option<&Arc<LoadLimits>>,
+    owing: Option<&Owing<'_, '_>>,
     request: &mut Request<'a>,
     members: &'a PoolMembers,
     maker: &dyn RequestMaker,
@@ -1058,32 +1364,39 @@ fn single_sized<'a>(
             own, request, members, maker, late, loads, now, said, unstepped,
         );
     }
-    let keeps = load_limits.hold().keeps();
-    let take = |facts: &RequestFacts<'_>, left: u32| {
-        let left = Some(left);
-        step_as(
-            own,
-            load_limits,
-            facts,
-            FIRST,
-            late,
-            asker,
-            now,
-            keeps,
-            left,
-        )
-    };
     let mut taken = None;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
         once(&mut taken, || {
-            take(facts, estimate(own, load_limits, facts, cx))
+            let share = holders_share(own, facts, cx, owing.is_some());
+            match (owing, load_limits) {
+                (None, Some(load_limits)) => {
+                    load_limited_step(own, load_limits, facts, late, asker, now, share)
+                }
+                (None, None) => Step::Go,
+                (Some(owing), load_limits) => {
+                    owing_step(own, load_limits, owing, facts, late, asker, now, share)
+                }
+            }
         })
     });
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, stepped,
     );
     let facts = &request.facts;
-    match taken.unwrap_or_else(|| take(facts, load_limits.left(facts.prompt_size(), 0))) {
+    let unnamed = || match (owing, load_limits) {
+        (None, Some(load_limits)) => {
+            load_limited_step(own, load_limits, facts, late, asker, now, None)
+        }
+        (None, None) => Step::Go,
+        (Some(owing), load_limits) => {
+            owing_step(own, load_limits, owing, facts, late, asker, now, None)
+        }
+    };
+    let step = taken.unwrap_or_else(unnamed);
+    if let Some(owing) = owing {
+        return charged_behind(own, step, decision, owing.word.get(), said);
+    }
+    match step {
         Step::Answer(answer) => answer,
         Step::Booked(booking) => {
             let key = Key::Seed(decision.trace().seed);
@@ -1094,11 +1407,52 @@ fn single_sized<'a>(
     }
 }
 
+/// [`single_sized`] behind the step of a request that owed a charge:
+/// `word`, the word of that charge, is kept behind the request's pick,
+/// under its seed: with its booking where the hold booked its part
+/// ([`Booking::keep_charged`]), or alone ([`charged`]). A request whose
+/// word names a limit of tokens says so beside its decision
+/// ([`Beside::keep`]), as one that the limits' step charged ahead of its
+/// decision does: its pick keeps its lease, and that lease's end trues
+/// the limit up.
+///
+/// Cold and out of line, as [`owing_step`] is.
+#[cold]
+#[inline(never)]
+fn charged_behind(
+    own: Loaded<'_, '_>,
+    step: Step<'_>,
+    mut decision: Decision,
+    word: Charged,
+    said: &mut Option<Beside>,
+) -> Decision {
+    let decision = match step {
+        Step::Answer(answer) => answer,
+        Step::Booked(booking) => {
+            let key = Key::Seed(decision.trace().seed);
+            booking.keep_charged(own, FIRST, key, &mut decision, word);
+            decision
+        }
+        Step::Go => {
+            let key = Key::Seed(decision.trace().seed);
+            charged(own, &decision, key, word);
+            decision
+        }
+    };
+    if word.any() {
+        Beside::keep(said);
+    }
+    decision
+}
+
 /// What a decision's form is answered at its step ([`single::SteppedBy`]):
 /// `take` makes the step at the form's first ask and `taken` keeps it, so
 /// a form asked again reads the first answer, with nothing judged or
 /// counted a second time. None where the step lets the request go on.
-fn once<'m>(taken: &mut Option<Step<'m>>, take: impl FnOnce() -> Step<'m>) -> Option<Decision> {
+pub(super) fn once<'m>(
+    taken: &mut Option<Step<'m>>,
+    take: impl FnOnce() -> Step<'m>,
+) -> Option<Decision> {
     match taken.get_or_insert_with(take) {
         Step::Answer(answer) => Some(*answer),
         Step::Go | Step::Booked(_) => None,
@@ -1142,9 +1496,11 @@ pub(super) fn single_charged<'a>(
     word: Charged,
 ) -> Decision {
     if load_limits.sized() {
+        let load_limits = Some(load_limits);
         let decision = single_sized(
             own,
             load_limits,
+            None,
             request,
             members,
             maker,
@@ -1183,6 +1539,55 @@ pub(super) fn single_charged<'a>(
     decision
 }
 
+/// The decision of a made single request whose limits charge it by its
+/// estimate ([`admitted::charge_looking`]): `owed` is the charge it owes.
+/// The load limits that hold the request are found with no step taken
+/// ([`admitted::held_by`]), and the request is decided as one that is
+/// sized by its estimate ([`single_sized`]): the rate limits charge it inside
+/// its decision, the part of its body that its deepest holder holds to
+/// their cached budgets and the rest to their uncached ones, and the
+/// hold's step follows behind that charge. The request is a host's own:
+/// the step is handed no asker.
+///
+/// A function of its own, out of line: a document whose limits state no
+/// input kind runs none of it.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, the charge it owes and the word its shadow said"
+)]
+pub(super) fn single_estimated<'a>(
+    own: Loaded<'_, '_>,
+    owed: &admitted::Owed<'_>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Beside>,
+) -> Decision {
+    let load_limits = admitted::held_by(own, &request.facts, &[members], loads, now);
+    let owing = Owing {
+        owed,
+        word: Cell::new(Charged::NONE),
+    };
+    let owing = Some(&owing);
+    single_sized(
+        own,
+        load_limits,
+        owing,
+        request,
+        members,
+        maker,
+        late,
+        None,
+        loads,
+        now,
+        said,
+    )
+}
+
 /// A pair's admission step ahead of its first decision, by the lists of
 /// its two sides: what the pair's entry does with the answer
 /// ([`super::pair::decided`]). `late` is the pair's request as the
@@ -1190,7 +1595,9 @@ pub(super) fn single_charged<'a>(
 /// a pair it decides ([`Asker`]). A pair no admission holds, and one whose
 /// admission keeps no booking, is decided as ever: the pair's entry
 /// judges such a pair itself, ahead of its decision ([`admitted::pair`],
-/// [`admitted::pair_unleased`]).
+/// [`admitted::pair_unleased`]). A pair that is sized by its prefills'
+/// column takes its step inside its decision, and is not asked here
+/// ([`pair_inside`]).
 pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
@@ -1213,6 +1620,108 @@ pub(super) fn pair<'m>(
         ),
         _ => Step::Go,
     }
+}
+
+/// The load limits under which a pair's first decision takes its admission
+/// step inside itself, where it is handed its prefills' column
+/// ([`super::pair::PairStep`]): they hold the pair's band and read the
+/// tokens left to prefill ([`LoadLimits::sized`]), the ask is its call's
+/// first, and the pair's own profile reads who holds the prompt at the
+/// prefill phase, so its decision is handed that column on every road.
+/// The pair is then sized by its estimate ([`pair_estimate`]).
+///
+/// `None` for every other pair. One that such load limits hold has no
+/// estimate: its profile names no holder of its prefills, its pick states
+/// no holding, and its send counts whole. It takes its step ahead of its
+/// decision at its whole prompt, as under load limits of any other term
+/// ([`pair`]).
+#[inline]
+pub(super) fn pair_inside<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    sides: [&'m PoolMembers; 2],
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<LoadLimits>> {
+    // One test of the document's word for a pair of any other document, in
+    // line at each caller.
+    if !own.document.sizes || facts.attempt != 0 || !first_ask(late) {
+        return None;
+    }
+    pair_reads_holders(own, facts, sides, loads, now)
+}
+
+/// [`pair_inside`]'s last two words, under a document one of whose load
+/// limits reads the tokens left to prefill: whether the pair's own profile
+/// reads who holds the prompt at the prefill phase, and whether such load
+/// limits hold its band. Out of line and cold: a pair of any other
+/// document runs neither.
+#[cold]
+#[inline(never)]
+fn pair_reads_holders<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    sides: [&'m PoolMembers; 2],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<LoadLimits>> {
+    let engine = own.document.spec.engine();
+    let reads = engine.needs_for_phase(Phase::Prefill).affinity
+        && engine.profile_reads_affinity(facts.model, Phase::Prefill);
+    if !reads {
+        return None;
+    }
+    admitted::held_by(own, facts, &sides, loads, now).filter(|load_limits| load_limits.sized())
+}
+
+/// The tokens of its prompt that `load_limits` take a pair to leave to
+/// prefill, ahead of its pick: its prompt's tokens less what the deepest
+/// holder among its prefills holds of them, by the prefills' column alone
+/// ([`overlap::deepest`]), under the floor of the count that the load
+/// limits' own term reads ([`LoadLimits::left`]). `cx` are the prefill
+/// side's constraints, which state the prefills the pair can go to. The
+/// whole prompt where the column names no holder among them.
+pub(super) fn pair_estimate(
+    own: Loaded<'_, '_>,
+    load_limits: &LoadLimits,
+    facts: &RequestFacts<'_>,
+    prefills: &[AffinityFacts],
+    cx: &Constraints<'_>,
+) -> u32 {
+    let stated = facts.prompt_size();
+    let blocks = facts.blocks(own.document.spec.block_size());
+    let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
+    load_limits.left(stated, deepest.share().held_of(stated))
+}
+
+/// The admission step of a pair that is sized by its prefills' column
+/// ([`pair_inside`]): [`pair`]'s step with `left`, the pair's estimate of
+/// the tokens it leaves to prefill, or its whole prompt where its decision
+/// was declined ahead of that column. Its part books the estimate on the
+/// prefills and the whole prompt on the decodes: a decode worker prefills
+/// nothing. An admission that keeps no booking judges and counts the same
+/// part.
+pub(super) fn pair_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+    left: u32,
+) -> Step<'m> {
+    let keeps = load_limits.hold().keeps();
+    step_as(
+        own,
+        load_limits,
+        facts,
+        FIRST | DECODES,
+        late,
+        None,
+        now,
+        keeps,
+        Some(left),
+    )
 }
 
 /// Behind a decode call that issued the side of a pair, where the side's

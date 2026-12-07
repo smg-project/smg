@@ -35,7 +35,9 @@ use crate::{
     store::LeaseRefused,
 };
 
+mod encode_request;
 mod kinds;
+mod pair;
 
 /// A case's store, and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);

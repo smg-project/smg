@@ -572,3 +572,75 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
         assert_eq!((load(), live()), left, "{stated}");
     }
 }
+
+/// A gateway that keeps running holds a pin and no lease, and its leader
+/// still holds a pair of it whose end the gateway's link never reported.
+/// The gateway's next `Hello` counts the pin, and its page lists it alone.
+/// Where the `Hello` says that it and its pages state all it holds
+/// (`resume`), the pages' silence on pairs reads as none: the leader
+/// releases each dispatched side of the pair, and behind the `Welcome`
+/// both workers' loads and the gateway's live leases read nothing.
+///
+/// The same `Hello` without the word leaves the pair whole: a gateway of
+/// an older build lists none of the pairs it holds.
+#[tokio::test]
+async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() {
+    use crate::service::controller::hello_pages::tests::{pin_page, sided};
+
+    // The word, and what each worker's load and the gateway's live leases
+    // read behind the second `Welcome`.
+    for (whole, left) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
+        let mut bed = bed(PATIENT).await;
+        bed.leads(1);
+        bed.store.set_term(1);
+        let gateway = told(GATEWAY).gateway();
+        let objects = Arc::clone(&bed.shared.objects);
+        let (store, http) = (&bed.store, WireModes::HTTP);
+        let prefill = ready(store, &objects, "a", "m", Role::Prefill, http);
+        let decode = ready(store, &objects, "b", "m", Role::Decode, http);
+        let side_on = |side: proto::Side, on: WorkerId| proto::LeaseAssertion {
+            worker_id: on.0,
+            dispatched: true,
+            ..sided(1, side)
+        };
+        let load = |of: WorkerId| objects.object_of(of).expect("its object").load();
+        let live = || MemoryStore::live(&bed.store, gateway);
+
+        // The gateway's session lists a pair in flight on both workers.
+        let mut first = open(bed.addr).await;
+        first.send(counting(2)).await;
+        let pair = vec![
+            side_on(proto::Side::Prefill, prefill),
+            side_on(proto::Side::Decode, decode),
+        ];
+        first.send(paged(0, pair, true)).await;
+        let answer = first.frame().await;
+        assert!(
+            matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+            "{answer:?}"
+        );
+        assert_eq!((load(prefill), load(decode), live()), (1, 1, 1));
+
+        // Its next Hello counts a pin and no lease: the pair's end was lost.
+        drop(first);
+        let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+            panic!("a Hello");
+        };
+        let states = proto::Hello {
+            resume: whole,
+            pin_count: 1,
+            ..said
+        };
+        let mut second = open(bed.addr).await;
+        second.send(frame(0, Some(Frame::Hello(states)))).await;
+        let pins = pin_page(vec![pin(41, prefill.0, 30)], true);
+        second.send(frame(0, Some(Frame::HelloPage(pins)))).await;
+        let answer = second.frame().await;
+        let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+            panic!("a Welcome answers the last page: {answer:?}");
+        };
+        assert_eq!(welcome.leases_restored, 0);
+        let stated = format!("the word is said: {whole}");
+        assert_eq!((load(prefill), load(decode), live()), left, "{stated}");
+    }
+}

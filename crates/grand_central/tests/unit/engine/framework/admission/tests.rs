@@ -18,13 +18,13 @@ use smg_worker::{
 
 use super::{
     AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged, LoadLimitRule,
-    LoadLimits, Part, Sums, TicketEnd, BETWEEN, DECODES, ENDS, FIRST,
+    LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
         decision::Target,
         records::{worker_id, DecisionClock},
-        view::{RequestFacts, WorkerId},
+        view::{Candidate, RequestFacts, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
@@ -36,6 +36,7 @@ use crate::{
 mod charged;
 mod limited;
 mod reserved;
+mod shared;
 mod signals;
 
 const MODEL: &str = "model-a";
@@ -44,7 +45,7 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 /// The words of an admission that counts and holds nothing (`mode:
 /// count-only`): it issues no ticket, so it states no ticket's terms.
-const LOG_ONLY: Hold = Hold {
+const COUNT_ONLY: Hold = Hold {
     enforce: false,
     share: 1.0,
     queue_timeout_ms: 0,
@@ -52,6 +53,31 @@ const LOG_ONLY: Hold = Hold {
     retry_after_s: (0, 0),
     entries: BandEntries::NONE,
 };
+
+/// What the crate's cases read of the admissions' own counts of sends.
+impl Admitted {
+    /// How many counts of sends the admissions keep as their own.
+    pub(crate) fn untold_counts(&self) -> usize {
+        self.untold.len()
+    }
+
+    /// The sends the admissions' own counts of `pool` hold of `row`.
+    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
+        let facts = RequestFacts::default();
+        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
+        counts
+            .map(|(_, count)| count.read(&facts, row).requests)
+            .sum()
+    }
+
+    /// Whether one of the admissions' own counts holds an entry of any
+    /// row: a row enters at its first send.
+    pub(crate) fn untold_holds(&self) -> bool {
+        let facts = RequestFacts::default();
+        let mut counts = self.untold.iter();
+        counts.any(|(_, count)| count.pass(&facts).holds_any())
+    }
+}
 
 /// A load limit of the plan's one pool over `terms`, each worker holding
 /// `capacity`.
@@ -97,7 +123,7 @@ fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
 /// [`room`] whose rules are made over the admissions as they stand: a rule
 /// that reads the admissions' own count of sends asks them for it.
 fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>, workers: usize) -> Room {
-    room_holding(LOG_ONLY, rules, workers)
+    room_holding(COUNT_ONLY, rules, workers)
 }
 
 /// [`room_of`], under the words `hold` of its admission.
@@ -419,12 +445,14 @@ fn a_part_over_a_load_limits_whole_ceiling_fits_at_its_reopen_mark() {
     assert!(fits(&room.load_limits, large(499)), "a part that fits");
 }
 
-/// One rule judges a part with it booked and with nothing booked
-/// ([`LoadLimits::book`], [`LoadLimits::fits`]). Over load limits that
-/// nobody books, both give the same answer, mark the same crossing, leave
-/// the same use and count alike: a request of an admission that keeps no
-/// booking is judged as one that keeps it. The rule's body stands once in
-/// the source, and each of the two hands it its own word.
+/// One rule judges a part with it booked, with nothing booked, and at a
+/// look ([`LoadLimits::book`], [`LoadLimits::fits`],
+/// [`LoadLimits::candidate`]). Over load limits that nobody books, the
+/// three give the same answer, mark the same crossing, leave the same use
+/// and count alike: a request of an admission that keeps no booking is
+/// judged as one that keeps it, and a look says what the booking behind
+/// it would. The rule's body stands once in the source, and each of the
+/// three hands it its own words.
 #[test]
 fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     // A load limit of 1000 tokens that clears at 500: what was sent ahead, the
@@ -439,7 +467,8 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         (1000, 1, false),
     ];
     for (sent, tokens, holds) in table {
-        let judged = |booking: bool| {
+        // The three ways: a booking, a judgment with nothing booked, a look.
+        let judged = |way: u8| {
             let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
             let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
             let room = room(vec![rule], 1);
@@ -452,14 +481,16 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 tokens,
                 uncached: 0,
             };
-            let answer = if booking {
-                let booked = room.load_limits.book(part, FIRST);
-                if booked {
-                    room.load_limits.unbook(part, FIRST);
+            let answer = match way {
+                0 => {
+                    let booked = room.load_limits.book(part, FIRST);
+                    if booked {
+                        room.load_limits.unbook(part, FIRST);
+                    }
+                    booked
                 }
-                booked
-            } else {
-                room.load_limits.fits(part, FIRST)
+                1 => room.load_limits.fits(part, FIRST),
+                _ => room.load_limits.candidate(part, FIRST),
             };
             let judged = if answer {
                 Judged::Passed
@@ -472,8 +503,9 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 .counts(|count| counts.push((count.band, count.result, count.count)));
             (answer, room.load_limits.open(), room.first(), counts)
         };
-        let (booked, free) = (judged(true), judged(false));
+        let (booked, free, looked) = (judged(0), judged(1), judged(2));
         assert_eq!(booked, free, "{sent} sent, {tokens} asked");
+        assert_eq!(booked, looked, "{sent} sent, {tokens} asked: the look");
         assert_eq!(free.0, holds, "{sent} sent, {tokens} asked");
     }
     // One body: no copy of the rule stands beside it.
@@ -481,10 +513,39 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     let load_limits = include_str!("../../../../../src/engine/framework/admission.rs");
     let stands = |text: &str| booking.matches(text).count() + load_limits.matches(text).count();
     assert_eq!(stands("fn holds_booked("), 1, "one body");
-    assert_eq!(stands("self.holds_booked(part, pools, true)"), 1);
-    assert_eq!(stands("self.holds_booked(part, pools, false)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
+    assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
     assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
     assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+    assert_eq!(stands("- (1.0 - share) * sent"), 1, "one arm under a share");
+}
+
+/// A look judges a part beside every part that stands booked, and writes
+/// no sum ([`LoadLimits::candidate`]). The judgment of an admission that
+/// keeps no booking reads no booked part ([`LoadLimits::fits`]), so it is
+/// no look. A second look says what the first said, and the booking
+/// behind a look that said yes holds.
+#[test]
+fn a_look_judges_beside_every_booked_part_and_writes_no_sum() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    assert!(room.load_limits.book(of(600), FIRST), "600 of 1000");
+
+    assert!(!room.load_limits.candidate(of(500), FIRST), "600 and 500");
+    assert!(room.load_limits.fits(of(500), FIRST), "no booked part read");
+    for _ in 0..3 {
+        assert!(room.load_limits.candidate(of(400), FIRST), "600 and 400");
+    }
+    assert!(room.load_limits.book(of(400), FIRST), "no look wrote");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "it is full");
 }
 
 #[test]
@@ -650,10 +711,10 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
     // A name that left starts at zero where it comes back.
     let mut other = Admitted::new(1, 0);
-    other.admit("other", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
+    other.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     other.succeed(&later.admitted);
     let mut back = Admitted::new(1, 0);
-    back.admit("batch", (i32::MIN, -1), rules(), LOG_ONLY, [0]);
+    back.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     back.succeed(&other);
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
 }
@@ -702,9 +763,9 @@ fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
     let counted = [
         None,
         None,
-        Some((Some(0), [0, 0, 2, 0, 1])),
-        Some((Some(-100), [1, 1, 0, 0, 0])),
-        Some((None, [0, 0, 0, 1, 0])),
+        Some((Some(0), [0, 0, 2, 0, 1, 0])),
+        Some((Some(-100), [1, 1, 0, 0, 0, 0])),
+        Some((None, [0, 0, 0, 1, 0, 0])),
     ];
     let waits = [2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     let sum = 10_000 + 30_000_000 + 10_001 + 7_200_000_000 + 50_000;
@@ -738,7 +799,7 @@ fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
     });
     // Two seconds stand under the bound of five.
     let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-    let turn = Some((Some(-100), [1, 0, 0, 0, 0]));
+    let turn = Some((Some(-100), [1, 0, 0, 0, 0, 0]));
     assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
 }
 
@@ -922,8 +983,32 @@ fn a_members_sends_stay_in_its_pools_sum_until_they_are_given_back() {
     assert_eq!(read(&pool), (0, 0));
 }
 
-/// Runs `step` between the two words of a load limit's sums, at each read
-/// and at each write of them on this thread, until the case takes it back.
+thread_local! {
+    /// What a case runs between the first two words of a load limit's sums,
+    /// at each read of them and at each write, and between a send's read
+    /// of its table and its adds: it judges inside a restate, restates
+    /// inside a judgment, or lets a member leave under a send.
+    static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set. The step is taken out while it
+/// runs, so a read or a write of its own runs none.
+///
+/// Four places of the source call it under the test gate:
+/// `LoadLimitSums::whole`, `LoadLimitSums::whole_and_sent`,
+/// `LoadLimitSums::restated` and `Admitted::sent_as`. A case reaches the
+/// instant between two words by those calls alone. A hook that every
+/// build kept would cost each judgment and each send a load and a branch.
+pub(super) fn run_the_set_step() {
+    if let Some(mut step) = BETWEEN.with(RefCell::take) {
+        step();
+        BETWEEN.with(|between| *between.borrow_mut() = Some(step));
+    }
+}
+
+/// Runs `step` between the first two words of a load limit's sums, at each
+/// read and at each write of them on this thread, until the case takes it
+/// back.
 fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
@@ -1084,7 +1169,7 @@ fn a_judgment_that_a_restate_overtakes_reads_the_sums_again() {
     assert_eq!(room.first(), (5.0, 10.0, 1));
     // A worker that holds 9 of its 10 joins between the judgment's two
     // reads, as its restate writes it.
-    let (load_limits, mut joins) = (Arc::clone(&room.load_limits), Some((9.0, 10.0)));
+    let (load_limits, mut joins) = (Arc::clone(&room.load_limits), Some((9.0, 10.0, 0.0)));
     between(move || {
         if let Some(part) = joins.take() {
             load_limits.sums[0].restated(&mut None, Some(part));
@@ -1274,7 +1359,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
     );
     // The worker's part reaches its capacity, as its restate writes it,
     // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,
@@ -1308,7 +1393,7 @@ fn a_request_that_finds_its_pool_emptied_has_no_room_ahead_of_the_latch() {
     );
     // The worker's part leaves the sums, as its restate writes it, and no
     // pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), None);
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::WouldHold)
@@ -1358,7 +1443,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_books_nothing() {
     room.load_limits.unbook(part, FIRST);
     // The worker's part reaches its capacity, as its restate writes it,
     // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), Some((4.0, 4.0)));
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,
@@ -1397,8 +1482,8 @@ fn a_request_that_finds_its_pool_emptied_books_nothing() {
     room.load_limits.unbook(part, FIRST);
     // The worker's part leaves both load limits' sums, as its restates write
     // it, and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0)), None);
-    room.load_limits.sums[1].restated(&mut Some((0.0, 4.0)), None);
+    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
+    room.load_limits.sums[1].restated(&mut Some((0.0, 4.0, 0.0)), None);
     assert_eq!(
         room.load_limits.latch.load(Relaxed),
         0,

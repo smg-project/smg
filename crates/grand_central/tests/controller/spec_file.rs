@@ -1,4 +1,4 @@
-//! The policy spec's file source end to end (design 4.6): this package's
+//! The policy spec's file source end to end (design 10.1): this package's
 //! binary started on a spec file laid out as a mounted ConfigMap, on
 //! ephemeral ports, asked for its document by the generated client on the
 //! control listener. A start on a valid file answers its bytes under
@@ -234,6 +234,18 @@ async fn a_swapped_link_under_a_running_replica_is_the_next_generation() {
             "no line {line:?} in {metrics}"
         );
     }
+    // Each of the two families stands once on a controller's page, by its
+    // recorder: the store's engine, which writes the same two names in a
+    // gateway, appends neither here.
+    for family in ["smg_policy_spec_generation", "smg_policy_spec_apply_total"] {
+        let head = format!("# TYPE {family} ");
+        let heads = metrics.lines().filter(|line| line.starts_with(&head));
+        assert_eq!(heads.count(), 1, "{family}: {metrics}");
+    }
+    let gauge = metrics
+        .lines()
+        .filter(|line| line.starts_with("smg_policy_spec_generation "));
+    assert_eq!(gauge.count(), 1, "{metrics}");
 }
 
 /// A dry run on a running replica answers its document's verdict and writes

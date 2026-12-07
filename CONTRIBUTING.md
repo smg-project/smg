@@ -18,9 +18,15 @@ document is the front door. The detailed guides live in the
 
 ## Quick start
 
+If you have write access, clone `git@github.com:smg-project/smg.git` and open PRs
+from a branch in that repository so Claude and Codex can review them. If you
+open a PR from a fork, the bot posts a warning and closes the PR seven days
+later if you still have write access. Other contributors can open PRs from forks.
+
 ```bash
-# 1. Fork on GitHub, then clone your fork
-git clone git@github.com:<your-user>/smg.git
+# 1. Clone the upstream repository if you have write access.
+# If you are contributing from a fork, replace smg-project with your fork owner.
+git clone git@github.com:smg-project/smg.git
 cd smg
 
 # 2. Install toolchain

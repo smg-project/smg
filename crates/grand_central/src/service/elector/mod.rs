@@ -1,4 +1,4 @@
-//! Leader election (design 10): one [`Elector`] over one [`LeaseBackend`],
+//! Leader election (design 10.1): one [`Elector`] over one [`LeaseBackend`],
 //! so a Kubernetes `Lease` and a lease file on one host elect the same way,
 //! and the [`Fence`] a shard thread reads before every decision it sends.
 //!
@@ -169,9 +169,9 @@ pub use kubernetes::{KubernetesLease, TERM_ANNOTATION};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-/// The election's timing, shared by every backend (design 10). The default
-/// is the design's: a duration of 3 s, a renew period of 1 s and a renew
-/// deadline of 2 s.
+/// The election's timing, shared by every backend (`docs/service.md`, "Leader
+/// election"). The default is that page's: a duration of 3 s, a renew period
+/// of 1 s and a renew deadline of 2 s.
 ///
 /// The record gains fields: code outside this crate starts from the default
 /// and assigns what it states otherwise, and a pattern of it ends with `..`.

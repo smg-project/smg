@@ -484,13 +484,18 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
-  Where no page lists one, a pair's lease stays.
+
+- So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
+  Where neither is so, a pair's lease stays.
 
 - On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
 
-- A session that a newer one replaced releases nothing more by the word: it asks ahead of each release, so it ends no lease that the newer one sent.
+- At that word the controller first drops each ticket that it holds of that gateway, so the room that a release frees goes to a request that waits.
+
+- A session that a newer one replaced drops no ticket and releases nothing more by the word.
+  It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.
 
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
@@ -605,9 +610,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
-- A link that holds no such lease and no pin sends no page, and its `Hello` says that it states all it holds (`resume`).
-  Its controller then releases each dispatched side it still holds of that gateway, as expired.
+- A link that holds no such lease and no pin sends no page.
+  Where no request of its host waits on a ticket either, its `Hello` says that it states all it holds (`resume`).
   No `Hello` to a replica without protocol 3 says so.
+
+- At that word its controller drops each ticket that it holds of that gateway, as `client`, and releases each dispatched side, as expired.
+
+- A link that holds a ticket says no word: said over a held request, the word would cost that request its place.
+  It holds a ticket from the read of the answer that names it.
 
 - A link that holds more than 65,536 sides lists none, and no pin.
   Its `Hello` does not say that it states all it holds, so its controller releases nothing.

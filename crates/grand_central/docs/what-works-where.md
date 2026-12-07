@@ -39,27 +39,31 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 |---|---|---|---|---|
 | [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
 | [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
-| `match.priority` | Yes | Yes over gRPC, on a `single` and on a `pd-pair` binding. Over HTTP: not yet proved | Yes | `stating_priorities` |
-| A tenant's highest band, [`tenants`](policy-spec.md#tenants) | Not yet proved | Not yet proved | Yes | `stating_tenants` and `stating_priorities` |
-| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` binding over gRPC. Not yet proved: a `pd-pair` binding over HTTP or beside `override: allowed`, and an `epd` binding. | No | No | `asking_by_placing_calls` |
+| `match.priority` | Yes | Yes on a `single` and on a `pd-pair` binding, over gRPC and over HTTP | Yes | `stating_priorities` |
+| A tenant's highest band, [`tenants`](policy-spec.md#tenants) | Yes on a `single` and on a `pd-pair` binding. On an `epd` binding: not yet proved | Yes over HTTP, on a `single` binding. Over gRPC, and on a `pd-pair` or `epd` binding: not yet proved | Yes | `stating_tenants` and `stating_priorities` |
+| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` or `epd` binding over gRPC. A `pd-pair` binding over HTTP too. Not yet proved: either one beside `override: allowed`. | Not yet proved, on a `single` binding. No on a `pd-pair` or an `epd` binding, and beside `override: allowed`: the controller refuses the spec | Yes, on a `single` binding, by the controller's own index of cache events. No on a `pd-pair` or an `epd` binding, and beside `override: allowed`: it refuses the spec | `asking_by_placing_calls` |
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
-| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
-| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` or `epd` binding at the pair's first decision. A later decode's shadow, and HTTP: not yet proved | Yes | Yes |
-| A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
-| A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: not yet proved | Yes | `stating_tenants` |
-| A canary on a `pd-pair` or `epd` binding | Yes | Yes by `tenants`, over gRPC, at the pair's first decision. A later decode, an encode side's own canary profile, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
+| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant, a header, a prompt size or a priority | Yes | Yes |
+| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC: `single`, `pd-pair` and `epd` bindings. Yes over HTTP: `single` and `pd-pair` bindings. Each side at a pair's first decision. A later decode's shadow: not yet proved | Yes | Yes |
+| A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants` and by a header, over gRPC. By `percent`: not yet proved | Yes | Yes |
+| A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: yes on a `single` and a `pd-pair` binding | Yes | `stating_tenants` |
+| A canary on a `pd-pair` or `epd` binding | Yes | Yes by `percent`, by `tenants` and by a header, over gRPC, at the pair's first decision. A later decode and an encode side's own canary profile: not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
-| An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
-| An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes. With a load limit: `stating_priorities` |
+| An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A band's own queue in an admission's hold, [`bands`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| A band's reserve in an admission's hold, [`reserved_share`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| A band's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| A band's held request that goes ahead of its band's first one, where it fits and the first one does not, [`queue_order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
-| An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events | Yes |
-| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes over gRPC, by admission. Over HTTP and by tenant: not yet proved | Yes | Yes |
-| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | Not yet proved on a `single` binding. No on a `pd-pair` or an `epd` binding: the controller refuses the spec | Yes on a `single` binding. No on a `pd-pair` or an `epd` binding: it refuses the spec | Yes |
+| An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events. A request counts whole under a profile that names no holders, or where its blocks are cut at another size | Yes |
+| That load limit on a `pd-pair` binding's `prefill` or `decode` side | Not yet proved | No | No | Yes |
+| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes on a `single` binding, over gRPC and HTTP, by admission and by tenant. On a `pd-pair` or `epd` binding: not yet proved | Yes | Yes |
+| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | Yes on a `single` binding, by tenant under `enforce`, over gRPC and HTTP. Not yet proved on a `pd-pair` or an `epd` binding | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
 | A spec change without a restart | No | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
@@ -84,6 +88,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 - A canary on an `epd` binding, in a spec with a match on the request.
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
+- A band's queue order other than `fifo` and `first-fit`: the spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.
@@ -91,12 +96,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 ## Not built under a controller
 
-- A rate limit that counts a response's tokens, where the controller decides a prefill-decode pair or an encode request: it charges the prompt alone.
-  The controller counts them for a single request, and a gateway or a library program for its own decisions.
-  [The design's counter](rate-limit.md#the-counter) has the exceptions.
-- A rate limit's budget for one kind of token, for a prefill-decode pair or an encode request.
-  The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` or an `epd` binding names.
-  A gateway alone or a library program runs it.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

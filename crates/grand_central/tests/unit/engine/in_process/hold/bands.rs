@@ -2,16 +2,24 @@
 //! ticket: the entry of an admission's `bands` that names a request's band
 //! states the wait its ticket is told and the cap that sheds the next, and
 //! an entry's reserve keeps its share of every load limit from the bands
-//! under it.
+//! under it, until a ticket of theirs is starved.
+
+use std::time::Duration;
 
 use super::*;
+use crate::engine::{
+    framework::admission::Part,
+    in_process::tickets::{Room, Rooms},
+};
 
 /// A request of a band that an entry names finds the load limit full: its
 /// ticket states the entry's longest wait, and at the entry's cap the
 /// next request of the band is shed under the admission's name, with a
 /// hint of the admission's range. A band that no entry names takes a
 /// ticket still, for the admission's longest wait, until the admission's
-/// cap bounds the tickets of every band together.
+/// cap bounds the tickets of every band together. The entry's refusal is
+/// counted `band-full` while the admission's hold has room, and `full`
+/// where both caps stand reached.
 #[test]
 fn a_band_reads_its_entrys_longest_wait_and_cap() {
     // Two workers of one send each: the load limit's ceiling is two.
@@ -51,7 +59,10 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
         ),
         "the entry holds one ticket: {full:?}"
     );
-    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    // The entry's own cap refused, with room in the admission's three: the
+    // count names that refusal by itself, and `full` stays the admission's.
+    assert_eq!(counted(engine, AdmissionResult::BandFull), 1);
+    assert_eq!(counted(engine, AdmissionResult::Full), 0);
 
     let other = waits(place(-50));
     assert_eq!(other.max_wait_micros, 1_000_000, "the admission's wait");
@@ -65,7 +76,49 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
         })
     );
     assert!(shed, "the admission holds three tickets: {over:?}");
+    // Both caps stand reached now. The band's next refusal is the
+    // admission's: a larger cap of the entry's would not have held it.
+    let both = place(-100).map(|_| ());
+    assert!(matches!(both, Err(Unplaced::Shed { .. })), "{both:?}");
+    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    assert_eq!(counted(engine, AdmissionResult::BandFull), 1);
     drop(fitted);
+}
+
+/// The count of an entry's own cap is told where the admission lists an
+/// entry, a count of zero too, in each band the admission's range holds. A
+/// document that lists none tells no row of it: its counts read as they
+/// did. Neither does the same admission once its mode is `count-only`: it
+/// refuses no request at a cap.
+#[test]
+fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
+    let told = |mode: &str, entries: Vec<Value>| {
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+        let mut document = holding(stock("round_robin"), 1, load_limits, 3);
+        let bands = entries.into_iter().map(serde_json::from_value);
+        let bands: Result<Vec<_>, _> = bands.collect();
+        let batch = document.admissions.get_mut("batch").expect("the admission");
+        batch.mode = serde_json::from_value(json!(mode)).expect("a mode");
+        batch.bands = bands.expect("the entries");
+        let mut rows = Vec::new();
+        hosted(&document).admission_counts(|row| {
+            if row.result == AdmissionResult::BandFull {
+                rows.push((row.band, row.count));
+            }
+        });
+        rows
+    };
+    assert!(told("enforce", Vec::new()).is_empty(), "no entry, no row");
+    let entry = json!({
+        "priority": { "min": -100, "max": -100 },
+        "queue_size": 1,
+        "queue_timeout_ms": 250,
+    });
+    let counting = told("count-only", vec![entry.clone()]);
+    assert!(counting.is_empty(), "no row under count-only: {counting:?}");
+    let listed = told("enforce", vec![entry]);
+    assert!(listed.contains(&(Some(-100), 0)), "{listed:?}");
+    assert!(listed.iter().all(|(_, count)| *count == 0), "{listed:?}");
 }
 
 /// `document`, whose admission `batch` lists one entry: the bands from -10
@@ -131,6 +184,160 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     assert_eq!(held(engine).0, [2.0], "the turn books the ticket's part");
     let placed = place(-100, Some(ticket)).expect("its turn came");
     drop((placed, low));
+}
+
+/// A starved ticket is tried against each load limit's whole ceiling: no
+/// reserve holds it back. A request over its band's ceiling and under the
+/// load limit's fits nowhere by its band's ceiling, so it takes a ticket
+/// while nothing uses the load limit. At its entry's threshold the
+/// upkeep's pass gives it its turn, into the reserve. The next request of
+/// the band finds the load limit crossed for its band, and its ticket
+/// takes the rest of the reserve the same way.
+#[tokio::test]
+async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
+    // One worker of two sends: the load limit's ceiling is two. The bands
+    // from -10 to -1 reserve three quarters of it, so the bands under them
+    // read half a send. The band -100 ages at a tenth of a second.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 3);
+    let entries = json!([
+        { "priority": { "min": -10, "max": -1 }, "reserved_share": 0.75 },
+        { "priority": { "min": -100, "max": -100 }, "starvation_threshold_ms": 100 },
+    ]);
+    let batch = document.admissions.get_mut("batch");
+    batch.expect("the admission").bands = serde_json::from_value(entries).expect("two entries");
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    // A ticket of the band, between an instant ahead of its issue and one
+    // behind it.
+    let issue = || {
+        let ahead = Instant::now();
+        let waits = place(None).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("one send is over its band's ceiling: {waits:?}");
+        };
+        (ticket, ahead, Instant::now())
+    };
+    let age = Duration::from_millis(100);
+
+    // A pass that finds the ticket under its threshold: the reserve stays
+    // free, though nothing uses the load limit.
+    let (first, ahead, behind) = issue();
+    engine.sweep(ahead);
+    assert_eq!(held(engine).0, [0.0], "no turn by its band's ceiling");
+    // Starved, it books under the whole ceiling.
+    engine.sweep(behind + age);
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert_eq!(held(engine).0, [1.0], "into the reserve");
+    let placed = place(Some(first)).expect("its turn came");
+
+    // The use stands over the band's ceiling now, and the next ticket's
+    // turn comes at its threshold all the same.
+    let (next, _, later) = issue();
+    assert_eq!(held(engine).0, [1.0], "crossed for its band");
+    engine.sweep(later + age);
+    assert_eq!(engine.turn(next).await, Turn::Now);
+    assert_eq!(held(engine).0, [2.0], "the rest of the reserve");
+    let taken = place(Some(next)).expect("its turn came");
+    drop((placed, taken));
+}
+
+/// The room's look says what its booking says over real load limits of
+/// each kind that the room's one dispatch tells apart
+/// ([`Room::candidate`], [`Room::book`]): with an entry's reserve over the
+/// part's band and with none, under a load limit that reads a request's
+/// whole prompt and under one that reads its tokens left to prefill. Both
+/// read the reserve: a part that fits the load limit's ceiling and not the
+/// lower band's holds for the entry's own band alone. Both read the size:
+/// a long prompt with few tokens left holds where the load limit reads
+/// those tokens.
+#[test]
+fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
+    // One answer of a fresh room, by the look or by the booking. Two
+    // workers of 1,000 tokens each: the load limit's ceiling is 2,000, and
+    // the bands under a reserve read 1,000 of it. A first request of the
+    // band -5 has the model's list asked, and books 600.
+    let answer = |term: &str, reserves: bool, part: Part, band: i32, look: bool| {
+        let load_limits = json!([{ "used": { term: 1 }, "capacity": 1000 }]);
+        let mut document = holding(stock("round_robin"), 1, load_limits, 3);
+        if reserves {
+            document = reserving(document);
+        }
+        let engine = hosted(&document);
+        let members = PublishedList::new(pool(2));
+        let ids = [7_u32; 600];
+        let prompt = Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let first = engine.place(&PlaceRequest {
+            prompt,
+            ..request(-5, 0, None, lists)
+        });
+        let first = first.expect("room for the first request");
+        assert_eq!(held(engine), (vec![600.0], 1), "{term}");
+        let room = engine.in_force().room("batch", MODEL, FIRST);
+        let room = room.expect("the admission holds the model's requests");
+        let said = if look {
+            Room::candidate(&room, part, FIRST, band)
+        } else {
+            Room::book(&room, part, FIRST, band)
+        };
+        drop(first);
+        said
+    };
+    let part = |tokens, uncached| Part { tokens, uncached };
+    // Three whole prompts, and two long prompts with few tokens left.
+    let parts = [
+        part(300, 300),
+        part(500, 500),
+        part(1500, 1500),
+        part(500, 100),
+        part(1500, 300),
+    ];
+    for term in ["sent.tokens", "sent.uncached_tokens"] {
+        for reserves in [false, true] {
+            for band in [-100, -5] {
+                for part in parts {
+                    let looked = answer(term, reserves, part, band, true);
+                    let booked = answer(term, reserves, part, band, false);
+                    let (tokens, left) = (part.tokens, part.uncached);
+                    assert_eq!(
+                        looked, booked,
+                        "{term}, reserve {reserves}, band {band}: {tokens} with {left} left"
+                    );
+                }
+            }
+        }
+    }
+    for look in [true, false] {
+        // The reserve: 600 and 500 are over the lower band's 1,000 alone.
+        let whole = part(500, 500);
+        assert!(!answer("sent.tokens", true, whole, -100, look), "{look}");
+        assert!(answer("sent.tokens", true, whole, -5, look), "{look}");
+        assert!(answer("sent.tokens", false, whole, -100, look), "{look}");
+        // The size: 600 and 1,500 are over 2,000, and 600 and 300 are not.
+        let long = part(1500, 300);
+        assert!(!answer("sent.tokens", false, long, -5, look), "{look}");
+        assert!(
+            answer("sent.uncached_tokens", false, long, -5, look),
+            "{look}"
+        );
+        // Both at once: 900 tokens left fit the lower band's 1,000.
+        assert!(
+            answer("sent.uncached_tokens", true, long, -100, look),
+            "{look}"
+        );
+        assert!(
+            !answer("sent.uncached_tokens", true, part(1500, 500), -100, look),
+            "{look}"
+        );
+    }
 }
 
 /// Under `count-only` a reserve holds nothing and is counted: a request of

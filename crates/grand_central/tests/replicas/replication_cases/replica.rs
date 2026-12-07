@@ -484,8 +484,8 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     );
     apart.stop().await;
 
-    // One that follows its leader passes them once its first frame is
-    // applied, and says so on its metrics page.
+    // One that follows its leader passes them once a frame leaves it at
+    // its leader's head, and says so on its metrics page.
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
     let (status, body) = http_get(standby.admin, "/readiness")

@@ -61,7 +61,10 @@ pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
                 // The answers of an admission that holds requests.
-                AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {}
+                AdmissionResult::Held
+                | AdmissionResult::Full
+                | AdmissionResult::Closed
+                | AdmissionResult::BandFull => {}
             }
         }
     });
@@ -274,7 +277,7 @@ fn an_encode_request_is_charged_at_its_first_decision() {
 /// none. One with no room counts the request as one it would refuse, and
 /// the request is placed all the same, with an item as with none.
 #[test]
-fn a_limit_under_log_only_counts_an_encode_request_and_places_it() {
+fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     let engine = admitting(
         by_turns(),

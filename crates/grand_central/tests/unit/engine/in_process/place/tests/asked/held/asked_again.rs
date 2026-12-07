@@ -246,3 +246,79 @@ async fn a_session_that_stood_behind_a_refusal_ends_the_next_wait_at_once() {
     let sent = host.frame(&mut peer, &again);
     assert_eq!(sent.ticket, Some(TICKET), "the ask states the ticket");
 }
+
+/// Whether the hello that opens the peer's session says that it states
+/// all its link holds (`Hello.resume`).
+async fn says_all(peer: &mut Peer) -> bool {
+    match report(peer).await {
+        Frame::Hello(hello) => hello.resume,
+        other => panic!("the first frame is the hello: {other:?}"),
+    }
+}
+
+/// A hello says that it states all its link holds only where no request
+/// of the host waits on a ticket. A hello counts no ticket, and behind
+/// that word its controller drops the tickets it holds of the gateway:
+/// said over a held request, the word would cost that request its place.
+/// A link that holds nothing says it. With a request on a ticket the next
+/// session's hello says none, and the one after the host gave the ticket
+/// up says it again.
+#[tokio::test(start_paused = true)]
+async fn a_hello_states_all_only_where_no_request_waits_on_a_ticket() {
+    let mut peer = Peer::speaking(8, 3);
+    assert!(says_all(&mut peer).await, "a link that holds nothing");
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(!says_all(&mut peer).await, "a request waits on a ticket");
+
+    host.engine.give_up(ticket, ReleaseReason::ClientGone);
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(says_all(&mut peer).await, "the host gave the ticket up");
+}
+
+/// A request has its queue's ticket from the read of the answer, ahead of
+/// the second half of its call. A session that ends and opens again
+/// between the two halves says no such word in its hello: said there, it
+/// would have the controller drop the ticket that the second half files
+/// its waiter under. The second half then holds the request on that
+/// ticket. An asker that leaves between the halves gives its ticket up,
+/// and the hello behind that says the word again. A session that opens
+/// behind the queue's own wait says no word either, while the asker has
+/// not placed its answer: its controller can hold the ticket still.
+#[tokio::test(start_paused = true)]
+async fn a_hello_between_the_two_halves_of_an_ask_says_no_word_over_its_queue() {
+    let mut peer = Peer::speaking(8, 3);
+    assert!(says_all(&mut peer).await, "a link that holds nothing");
+    let host = Host::of(holding(false), 2, &peer);
+    let request = host.request();
+
+    let (_, asked) = host.asked(&mut peer, &request, queued(TICKET)).await;
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(!says_all(&mut peer).await, "its queue is not placed yet");
+    let answered = asked.place(&request).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("the host holds requests: {answered:?}");
+    };
+    assert_eq!(ticket.id, TICKET, "the ticket its controller kept");
+    host.engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    let (_, asked) = host.asked(&mut peer, &request, queued(TICKET + 1)).await;
+    drop(asked);
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(says_all(&mut peer).await, "its asker gave the ticket up");
+
+    // Behind the queue's own wait too: a turn told inside that wait
+    // stands at the controller still.
+    let (_, asked) = host.asked(&mut peer, &request, queued(TICKET + 2)).await;
+    tokio::time::advance(LEFT).await;
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(!says_all(&mut peer).await, "its turn may stand still");
+    drop(asked);
+}

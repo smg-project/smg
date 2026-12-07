@@ -411,6 +411,78 @@ fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
     );
 }
 
+/// A processor whose outputs carry the source index of each frame: it refuses
+/// a clip handed no sampling and keeps the indices it was handed.
+struct NeedsSampling(std::sync::Mutex<Vec<usize>>);
+
+impl VisionPreProcessor for NeedsSampling {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "needs-sampling"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+    fn preprocess_video_rgb_sampled(
+        &self,
+        frames: &[llm_multimodal::RgbFrameRef<'_>],
+        _: &VideoClipOptions,
+        sampling: Option<&VideoSamplingInfo>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let sampling =
+            sampling.ok_or_else(|| TransformError::ShapeError("no sampling".to_string()))?;
+        self.0
+            .lock()
+            .expect("indices")
+            .clone_from(&sampling.frame_indices);
+        Ok(PreprocessedEncoderInputs::new(
+            ndarray::Array2::<f32>::zeros((frames.len(), 1)),
+            vec![1; frames.len()],
+            vec![(1, 1); frames.len()],
+        ))
+    }
+}
+
+#[test]
+fn a_clip_hands_the_sampling_its_decoder_reported_to_the_processor() {
+    let frame = |offset| llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(
+            Bytes::from_static(&[0; 6]),
+            vec![frame(0), frame(3)],
+        ),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    )
+    .with_sampling(Some(VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: vec![0, 15],
+    }));
+
+    let processor = NeedsSampling(std::sync::Mutex::new(Vec::new()));
+
+    preprocess_clip(&processor, &video).expect("answered");
+
+    assert_eq!(*processor.0.lock().expect("indices"), vec![0, 15]);
+}
+
 #[test]
 fn decoded_video_sample_fps_overrides_processor_default() {
     let video = VideoClip::new_with_sample_fps(

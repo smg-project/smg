@@ -18,9 +18,9 @@ use smg_worker::health::overload::{
     OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS,
 };
 
+use super::replication::election::{ElectionConfig, LeasePlace};
 #[cfg(feature = "discovery")]
-pub use super::discovery::DiscoverySettings;
-use super::election::{ElectionConfig, LeasePlace};
+pub use super::workers::discovery::DiscoverySettings;
 use crate::service::elector::ElectError;
 
 /// Worker discovery's settings in a build without the `discovery` feature:

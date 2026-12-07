@@ -66,8 +66,6 @@ mod build;
 mod strict;
 mod values;
 
-use std::collections::BTreeMap;
-
 use openai_protocol::common::Tool;
 use serde_json::{Map, Value};
 
@@ -75,7 +73,9 @@ use self::{
     build::{Build, Json, Length, Tree},
     values::{Kind, Root, Source, ValueOption},
 };
-use super::{json_len, Bound, Grammar};
+#[cfg(test)]
+use super::schema::REQUIRED_COMPARED;
+use super::{json_len, schema::Required, Bound, Grammar};
 use crate::{
     format::{CallSyntax, Emits, Format, Whitespace},
     markers::Piece,
@@ -1185,39 +1185,6 @@ struct Parameter<N> {
     required: bool,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The required names compared to tell whether a declared parameter is required, for a test
-    /// to count.
-    static REQUIRED_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The names a parameters schema's `required` list holds, each once and sorted, so whether a
-/// declared parameter is required is one search of those names: a list that names a parameter
-/// many times is read once, not once for every declared parameter.
-struct Required<'a>(Vec<&'a str>);
-
-impl<'a> From<Vec<&'a str>> for Required<'a> {
-    fn from(mut names: Vec<&'a str>) -> Self {
-        names.sort_unstable();
-        names.dedup();
-        Self(names)
-    }
-}
-
-impl Required<'_> {
-    /// Whether the list names `key`.
-    fn holds(&self, key: &str) -> bool {
-        self.0
-            .binary_search_by(|name| {
-                #[cfg(test)]
-                REQUIRED_COMPARED.with(|compared| compared.set(compared.get() + 1));
-                name.cmp(&key)
-            })
-            .is_ok()
-    }
-}
-
 /// Arguments whose every value ends with its close.
 fn closed<B: Build>(
     b: &B,
@@ -1379,11 +1346,15 @@ fn one_of<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
 /// name's rest (`t`, one rule for every node, the close at its end), a character that follows a
 /// name further, or, where no name ends, the close. The close inside the name's own rules lets
 /// the engine tell a token that ends the name and opens the close without looking past the
-/// grammar, which keeps the mask of each token in the name a few microseconds.
+/// grammar, which keeps the mask of each token in the name a few microseconds. The trie is one
+/// vector whose nodes stand in the order of their rules, so writing the rules and dropping the
+/// trie take the same stack for a name of any length.
 fn other_names(names: &[&str], close: &str) -> String {
+    /// A node of the trie: the characters that follow it, in order, each with the index of its
+    /// node, and whether a name ends here.
     #[derive(Default)]
     struct Node {
-        children: BTreeMap<char, Node>,
+        children: Vec<(char, usize)>,
         end: bool,
     }
 
@@ -1401,44 +1372,49 @@ fn other_names(names: &[&str], close: &str) -> String {
         format!("\"{text}\"")
     }
 
-    /// The rule of `node` and, after it, those of the nodes under it; `first` for the root, where
-    /// a name has not started yet.
-    fn rules(node: &Node, first: bool, close: &str, out: &mut Vec<String>) -> usize {
-        let at = out.len();
-        out.push(String::new());
-        let others: String = node
-            .children
-            .keys()
-            .map(|&c| escaped(c, r"\]^-["))
-            .collect();
-        let mut branches = vec![format!("[^{NAME_STOPS}{others}] t")];
-        for (&c, child) in &node.children {
-            let child = rules(child, false, close, out);
-            branches.push(format!("{} n{child}", string(&c.to_string())));
-        }
-        if !first && !node.end {
-            branches.push(close.to_string());
-        }
-        out[at] = format!("n{at} ::= {}", branches.join(" | "));
-        at
-    }
-
-    let mut root = Node::default();
-    for name in names {
-        let mut node = &mut root;
+    // Taken in order, each name parts from the one before it at a character greater than the
+    // last child of the node where they part, so the nodes it adds go at the end of the trie and
+    // at the end of that node's children: the trie stands in the order the rules number it (a
+    // node, then the nodes under it, child by child) and a name follows only last children.
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    let mut trie = vec![Node::default()];
+    for name in sorted {
+        let mut at = 0;
         for c in name.chars() {
-            node = node.children.entry(c).or_default();
+            at = match trie[at].children.last() {
+                Some(&(last, child)) if last == c => child,
+                _ => {
+                    let child = trie.len();
+                    trie[at].children.push((c, child));
+                    trie.push(Node::default());
+                    child
+                }
+            };
         }
-        node.end = true;
+        trie[at].end = true;
     }
     let close = string(close);
     let mut out = vec![
         "root ::= n0".to_string(),
         format!("t ::= [^{NAME_STOPS}]* {close}"),
     ];
-    let mut nodes = Vec::new();
-    rules(&root, true, &close, &mut nodes);
-    out.extend(nodes);
+    // The rule of each node; the root's has no close, as a name has not started there.
+    for (at, node) in trie.iter().enumerate() {
+        let others: String = node
+            .children
+            .iter()
+            .map(|&(c, _)| escaped(c, r"\]^-["))
+            .collect();
+        let mut branches = vec![format!("[^{NAME_STOPS}{others}] t")];
+        for &(c, child) in &node.children {
+            branches.push(format!("{} n{child}", string(&c.to_string())));
+        }
+        if at > 0 && !node.end {
+            branches.push(close.clone());
+        }
+        out.push(format!("n{at} ::= {}", branches.join(" | ")));
+    }
     out.join("\n")
 }
 

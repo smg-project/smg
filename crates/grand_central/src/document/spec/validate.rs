@@ -674,7 +674,8 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
 /// ([`Engine::match_requests`]). A range's bound left out stands at the end
 /// of its numbers. A field this build does not hold is noted by its path
 /// and asks nothing: the tenant and the band under a host that states
-/// neither, and the estimate under a host that takes none.
+/// neither, and the estimate under a host that takes none of a request of
+/// the binding's plan ([`Stated::estimates_under`]).
 fn check_matcher(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -722,9 +723,11 @@ fn check_matcher(
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
         // The engine's own placing calls take the estimate, of a request
         // over any lists, and their catalog says so
-        // (`StageRegistry::asking_by_placing_calls`). Under any other host
-        // no request states one: the field is refused under every plan.
-        if cx.stated.estimates {
+        // (`StageRegistry::asking_by_placing_calls`). A host whose requests
+        // are made of frames takes it of a single request's frame alone.
+        // Under any other host no request states one: the field is
+        // refused under every plan.
+        if cx.stated.estimates_under(b.plan.unwrap_or_default()) {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
         } else {
@@ -803,6 +806,11 @@ struct Stated {
     /// placing calls take themselves
     /// (`StageRegistry::estimating_uncached_tokens`).
     estimates: bool,
+    /// Whether the host's requests are made of frames
+    /// ([`StageRegistry::states_places_by_frames`]). Such a host takes the
+    /// estimate where it decides a frame, and of a single request's frame
+    /// alone ([`Self::estimates_under`]).
+    by_frames: bool,
 }
 
 impl Stated {
@@ -812,7 +820,17 @@ impl Stated {
             tenants: catalog.states_tenants(),
             priorities: catalog.states_priorities(),
             estimates: catalog.estimates_uncached_tokens(),
+            by_frames: catalog.states_places_by_frames(),
         }
+    }
+
+    /// Whether the host takes the estimate of a request that a binding of
+    /// `plan` takes. The placing calls take it of a request over any
+    /// lists. A host whose requests are made of frames takes it of a
+    /// single request alone: no pair's frame and no encode request's is
+    /// estimated where it is decided.
+    fn estimates_under(self, plan: PlanName) -> bool {
+        self.estimates && (!self.by_frames || plan == PlanName::Single)
     }
 }
 
@@ -887,7 +905,8 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
         let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        let estimate = stated.estimates && m.uncached_tokens.is_some();
+        let plan = binding.plan.unwrap_or_default();
+        let estimate = stated.estimates_under(plan) && m.uncached_tokens.is_some();
         m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
 }
@@ -1550,6 +1569,168 @@ fn check_keys_alike(
         }
     }
     Ok(())
+}
+
+/// What this build lacks where two bindings that a request's estimated
+/// uncached tokens tell apart differ, under a host whose requests are made
+/// of frames ([`check_estimated_alike`]): as a refusal prints it behind
+/// the path of the later binding's field. The last is said of one binding,
+/// behind the path of its `override`.
+const KEY_BY_ESTIMATE: &str = "a key chosen by a request's estimated uncached tokens";
+const RING_BY_ESTIMATE: &str =
+    "a reading of a hash ring chosen by a request's estimated uncached tokens";
+const NAME_BESIDE_AN_ESTIMATE: &str =
+    "a profile that a request names where its estimated uncached tokens choose its binding";
+
+/// Holds the bindings that a request's estimated uncached tokens tell
+/// apart to what a frame states of its request, under a host whose
+/// requests are made of frames
+/// ([`StageRegistry::states_places_by_frames`]). No frame carries an
+/// estimate: such a host takes it where it decides the frame. The frame
+/// was made where none was taken, or another one. Its key, its places on
+/// the ring and the profile it names were read there, off the binding that
+/// the request's whole prompt finds.
+///
+/// Two bindings stand so where the earlier matches by the estimate and one
+/// request can be taken by both ([`BesideAPair::share_a_request`]): a
+/// request that the earlier takes at one end goes on to the later at the
+/// other. The two name the same sources of a key
+/// ([`KeySources::of_binding`]), and their profiles read a hash ring alike
+/// or not at all ([`RingRead::alike`]). Two that differ are refused by the
+/// later binding's field, with the place of the earlier one, as a pair's
+/// field that differs is ([`check_pairs_alike`]).
+///
+/// Neither lets a request name its profile (`override: allowed`). The
+/// document held for a name is found by the binding that the whole prompt
+/// finds, and the request would be decided by the profile of another. The
+/// binding that says the word is refused by the word's own path.
+///
+/// A request's whole prompt may find no binding at all, where the earlier
+/// one states an upper end of the estimate and no binding takes what it
+/// leaves. That end is held alike too ([`check_estimated_alone`]).
+///
+/// `document`'s bindings stand place for place with the built ones
+/// `beside` asks and with `asked`, what each asks of a request. `rings`
+/// holds how each profile reads a ring, by its place, and `positions` each
+/// profile's place by its name.
+///
+/// Each two such bindings name one profile each: the earlier is of the
+/// plan `single`, the one plan whose match by the estimate such a host
+/// takes ([`Stated::estimates_under`]), and two bindings that share a
+/// request state one plan ([`check_pairs_alike`]).
+fn check_estimated_alike(
+    document: &PolicySpec,
+    positions: &BTreeMap<&str, u16>,
+    beside: &BesideAPair<'_>,
+    asked: &[RequestMatch],
+    rings: &[Option<RingRead>],
+) -> Result<(), SpecError> {
+    let specs = &document.bindings;
+    let named = |at: usize, binding: &BindingSpec| {
+        let allowed = binding.profile_override == Override::Allowed;
+        allowed.then(|| SpecError::NotInBuild {
+            path: format!("bindings[{at}].override"),
+            what: NAME_BESIDE_AN_ESTIMATE,
+        })
+    };
+    // How the profile of a name reads a ring, where it reads one.
+    let ring = |name: &String| {
+        let place = positions.get(name.as_str()).copied();
+        place.and_then(|place| rings.get(usize::from(place))?.as_ref())
+    };
+    for (first, earlier) in specs.iter().enumerate() {
+        let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
+            continue;
+        };
+        if let Some(refused) = named(first, earlier) {
+            return Err(refused);
+        }
+        let own = KeySources::of_binding(earlier, &document.view);
+        // The end where no binding takes the request states no key and no
+        // place on a ring.
+        if most != u32::MAX && beside.leaves_to_none(first) {
+            let reads_ring = |name: &String| ring(name).is_some();
+            check_estimated_alone(first, earlier, own.is_some(), reads_ring)?;
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach_of_a_request(first).min(specs.len() - 1);
+        let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
+        for (second, later) in behind {
+            if !beside.share_a_request(first, second) {
+                continue;
+            }
+            if let Some(refused) = named(second, later) {
+                return Err(refused);
+            }
+            let at = At::new(format!("bindings[{second}]"));
+            let differs = |path, what| {
+                let other = first;
+                Err(SpecError::NotAlikeInBuild { path, what, other })
+            };
+            if own != KeySources::of_binding(later, &document.view) {
+                let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
+                let field = if keyed { "routing_key" } else { "sessions" };
+                return differs(at.field(field), KEY_BY_ESTIMATE);
+            }
+            let (Some((one, _)), Some((other, field))) = (own_profile(earlier), own_profile(later))
+            else {
+                continue;
+            };
+            let alike = match (ring(one), ring(other)) {
+                (None, None) => true,
+                (Some(one), Some(other)) => one.alike(other),
+                _ => false,
+            };
+            if one != other && !alike {
+                return differs(at.field(field), RING_BY_ESTIMATE);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`check_estimated_alike`] at the end where no binding takes the
+/// request. The binding at `first` states an upper end of the estimate
+/// (`max`), and no binding takes every request that it leaves
+/// ([`BesideAPair::leaves_to_none`]). A request whose whole prompt lies
+/// over that end takes no binding where its frame is made, so the frame
+/// states no key and no place on a ring. The estimate may still give the
+/// request to this binding. So such a binding names no source of a key
+/// (`keyed`), and its profile reads no hash ring (`reads_ring`). One that
+/// does is refused by its own field.
+fn check_estimated_alone(
+    first: usize,
+    binding: &BindingSpec,
+    keyed: bool,
+    reads_ring: impl Fn(&String) -> bool,
+) -> Result<(), SpecError> {
+    let at = At::new(format!("bindings[{first}]"));
+    let lost = |path, what| Err(SpecError::NotInBuild { path, what });
+    if keyed {
+        let field = if binding.routing_key.is_some() {
+            "routing_key"
+        } else {
+            "sessions"
+        };
+        return lost(at.field(field), KEY_BY_ESTIMATE);
+    }
+    match own_profile(binding) {
+        Some((name, field)) if reads_ring(name) => lost(at.field(field), RING_BY_ESTIMATE),
+        _ => Ok(()),
+    }
+}
+
+/// The profile of a binding of one profile, by its name, with the field
+/// that names it: `profile`, or `profiles.single`. `None` for a binding of
+/// a plan of several sides.
+fn own_profile(b: &BindingSpec) -> Option<(&String, &'static str)> {
+    match &b.profile {
+        Some(name) => Some((name, "profile")),
+        None => {
+            let named = b.profiles.get("single");
+            named.map(|name| (name, "profiles.single"))
+        }
+    }
 }
 
 /// A binding's overload block names no number, with its switch on or off:
@@ -2737,6 +2918,13 @@ impl PolicySpec {
             // each binding's own sources, so its bindings may name two keys.
             if !catalog.keys_by_binding() {
                 check_keys_alike(&self.view, &self.bindings, &beside)?;
+            }
+            // A host whose requests are made of frames takes the estimate
+            // where it decides a frame, and the frame was made where none
+            // was taken. So the bindings that the estimate tells apart
+            // state alike what a frame states of its request.
+            if catalog.states_places_by_frames() {
+                check_estimated_alike(self, &positions, &beside, &asked, &rings)?;
             }
         }
         check_admissions_alike(

@@ -318,6 +318,9 @@ impl InProcess {
         if file.closed {
             drop(file);
             gone(link, id);
+            // The close's shed is this host's own answer, and is counted
+            // as one.
+            self.count_shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
             return Unplaced::Shed {
                 reason: ShedReason::PolicyDeclined,
                 emptied_by: ADMISSION_CLOSED,
@@ -464,7 +467,7 @@ impl InProcess {
     ///
     /// The host's own engine counts the ticket whole, by the calls that
     /// count its own file's tickets. Among the requests it is `held` at
-    /// this mint, and `full` or `closed` where the request is shed here.
+    /// this mint, and `full`, `band-full` or `closed` where it is shed here.
     /// Among the tickets it has one end, with its wait ([`Own`],
     /// [`ended`]). The gauge reads the count the cap bounds
     /// ([`Self::asked_waiting`]). Its controller counts the request once
@@ -533,16 +536,23 @@ impl InProcess {
             let minted = file.held.values().filter_map(|held| held.own.as_ref());
             waiting >= u32::from(entry.queue_size) && minted.filter(theirs).take(cap).count() >= cap
         });
+        // One refusal under either cap. The count says which refused: the
+        // admission's, or the entry's own while the admission's had room.
         let refused = if file.closed {
             Some((Judged::Closed, ShedReason::PolicyDeclined, ADMISSION_CLOSED))
-        } else if waiting >= u32::from(terms.queue_size) || full_entry {
+        } else if waiting >= u32::from(terms.queue_size) {
             Some((Judged::Full, ShedReason::FlowLimit, ADMISSION))
+        } else if full_entry {
+            Some((Judged::BandFull, ShedReason::FlowLimit, ADMISSION))
         } else {
             None
         };
         if let Some((judged, reason, emptied_by)) = refused {
             drop(file);
             admitted.judged(admission, request.priority, judged);
+            // The host refuses its own ticket here: the shed is its own
+            // answer, and is counted as one.
+            self.count_shed(reason, emptied_by);
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,

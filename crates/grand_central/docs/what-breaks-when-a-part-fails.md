@@ -119,7 +119,8 @@ This table says what each section of this page means for such a gateway:
 - The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
 - A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing.
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
-- So in the minute that a budget takes to refill, a tenant can spend three budgets: the old run's, the gateways' own by `share`, and the new run's.
+- So in the minute that a budget takes to refill, a tenant can spend five budgets.
+- A full counter and that minute's refill are two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
 
 ## The leader changes
 
@@ -160,7 +161,7 @@ What a new leader does not keep:
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 
-In the minute that a budget takes to refill, a tenant can spend three budgets: the old leader's, the gateways' own by `share`, and the new leader's.
+In the minute that a budget takes to refill, a tenant can spend five budgets, as [after a restart](#the-controller-restarts).
 
 A *pair* is a request that two workers serve together: one reads the prompt (prefill), and another writes the answer (decode).
 Under `plans.pd-pair.decode: after-prefill`, a pair's decode worker is picked a second time once its prefill has answered: [Pick the decode after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill) has the rules.
@@ -193,11 +194,13 @@ A client's retry carries no mark, and counts as a second request.
 - At shutdown, a gateway stays connected to its controller until its requests in flight have reported their ends.
 - At its shutdown, each [held request](#a-held-request) that waits at the gateway gets 503 with the code `server_shutting_down`.
 - A gateway that crashes reports no ends, so the controller still counts its requests in flight on their workers.
-- It stops counting them 10 seconds after that stream of reports ended, unless the gateway connects again within that time.
-- A gateway gives its controller a name: the value of `HOSTNAME`, a dash and its listen port.
+- A gateway gives its controller a name: the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
+- The controller stops counting those requests 10 seconds after that stream of reports ended, unless a gateway connects again under that name within that time.
 - A gateway process that starts again under that name within that time has none of the old process's requests: at its first connection the controller stops counting those at once.
 - That time can run to 20 seconds where the controller has not yet closed an earlier stream of reports from that gateway.
 - A change of leader starts that time anew.
+- With no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
+  [Watch it](watch-it.md#under-a-controller) lists the other cases of a random name, and the log line that shows a gateway's name.
 - When the controller stops counting a gateway's requests, it also drops that gateway's held requests, and forgets which workers the gateway's own breakers shut out.
 
 ## A held request
@@ -324,5 +327,5 @@ A plugin named in a live profile and in a shadow profile has one breaker, so the
 
 - A gateway that refuses a spec from its controller logs a warning: `a pushed policy spec is refused: the spec in force stays`, with the reason and the spec's *generation*, its number.
 - The controller logs a warning too: `a gateway refused a pushed policy spec: its own engine keeps the spec it ran before`, with the gateway's name, the generation and the reason.
-- The controller's `GetPolicySpec` call lists the last answer of each connected gateway, and no series counts a refusal.
+- The controller's `GetPolicySpec` call lists the last answer of each connected gateway, and that gateway's own `smg_policy_spec_apply_total{result="rejected"}` counts each push it refuses.
 - What to do: read the reason, then change the spec, or that gateway's flags or build, until the gateway accepts it.

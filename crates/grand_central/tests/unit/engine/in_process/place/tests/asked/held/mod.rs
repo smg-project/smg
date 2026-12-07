@@ -23,6 +23,7 @@ use crate::{
     engine::{
         decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
+        in_process::sheds::tests::rows as shed_rows,
         Refusal, RequestHold,
     },
     service::proto::controller_frame,
@@ -571,7 +572,9 @@ async fn a_queue_of_no_controllers_number_leaves_the_stated_ticket_to_the_upkeep
 /// hint, and gives it up by name. It does so once: a host that then gives
 /// it up says no second word. A ticket whose turn came stands. Behind the
 /// close a queue is given up at once, and its request reads the close's
-/// shed. The line the close writes counts the tickets it ended.
+/// shed. The line the close writes counts the tickets it ended. The shed
+/// is the host's own answer, and its page counts it once among the
+/// refusals. A ticket the close ended is no row there.
 #[tokio::test(start_paused = true)]
 async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
     let mut peer = Peer::speaking(8, 3);
@@ -596,6 +599,7 @@ async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
     host.engine.give_up(left, ReleaseReason::ClientGone);
     assert_eq!(host.engine.turn(at_turn).await, Turn::Now);
     assert!(silent(&mut peer), "a ticket at its turn stands");
+    assert!(shed_rows(host.engine).is_empty(), "an ended ticket");
 
     let (_, asked) = host.asked(&mut peer, &request, queued(TICKET + 2)).await;
     let declined = Unplaced::Shed {
@@ -605,6 +609,8 @@ async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
         side: None,
     };
     assert_eq!(asked.place(&request).err(), Some(declined));
+    let shed = r#"smg_policy_sheds_total{reason="policy-declined",name="admission-closed"} 1"#;
+    assert_eq!(shed_rows(host.engine), [shed]);
     assert_eq!(
         report(&mut peer).await,
         given_up(TICKET + 2, Reason::Abandoned)
@@ -756,7 +762,9 @@ async fn each_ask_says_whether_its_host_holds_requests() {
 }
 
 /// A controller's shed at an admission's cap reads its name at the host,
-/// with the reason and the retry hint the controller stated.
+/// with the reason and the retry hint the controller stated. The host
+/// counts nothing for it among its refusals: its controller decided the
+/// shed, and counts it on its own page.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_shed_at_an_admissions_cap_reads_its_name() {
     let mut peer = Peer::new(2);
@@ -771,6 +779,7 @@ async fn a_controllers_shed_at_an_admissions_cap_reads_its_name() {
         side: None,
     };
     assert_eq!(asked.place(&host.request()).err(), Some(answer));
+    assert!(shed_rows(host.engine).is_empty(), "the controller's shed");
 }
 
 /// The upkeep drops a ticket nobody waited on, a lease's dispatch

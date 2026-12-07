@@ -747,7 +747,7 @@ impl Buffers {
     fn output(self, len: usize) -> Vec<u8> {
         match self {
             Self::Fresh => plain_buffer(len),
-            Self::Pooled => buffer_pool::take(len),
+            Self::Pooled => buffer_pool::take_kept(len),
         }
     }
 
@@ -8991,6 +8991,27 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    /// A pooled pass's output under the pool's smallest class is a kept
+    /// buffer of the lowest class: handed back, it is the buffer the next
+    /// output of that length takes.
+    #[test]
+    fn a_short_pooled_output_is_taken_again_once_handed_back() {
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let len = 64 * 64 * 3;
+            let first = Buffers::Pooled.output(len);
+            assert_eq!(
+                (first.len(), first.capacity()),
+                (len, buffer_pool::SMALLEST)
+            );
+            let address = first.as_ptr();
+            buffer_pool::recycle(first);
+            assert_eq!(MINE.held(), buffer_pool::SMALLEST);
+            let second = Buffers::Pooled.output(len);
+            assert_eq!(second.as_ptr(), address);
+        });
     }
 }
 

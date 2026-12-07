@@ -36,12 +36,13 @@ type LoadLimit<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
 
 /// The tickets of `admission` as the engine tells them where none ended:
 /// each of `bands` at zero, the contract's four by number and the others
-/// as `None`, and no wait.
+/// as `None`, and no wait. Its document states no age.
 fn no_ticket<'a>(admission: &'a str, bands: &[Option<i32>]) -> TicketCounts<'a> {
     let places = [Some(200), Some(100), Some(0), Some(-100), None];
     TicketCounts {
         admission,
-        ended: places.map(|band| bands.contains(&band).then_some((band, [0; 5]))),
+        ages: false,
+        ended: places.map(|band| bands.contains(&band).then_some((band, [0; 6]))),
         waits: [0; 13],
         waited_micros: 0,
     }
@@ -202,7 +203,7 @@ fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
         count("low", Some(0), AdmissionResult::Closed, 1),
     ];
     let tickets = TicketCounts {
-        ended: [None, None, Some((Some(0), [4, 2, 1, 3, 1])), None, None],
+        ended: [None, None, Some((Some(0), [4, 2, 1, 3, 1, 0])), None, None],
         waits: [3, 0, 2, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1],
         waited_micros: 1_234_567_000,
         ..no_ticket("low", &[])
@@ -238,6 +239,65 @@ fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
     let wait: Vec<String> = buckets.chain(last.map(str::to_owned)).collect();
     assert_eq!(rows[10..], wait);
     assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+}
+
+/// The end `aged` is an ageing admission's: one whose entries of `bands`
+/// state a threshold writes it behind the five others, a zero too. An
+/// admission that states no such word writes its five ends as it did,
+/// and the sixth only where its name counted an aged ticket under an
+/// earlier document.
+#[test]
+fn the_end_aged_is_written_for_an_admission_that_ages() {
+    let ends = |tickets: TicketCounts<'_>| -> Vec<String> {
+        let told = page(&[], &[(tickets, 0)], &[]);
+        let own = |row: &&str| row.starts_with("smg_policy_admission_tickets_total");
+        let own = rows(&told).into_iter().filter(own);
+        own.map(str::to_owned).collect()
+    };
+    let aged = |count: u64| {
+        format!("smg_policy_admission_tickets_total{{admission=\"low\",band=\"0\",end=\"aged\"}} {count}")
+    };
+    let plain = no_ticket("low", &[Some(0)]);
+    let unaged = ends(plain);
+    assert_eq!(
+        unaged.len(),
+        5,
+        "no row is new without the word: {unaged:?}"
+    );
+    assert!(unaged.iter().all(|row| !row.contains("aged")), "{unaged:?}");
+
+    let ageing = ends(TicketCounts {
+        ages: true,
+        ..plain
+    });
+    assert_eq!(ageing[..5], unaged[..], "the five ends stand as they stood");
+    assert_eq!(ageing[5..], [aged(0)]);
+
+    let counted = ends(TicketCounts {
+        ended: [None, None, Some((Some(0), [0, 0, 0, 0, 0, 2])), None, None],
+        ..plain
+    });
+    assert_eq!(counted[5..], [aged(2)], "a name keeps what it counted");
+}
+
+/// A request shed at its entry's own cap is written under a name of its
+/// own, `band-full`, behind the rows of the other answers.
+#[test]
+fn an_entrys_own_cap_is_written_band_full() {
+    let counts = [
+        count("low", Some(0), AdmissionResult::Full, 2),
+        count("low", Some(0), AdmissionResult::Closed, 1),
+        count("low", Some(0), AdmissionResult::BandFull, 3),
+    ];
+    let told = page(&counts, &[], &[]);
+    assert_eq!(
+        rows(&told),
+        [
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"full\"} 2",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"closed\"} 1",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"band-full\"} 3",
+        ]
+    );
 }
 
 /// Each bound of the wait is labelled by the seconds the engine counts
@@ -303,4 +363,38 @@ fn a_label_value_is_escaped() {
         ]
     );
     assert_eq!(escaped("plain-model"), "plain-model");
+}
+
+/// The family of the sheds holds its two head lines and a row for each
+/// count told: the reason in lower case, one word for each of the five, and
+/// the name as the shed states it, escaped as any label's value. With no
+/// count told nothing is written.
+#[test]
+fn the_sheds_are_told_by_their_reason_in_lower_case_and_by_their_name() {
+    let mut page = String::from("an earlier line\n");
+    Engine::render_sheds(&[], &mut page);
+    assert_eq!(page, "an earlier line\n", "no count told");
+    let sheds = [
+        (ShedReason::Saturated, "has-capacity", 1),
+        (ShedReason::FlowLimit, "admission", 2),
+        (ShedReason::NoEndpoints, "healthy", 3),
+        (ShedReason::PolicyDeclined, "binding", 4),
+        (ShedReason::Deadline, "budget", 5),
+        (ShedReason::NoEndpoints, "a\"b\\c\nd", 6),
+    ];
+    Engine::render_sheds(&sheds, &mut page);
+    assert_eq!(
+        page.lines().collect::<Vec<_>>(),
+        [
+            "an earlier line",
+            "# HELP smg_policy_sheds_total Sheds answered, by reason and by the stage or check that stopped the decision.",
+            "# TYPE smg_policy_sheds_total counter",
+            "smg_policy_sheds_total{reason=\"saturated\",name=\"has-capacity\"} 1",
+            "smg_policy_sheds_total{reason=\"flow-limit\",name=\"admission\"} 2",
+            "smg_policy_sheds_total{reason=\"no-endpoints\",name=\"healthy\"} 3",
+            "smg_policy_sheds_total{reason=\"policy-declined\",name=\"binding\"} 4",
+            "smg_policy_sheds_total{reason=\"deadline\",name=\"budget\"} 5",
+            "smg_policy_sheds_total{reason=\"no-endpoints\",name=\"a\\\"b\\\\c\\nd\"} 6",
+        ]
+    );
 }

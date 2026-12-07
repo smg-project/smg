@@ -245,4 +245,20 @@ mod tests {
             Err(ModelRegistryError::UnsupportedModality { .. })
         ));
     }
+
+    #[test]
+    fn the_image_count_is_unbounded_and_the_grids_stay_on_the_cpu() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let config = config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        assert_eq!(
+            DotsOcrSpec.modality_limits(&metadata).unwrap(),
+            HashMap::from([(Modality::Image, usize::MAX)])
+        );
+        assert_eq!(DotsOcrSpec.keep_on_cpu_keys(), ["image_grid_thw"]);
+    }
 }

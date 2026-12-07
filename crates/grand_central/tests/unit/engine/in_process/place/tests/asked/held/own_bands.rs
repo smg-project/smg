@@ -3,6 +3,7 @@
 //! the entry's cap beside the admission's.
 
 use super::{kept_asks::budget_of, *};
+use crate::engine::AdmissionResult;
 
 /// The band the cases' entry names.
 const BAND: i32 = 5;
@@ -80,10 +81,30 @@ async fn a_first_frame_states_its_bands_own_longest_wait() {
     assert!(left <= OWN_WAIT, "one wait from the frame: {left:?}");
 }
 
+/// What the host's own engine counted for the admission `batch` under
+/// `result`: in the entry's band, which the counts tell with every band
+/// that is none of the contract's four, then in the band 0 of the cases'
+/// other requests.
+fn counted_as(host: &Host, result: AdmissionResult) -> (u64, u64) {
+    let mut counts = (0, 0);
+    host.engine.admission_counts(|row| {
+        if row.admission == "batch" && row.result == result {
+            match row.band {
+                None => counts.0 = row.count,
+                Some(0) => counts.1 = row.count,
+                Some(_) => {}
+            }
+        }
+    });
+    counts
+}
+
 /// An entry's cap bounds the host's own tickets of its bands, beside the
 /// admission's cap over every band. A request of the entry's band over
 /// its cap is shed under the admission's name, while a band that no entry
 /// names still takes a ticket. A ticket given up frees its band's place.
+/// The entry's refusal is counted `band-full` while the admission's cap
+/// has room, and `full` where both caps stand reached.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     // A window for each ask of the case: an ask with no credit sends none.
@@ -101,6 +122,8 @@ async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     };
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(full()), "the entry's two tickets");
+    assert_eq!(counted_as(&host, AdmissionResult::BandFull), (1, 0));
+    assert_eq!(counted_as(&host, AdmissionResult::Full), (0, 0));
 
     // The admission's eight bound the tickets of every band together.
     let other = host.request();
@@ -109,9 +132,13 @@ async fn the_hosts_own_tickets_keep_a_bands_own_cap() {
     }
     let refused = unanswered(&host, &mut peer, &other).await;
     assert_eq!(refused.err(), Some(full()), "the admission's eight");
+    assert_eq!(counted_as(&host, AdmissionResult::Full), (0, 1));
 
     host.engine.give_up(first, ReleaseReason::ClientGone);
     own_ticket(&host, &mut peer, &request).await;
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(full()), "its place was taken again");
+    // Both caps stand reached there: the refusal is the admission's.
+    assert_eq!(counted_as(&host, AdmissionResult::Full), (1, 1));
+    assert_eq!(counted_as(&host, AdmissionResult::BandFull), (1, 0));
 }

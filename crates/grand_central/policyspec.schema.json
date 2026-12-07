@@ -1475,7 +1475,7 @@
           ]
         },
         "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that. A load limit of the\n`prefill` or `decode` side takes it too in a host's own process,\nwhere `pd-pair` bindings alone name its admission: the standalone\nservice refuses it there. A decode worker prefills nothing, so the\nname reads whole tokens on that side.",
           "type": "object",
           "additionalProperties": {
             "type": "number",
@@ -1565,16 +1565,67 @@
           "maximum": 3599999
         },
         "reserved_share": {
-          "description": "The share of every load limit's ceiling that the bands under the\nentry leave free: from 0 to under 1 (default 0). An admission's\nshares sum under 1, and an entry reserves only where a held band\nlies under it.",
+          "description": "The share of every load limit's ceiling that the bands under the\nentry leave free, but for a starved ticket: from 0 to under 1\n(default 0). An admission's shares sum under 1, and an entry\nreserves only where a held band lies under it.",
           "type": "number",
           "format": "double",
           "minimum": 0,
           "exclusiveMaximum": 1
+        },
+        "starvation_threshold_ms": {
+          "description": "The age, in milliseconds, at which the first waiting ticket of the\nentry's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: no\nentry's `reserved_share` holds it back. From 1 to under the entry's\nlongest wait: its own `queue_timeout_ms`, or the admission's. Left\nout, the entry's tickets do not age.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 3599998
+        },
+        "queue_order": {
+          "description": "The order of the waiting tickets of each of the entry's bands:\n`fifo`, or `first-fit`, which needs the entry's\n`starvation_threshold_ms`. `best-fit`, `smallest-first` and\n`tenant-fair` are listed, and refused until a build has them. Left\nout, it is `fifo`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QueueOrder"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
         "priority"
+      ]
+    },
+    "QueueOrder": {
+      "description": "The order in which the waiting tickets of one band take their turns\nwhere room opens, as an entry of an admission's `bands` states it.\nBands stay strict among themselves, but for a starved ticket.",
+      "oneOf": [
+        {
+          "description": "The earliest ticket goes, and no ticket passes it.",
+          "type": "string",
+          "const": "fifo"
+        },
+        {
+          "description": "The earliest of the band's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "type": "string",
+          "const": "first-fit"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "best-fit"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "smallest-first"
+        },
+        {
+          "description": "Listed, and not built: the validator refuses it.",
+          "type": "string",
+          "const": "tenant-fair"
+        }
       ]
     },
     "AdmissionRateLimit": {

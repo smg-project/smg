@@ -105,7 +105,7 @@ fn engine_with(document: &PolicySpec) -> (InProcess, Arc<AtomicU32>) {
 /// asked first, and whether its draw is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.drawn_by_request)
+    (in_force.single_first, in_force.first_ask.drawn_by_request)
 }
 
 /// [`asked_first`] of the engine of `document`.
