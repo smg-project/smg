@@ -84,6 +84,17 @@ pub(crate) use symphony::event::reasoning_text_tokens;
 
 use crate::{config::ParserChoice, routers::grpc::utils::StreamFailure};
 
+pub(crate) fn kimi_internal_content(
+    assignment: Option<&Assignment>,
+    options: Option<&openai_protocol::common::StreamOptions>,
+) -> bool {
+    assignment.is_some_and(|assignment| assignment.format.name() == "kimi_k3")
+        && options
+            .and_then(|options| options.other.get("include_internal_content"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
 /// The request header that names the parser for one request, `legacy` or `symphony`, over the
 /// gateway's `--parser` flag.
 pub(crate) const HEADER: HeaderName = HeaderName::from_static("x-smg-parser");

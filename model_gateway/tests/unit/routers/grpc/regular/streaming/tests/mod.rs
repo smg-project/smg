@@ -893,6 +893,7 @@ fn the_chat_writer_returns_at_the_bound_and_resumes_with_the_next_event() {
         &frame,
         0,
         &mut pending,
+        None,
         &mut logprobs,
         &tokenizer,
         None,

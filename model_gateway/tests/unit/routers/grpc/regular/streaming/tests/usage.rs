@@ -2968,3 +2968,128 @@ async fn a_collected_symphony_answer_builds_its_logprob_rows_a_chunk_between_two
     );
     assert_eq!(chat_row_stretches(spec).await, STRETCHES);
 }
+
+#[tokio::test]
+async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
+    const PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
+    const CALL: &[&str] = &[
+        "<|open|>call tool=\"",
+        "lookup\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"text\" type=\"string\"<|sep|>",
+        r#"a"b\c"#,
+        "<|close|>argument<|sep|>",
+        "<|close|>call<|sep|>",
+    ];
+    let mut output = vec!["<|close|>response<|sep|>", "<|open|>tools<|sep|>"];
+    output.extend_from_slice(CALL);
+    output.extend(["<|close|>tools<|sep|>", "<|close|>message<|sep|>"]);
+    for enabled in [false, true] {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "kimi-k3.1-pro", "messages": [], "stream": true,
+            "stream_options": {"include_usage": true, "include_internal_content": enabled},
+            "tools": [{
+                "type": "function", "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
+                }
+            }]
+        }))
+        .unwrap();
+        let spec = assigned(
+            ChatResponseSpec::from(&request),
+            symphony::formats::kimi_k3(),
+            PROMPT,
+        );
+        let mut frames = scheduler_choice_frames(0, &output, SETTLED, 0);
+        for frame in &mut frames {
+            if let Some(SchedulerEvent::Chunk(chunk)) = frame.response.as_mut() {
+                chunk.output_logprobs = Some(scheduler::OutputLogProbs {
+                    token_ids: chunk.token_ids.clone(),
+                    token_logprobs: chunk.token_ids.iter().map(|&id| -(id as f32)).collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        let (stream, server) = scheduler_stream(frames).await;
+        let metadata = dispatch();
+        let response = Arc::new(processor(true))
+            .process_streaming_response(
+                context::ExecutionResult::Single {
+                    stream,
+                    dispatch_start: Instant::now(),
+                },
+                spec,
+                metadata.clone(),
+                tokenizer(),
+                false,
+                None,
+                None,
+                utils::StreamSource::new(None, &metadata, metrics_labels::ENDPOINT_CHAT),
+            )
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let wire = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        server.abort();
+        let mut events: Vec<_> = std::str::from_utf8(&wire)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(events.pop(), Some("[DONE]"));
+        let events: Vec<Value> = events
+            .into_iter()
+            .map(|event| serde_json::from_str(event).unwrap())
+            .collect();
+        let finish = &events[events.len() - 2]["choices"][0]["finish_reason"];
+        assert_eq!(finish, "tool_calls");
+        let usage = usage_chunk(&events);
+        assert_eq!(usage["completion_tokens"], output.concat().len());
+
+        let mut tool = String::new();
+        let mut arguments = String::new();
+        let mut ids = Vec::new();
+        let mut scores = Vec::new();
+        for event in &events {
+            let choice = &event["choices"][0];
+            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+                for call in calls {
+                    let function = &call["function"];
+                    tool.push_str(function["name"].as_str().unwrap_or_default());
+                    arguments.push_str(function["arguments"].as_str().unwrap_or_default());
+                }
+            }
+            if let Some(internal) = choice["internal_content"].as_array() {
+                let token_ids: Vec<u32> =
+                    serde_json::from_value(internal[0]["token_ids"].clone()).unwrap();
+                let logprobs: Vec<f32> =
+                    serde_json::from_value(internal[0]["logprobs"].clone()).unwrap();
+                ids.extend(token_ids);
+                scores.extend(logprobs);
+            }
+            if enabled {
+                assert!(choice["logprobs"].is_null());
+            }
+        }
+        assert_eq!(tool, "lookup");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"text": r#"a"b\c"#})
+        );
+        if enabled {
+            let expected: Vec<u32> = CALL.concat().chars().map(u32::from).collect();
+            assert_eq!(&ids[..3], &[163587, 12092, 163589]);
+            assert_eq!(&scores[..3], &[-9999.0; 3]);
+            assert_eq!(&ids[3..], expected);
+            assert!(scores[3..]
+                .iter()
+                .zip(&expected)
+                .all(|(&score, &id)| score == -(id as f32)));
+            assert_eq!(scores.len(), ids.len());
+        } else {
+            assert!(ids.is_empty() && scores.is_empty());
+        }
+    }
+}

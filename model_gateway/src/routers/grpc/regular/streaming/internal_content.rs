@@ -1,0 +1,159 @@
+use std::collections::VecDeque;
+
+use llm_tokenizer::traits::Tokenizer;
+use openai_protocol::chat::ChatStreamChoiceRef;
+use serde::Serialize;
+use symphony::Event;
+
+use crate::routers::grpc::proto_wrapper::ProtoGenerateStreamChunk;
+
+const CALL_OPEN: &str = "<|open|>call tool=\"";
+const MISSING_SCORE: f32 = -9999.0;
+
+#[derive(Default, Serialize)]
+pub(super) struct InternalContent {
+    token_ids: Vec<u32>,
+    logprobs: Vec<f32>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ChoiceWithInternalContent<'a> {
+    #[serde(flatten)]
+    pub(super) choice: ChatStreamChoiceRef<'a>,
+    pub(super) internal_content: [InternalContent; 1],
+}
+
+struct Sample {
+    id: u32,
+    score: f32,
+    remaining: usize,
+}
+
+pub(super) struct Provenance {
+    raw: VecDeque<u8>,
+    samples: VecDeque<Sample>,
+    assistant_prefix: Option<[u32; 3]>,
+    call_open: bool,
+    failed: bool,
+}
+
+impl Provenance {
+    pub(super) fn new(thinking: bool) -> Self {
+        Self {
+            raw: VecDeque::new(),
+            samples: VecDeque::new(),
+            // Kimi reports the prompt's assistant stub once per choice.
+            assistant_prefix: Some([163587, if thinking { 39964 } else { 12092 }, 163589]),
+            call_open: false,
+            failed: false,
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        tokenizer: &dyn Tokenizer,
+        skip_special_tokens: bool,
+        chunk: &ProtoGenerateStreamChunk,
+    ) {
+        if self.failed {
+            return;
+        }
+        let ids = chunk.token_ids();
+        // A compacted score column does not identify which occurrences it omitted.
+        let scores = chunk
+            .output_logprobs()
+            .filter(|scores| scores.len() == ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let Some(bytes) = tokenizer.decoded_token_bytes(id, skip_special_tokens) else {
+                self.disable();
+                return;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let score = scores
+                .and_then(|scores| scores.position(i))
+                .filter(|p| p.token_id == id && p.logprob.is_finite() && p.logprob <= 0.0)
+                .map_or(MISSING_SCORE, |position| position.logprob);
+            self.samples.push_back(Sample {
+                id,
+                score,
+                remaining: bytes.len(),
+            });
+            self.raw.extend(bytes);
+        }
+    }
+
+    fn disable(&mut self) {
+        self.failed = true;
+        self.raw.clear();
+        self.samples.clear();
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        event: &Event<'_>,
+        closing: Option<&Event<'_>>,
+    ) -> Option<InternalContent> {
+        if self.failed {
+            return None;
+        }
+        let (source, publish) = match event {
+            Event::Content(text) | Event::Reasoning(text) | Event::Malformed { text, .. } => {
+                (text, true)
+            }
+            Event::ToolCallStart { source, .. } | Event::ToolCallArguments { source, .. } => {
+                (source, true)
+            }
+            Event::Dropped { text, .. } if text.text == CALL_OPEN && !self.call_open => {
+                // Symphony gives the call's leading marker its own event.
+                self.call_open = true;
+                return None;
+            }
+            Event::Dropped { text, .. } | Event::ToolCallEnd { source: text, .. } => (text, false),
+            _ => return None,
+        };
+        let opening = if std::mem::take(&mut self.call_open) {
+            CALL_OPEN
+        } else {
+            ""
+        };
+        let closing = match closing {
+            Some(Event::ToolCallEnd { source, .. }) => source.text.as_ref(),
+            _ => "",
+        };
+        let parts = [opening, source.text.as_ref(), closing];
+        let mut rest: &[u8] = self.raw.make_contiguous();
+        for part in parts {
+            let Some(next) = rest.strip_prefix(part.as_bytes()) else {
+                self.disable();
+                return None;
+            };
+            rest = next;
+        }
+        let mut remaining = parts.into_iter().map(str::len).sum::<usize>();
+        self.raw.drain(..remaining);
+        let mut content = InternalContent::default();
+        while remaining > 0 {
+            let sample = self.samples.front_mut()?;
+            let used = remaining.min(sample.remaining);
+            remaining -= used;
+            sample.remaining -= used;
+            if publish {
+                content.token_ids.push(sample.id);
+                content.logprobs.push(sample.score);
+            }
+            if sample.remaining == 0 {
+                self.samples.pop_front();
+            }
+        }
+        if content.token_ids.is_empty() {
+            return None;
+        }
+        if let Some(prefix) = self.assistant_prefix.take() {
+            content.token_ids.splice(..0, prefix);
+            content.logprobs.splice(..0, [MISSING_SCORE; 3]);
+        }
+        Some(content)
+    }
+}

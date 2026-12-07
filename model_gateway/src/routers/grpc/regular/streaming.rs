@@ -42,7 +42,8 @@ use tracing::{debug, error, warn, Instrument, Span};
 use super::{
     processor::generation_start,
     symphony::{
-        engine_finish, finished, reasoning_text_tokens, telemetry::Who, Assignment, Delta, Reader,
+        engine_finish, finished, kimi_internal_content, reasoning_text_tokens, telemetry::Who,
+        Assignment, Delta, Reader,
     },
 };
 use crate::{
@@ -80,6 +81,7 @@ use crate::{
 
 mod completion;
 pub(crate) mod frames;
+mod internal_content;
 
 use self::{
     completion::{CompletionStream, CompletionStreamOutcome, CompletionStreamUnit},
@@ -88,6 +90,7 @@ use self::{
         CompletionChunkFrame, EscapedText, FrameSink, TextDelta, CHAT_BURST_MARK, CHAT_BURST_ROOM,
         CHUNK_FLUSH_BYTES, FRAME_ROOM,
     },
+    internal_content::{ChoiceWithInternalContent, Provenance},
 };
 #[cfg(test)]
 use crate::routers::grpc::common::responses::DrivenBody;
@@ -2239,13 +2242,24 @@ impl StreamingProcessor {
         frame: &ChatChunkFrame,
         index: u32,
         events: &mut std::vec::Drain<'_, Event<'_>>,
+        mut provenance: Option<&mut Provenance>,
         logprobs: &mut Option<ProtoOutputLogProbs<'_>>,
         tokenizer: &Arc<dyn Tokenizer>,
         top_logprobs: Option<u32>,
         usage: Option<&Usage>,
         emit_usage_null: bool,
     ) -> bool {
-        for event in events.by_ref() {
+        while let Some(event) = events.next() {
+            let internal = provenance.as_deref_mut().and_then(|provenance| {
+                let closing = match (&event, events.as_slice().first()) {
+                    (
+                        Event::ToolCallArguments { index, .. },
+                        Some(Event::ToolCallEnd { index: end, .. }),
+                    ) if index == end => events.next(),
+                    _ => None,
+                };
+                provenance.observe(&event, closing.as_ref())
+            });
             let Some(mut choice) = adapt::chat::into_delta_ref(index, event) else {
                 continue;
             };
@@ -2255,7 +2269,20 @@ impl StreamingProcessor {
             // The chunk's logprobs ride on the step's first delta: a bare text
             // delta writes them straight from the view; another shape carries
             // them converted, inside its serialized choice.
-            if let Some((field, text)) = text_delta(&choice) {
+            if let Some(internal) = internal {
+                choice.logprobs = logprobs.take().map(|view| {
+                    utils::convert_proto_to_openai_logprobs(view, tokenizer, top_logprobs)
+                });
+                frame.write_chunk(
+                    buffer,
+                    &ChoiceWithInternalContent {
+                        choice,
+                        internal_content: [internal],
+                    },
+                    usage,
+                    emit_usage_null,
+                );
+            } else if let Some((field, text)) = text_delta(&choice) {
                 match logprobs.take() {
                     Some(view) => frame.write_text_delta_logprobs_view(
                         buffer,
@@ -3738,6 +3765,7 @@ struct ChoiceState {
     /// decoder, the finish chunks and the usage are the same; only the
     /// reading of the tokens differs.
     reader: Option<Reader>,
+    provenance: Option<Box<Provenance>>,
 }
 
 /// One chat completion's SSE stream being read off the engine: what the
@@ -3756,6 +3784,7 @@ struct ChatStream<'a> {
     /// The request's stop rules, built once; each choice's decoder copies them.
     stop_rules: StopRules,
     skip_special_tokens: bool,
+    include_internal_content: bool,
     pd_timing: Option<context::PdTiming>,
 
     // Metrics timing
@@ -3943,6 +3972,10 @@ impl<'a> ChatStream<'a> {
             tokenizer,
             stop_rules,
             skip_special_tokens,
+            include_internal_content: kimi_internal_content(
+                spec.symphony.as_ref(),
+                spec.stream_options.as_ref(),
+            ),
             pd_timing,
             start_time,
             dispatch_wait,
@@ -4412,12 +4445,26 @@ impl<'a> ChatStream<'a> {
             }
             let usage = self.usage_snapshot();
             let mut choice_logprobs = chunk.output_logprobs();
+            let provenance = &mut self.choices[index as usize].provenance;
+            if self.include_internal_content && matches!(chunk, ProtoGenerateStreamChunk::Sglang(_))
+            {
+                provenance
+                    .get_or_insert_with(|| {
+                        Box::new(Provenance::new(self.spec.reasoning_in_prefill))
+                    })
+                    .record(self.tokenizer.as_ref(), self.skip_special_tokens, chunk);
+            }
+            if !self.spec.logprobs && provenance.is_some() {
+                // These scores were requested for internal_content only.
+                choice_logprobs = None;
+            }
             let mut pending = events.consume();
             while StreamingProcessor::write_events(
                 &mut self.sse_buffer,
                 &self.chunk_frame,
                 index,
                 &mut pending,
+                provenance.as_deref_mut(),
                 &mut choice_logprobs,
                 &self.tokenizer,
                 self.spec.top_logprobs,
@@ -4645,6 +4692,7 @@ impl<'a> ChatStream<'a> {
             &self.chunk_frame,
             index,
             &mut pending,
+            self.choices[index as usize].provenance.as_deref_mut(),
             &mut no_logprobs,
             &self.tokenizer,
             self.spec.top_logprobs,
@@ -4782,6 +4830,7 @@ impl<'a> ChatStream<'a> {
                 &self.chunk_frame,
                 index,
                 &mut pending,
+                self.choices[index as usize].provenance.as_deref_mut(),
                 &mut no_logprobs,
                 &self.tokenizer,
                 self.spec.top_logprobs,

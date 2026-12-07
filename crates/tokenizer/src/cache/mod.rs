@@ -421,6 +421,10 @@ impl Encoder for CachedTokenizer {
 }
 
 impl Decoder for CachedTokenizer {
+    fn decoded_token_bytes(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&[u8]> {
+        self.inner.decoded_token_bytes(id, skip_special_tokens)
+    }
+
     fn uses_byte_fallback(&self) -> bool {
         self.inner.uses_byte_fallback()
     }

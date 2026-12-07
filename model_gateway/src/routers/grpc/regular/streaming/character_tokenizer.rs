@@ -50,6 +50,19 @@ impl llm_tokenizer::traits::Encoder for CharacterTokenizer {
 }
 
 impl llm_tokenizer::traits::Decoder for CharacterTokenizer {
+    fn decoded_token_bytes(&self, id: u32, _skip_special_tokens: bool) -> Option<&[u8]> {
+        const ASCII: [u8; 128] = {
+            let mut bytes = [0; 128];
+            let mut i = 0;
+            while i < bytes.len() {
+                bytes[i] = i as u8;
+                i += 1;
+            }
+            bytes
+        };
+        ASCII.get(id as usize).map(std::slice::from_ref)
+    }
+
     fn decode_step_eager(
         &self,
         token_id: u32,
