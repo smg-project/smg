@@ -359,7 +359,9 @@ pub trait Scorer: Lifecycle + Debug {
     /// ([`Engine::place_for`]). The words of a lease are no part of the
     /// promise: the stage hears each lease the engine issues, as before.
     /// The engine asks this where it finds what decides a place, and at no
-    /// request.
+    /// request. By what a scorer orders is another word's to say
+    /// ([`Self::orders_by_its_rows`]), read of a scorer that orders a
+    /// single request's rows.
     fn orders_at(&self, phase: Phase) -> bool {
         let _ = phase;
         true
@@ -424,6 +426,48 @@ pub trait Scorer: Lifecycle + Debug {
     /// writes again before it reads, or it writes nothing. The default is
     /// no, and behind a rank such a stage is asked of every row.
     fn front_wise(&self) -> bool {
+        false
+    }
+
+    /// Whether the order the scorer gives two rows can turn on a third:
+    /// it sets a row against a figure it takes over every row it is
+    /// handed, their mean, their least or their median. The default is
+    /// no: the answer of a scorer that reads each row by itself. A scorer
+    /// that spreads its values between the ends of the rows it is handed
+    /// keeps the order of every two rows, and no more: the ties it writes
+    /// and its share of a profile's sum move with those ends.
+    ///
+    /// A yes asks one thing of the call that places a request in a
+    /// host's own process. A single request that states a route's rule
+    /// is decided among the workers the rule takes: the scorer is handed
+    /// no other row, so its figure counts no worker the request cannot
+    /// be sent to. That call asks the rule of every worker of its list
+    /// ahead of the first decision, as under a picker that takes turns
+    /// ([`Picker::takes_turns`]). It holds no request that names its
+    /// worker, and none of a model whose first binding asks a fact of
+    /// the request, as under that picker. Where the rule refuses a
+    /// worker and takes another, every decision of the call is made
+    /// among the workers it takes. Where it takes none, the request is
+    /// shed ahead of a decision, under the rule's name. A request whose
+    /// demands no worker of the list meets is the exception: its first
+    /// decision refuses it by its own word. A router that narrows its
+    /// candidates by the rule ahead of its policy places the request so.
+    ///
+    /// Under a profile whose scorers all say no and whose picker keeps
+    /// no order, the rule is asked of a decision's targets. The scorers
+    /// are then handed every row the filters keep, the workers the rule
+    /// refuses among them.
+    ///
+    /// The word holds where the scorer orders a single request's rows
+    /// ([`Self::orders_at`]). A pair and an encode request are held by
+    /// their pickers' word alone. A request that states no rule is
+    /// decided as before, whatever is said here. A scorer may say yes
+    /// here and to [`Self::row_wise`]: behind a draw its figure is taken
+    /// over the rows drawn, and a held request's draw is made among the
+    /// workers its rule takes. The engine reads the word of every
+    /// profile's scorers once at its build, bound or not, so a scorer
+    /// must answer the same for its life.
+    fn orders_by_its_rows(&self) -> bool {
         false
     }
 
@@ -6973,11 +7017,27 @@ pub struct Engine {
     /// is one whose word there was the same ([`Self::read_as`]).
     #[cfg(feature = "in-process")]
     takes_turns: Box<[bool]>,
-    /// Whether any profile's picker does. Under a document where none does, a
-    /// request that states a route's rule has no profile looked up for
-    /// this question ([`Self::turns_for`]).
+    /// Whether any profile's picker does. Under a document where none does,
+    /// a pair or an encode request that states a route's rule has no
+    /// binding looked up for this question ([`Self::pair_turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Per profile, whether one of its scorers orders a single request's
+    /// rows by a figure it takes over them
+    /// ([`Scorer::orders_by_its_rows`], [`Scorer::orders_at`]), as the
+    /// build read it of those scorers. A request is answered from this
+    /// table, beside the picker's, and no scorer is asked again
+    /// ([`Self::turns_for`]). A profile kept from the engine before is one
+    /// whose word there was the same ([`Self::read_as`]).
+    #[cfg(feature = "in-process")]
+    orders_by_rows: Box<[bool]>,
+    /// Whether any profile holds a single request that states a route's
+    /// rule ahead of its first decision: its picker takes turns, or one
+    /// of its scorers orders by its rows. Under a document where none
+    /// does, such a request has no profile looked up for this question
+    /// ([`Self::turns_for`]).
+    #[cfg(feature = "in-process")]
+    some_hold_ahead: bool,
     /// Whether a binding lets a request name its profile
     /// ([`Self::allow_override`]). Under a document where none does, a
     /// request that names a profile has no binding looked up for the name
@@ -8752,6 +8812,20 @@ impl Engine {
             .collect();
         #[cfg(feature = "in-process")]
         let some_take_turns = takes_turns.contains(&true);
+        // A scorer that orders no single request's rows holds none by a
+        // figure over them, whatever it says of its order.
+        #[cfg(feature = "in-process")]
+        let orders_by_rows: Box<[bool]> = profiles
+            .iter()
+            .map(|profile| {
+                let by_rows = |stage: &WeightedScorer| {
+                    stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(Phase::Single)
+                };
+                profile.scorers.iter().any(by_rows)
+            })
+            .collect();
+        #[cfg(feature = "in-process")]
+        let some_hold_ahead = some_take_turns || orders_by_rows.contains(&true);
         // A sessions rule that places a new key by a count scores the rows
         // itself, beside every profile ([`Self::place`]). The `manual`
         // picker leaves its placement to the rule, and reads what the
@@ -9120,6 +9194,10 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            #[cfg(feature = "in-process")]
+            orders_by_rows,
+            #[cfg(feature = "in-process")]
+            some_hold_ahead,
             #[cfg(feature = "in-process")]
             names_any: false,
             reads_no_request,
@@ -9763,7 +9841,9 @@ impl Engine {
     /// Whether a profile's stages read a request is such a table, compared
     /// as the picker's turns are: a standing stage whose word of it
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
-    /// than its twin's of the later build is not kept.
+    /// than its twin's of the later build is not kept. So is whether one
+    /// of its scorers orders a single request's rows by a figure over
+    /// them ([`Scorer::orders_by_its_rows`]).
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -9775,6 +9855,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.orders_by_rows[at] == standing.orders_by_rows[stood]
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
@@ -11585,34 +11666,56 @@ impl Engine {
     /// set's own rotation, as its whole decision's pick does, and no word
     /// a host's own picker says of itself tells as much of it.
     ///
-    /// No picker is asked here, so no picker's fault reaches a request by
+    /// `Some` too, with no rotation, where the picker keeps no order and a
+    /// scorer of that profile orders a single request's rows by a figure
+    /// it takes over them ([`Scorer::orders_by_its_rows`]), as the build
+    /// read it: either word holds a single request that states a route's
+    /// rule to the workers the rule takes.
+    ///
+    /// No stage is asked here, so no stage's fault reaches a request by
     /// this question. `None` where no binding matches. `None` too for a
     /// model whose first binding asks a fact of the request
     /// ([`Self::binding`]): its requests resolve to more than one profile,
     /// and no fact of a request is made here to find its own. The call
     /// that places a request asks it of a single request that states a
     /// route's rule, once, ahead of that request's first decision. Under a
-    /// document none of whose pickers takes turns the answer is one read
-    /// of the build's mark, and this question looks no binding up.
+    /// document none of whose profiles holds such a request the answer is
+    /// one read of the build's mark, and this question looks no binding up.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> Option<bool> {
-        if !self.some_take_turns {
+        if !self.some_hold_ahead {
             return None;
         }
         let (_, index, _) = self.resolve(model, phase)?;
         let at = usize::from(index);
-        self.takes_turns[at].then(|| self.set_turns[at])
+        if self.takes_turns[at] {
+            return Some(self.set_turns[at]);
+        }
+        self.orders_by_rows[at].then_some(false)
     }
 
     /// Whether any profile's picker takes turns, bound or not: the build's
-    /// mark, one read. Under a document where none does,
-    /// [`Self::turns_for`] answers `None` for every model, and the call that
-    /// places a request opens no hold for a route's rule.
+    /// mark, one read. Under a document where none does, the call that
+    /// places a pair or an encode request opens no hold for a route's rule
+    /// ([`Self::pair_turns_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) const fn some_take_turns(&self) -> bool {
         self.some_take_turns
+    }
+
+    /// Whether any profile holds a single request that states a route's
+    /// rule ahead of its first decision, bound or not: its picker takes
+    /// turns, or one of its scorers orders a single request's rows by a
+    /// figure over them. The build's mark, one read. Under a document
+    /// where none does, [`Self::turns_for`] answers `None` for every model,
+    /// and the call that places a single request opens no hold for a
+    /// route's rule.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn some_hold_ahead(&self) -> bool {
+        self.some_hold_ahead
     }
 
     /// Whether a picker that may decide a side of a pair of `model` takes

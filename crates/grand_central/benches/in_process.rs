@@ -150,8 +150,9 @@
 //! binding once a list: a timed decision that keeps that pick looks no
 //! binding up. A call that decides again looks one up, as under `--entry
 //! place_held` where the rule refuses the first pick. So does a call that
-//! states a rule under a document one of whose pickers takes turns: it
-//! reads its own picker's word by its binding. A single request's cell
+//! states a rule under a document one of whose pickers takes turns, or
+//! one of whose scorers orders by its rows: it
+//! reads its own profile's word by its binding. A single request's cell
 //! alone takes the switch, and a run under an `N` over 0 says `N` on its
 //! row. `--runtimes N` has the host state a fact of each worker beside its
 //! object: the number of one of `N` runtimes by the worker's place, as a

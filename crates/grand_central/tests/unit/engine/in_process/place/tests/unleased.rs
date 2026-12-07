@@ -1023,9 +1023,10 @@ fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) ->
 /// `hashed`, the documents stand under a hash index and the host lends its
 /// placement map ([`cache_aware_hashed`]): the pick states the holder's
 /// head where the first document writes the credit, and nothing under any
-/// other. Where `other`, the request's rule refuses the holder, and the
-/// walk takes another target of the same decision. The host writes the
-/// placement's statement off ahead of the send: a send states its own.
+/// other. Where `other`, the request's rule refuses the holder at its
+/// pick, and the walk takes another target of the same decision. The
+/// host writes the placement's statement off ahead of the send: a send
+/// states its own.
 fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: bool) -> u64 {
     use super::prompt_entry::{stating, Entry};
     use crate::engine::{
@@ -1050,7 +1051,14 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
     first.sent(Side::Single);
     let holder = first.id();
 
-    let admits = |worker: &dyn Worker| worker_id(worker) != holder;
+    // The profile's stages order by their rows, so the rule is asked of
+    // the list's eight workers ahead of the decision: it takes each of
+    // them there, and refuses the holder at its pick.
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8 || worker_id(worker) != holder
+    };
     let rule: Option<WorkerRule<'_>> = if other { Some(&admits) } else { None };
     let entry = Entry::of(&tokens);
     let second = engine.place(&stating(&members, &entry, rule));

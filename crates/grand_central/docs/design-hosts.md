@@ -434,7 +434,7 @@ Of a pair's target they are the sides that could not be sent to: a side that hel
 A worker the rule refuses is left out like one that is not ready.
 
 Behind the first decision of a single request or of a pair none of whose targets holds, whether the rule refused them or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later decisions are held to the workers it takes.
-A single request that was held ahead of its first decision (a picker that takes turns, section 5.6) keeps those workers, and its rule is not asked of the list a second time.
+A single request that was held ahead of its first decision (a picker that takes turns or a scorer that orders by its rows, section 5.6) keeps those workers, and its rule is not asked of the list a second time.
 Under the crate's own `passthrough` a single request whose pick the rule refused takes no later decision where the rule takes an eligible worker behind the pick: the rule is asked on of the list in its order, and that worker is the request's place (section 5.6).
 Where the rule takes none there, its answers are the hold, and the call decides again as above.
 A pair's rule is asked of each of its two lists, among the places its host states for that side, and its later decisions are held to the workers it takes on each.
@@ -860,12 +860,17 @@ It is asked of a whole list only behind a decision that leaves its call no place
 That is one none of whose picks can be sent to, or an encode request's whose encoder cannot be.
 So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.
 
-A picker that takes turns is the exception.
-Under it the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
-A rule that refuses a worker and takes another then costs its request one read of each worker it takes.
+A picker that takes turns is one exception, and a scorer that orders by its rows is the other (`Scorer::orders_by_its_rows`).
+Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
+Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
 Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
 The pick is made among them, still on the short path.
 A retry and a request that states a demand take the full path among them.
+Under a scorer that orders by its rows the request takes the full path among them too.
+Such a scorer sets a worker against a figure it takes over every row it is handed, their mean or their least, and that figure then counts no worker the rule refuses.
+The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` are such scorers.
+So is `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
+So the `cache_aware`, `least_load` and `power_of_two` presets hold such a request.
 
 A rule that takes none sheds the request ahead of a decision, under the rule's name.
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.

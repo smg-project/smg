@@ -355,7 +355,8 @@ impl<'r, 'a> Made<'r, 'a> {
     /// workers the call missed. A request that names its worker is held to
     /// that worker's place by its own count, not by this hold ([`target`]):
     /// a whole decision answers it, as before. A request held under a
-    /// host's own picker that takes turns is a whole decision's too
+    /// host's own picker that takes turns, or by a scorer that orders by
+    /// its rows, is a whole decision's too
     /// ([`Call::held_by_rotation`]).
     ///
     /// [`target`]: super::place::target
