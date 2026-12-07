@@ -272,9 +272,9 @@ fn what_stands_ahead_of_an_encode_requests_labels_shed_reads_as_under_any_bindin
 /// placed.
 ///
 /// Beside no places the number is declined by the pass under either
-/// binding, with a demand that every worker meets as with none: a demand's
-/// cut states places that the decodes' host never lent, and the number
-/// counts none of them.
+/// binding, with a demand as with none. Where the demand leaves a decode
+/// out, its cut states places that the decodes' host never lent, and the
+/// number counts none of them.
 #[test]
 fn a_labelled_encode_requests_number_misses_beside_places_and_is_declined_beside_none() {
     let all: &[bool] = &[true, true];
@@ -308,6 +308,14 @@ fn a_labelled_encode_requests_number_misses_beside_places_and_is_declined_beside
             let answer = refused(&host, None, Some(1)).0;
             let said = answer.map(|(reason, stage, _)| (reason, stage));
             assert_eq!(said, declined, "{model}: beside no places");
+        }
+        // The first decode is on another runtime, so the demand's cut states
+        // the second decode's place alone.
+        host.says(1, |place| on(if place == 0 { 8 } else { 7 }));
+        for number in [0, 1] {
+            let answer = refused(&host, None, Some(number)).0;
+            let said = answer.map(|(reason, stage, _)| (reason, stage));
+            assert_eq!(said, declined, "{model}: {number} beside a cut");
         }
     }
 }
