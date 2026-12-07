@@ -47,6 +47,7 @@ use crate::{
         developer_messages_as_system, ChatTemplateContentFormat, ChatTemplateParams,
         SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
+    json_dumps,
     traits::RendererCapabilities,
 };
 
@@ -830,18 +831,14 @@ fn xtml_type(value: &Value) -> String {
     .to_string()
 }
 
-/// `_xtml_value`: strings pass through verbatim; everything else is JSON-encoded.
-///
-/// The Python reference uses `json.dumps(value, ensure_ascii=False)` with
-/// Python's default `(", ", ": ")` separators, whereas `serde_json` emits
-/// compact `(",", ":")` separators — so object/array argument values differ in
-/// separator spacing. Scalar (number/bool/null) values are identical. Argument
-/// values in practice (and in the golden fixtures) are strings, so this only
-/// affects rarely-seen structured argument values.
+/// `_xtml_value`: strings pass through verbatim; everything else is written as
+/// the reference's `json.dumps(value, ensure_ascii=False)` writes it, so an
+/// object or array value has `", "` and `": "` between its items and keeps the
+/// key order of the call.
 fn xtml_value(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => json_dumps::to_string(other),
     }
 }
 
@@ -1660,6 +1657,36 @@ mod tests {
             ),
             "got: {rendered}"
         );
+    }
+
+    #[test]
+    fn object_and_array_arguments_render_as_the_reference_writes_them() {
+        // `json.dumps(value, ensure_ascii=False)`: `", "` and `": "` between the
+        // items, the keys in the order of the call, nested values and escapes
+        // as JSON writes them.
+        let cases = [
+            (
+                r#"{"files": ["src/a.py", "tests/b.py"]}"#,
+                r#"<|open|>argument key="files" type="array"<|sep|>["src/a.py", "tests/b.py"]<|close|>argument<|sep|>"#,
+            ),
+            (
+                r#"{"filter": {"status": "open", "labels": ["bug", "ui"], "score": 0.5, "draft": false, "owner": null, "extra": []}}"#,
+                r#"<|open|>argument key="filter" type="object"<|sep|>{"status": "open", "labels": ["bug", "ui"], "score": 0.5, "draft": false, "owner": null, "extra": []}<|close|>argument<|sep|>"#,
+            ),
+            (
+                r#"{"lines": ["a \"quoted\" word", "tab\there"]}"#,
+                r#"<|open|>argument key="lines" type="array"<|sep|>["a \"quoted\" word", "tab\there"]<|close|>argument<|sep|>"#,
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let messages = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": arguments}}]
+            })];
+            let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+            assert!(rendered.contains(expected), "got: {rendered}");
+        }
     }
 
     // --- Thinking toggles the engine's own server honours before rendering ----
