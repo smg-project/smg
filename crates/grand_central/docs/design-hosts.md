@@ -418,6 +418,8 @@ pub enum Declined {
 ```
 
 Inside `place` the crate derives the routing key, hashes the prompt where a decision reads its hashes, decides, and tries the targets best first: health and circuit breaker are read again, and the route's rule is asked of the picked worker.
+A place that one pick decided is handed on the pick's own read of its worker (section 5.6).
+Where that pick holds a lease, the call tries its one target, and a request that states no rule has the worker read no second time.
 If none holds, it decides again over what is left.
 The host sees a worker or a reason.
 

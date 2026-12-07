@@ -1016,7 +1016,9 @@ fn behind_key<'a>(
 /// ([`walk`]): ready ([`ready`]) and admitted by its route's rule. At a
 /// pick the rule is asked of a worker that is ready, and of no other. A
 /// target the decision asked is taken by the answer it was given there
-/// ([`Sent`]): it is read once a decision, and its rule asked once.
+/// ([`Sent`]): it is read once a decision, and its rule asked once. So is
+/// the worker of a pick noted with its lease, for a request that states
+/// no rule: the pick read it ([`Made::pick_read`]).
 /// Where none can be sent to, the decision is given up by name, its
 /// targets join the ones the call's next ask leaves out
 /// ([`Call::missed`]), and the call's next ask answers ([`Call::again`]).
@@ -1154,7 +1156,8 @@ where
             let missed = &mut call.missed;
             let taken = walk(engine, decided, *later, now, missed, owes, |target| {
                 let worker = at(target.position);
-                // The lookup's answer stands for a target it asked.
+                // The lookup's answer stands for a target it asked, and a
+                // noted pick's own read for its worker.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
                     worker.is_some_and(|worker| {
                         // A request with no rule is sent to a worker that

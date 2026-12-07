@@ -3105,6 +3105,10 @@ impl Loaded<'_, '_> {
     /// sample, that pick is answered as a pick of no limit is there: its
     /// place, or the pick noted with its lease ([`single::noted`]).
     ///
+    /// A pick noted for a request the engine's own call states keeps the
+    /// answer of its one read of its worker ([`Made::pick_read`]): the
+    /// call's walk reads that worker no second time.
+    ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
     /// all that takes a word of a lease: its placement owes its send.
@@ -3309,6 +3313,12 @@ impl Loaded<'_, '_> {
             // plain request's text is passed over, for its characters.
             let text = (maker.prompt_chars(), maker.prompt_bytes());
             if single::noted(self, pick, members, plain, text, now, whole) {
+                // The pick read its worker eligible. The walk of the call
+                // that states the request takes that answer, and reads the
+                // worker no second time.
+                if let Some(made) = late {
+                    made.pick_read(pick.place);
+                }
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
             }

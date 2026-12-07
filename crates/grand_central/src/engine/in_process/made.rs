@@ -136,7 +136,9 @@ pub(super) struct Made<'r, 'a> {
     pub(super) panicked: OnceCell<Box<dyn Any + Send>>,
     /// What a decision was answered on the targets it asked
     /// ([`RequestMaker::sends_to`]): the call's pick takes these answers,
-    /// and reads none of those targets again.
+    /// and reads none of those targets again. A noted pick's place stands
+    /// here too, on the pick's own read of its worker
+    /// ([`Self::pick_read`]).
     pub(super) sent: Cell<Sent>,
     /// The same on the decodes of a pair's targets, by their places in the
     /// decode list: `sent` holds the prefills' then.
@@ -181,7 +183,9 @@ pub(super) struct Made<'r, 'a> {
 /// asked which of them a prompt is stored for, in a lent tree, in a lent
 /// placement map or in the record of sent prefixes: each place asked, and
 /// whether the call sends to it. A pick's targets are asked best first up
-/// to the first one the call sends to, so a pick's targets fit.
+/// to the first one the call sends to, so a pick's targets fit. The place
+/// of a pick noted with its lease is kept the same way, by the pick's own
+/// read of its worker ([`Made::pick_read`]).
 #[derive(Clone, Copy)]
 pub(super) struct Sent {
     /// The places asked, in the order asked.
@@ -366,6 +370,24 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
+    }
+
+    /// Keeps the answer of a noted pick's one read of its worker
+    /// ([`super::single::noted`]): the pick read the worker at `place`
+    /// eligible, so the call's walk sends to it and reads it no second
+    /// time ([`Sent`]). A pick that holds no lease is handed on that one
+    /// read too.
+    ///
+    /// A request that states a route's rule keeps nothing: its rule is
+    /// asked at the walk, of a worker that is ready. Every request the
+    /// rotation held to its rule's workers states one ([`Self::held`]),
+    /// and its pick over a list at rest reads no worker.
+    pub(super) fn pick_read(&self, place: u32) {
+        if self.request.admits.is_none() {
+            let mut sent = self.sent.get();
+            sent.keep(place, true);
+            self.sent.set(sent);
+        }
     }
 
     /// The bare facts of the plain request `plain` was read of, under
