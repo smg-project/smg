@@ -1856,12 +1856,14 @@ impl InProcess {
     /// # Errors
     ///
     /// [`StaleGeneration`] where `spec`'s number is not above the standing
-    /// document's. Nothing changes then.
+    /// document's. Nothing changes then, but for the count of the
+    /// documents refused, which a scrape reads ([`Self::render_series`]).
     pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
         let _held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
+            self.spec_rejected();
             return Err(StaleGeneration {
                 standing: stood,
                 offered,
@@ -1948,6 +1950,7 @@ impl InProcess {
         // that stands now says whether it still waits.
         self.tickets
             .applied(&*self.document.load_full(), Instant::now());
+        self.spec_applied();
         Ok(())
     }
 

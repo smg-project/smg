@@ -216,6 +216,8 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 
 - The standalone controller already publishes `smg_policy_spec_generation` and `smg_policy_spec_apply_total{result}` when it has a spec source.
 
+- The engine in a gateway writes the same two names for the spec it runs: [The spec's generation](#the-specs-generation) has the rules.
+
 - The shipped dashboard uses the classic names.
 
 - The standalone controller keeps the `smg_grand_central_` prefix for its process metrics, including role, replication and load polling.
@@ -237,7 +239,8 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
 | — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
-| — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
+| — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
+| — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
@@ -392,6 +395,33 @@ It is read from the engine at each scrape.
 - A classic gateway publishes no such family.
 
 - The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
+
+### The spec's generation
+
+Two series show the spec a gateway's own engine runs, under the names the standalone controller writes for its own spec.
+The engine writes them as text at each scrape, with the admissions' families (`InProcess::render_series`).
+
+- `smg_policy_spec_generation` is the number of the spec in force.
+  A gateway alone runs its spec file under the number the file states, and a spec built from a worker's `policy` label under the next number.
+
+- A spec file that states no `generation` runs under 0, so the gauge reads 0 for a running spec.
+
+- `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
+  `applied` counts each spec it put in force, the spec of its start among them.
+  `rejected` counts each refusal of a spec, where the spec before stays in force.
+
+- A gateway under a controller numbers each pushed spec itself.
+  The spec runs under the gateway's next number, whatever number the controller pushed it under.
+  So a gateway's gauge is not its controller's number, and the two are not compared.
+
+- Whether a gateway took a pushed spec reads from its counter: `applied` rises where it took one, and `rejected` where it refused one.
+  A push of the spec the gateway runs already counts as neither.
+
+- A refused spec counts again at each push of it: a controller pushes its spec at each reconnect, so `rejected` can rise with no new spec.
+
+- The standalone controller's page shows the two names for the spec its source keeps, as [its table of series](#the-services-metrics) says.
+
+- A classic gateway publishes neither family.
 
 ### Admissions
 

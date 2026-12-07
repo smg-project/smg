@@ -881,3 +881,23 @@ fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
         "another recorder reads the document's counts from its own start"
     );
 }
+
+/// The engine in a host's own process writes the controller's two names
+/// of the spec it runs, each family once: the names are held one here,
+/// where the controller declares its own.
+#[test]
+fn an_engine_in_its_hosts_own_process_writes_the_controllers_two_names() {
+    use crate::{engine::InProcess, stages::registry::StageRegistry};
+
+    let document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let applied = AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    for head in [
+        format!("# TYPE {SPEC_GENERATION} gauge\n"),
+        format!("# TYPE {SPEC_APPLY_TOTAL} counter\n"),
+    ] {
+        assert_eq!(page.matches(&head).count(), 1, "{head}: {page}");
+    }
+}

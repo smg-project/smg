@@ -111,6 +111,8 @@ pub(crate) use request_match::{
     BesideAPair, CountedRings, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, RingRead,
     Tenant,
 };
+#[cfg(feature = "in-process")]
+pub(crate) use series::render_spec;
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would

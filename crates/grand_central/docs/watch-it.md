@@ -80,6 +80,8 @@ These are new with Grand Central:
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
 | `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
+| `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
+| `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
@@ -127,7 +129,8 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
-| `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
+| `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec was refused, and the old spec still runs. A gateway under a controller counts a refused spec again at each reconnect. |
+| On a gateway under a controller, `smg_policy_spec_apply_total{result="applied"}` does not rise after a spec change that the controller applied. | That gateway did not take the pushed spec, unless it ran that spec already. Its `rejected` count tells a refusal. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
 | `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
@@ -158,4 +161,4 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 - No series has a label for a canary: a canary profile's selections count as any other profile's do, and [The selection's policy label](metrics.md#the-selections-policy-label) has each case.
 - The controller's own circuit breakers publish no metrics.
 - Four planned names have no writer yet: `smg_policy_lease_expired_total`, `smg_policy_leases`, `smg_policy_fallback_total` and `smg_policy_deadline_misses_total`.
-- The controller alone writes `smg_policy_spec_generation` and `smg_policy_spec_apply_total`: no gateway writes either yet, in process or under a controller.
+- No series tells by number whether a gateway runs its controller's spec: each numbers its specs itself, so their `smg_policy_spec_generation` gauges are not compared.

@@ -273,6 +273,11 @@ pub struct InProcess {
     /// (`tenant_cut`). The engine's own, for its life: the count goes on
     /// across the documents put in force.
     band_cuts: AtomicU64,
+    /// The documents the engine was handed, by what became of each
+    /// ([`series::SpecApplies`]): put in force, its start's among them, or
+    /// refused with the standing one kept. The engine's own, for its life:
+    /// a scrape reads the two counts ([`Self::render_series`]).
+    spec_applies: series::SpecApplies,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -928,6 +933,7 @@ impl InProcess {
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
             band_cuts: AtomicU64::new(0),
+            spec_applies: series::SpecApplies::at_start(),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
