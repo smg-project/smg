@@ -510,16 +510,17 @@ pub(super) fn held_by<'m>(
 /// a controller decides is the one such pair that keeps its word
 /// ([`pair_unleased_keeping`]): its host files the lease.
 ///
-/// Out of line and cold: a pair of a document that turns no admission on
-/// runs none of it.
+/// In line at its one caller, the step that judges a pair ahead of its
+/// entry's decision ([`super::pair::decided`]). That step stands out of
+/// line and cold: a pair of a document that turns no admission on runs
+/// none of it.
 ///
 /// # Errors
 ///
 /// The shed of a pair that a limit in `enforce` refuses ([`charge`]): the
 /// pair is not judged, and its entry answers the shed in the place of its
 /// decision.
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
@@ -572,14 +573,14 @@ pub(super) fn pair<'m>(
 /// it at the first alone: a decision that a placing call makes again
 /// takes the word made again. The judge is asked at the first ask alone.
 ///
-/// Out of line: a document that states no limit of tokens calls it
-/// nowhere.
+/// In line at its one caller, as [`pair`] is: a document that states no
+/// limit of tokens calls it nowhere.
 ///
 /// # Errors
 ///
 /// The shed of a pair that a limit in `enforce` refuses: the pair is not
 /// judged, and its road answers the shed in the place of its decision.
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
