@@ -10,7 +10,7 @@ use fast_image_resize::{
     IntoImageView, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
 use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgb, RgbImage};
-use ndarray::{s, Array3, Array4};
+use ndarray::{s, Array3, Array4, Axis};
 
 use super::{
     execution::{scope as parallel_scope, task_count},
@@ -122,6 +122,11 @@ pub struct TransparentBg {
     pub stage: TransparentBgFillStage,
 }
 
+/// Filling a level's table of 256 x 256 results costs about what blending as
+/// many pixels saves, so a picture reads tables only where it holds at least
+/// twice as many pixels as its tables hold results.
+const TABLE_MIN_PIXELS_PER_LEVEL: usize = 2 * 256 * 256;
+
 /// Alpha-composite `image` over the configured background and return RGB.
 ///
 /// Images with no alpha channel convert straight to RGB, matching the
@@ -130,9 +135,12 @@ pub struct TransparentBg {
 /// `(0,0,0)`, so it would read as solid black instead of as background.
 ///
 /// The reference computes `a * img + (1 - a) * bg` in float32 with
-/// `a = alpha / 255`, then truncates. `a` depends on the pixel's alpha alone
-/// and `(1 - a) * bg` on the alpha and the background's level, so each is
-/// computed once per level, 256 values, and a pixel reads the two it needs.
+/// `a = alpha / 255`, then truncates. A value's result depends on the value,
+/// the pixel's alpha and the background's level alone, so where a picture
+/// holds `TABLE_MIN_PIXELS_PER_LEVEL` pixels or more for each level it paints,
+/// a level's 256 x 256 results are computed once by that expression and a
+/// pixel reads its three; a smaller picture computes each pixel's three by the
+/// same expression.
 pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgConfig) -> RgbImage {
     if !image.color().has_alpha() {
         return image.to_rgb8();
@@ -152,8 +160,24 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
     // A container may be longer than the image: the fill ends at the image's
     // own pixels.
     let pixels = &rgba.as_raw()[..4 * w * h];
-    // Filled run by run in the image's order; nothing is zeroed first.
-    let mut out: Vec<[u8; 3]> = Vec::with_capacity(w * h);
+    // A pixel of alpha 255 is its own color by the blend below, so a picture
+    // whose every alpha is 255 drops its alpha and reads no table; the
+    // alphas are read 16 pixels at a time up to the first other one.
+    let opaque = pixels
+        .as_chunks::<4>()
+        .0
+        .chunks(16)
+        .all(|run| run.iter().fold(u8::MAX, |alpha, px| alpha & px[3]) == u8::MAX);
+    if opaque {
+        let rgb = pixels.as_chunks::<4>().0.iter();
+        let rgb: Vec<[u8; 3]> = rgb.map(|px| [px[0], px[1], px[2]]).collect();
+        #[expect(
+            clippy::expect_used,
+            reason = "rgb holds exactly width*height pixels by construction"
+        )]
+        return RgbImage::from_raw(width, height, rgb.into_flattened())
+            .expect("buffer matches image dimensions");
+    }
 
     let mut alpha = [0f32; 256];
     for (a, level) in alpha.iter_mut().zip(0u8..=255) {
@@ -162,15 +186,57 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
     let background_share = |level: u8| alpha.map(|a| (1.0 - a) * f32::from(level));
     // numpy's `.astype(np.uint8)` truncates rather than rounds, and so does an
     // `as` cast; keep them consistent.
-    let blend = |px: &[u8; 4], share: &[f32; 256]| {
-        let a = usize::from(px[3]);
-        [px[0], px[1], px[2]].map(|value| (alpha[a] * f32::from(value) + share[a]) as u8)
+    // A level blends one of 256 alphas with one of 256 values: the table holds
+    // each result by the expression above, and a pixel reads three of them.
+    let blend_table = |level: u8| -> Box<[[u8; 256]; 256]> {
+        let share = background_share(level);
+        let mut table = Box::new([[0u8; 256]; 256]);
+        for ((row, &a), &s) in table.iter_mut().zip(&alpha).zip(&share) {
+            for (out, value) in row.iter_mut().zip(0u8..=255) {
+                *out = (a * f32::from(value) + s) as u8;
+            }
+        }
+        table
     };
 
+    let level_count = if config.flat_level().is_some() { 1 } else { 2 };
+    let out = if w * h >= level_count * TABLE_MIN_PIXELS_PER_LEVEL {
+        paint_levels(pixels, w, config, blend_table, |px, table| {
+            let row = &table[usize::from(px[3])];
+            [px[0], px[1], px[2]].map(|value| row[usize::from(value)])
+        })
+    } else {
+        let blend = |px: &[u8; 4], share: &[f32; 256]| {
+            let a = usize::from(px[3]);
+            [px[0], px[1], px[2]].map(|value| (alpha[a] * f32::from(value) + share[a]) as u8)
+        };
+        paint_levels(pixels, w, config, background_share, blend)
+    };
+
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width*height pixels by construction"
+    )]
+    RgbImage::from_raw(width, height, out.into_flattened())
+        .expect("buffer matches image dimensions")
+}
+
+/// Paints the RGBA `pixels` of an image `w` wide over their background
+/// levels, in the image's order: `level_of` gives what a level's blend reads,
+/// once a level, and `blend` gives a pixel's three values.
+fn paint_levels<L>(
+    pixels: &[u8],
+    w: usize,
+    config: TransparentBgConfig,
+    level_of: impl Fn(u8) -> L,
+    blend: impl Fn(&[u8; 4], &L) -> [u8; 3],
+) -> Vec<[u8; 3]> {
+    // Filled run by run in the image's order; nothing is zeroed first.
+    let mut out = Vec::with_capacity(pixels.len() / 4);
     match config.flat_level() {
         Some(level) => {
-            let share = background_share(level);
-            out.extend(pixels.as_chunks::<4>().0.iter().map(|px| blend(px, &share)));
+            let level = level_of(level);
+            out.extend(pixels.as_chunks::<4>().0.iter().map(|px| blend(px, &level)));
         }
         None => {
             // `bg[y, x] = gray if (y // size + x // size) % 2 == gray_cell
@@ -180,28 +246,22 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
             // level is found once per run of a square's width.
             let size = config.chessboard_square_size.max(1) as usize;
             let gray_cell = usize::from(config.chessboard_square_on_top_left);
-            let shares = [
-                background_share(config.chessboard_white_value),
-                background_share(config.chessboard_gray_value),
+            let levels = [
+                level_of(config.chessboard_white_value),
+                level_of(config.chessboard_gray_value),
             ];
             // An image with no width has no rows, and a chunk of no bytes
             // panics.
             let stride = w.max(1);
             for (y, row) in pixels.chunks_exact(4 * stride).enumerate() {
                 for (square, run) in row.chunks(4 * size).enumerate() {
-                    let share = &shares[usize::from((y / size + square) % 2 == gray_cell)];
-                    out.extend(run.as_chunks::<4>().0.iter().map(|px| blend(px, share)));
+                    let level = &levels[usize::from((y / size + square) % 2 == gray_cell)];
+                    out.extend(run.as_chunks::<4>().0.iter().map(|px| blend(px, level)));
                 }
             }
         }
     }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "out holds exactly width*height pixels by construction"
-    )]
-    RgbImage::from_raw(width, height, out.into_flattened())
-        .expect("buffer matches image dimensions")
+    out
 }
 
 /// Deinterleave interleaved RGB bytes into separate R, G, B f32 planes with
@@ -602,6 +662,30 @@ pub(crate) fn to_tensor_then_normalize_table(mean: &[f64; 3], std: &[f64; 3]) ->
     })
 }
 
+/// The bytes of one pixel of an RGB image.
+pub(crate) const RGB_PIXEL_BYTES: u64 = 3;
+
+/// The bytes of one pixel of a float tensor: three channels of `f32`.
+pub(crate) const TENSOR_PIXEL_BYTES: u64 = 3 * size_of::<f32>() as u64;
+
+/// The bytes of a `width` x `height` buffer of `pixel_bytes` bytes a pixel and
+/// the allocation limit the image decoder admits for one decoded image
+/// (`image::Limits::default()`), when the buffer is above that limit; `None`
+/// when it fits. A processor holds the largest buffer it plans to this limit
+/// before any buffer is built, so a plan asks for no more memory than a
+/// decoded image may.
+pub(crate) fn buffer_over_decoder_limit(
+    width: u64,
+    height: u64,
+    pixel_bytes: u64,
+) -> Option<(u64, u64)> {
+    let bytes = width.saturating_mul(height).saturating_mul(pixel_bytes);
+    image::Limits::default()
+        .max_alloc
+        .filter(|limit| *limit < bytes)
+        .map(|limit| (bytes, limit))
+}
+
 /// Python-compatible rounding (banker's rounding / round half to even).
 /// Matches Python's `round()` where 0.5 rounds to the nearest even number
 /// (`12.5 -> 12`, `13.5 -> 14`), unlike Rust's `f64::round()` which rounds
@@ -663,7 +747,7 @@ impl Buffers {
     fn output(self, len: usize) -> Vec<u8> {
         match self {
             Self::Fresh => plain_buffer(len),
-            Self::Pooled => buffer_pool::take(len),
+            Self::Pooled => buffer_pool::take_kept(len),
         }
     }
 
@@ -705,6 +789,27 @@ thread_local! {
     static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
 }
 
+/// The scratch bytes the thread's resizer keeps between calls. It grows its
+/// buffers to the largest call it meets, doubling them as they grow, and never
+/// shrinks them, so a thread that resized one large photo would hold that
+/// scratch for good; past this bound the scratch is given back behind the
+/// call. A 4032x3024 photo resized to 1344x1008 takes 12,192,771 bytes, and a
+/// slightly larger photo behind it doubles them and still stays under it.
+const RESIZER_KEEPS: usize = 32 << 20;
+
+/// `resize` on the thread's resizer, its scratch given back behind the call
+/// where it grew past [`RESIZER_KEEPS`].
+fn on_resizer<T>(resize: impl FnOnce(&mut Resizer) -> T) -> T {
+    RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        let out = resize(&mut resizer);
+        if resizer.size_of_internal_buffers() > RESIZER_KEEPS {
+            resizer.reset_internal_buffers();
+        }
+        out
+    })
+}
+
 /// Resize image to exact dimensions using SIMD-accelerated resizer.
 ///
 /// # Arguments
@@ -723,7 +828,7 @@ pub fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType)
     };
     let mut dst = fir_destination(width, height, pixel_type);
     let options = ResizeOptions::new().resize_alg(to_fir_algorithm(filter));
-    let ok = RESIZER.with(|r| r.borrow_mut().resize(image, &mut dst, &options).is_ok());
+    let ok = on_resizer(|r| r.resize(image, &mut dst, &options).is_ok());
     if !ok {
         return image.resize_exact(width, height, filter);
     }
@@ -821,8 +926,7 @@ pub(crate) fn resize_rgb_bytes(
         .map_err(|e| TransformError::ShapeError(format!("invalid RGB source image: {e}")))?;
     let mut dst = fir_destination(target_width, target_height, PixelType::U8x3);
     let options = ResizeOptions::new().resize_alg(to_fir_algorithm(filter));
-    RESIZER
-        .with(|r| r.borrow_mut().resize(&src, &mut dst, &options))
+    on_resizer(|r| r.resize(&src, &mut dst, &options))
         .map_err(|e| TransformError::ShapeError(format!("RGB resize failed: {e}")))?;
 
     RgbImage::from_raw(target_width, target_height, dst.into_vec()).ok_or_else(|| {
@@ -949,19 +1053,28 @@ fn pil_bilinear(x: f64) -> f64 {
 }
 
 /// Pillow `precompute_coeffs` for one axis: the normalized floating-point
-/// kernel per output index with its source bounds `(start, count)`.
+/// kernel per output index with its source bounds `(start, count)`. The
+/// weights of every output lie back to back in one buffer, beside where each
+/// output's weights start in it and one past the last.
 fn pil_normalized_weights(
     in_size: usize,
     out_size: usize,
     filter: PilResizeFilter,
-) -> (Vec<(usize, usize)>, Vec<Vec<f64>>) {
+) -> (Vec<(usize, usize)>, Vec<f64>, Vec<usize>) {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = if scale >= 1.0 { scale } else { 1.0 };
     let support = filter.support() * filterscale;
     let inv = 1.0 / filterscale;
 
+    // An output reads at most `ceil(2 * support)` sources (one more where its
+    // two bounds round apart), and no more than the axis holds.
+    let reach = ((2.0 * support).ceil() as usize)
+        .saturating_add(1)
+        .min(in_size);
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size);
+    let mut weights = Vec::with_capacity(out_size.saturating_mul(reach));
+    let mut starts = Vec::with_capacity(out_size + 1);
+    starts.push(0);
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
         let mut xmin = (center - support + 0.5) as i64;
@@ -975,22 +1088,22 @@ fn pil_normalized_weights(
         let xmin = xmin as usize;
         let xmax = (xmax as usize).saturating_sub(xmin);
 
-        let mut w = vec![0.0_f64; xmax];
+        let start = weights.len();
         let mut tot = 0.0;
-        for (x, wx) in w.iter_mut().enumerate() {
+        for x in 0..xmax {
             let v = filter.weight(((x + xmin) as f64 - center + 0.5) * inv);
-            *wx = v;
+            weights.push(v);
             tot += v;
         }
         if tot != 0.0 {
-            for wx in &mut w {
+            for wx in &mut weights[start..] {
                 *wx /= tot;
             }
         }
         bounds.push((xmin, xmax));
-        weights.push(w);
+        starts.push(weights.len());
     }
-    (bounds, weights)
+    (bounds, weights, starts)
 }
 
 /// How a normalized kernel is turned into integer taps.
@@ -1018,9 +1131,110 @@ pub(super) enum KernelQuantization {
 /// below 2^31.
 pub(super) struct FixedKernel {
     pub(super) bounds: Vec<(usize, usize)>,
-    pub(super) taps: Vec<Vec<i32>>,
+    pub(super) taps: KernelTaps,
     pub(super) precision: u32,
 }
+
+/// The integer taps of one axis: every output's taps back to back in one
+/// buffer, beside where each output's taps start in it and one past the
+/// last, so building an axis allocates twice and not once an output.
+pub(super) struct KernelTaps {
+    values: Vec<i32>,
+    starts: Vec<usize>,
+}
+
+impl KernelTaps {
+    /// The number of outputs.
+    pub(super) fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// The taps of every output, in output order.
+    pub(super) fn iter(&self) -> TapRows<'_> {
+        self.rows(0..self.len())
+    }
+
+    /// The taps of the outputs `outputs`, in output order.
+    pub(super) fn rows(&self, outputs: Range<usize>) -> TapRows<'_> {
+        let starts = &self.starts[outputs.start..=outputs.end];
+        TapRows {
+            values: &self.values[starts[0]..starts[starts.len() - 1]],
+            starts,
+        }
+    }
+
+    /// Keeps the outputs `outputs` alone, in place.
+    fn keep(&mut self, outputs: Range<usize>) {
+        let (first, end) = (self.starts[outputs.start], self.starts[outputs.end]);
+        self.values.truncate(end);
+        self.values.drain(..first);
+        self.starts.truncate(outputs.end + 1);
+        self.starts.drain(..outputs.start);
+        for start in &mut self.starts {
+            *start -= first;
+        }
+    }
+}
+
+impl std::ops::Index<usize> for KernelTaps {
+    type Output = [i32];
+
+    fn index(&self, output: usize) -> &[i32] {
+        &self.values[self.starts[output]..self.starts[output + 1]]
+    }
+}
+
+impl<'a> IntoIterator for &'a KernelTaps {
+    type Item = &'a [i32];
+    type IntoIter = TapRows<'a>;
+
+    fn into_iter(self) -> TapRows<'a> {
+        self.iter()
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<Vec<i32>>> for KernelTaps {
+    fn from(rows: Vec<Vec<i32>>) -> Self {
+        let mut starts = vec![0];
+        starts.extend(rows.iter().scan(0, |end, taps| {
+            *end += taps.len();
+            Some(*end)
+        }));
+        Self {
+            values: rows.concat(),
+            starts,
+        }
+    }
+}
+
+/// The taps of a run of outputs of a [`KernelTaps`], one slice an output.
+#[derive(Clone)]
+pub(super) struct TapRows<'a> {
+    values: &'a [i32],
+    starts: &'a [usize],
+}
+
+impl<'a> Iterator for TapRows<'a> {
+    type Item = &'a [i32];
+
+    fn next(&mut self) -> Option<&'a [i32]> {
+        let &[start, end, ..] = self.starts else {
+            return None;
+        };
+        let (taps, rest) = self.values.split_at(end - start);
+        self.values = rest;
+        self.starts = &self.starts[1..];
+        Some(taps)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.starts.len().saturating_sub(1);
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for TapRows<'_> {}
 
 impl FixedKernel {
     pub(super) fn new(
@@ -1029,16 +1243,13 @@ impl FixedKernel {
         filter: PilResizeFilter,
         quantization: KernelQuantization,
     ) -> Self {
-        let (bounds, weights) = pil_normalized_weights(in_size, out_size, filter);
+        let (bounds, weights, starts) = pil_normalized_weights(in_size, out_size, filter);
         let precision = match quantization {
             KernelQuantization::Pillow => PIL_PRECISION_BITS,
             KernelQuantization::TorchUint8 => {
                 // PyTorch's `_compute_index_ranges_int16_weights`: the largest
                 // weight is the (positive) centre tap of some output index.
-                let max_weight = weights
-                    .iter()
-                    .flatten()
-                    .fold(0.0_f64, |max, &weight| max.max(weight));
+                let max_weight = weights.iter().fold(0.0_f64, |max, &weight| max.max(weight));
                 let mut precision = 0;
                 while precision < PIL_PRECISION_BITS {
                     let next = (0.5 + max_weight * f64::from(1_u32 << (precision + 1))) as i64;
@@ -1052,23 +1263,19 @@ impl FixedKernel {
         };
         let coeff_scale = f64::from(1_u32 << precision);
         // Round half away from zero into fixed point (Pillow and PyTorch alike).
-        let taps = weights
+        let values = weights
             .iter()
-            .map(|w| {
-                w.iter()
-                    .map(|&c| {
-                        if c < 0.0 {
-                            (-0.5 + c * coeff_scale) as i32
-                        } else {
-                            (0.5 + c * coeff_scale) as i32
-                        }
-                    })
-                    .collect()
+            .map(|&c| {
+                if c < 0.0 {
+                    (-0.5 + c * coeff_scale) as i32
+                } else {
+                    (0.5 + c * coeff_scale) as i32
+                }
             })
             .collect();
         Self {
             bounds,
-            taps,
+            taps: KernelTaps { values, starts },
             precision,
         }
     }
@@ -1079,8 +1286,7 @@ impl FixedKernel {
     fn window(mut self, window: Range<usize>) -> Self {
         self.bounds.truncate(window.end);
         self.bounds.drain(..window.start);
-        self.taps.truncate(window.end);
-        self.taps.drain(..window.start);
+        self.taps.keep(window);
         self
     }
 
@@ -1188,7 +1394,7 @@ fn pil_h_outputs<const C: usize>(row: &[u8], kernel: &FixedKernel, first: usize,
         .0
         .iter_mut()
         .zip(&kernel.bounds[first..])
-        .zip(&kernel.taps[first..])
+        .zip(kernel.taps.rows(first..kernel.taps.len()))
     {
         let mut sums = [half; C];
         for (pixel, &tap) in row[x0 * C..(x0 + n) * C]
@@ -1498,10 +1704,10 @@ impl SplitTaps {
         step: usize,
         whole_step: usize,
     ) -> Self {
-        let outputs = &kernel.taps[first..first + count];
-        let longest = outputs.iter().map(Vec::len).max().unwrap_or(0);
+        let outputs = kernel.taps.rows(first..first + count);
+        let longest = outputs.clone().map(<[i32]>::len).max().unwrap_or(0);
         let whole = outputs
-            .iter()
+            .clone()
             .flatten()
             .all(|&tap| i16::try_from(tap).is_ok());
         if whole {
@@ -1626,7 +1832,13 @@ impl GroupTaps {
     /// the arm's limit; the axis then takes the split-tap arm.
     fn new<const C: usize>(kernel: &FixedKernel) -> Option<Self> {
         let count = kernel.bounds.len();
-        let longest = kernel.taps.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let longest = kernel
+            .taps
+            .iter()
+            .map(<[i32]>::len)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let most_steps = longest.div_ceil(4);
         let outputs = (2..=16 / C).rev().find(|&outputs| {
             kernel.bounds.chunks(outputs).all(|group| {
@@ -1732,7 +1944,13 @@ impl LongTaps {
     const GROUP_FLOOR: usize = 2;
 
     fn new<const C: usize>(kernel: &FixedKernel) -> Self {
-        let longest = kernel.taps.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let longest = kernel
+            .taps
+            .iter()
+            .map(<[i32]>::len)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let most_steps = longest.div_ceil(Self::TAPS);
         let levels = chunk_levels(kernel);
         let stride = 64 * levels * most_steps;
@@ -1771,10 +1989,10 @@ struct ChunkTaps {
 #[cfg(target_arch = "x86_64")]
 impl ChunkTaps {
     fn new(kernel: &FixedKernel, first: usize, count: usize) -> Self {
-        let outputs = &kernel.taps[first..first + count];
+        let outputs = kernel.taps.rows(first..first + count);
         let steps = outputs
-            .iter()
-            .map(Vec::len)
+            .clone()
+            .map(<[i32]>::len)
             .max()
             .unwrap_or(0)
             .max(1)
@@ -3453,8 +3671,21 @@ fn pil_resample_horizontal<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(rows * out_w * C);
+    pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_horizontal`] written into `out`, `rows * out_w * C` bytes.
+fn pil_resample_horizontal_into<const C: usize>(
+    src: &[u8],
+    rows: usize,
+    in_w: usize,
+    out_w: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_out = out_w * C;
-    let mut out = buffers.output(rows * row_out);
     let pass = &WidthPass::new::<C>(kernel);
     let tasks = par_threads(out.len(), rows);
     if tasks <= 1 {
@@ -3464,14 +3695,14 @@ fn pil_resample_horizontal<const C: usize>(
             in_w,
             out_w,
             0,
-            &mut out,
+            out,
             &mut BandScratch::default(),
         );
-        return out;
+        return;
     }
     let band_rows = rows.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < rows {
             let n = band_rows.min(rows - y0);
@@ -3492,7 +3723,6 @@ fn pil_resample_horizontal<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// `src` (rows of `width` interleaved pixels of `C` channels) resampled along
@@ -3505,17 +3735,29 @@ fn pil_resample_vertical<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * width * C);
+    pil_resample_vertical_into::<C>(src, out_h, width, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_vertical`] written into `out`, `out_h * width * C` bytes.
+fn pil_resample_vertical_into<const C: usize>(
+    src: &[u8],
+    out_h: usize,
+    width: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_len = width * C;
-    let mut out = buffers.output(out_h * row_len);
     let pass = HeightPass::new();
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        pass.rows(src, 0, kernel, row_len, 0, &mut out);
-        return out;
+        pass.rows(src, 0, kernel, row_len, 0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3526,7 +3768,6 @@ fn pil_resample_vertical<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Bytes of width-pass rows a band of the height pass reads at a time when
@@ -3644,8 +3885,31 @@ fn pil_resample_both<const C: usize>(
     band_bytes: usize,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * out_w * C);
+    pil_resample_both_into::<C>(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        (width, height),
+        band_bytes,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`pil_resample_both`] written into `out`, `out_h * out_w * C` bytes; the
+/// band buffers are `buffers`'.
+fn pil_resample_both_into<const C: usize>(
+    src: &[u8],
+    (in_w, in_h): (usize, usize),
+    (out_w, out_h): (usize, usize),
+    (width, height): (&FixedKernel, &FixedKernel),
+    band_bytes: usize,
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     let row_len = out_w * C;
-    let mut out = buffers.output(out_h * row_len);
     let passes = &BandedPasses::<C> {
         src,
         in_w,
@@ -3660,12 +3924,12 @@ fn pil_resample_both<const C: usize>(
     };
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        passes.rows(0, &mut out);
-        return out;
+        passes.rows(0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3676,7 +3940,6 @@ fn pil_resample_both<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Pillow-exact BICUBIC resize (RGB8), matching
@@ -3893,21 +4156,25 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
     )
 }
 
-/// [`resize_bilinear_pil`] with the result and the passes' band buffers
-/// taken from the crate's pool, for a caller that offers the image back to
-/// the pool once it has read it.
-pub(crate) fn resize_bilinear_pil_pooled(
+/// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
+/// bytes, every one of them written) in place of a buffer of their own, for
+/// a caller that lays the image inside a larger buffer; the passes' band
+/// buffers are taken from the crate's pool.
+pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
-) -> DynamicImage {
-    resize_pil_image(
-        image,
-        out_w,
-        out_h,
-        PilResizeFilter::Bilinear,
+    out: &mut [u8],
+) {
+    let (in_w, in_h, rgb) = rgb_bytes(image);
+    resize_pil_bytes_into::<3>(
+        &rgb,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
         Buffers::Pooled,
-    )
+        out,
+    );
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
@@ -3934,9 +4201,44 @@ fn resize_pil_bytes_in<const C: usize>(
     data: &[u8],
     (in_w, in_h): (u32, u32),
     (out_w, out_h): (u32, u32),
-    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    kernel: (PilResizeFilter, KernelQuantization),
     buffers: Buffers,
 ) -> Vec<u8> {
+    let len = out_w as usize * out_h as usize * C;
+    if len == 0 {
+        // A zero-sized target has no pixels; the band resamplers would panic
+        // on a zero chunk size. The fallible entry points
+        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
+        // front; the infallible ones are only called with planned, non-zero
+        // sizes.
+        return Vec::new();
+    }
+    if (in_w, in_h) == (out_w, out_h) {
+        return data.to_vec();
+    }
+    let mut out = buffers.output(len);
+    resize_pil_bytes_into::<C>(
+        data,
+        (in_w, in_h),
+        (out_w, out_h),
+        kernel,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`resize_pil_bytes_in`] written into `out` (`out_w * out_h * C` bytes,
+/// every one of them written) in place of a buffer of its own; the passes'
+/// band buffers are taken from `buffers`.
+fn resize_pil_bytes_into<const C: usize>(
+    data: &[u8],
+    (in_w, in_h): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     const {
         assert!(
             C == 1 || C == 3 || C == 4,
@@ -3944,33 +4246,29 @@ fn resize_pil_bytes_in<const C: usize>(
         );
     }
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
-    if out_w == 0 || out_h == 0 {
-        // A zero-sized target has no pixels; the band resamplers would panic
-        // on a zero chunk size. The fallible entry points
-        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
-        // front; the infallible ones are only called with planned, non-zero
-        // sizes.
-        Vec::new()
+    debug_assert_eq!(out.len(), out_w * out_h * C);
+    if out.is_empty() {
+        // A zero-sized target has no pixels to write.
     } else if in_w == out_w && in_h == out_h {
-        data.to_vec()
+        out.copy_from_slice(data);
     } else if in_w == out_w {
         let kernel = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_vertical::<C>(data, out_h, in_w, &kernel, buffers)
+        pil_resample_vertical_into::<C>(data, out_h, in_w, &kernel, out);
     } else if in_h == out_h {
         let kernel = FixedKernel::new(in_w, out_w, filter, quantization);
-        pil_resample_horizontal::<C>(data, in_h, in_w, out_w, &kernel, buffers)
+        pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, &kernel, out);
     } else {
         let width = FixedKernel::new(in_w, out_w, filter, quantization);
         let height = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_both::<C>(
+        pil_resample_both_into::<C>(
             data,
             (in_w, in_h),
             (out_w, out_h),
-            &width,
-            &height,
+            (&width, &height),
             PIL_BAND_BYTES,
             buffers,
-        )
+            out,
+        );
     }
 }
 
@@ -4353,6 +4651,27 @@ pub(crate) fn resize_bicubic_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Fresh)
+}
+
+/// [`resize_bicubic_torch_aa`] with the result and the passes' band buffers
+/// taken from the crate's pool on x86-64, for a caller that offers the image
+/// back to the pool once it has read it.
+pub(crate) fn resize_bicubic_torch_aa_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Pooled)
+}
+
+/// [`resize_bicubic_torch_aa`] with its buffers from `buffers`.
+fn resize_bicubic_torch_aa_in(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    buffers: Buffers,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,
@@ -4361,7 +4680,7 @@ pub(crate) fn resize_bicubic_torch_aa(
         out_w,
         out_h,
         PilResizeFilter::Bicubic,
-        Buffers::Fresh,
+        buffers,
     );
     #[expect(
         clippy::expect_used,
@@ -4571,12 +4890,14 @@ impl TorchAaFilter {
 /// weights in `f32`, and the tap count read from the rounded bounds and
 /// capped at the kernel's weight buffer (`ceil(support) * 2 + 1` taps: the
 /// rounded bounds can count one more). Pillow's `f64` weights shift by up to
-/// ~5e-5 at large output indices, which moves sharp edges by ~0.01.
+/// ~5e-5 at large output indices, which moves sharp edges by ~0.01. The
+/// weights of every output sample go into one buffer of that many values a
+/// sample, so an axis takes one allocation for its weights.
 fn torch_aa_weights(
     in_size: usize,
     out_size: usize,
     filter: TorchAaFilter,
-) -> (Vec<(usize, usize)>, Vec<Vec<f32>>) {
+) -> (Vec<(usize, usize)>, TorchAaWeights) {
     let scale = in_size as f32 / out_size as f32;
     let (support, invscale) = if scale >= 1.0 {
         (filter.support() * scale, 1.0 / scale)
@@ -4585,28 +4906,56 @@ fn torch_aa_weights(
     };
     let max_taps = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size);
-    for i in 0..out_size {
+    let mut values = vec![0.0_f32; out_size * max_taps];
+    for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
         let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
-        let mut w: Vec<f32> = (start..start + count)
-            .map(|j| {
-                let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
-                filter.weight(x as f32)
-            })
-            .collect();
+        let w = &mut row[..count];
+        for (wx, j) in w.iter_mut().zip(start..) {
+            let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
+            *wx = filter.weight(x as f32);
+        }
         let total: f32 = w.iter().sum();
         if total != 0.0 {
-            for wx in &mut w {
+            for wx in w {
                 *wx /= total;
             }
         }
         bounds.push((start, count));
-        weights.push(w);
     }
+    let weights = TorchAaWeights {
+        values,
+        stride: max_taps,
+    };
     (bounds, weights)
+}
+
+/// The taps' weights of one axis of the torch-style resize in one buffer:
+/// `stride` values an output sample, its taps' weights first and zeros
+/// behind them. Indexing by an output sample reads its `stride` values, and
+/// iterating reads them sample after sample.
+struct TorchAaWeights {
+    values: Vec<f32>,
+    stride: usize,
+}
+
+impl std::ops::Index<usize> for TorchAaWeights {
+    type Output = [f32];
+
+    fn index(&self, sample: usize) -> &[f32] {
+        &self.values[sample * self.stride..][..self.stride]
+    }
+}
+
+impl<'a> IntoIterator for &'a TorchAaWeights {
+    type Item = &'a [f32];
+    type IntoIter = std::slice::ChunksExact<'a, f32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.chunks_exact(self.stride)
+    }
 }
 
 /// The taps after the first that torch's compiled loop adds plainly for an
@@ -4643,8 +4992,8 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
 pub(crate) struct TorchAaBicubicWeights {
     source: (usize, usize),
     out_h: usize,
-    x: (Vec<(usize, usize)>, Vec<Vec<f32>>),
-    y: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+    x: (Vec<(usize, usize)>, TorchAaWeights),
+    y: (Vec<(usize, usize)>, TorchAaWeights),
 }
 
 impl TorchAaBicubicWeights {
@@ -4686,6 +5035,24 @@ impl TorchAaBicubicWeights {
         strip: usize,
         full: impl FnMut(&[f32]),
     ) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, strip, full, Vec::new())
+    }
+
+    /// [`Self::resize`] into the storage of `out`: its values are dropped and
+    /// its capacity kept, so a caller that resizes several sources of one
+    /// size allocates the output once.
+    pub(crate) fn resize_into(&self, data: &[u8], out: Vec<f32>) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, self.out_h, |_| (), out)
+    }
+
+    /// [`Self::resize_strips`] into the storage of `out`.
+    fn resize_strips_into(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+        out: Vec<f32>,
+    ) -> Result<Vec<f32>> {
         let ((in_w, in_h), out_h) = (self.source, self.out_h);
         torch_bicubic_source(data, in_w, in_h)?;
         if strip == 0 || out_h % strip != 0 {
@@ -4701,15 +5068,15 @@ impl TorchAaBicubicWeights {
             bounds: &self.y.0,
             weights: &self.y.1,
         };
-        Ok(torch_aa_resize(
-            data,
-            in_w,
-            &x,
-            y,
-            |_, byte| f32::from(byte),
+        let y = TorchAaRows {
+            axis: y,
             strip,
             full,
-        ))
+            out,
+        };
+        Ok(torch_aa_resize(data, in_w, &x, y, |_, byte| {
+            f32::from(byte)
+        }))
     }
 }
 
@@ -4728,12 +5095,14 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// `torch.nn.functional.interpolate(mode="bilinear", antialias=True)` on the
 /// image as a float tensor whose values are the bytes mapped through `table`
 /// per channel (torchvision's `ToTensor` and `Normalize` as one lookup):
-/// interleaved RGB bytes in, interleaved `f32` values out, nothing rounded.
-/// The kernel is the triangle widened by the downscale factor, with torch's
-/// `f32` weights and its compiled loop's order of roundings
-/// (`torch_aa_passes`), so an output is the reference's bit for bit; the
-/// width pass runs first, and reads the table instead of a normalized copy of
-/// the image.
+/// interleaved RGB bytes in, the output appended to `planes` as
+/// `[3, out_h, out_w]`, nothing rounded. The kernel is the triangle widened
+/// by the downscale factor, with torch's `f32` weights and its compiled
+/// loop's order of roundings (`torch_aa_passes`), so an output is the
+/// reference's bit for bit; the width pass runs first, and reads the table
+/// instead of a normalized copy of the image. The rows go through a strip of
+/// one row, copied into their three planes as each is done, so no buffer of
+/// the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
     data: &[u8],
     width: u32,
@@ -4741,7 +5110,8 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
     out_w: u32,
     out_h: u32,
     table: &[[f32; 256]; 3],
-) -> Result<Vec<f32>> {
+    planes: &mut Vec<f32>,
+) -> Result<()> {
     let (in_w, in_h, out_w, out_h) = (
         width as usize,
         height as usize,
@@ -4770,35 +5140,50 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         bounds: &y_bounds,
         weights: &y_weights,
     };
-    Ok(torch_aa_resize(
-        data,
-        in_w,
-        &x,
-        y,
-        |channel, byte| table[channel][usize::from(byte)],
-        out_h,
-        |_| (),
-    ))
+    // The planes are sized once, and each output row is copied into its three
+    // as it is done.
+    let plane = out_w * out_h;
+    let start = planes.len();
+    planes.resize(start + 3 * plane, 0.0);
+    let (red, rest) = planes[start..].split_at_mut(plane);
+    let (green, blue) = rest.split_at_mut(plane);
+    let mut rows = red
+        .chunks_exact_mut(out_w)
+        .zip(green.chunks_exact_mut(out_w))
+        .zip(blue.chunks_exact_mut(out_w));
+    let y = TorchAaRows {
+        axis: y,
+        strip: 1,
+        full: |row: &[f32]| {
+            let Some(((red, green), blue)) = rows.next() else {
+                return;
+            };
+            let (pixels, _) = row.as_chunks::<3>();
+            for (channel, plane) in [red, green, blue].into_iter().enumerate() {
+                for (value, pixel) in plane.iter_mut().zip(pixels) {
+                    *value = pixel[channel];
+                }
+            }
+        },
+        out: Vec::new(),
+    };
+    torch_aa_resize(data, in_w, &x, y, |channel, byte| {
+        table[channel][usize::from(byte)]
+    });
+    Ok(())
 }
 
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
 /// multiply-add body where the processor has the instruction.
-fn torch_aa_resize(
+fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
     x: &TorchAaAxis<'_>,
-    y: TorchAaAxis<'_>,
+    mut y: TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
-    strip: usize,
-    full: impl FnMut(&[f32]),
 ) -> Vec<f32> {
-    let mut y = TorchAaRows {
-        axis: y,
-        strip,
-        full,
-    };
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
@@ -4810,7 +5195,7 @@ fn torch_aa_resize(
 /// index and the tap count, and the taps' weights.
 struct TorchAaAxis<'a> {
     bounds: &'a [(usize, usize)],
-    weights: &'a [Vec<f32>],
+    weights: &'a TorchAaWeights,
 }
 
 /// The height axis of the torch-style resize with where its rows go: one
@@ -4819,6 +5204,8 @@ struct TorchAaRows<'a, F> {
     axis: TorchAaAxis<'a>,
     strip: usize,
     full: F,
+    /// The storage the rows go into: its values dropped, its capacity kept.
+    out: Vec<f32>,
 }
 
 /// The two passes of [`resize_bicubic_torch_aa_f32`] and
@@ -4846,6 +5233,7 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         axis: ref y,
         strip,
         ref mut full,
+        ref mut out,
     } = y;
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
     debug_assert_eq!(out_h % strip, 0, "the output is whole strips");
@@ -4853,14 +5241,18 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // The width pass takes the source rows a band at a time. A tap has one
     // weight and one offset for every row, so with the rows of a band side by
     // side a tap is a few vector steps over all of them, and a byte goes
-    // through `sample` once instead of once a tap. `band` holds one source
-    // pixel of every row, each as RGB and a fourth value that stays zero:
-    // three values a pixel take fewer instructions and less memory, but
-    // measured slower on downscales. A last band of fewer rows leaves the
-    // rows past its own as the band before filled them; those are summed
-    // and never copied out. A value still adds its own taps in the order
-    // above, so no bit moves.
+    // through `sample` once (the first byte of a pixel twice) instead of
+    // once a tap. `band` holds one source pixel of every row as four values:
+    // its RGB and the first value of the next pixel, a zero behind the last,
+    // so four bytes make one group of four; the fourth is summed and never
+    // copied out. Three values a pixel take fewer instructions and less
+    // memory, but measured slower on downscales. A last band of fewer rows
+    // leaves the rows past its own as the band before filled them; those are
+    // summed and never copied out. A value still adds its own taps in the
+    // order above, so no bit moves.
     const BAND: usize = 8;
+    // The pixels of the band filled together: 8 KiB of it.
+    const BAND_TILE: usize = 64;
     // The height pass reads a source row only while the taps of an output
     // row cover it, and an output row's taps never start or end before those
     // of the row above. So the width pass keeps a window of `kept` rows, the
@@ -4886,17 +5278,36 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
     // ahead of the rows; a later strip overwrites them in place.
-    let mut out = Vec::with_capacity(strip * out_w * 3);
+    let mut out = std::mem::take(out);
+    out.clear();
+    out.reserve_exact(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
+        // The band is filled `BAND_TILE` pixels at a time, every row of them
+        // before the next pixels. The rows of a pixel lie side by side, so a
+        // row filled across the whole width writes one value a cache line,
+        // and on a wide image the band has left the first cache level before
+        // the next row comes back to the same lines.
+        for first in (0..in_w).step_by(BAND_TILE) {
+            let tile = first..(first + BAND_TILE).min(in_w);
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                let nexts = pixels.get(first + 1..).unwrap_or_default();
+                for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                    .iter_mut()
+                    .zip(&pixels[tile.clone()])
+                    .zip(nexts)
+                {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                }
+            }
+        }
         for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
             let (pixels, _) = src.as_chunks::<3>();
-            for (values, pixel) in band.iter_mut().zip(pixels) {
-                for (channel, (value, &byte)) in values[row].iter_mut().zip(pixel).enumerate() {
-                    *value = sample(channel, byte);
-                }
+            if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
+                values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
             }
         }
         for (sum, (&(start, count), weights)) in sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
@@ -5297,9 +5708,15 @@ pub(crate) fn pad_to_size_pil_rgb(
 
 /// Stack multiple [C, H, W] tensors into [B, C, H, W].
 ///
-/// All tensors must have the same shape.
-pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
-    TransformError::if_empty(tensors)?;
+/// All tensors must have the same shape. One tensor in standard layout is the
+/// batch as it stands: a move, with no copy.
+pub(crate) fn stack_batch(mut tensors: Vec<Array3<f32>>) -> Result<Array4<f32>> {
+    TransformError::if_empty(&tensors)?;
+    if tensors.len() == 1 && tensors[0].is_standard_layout() {
+        if let Some(tensor) = tensors.pop() {
+            return Ok(tensor.insert_axis(Axis(0)));
+        }
+    }
 
     let shape = tensors[0].shape();
     let (c, h, w) = (shape[0], shape[1], shape[2]);
@@ -5318,7 +5735,7 @@ pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
     // once; a zeroed batch assigned tensor by tensor paid the allocator's page
     // faults for a zero fill the copies then overwrote.
     let mut data = Vec::with_capacity(tensors.len() * c * h * w);
-    for tensor in tensors {
+    for tensor in &tensors {
         match tensor.as_slice() {
             Some(values) => data.extend_from_slice(values),
             None => data.extend(tensor.iter()),
@@ -5432,7 +5849,7 @@ fn torch_cubic_passes(
     // a row are exact chunks, each zipped with an axis of its own length.
     let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
     for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
-        let source = tensor.index_axis(ndarray::Axis(0), channel);
+        let source = tensor.index_axis(Axis(0), channel);
         for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
             for ((columns, column_weights), value) in x_axis.iter().zip(out_row.iter_mut()) {
                 let along_rows =
@@ -6746,7 +7163,7 @@ mod tests {
         let levels = |tap: i32| {
             chunk_levels(&FixedKernel {
                 bounds: vec![(0, 2)],
-                taps: vec![vec![1, tap]],
+                taps: vec![vec![1, tap]].into(),
                 precision: 15,
             })
         };
@@ -7320,6 +7737,50 @@ mod tests {
         assert!(matches!(result, Err(TransformError::ShapeError(_))));
     }
 
+    /// A call that grows the thread's resizer scratch past its bound gives it
+    /// back; a call under the bound keeps it for the next one, and a resize
+    /// behind a given-back scratch writes the same bytes.
+    #[test]
+    fn the_resizer_keeps_its_scratch_up_to_its_bound() {
+        std::thread::spawn(|| {
+            let held = || RESIZER.with(|r| r.borrow().size_of_internal_buffers());
+            let photo = lcg_bytes(640 * 480 * 3, 5);
+            let resize_photo =
+                || resize_rgb_bytes(&photo, 640, 480, 320, 200, FilterType::Triangle).unwrap();
+            let before = resize_photo();
+            let kept = held();
+            assert!(kept > 0 && kept <= RESIZER_KEEPS, "{kept}");
+            // 12000 columns to 1000 rows: 36,000,003 bytes of scratch.
+            let wide = lcg_bytes(12000 * 8 * 3, 6);
+            resize_rgb_bytes(&wide, 12000, 8, 6000, 1000, FilterType::Triangle).unwrap();
+            assert_eq!(held(), 0);
+            let after = resize_photo();
+            assert_eq!(held(), kept);
+            assert_eq!(after.as_raw(), before.as_raw());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A scratch past half the bound that grows a little doubles its buffer
+    /// and stays under the bound, so a thread that resizes photos of near sizes
+    /// in turn keeps its scratch.
+    #[test]
+    fn a_scratch_that_doubles_as_it_grows_is_kept() {
+        std::thread::spawn(|| {
+            let held = || RESIZER.with(|r| r.borrow().size_of_internal_buffers());
+            // 4000, then 4100 columns to 1000 rows: 12,000,003 bytes of
+            // scratch, then 12,300,003, which doubles the buffer.
+            let first = lcg_bytes(4000 * 8 * 3, 7);
+            resize_rgb_bytes(&first, 4000, 8, 2000, 1000, FilterType::Triangle).unwrap();
+            let second = lcg_bytes(4100 * 8 * 3, 8);
+            resize_rgb_bytes(&second, 4100, 8, 2050, 1000, FilterType::Triangle).unwrap();
+            assert!(held() >= 12_300_003, "{}", held());
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn test_center_crop() {
         let img = create_test_image(100, 100, Rgb([128, 128, 128]));
@@ -7510,7 +7971,7 @@ mod tests {
         let t1 = Array3::<f32>::zeros((3, 10, 10));
         let t2 = Array3::<f32>::ones((3, 10, 10));
 
-        let batch = stack_batch(&[t1, t2]).unwrap();
+        let batch = stack_batch(vec![t1, t2]).unwrap();
 
         assert_eq!(batch.shape(), &[2, 3, 10, 10]);
     }
@@ -7528,7 +7989,7 @@ mod tests {
         assert!(third.as_slice().is_none());
         let tensors = [first, second, third];
 
-        let batch = stack_batch(&tensors).unwrap();
+        let batch = stack_batch(tensors.to_vec()).unwrap();
 
         // The zeroed form: a zero batch with every tensor assigned.
         let mut expected = Array4::<f32>::zeros((3, 3, 4, 5));
@@ -7540,8 +8001,28 @@ mod tests {
 
     #[test]
     fn test_stack_batch_empty() {
-        let result = stack_batch(&[]);
+        let result = stack_batch(Vec::new());
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
+    }
+
+    #[test]
+    fn one_tensor_in_standard_layout_is_its_own_batch() {
+        let tensor =
+            Array3::<f32>::from_shape_fn((3, 4, 5), |(c, y, x)| (c * 100 + y * 10 + x) as f32);
+        let (storage, expected) = (tensor.as_ptr(), tensor.clone().insert_axis(Axis(0)));
+
+        let batch = stack_batch(vec![tensor]).unwrap();
+
+        assert_eq!(batch, expected);
+        assert_eq!(batch.as_ptr(), storage, "the tensor is moved, not copied");
+
+        // One tensor in another layout is copied into the standard one.
+        let reversed =
+            Array3::<f32>::from_shape_fn((5, 4, 3), |(x, y, c)| (c * 1000 + y * 10 + x) as f32)
+                .reversed_axes();
+        let batch = stack_batch(vec![reversed.clone()]).unwrap();
+        assert!(batch.is_standard_layout());
+        assert_eq!(batch, reversed.insert_axis(Axis(0)));
     }
 
     #[test]
@@ -7650,15 +8131,17 @@ mod tests {
         [px[0], px[1], px[2]].map(|c| (a * f32::from(c) + (1.0 - a) * f32::from(bg)) as u8)
     }
 
-    /// Every channel value at every alpha, 65,536 pixels, over each flat
-    /// level and over three chessboards, one whose squares divide the width
-    /// and two whose squares do not: the fill is the reference's blend over
-    /// the reference's board.
+    /// Every channel value at every alpha over each flat level and over three
+    /// chessboards, one whose squares divide the width and two whose squares
+    /// do not, in 256 rows, whose pixels are blended one by one, and in 1,024
+    /// rows, whose pixels read each level's table: the fill is the reference's
+    /// blend over the reference's board.
     #[test]
     fn fill_transparent_bg_blends_every_value_at_every_alpha() {
-        let rgba = image::RgbaImage::from_fn(256, 256, |value, alpha| {
-            Rgba([value as u8, !(value as u8), value as u8 ^ 0x5a, alpha as u8])
-        });
+        const {
+            assert!(256 * 256 < TABLE_MIN_PIXELS_PER_LEVEL);
+            assert!(256 * 1024 >= 2 * TABLE_MIN_PIXELS_PER_LEVEL);
+        }
         let flat = |pattern| TransparentBgConfig {
             pattern,
             ..Default::default()
@@ -7671,17 +8154,53 @@ mod tests {
             (chessboard(17, true), None),
             (chessboard(3, false), None),
         ];
-        let image = DynamicImage::from(rgba.clone());
-        for (config, level) in patterns {
-            let out = fill_transparent_bg(&image, config);
-            assert_eq!(out.dimensions(), (256, 256));
-            for (x, y, px) in rgba.enumerate_pixels() {
-                let bg = level.unwrap_or_else(|| reference_board(config, x, y));
-                assert_eq!(
-                    out.get_pixel(x, y).0,
-                    reference_blend(px.0, bg),
-                    "{config:?} at ({x},{y})"
-                );
+        for rows in [256, 1024] {
+            let rgba = image::RgbaImage::from_fn(256, rows, |value, alpha| {
+                Rgba([value as u8, !(value as u8), value as u8 ^ 0x5a, alpha as u8])
+            });
+            let image = DynamicImage::from(rgba.clone());
+            for (config, level) in patterns {
+                let out = fill_transparent_bg(&image, config);
+                assert_eq!(out.dimensions(), (256, rows));
+                for (x, y, px) in rgba.enumerate_pixels() {
+                    let bg = level.unwrap_or_else(|| reference_board(config, x, y));
+                    assert_eq!(
+                        out.get_pixel(x, y).0,
+                        reference_blend(px.0, bg),
+                        "{config:?} at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An opaque picture is its own RGB, and in one opaque but its last pixel
+    /// that pixel is blended, in 256 rows and in 1,024: the fill is the
+    /// reference's blend over the reference's board.
+    #[test]
+    fn fill_transparent_bg_keeps_an_opaque_picture() {
+        let white = TransparentBgConfig {
+            pattern: TransparentBgPattern::White,
+            ..Default::default()
+        };
+        for rows in [256, 1024] {
+            let mut rgba = image::RgbaImage::from_fn(256, rows, |x, y| {
+                Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+            });
+            for last_alpha in [255, 0] {
+                rgba.put_pixel(255, rows - 1, Rgba([200, 100, 50, last_alpha]));
+                let image = DynamicImage::from(rgba.clone());
+                for (config, level) in [(chessboard(16, true), None), (white, Some(255))] {
+                    let out = fill_transparent_bg(&image, config);
+                    for (x, y, px) in rgba.enumerate_pixels() {
+                        let bg = level.unwrap_or_else(|| reference_board(config, x, y));
+                        assert_eq!(
+                            out.get_pixel(x, y).0,
+                            reference_blend(px.0, bg),
+                            "{config:?} at ({x},{y}), last alpha {last_alpha}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -7975,6 +8494,7 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
             let bytes_as_floats = |_: usize, byte: u8| f32::from(byte);
             #[cfg(target_arch = "x86_64")]
@@ -8015,6 +8535,75 @@ mod tests {
                     hex(&Sha256::digest(&bytes)),
                     digest,
                     "{width}x{height} -> {out_w}x{out_h} through {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_torch_passes_sum_every_value_in_the_reference_order_at_every_width() {
+        // A value by its own taps: the first a product, the plain taps a
+        // rounded product and add each, the rest fused; the width pass first.
+        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+            let plain = torch_aa_plain_until(taps.len());
+            let mut sum = 0.0_f32;
+            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
+                sum = match k {
+                    0 => weight * value,
+                    k if k <= plain => sum + weight * value,
+                    _ => weight.mul_add(value, sum),
+                };
+            }
+            sum
+        }
+        let (out_w, out_h) = (5_usize, 4_usize);
+        for (width, height) in [
+            (1_usize, 1_usize),
+            (1, 9),
+            (2, 3),
+            (3, 17),
+            (4, 8),
+            (7, 5),
+            (9, 16),
+            // The band is filled 64 pixels at a time: a last group of one
+            // pixel, two whole groups, and three groups over two whole bands
+            // and a short one.
+            (65, 9),
+            (128, 3),
+            (131, 17),
+        ] {
+            let data: Vec<u8> = (0..width * height * 3)
+                .map(|i| u8::try_from(i * 89 % 256).unwrap())
+                .collect();
+            let got = resize_bicubic_torch_aa_f32(
+                &data,
+                u32::try_from(width).unwrap(),
+                u32::try_from(height).unwrap(),
+                5,
+                4,
+            )
+            .unwrap();
+            assert_eq!(got.len(), out_w * out_h * 3);
+            let (x_bounds, x_weights) = torch_aa_weights(width, out_w, TorchAaFilter::Bicubic);
+            let (y_bounds, y_weights) = torch_aa_weights(height, out_h, TorchAaFilter::Bicubic);
+            let across: Vec<f32> = (0..height * out_w * 3)
+                .map(|i| {
+                    let (y, x, c) = (i / (out_w * 3), i / 3 % out_w, i % 3);
+                    let (start, count) = x_bounds[x];
+                    let row = &data[y * width * 3..][..width * 3];
+                    let values = (start..start + count).map(|j| f32::from(row[j * 3 + c]));
+                    reference(&x_weights[x][..count], values)
+                })
+                .collect();
+            for (i, &value) in got.iter().enumerate() {
+                let (y, at) = (i / (out_w * 3), i % (out_w * 3));
+                let (start, count) = y_bounds[y];
+                let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
+                let want = reference(&y_weights[y][..count], values);
+                assert_eq!(
+                    value.to_bits(),
+                    want.to_bits(),
+                    "{width}x{height}: value {i}"
                 );
             }
         }
@@ -8229,12 +8818,31 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
+            // The entry point appends planes behind what the vector holds;
+            // read back as interleaved values, they are the generic body's.
+            let mut planes = vec![-1.0; 5];
+            resize_bilinear_torch_aa_normalized(
+                &data,
+                width,
+                height,
+                out_w,
+                out_h,
+                &table,
+                &mut planes,
+            )
+            .unwrap();
+            let plane = (out_w * out_h) as usize;
+            assert_eq!(planes.len(), 5 + 3 * plane);
+            assert_eq!(planes[..5], [-1.0; 5]);
+            let (_, appended) = planes.split_at(5);
             let bodies = [
                 (
                     "the dispatching entry point",
-                    resize_bilinear_torch_aa_normalized(&data, width, height, out_w, out_h, &table)
-                        .unwrap(),
+                    (0..3 * plane)
+                        .map(|index| appended[index % 3 * plane + index / 3])
+                        .collect::<Vec<f32>>(),
                 ),
                 (
                     "the generic body",
@@ -8426,6 +9034,27 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    /// A pooled pass's output under the pool's smallest class is a kept
+    /// buffer of the lowest class: handed back, it is the buffer the next
+    /// output of that length takes.
+    #[test]
+    fn a_short_pooled_output_is_taken_again_once_handed_back() {
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let len = 64 * 64 * 3;
+            let first = Buffers::Pooled.output(len);
+            assert_eq!(
+                (first.len(), first.capacity()),
+                (len, buffer_pool::SMALLEST)
+            );
+            let address = first.as_ptr();
+            buffer_pool::recycle(first);
+            assert_eq!(MINE.held(), buffer_pool::SMALLEST);
+            let second = Buffers::Pooled.output(len);
+            assert_eq!(second.as_ptr(), address);
+        });
     }
 }
 

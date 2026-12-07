@@ -233,12 +233,7 @@ pub(crate) fn keeps_references(schema: &ToolConstraint, tools: &[Tool]) -> bool 
     };
     let mut references = tools
         .iter()
-        .map(|tool| tool.function.parameters_schema())
-        .flat_map(|parameters| {
-            references_in(parameters)
-                .into_iter()
-                .map(move |reference| (parameters, reference))
-        })
+        .flat_map(|tool| references_in(tool.function.parameters_schema()))
         .peekable();
     if references.peek().is_none() {
         return true;
@@ -246,22 +241,22 @@ pub(crate) fn keeps_references(schema: &ToolConstraint, tools: &[Tool]) -> bool 
     let Ok(schema) = serde_json::from_str::<Value>(schema) else {
         return false;
     };
-    references.all(|(parameters, reference)| {
-        reference.strip_prefix('#').is_some_and(|pointer| {
-            parameters
-                .pointer(pointer)
-                .is_some_and(|target| schema.pointer(pointer) == Some(target))
-        })
+    references.all(|reference| {
+        reference.is_some_and(|(pointer, target)| schema.pointer(pointer) == Some(target))
     })
 }
 
-/// The text of every reference written in `schema`: each `$ref`, `$dynamicRef` and
-/// `$recursiveRef` that stands where a schema does. The values of `const`, `enum`, `default`
-/// and `examples` are data, and a member named like a reference there is none. The members of
-/// `properties`, `patternProperties`, `$defs`, `definitions`, `dependentSchemas` and
-/// `dependencies` are schemas under names of their own, so a property named `default` is read.
-/// Any other keyword is followed, so one this does not know cannot hide a reference.
-fn references_in(schema: &Value) -> Vec<&str> {
+/// Each reference written in `schema`, one for each target: each `$ref`, `$dynamicRef` and
+/// `$recursiveRef` that stands where a schema does, as its JSON pointer and the target it
+/// reaches in `schema`, or `None` for one that is not local (`#` and a pointer) or reaches
+/// nothing there. A reference that reaches the target of another is left out (two pointers can
+/// spell one target), so [`keeps_references`] compares a target once however many references
+/// reach it. The values of `const`, `enum`, `default` and `examples` are data, and a member
+/// named like a reference there is none. The members of `properties`, `patternProperties`,
+/// `$defs`, `definitions`, `dependentSchemas` and `dependencies` are schemas under names of
+/// their own, so a property named `default` is read. Any other keyword is followed, so one this
+/// does not know cannot hide a reference.
+fn references_in(schema: &Value) -> Vec<Option<(&str, &Value)>> {
     let mut found = Vec::new();
     // Each value still to read, with whether its members are schemas under names of their own.
     let mut pending = vec![(schema, false)];
@@ -274,7 +269,9 @@ fn references_in(schema: &Value) -> Vec<&str> {
                 for (key, member) in members {
                     match (key.as_str(), member) {
                         ("$ref" | "$dynamicRef" | "$recursiveRef", Value::String(reference)) => {
-                            found.push(reference.as_str());
+                            found.push(reference.strip_prefix('#').and_then(|pointer| {
+                                schema.pointer(pointer).map(|target| (pointer, target))
+                            }));
                         }
                         ("const" | "enum" | "default" | "examples", _) => {}
                         (
@@ -290,6 +287,12 @@ fn references_in(schema: &Value) -> Vec<&str> {
             _ => {}
         }
     }
+    // One reference for each target, by its place in `schema`.
+    let target = |reference: &Option<(&str, &Value)>| {
+        reference.map(|(_, target)| std::ptr::from_ref(target))
+    };
+    found.sort_unstable_by_key(target);
+    found.dedup_by_key(|reference| target(reference));
     found
 }
 

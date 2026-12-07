@@ -27,8 +27,9 @@ use tonic::{
 };
 
 use super::{
-    named_leader, next_delay, replaced, with_sources, ClientIdentity, DialError, Error, LinkKeeper,
-    PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
+    named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
+    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollower, WorkerFollowerSettings,
+    FIRST_RETRY, REDIRECTS,
 };
 use crate::{
     document::operator::test_support::{Logged, RANDOM},
@@ -36,21 +37,22 @@ use crate::{
     service::{
         client::DecisionUnavailable,
         controller::{
-            config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
-            State, PRINCIPAL_ENTRY,
+            config::tests::valid, tls::install_crypto_provider, workers::worker_wire, Controller,
+            Scope, State, PRINCIPAL_ENTRY,
         },
         proto::{
             self, gateway_veto, grand_central_client::GrandCentralClient, worker_event::Event,
         },
         protocol::{gateway_id, SESSION_REPLACED},
     },
-    store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
+    store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
     worker_host::{tests::stand, Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
 
 mod reads_pushes;
+mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
@@ -271,6 +273,25 @@ fn the_retry_wait_doubles_from_a_quarter_second_to_five_seconds() {
         assert_eq!(delay, Duration::from_millis(millis));
         delay = next_delay(delay);
     }
+}
+
+/// A stream that brought the watcher to no place is followed at once where
+/// its controller ended it by its own word to start again, one time. A
+/// second such stream in a row waits. So does one that lost its place
+/// another way, and one that ended with no word.
+#[test]
+fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
+    let word = Some(WatchPositionLost::Required);
+    assert!(opens_at_once(false, word, false), "the controller's word");
+    assert!(!opens_at_once(false, word, true), "a second in a row");
+    assert!(!opens_at_once(false, None, false), "an end with no word");
+    for lost in [WatchPositionLost::Order, WatchPositionLost::Apart] {
+        assert!(!opens_at_once(false, Some(lost), false), "{lost:?}");
+    }
+    assert!(
+        opens_at_once(true, None, true),
+        "a stream that brought a place"
+    );
 }
 
 /// A TLS file that cannot be read fails the dial under the name its user
@@ -1112,6 +1133,44 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     assert_eq!(seeds.load(Relaxed), 2);
     until("the owner's link stands again", || link.stands()).await;
     assert!(link.ended().is_none());
+    keeper.stop().await;
+}
+
+/// A watch that brought the watcher to no place opens again with no wait
+/// where its controller ended it by its own word to start again, whatever
+/// wait the streams before it left. A second such word in a row is
+/// followed behind that wait, whole, and a third behind the wait that the
+/// second left: the word is followed at once one time until a stream
+/// brings a place.
+///
+/// The clock is paused: it moves by the keeper's own waits alone, so the
+/// time between two opens is the wait the keeper took between them.
+#[tokio::test(start_paused = true)]
+async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_time() {
+    let mut leader = Leading::start(|turn| match turn {
+        // Three streams that end with no event: the wait stands at two
+        // seconds behind them.
+        0..=2 => grpc::<proto::WorkerEvent>([], "0"),
+        // The controller's word, three times in a row.
+        3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
+        _ => quiet(),
+    })
+    .await;
+    let started = time::Instant::now();
+    let (keeper, _) = keeping(settings(leader.address), &Arc::new(MemoryStore::new()));
+    for _ in 0..4 {
+        assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    }
+    let waits = FIRST_RETRY * 7;
+    assert_eq!(started.elapsed(), waits, "250 ms, 500 ms and a second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    assert_eq!(started.elapsed(), waits, "no wait behind the word");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let again = started.elapsed() - waits;
+    assert_eq!(again, FIRST_RETRY * 8, "two seconds behind the second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let third = started.elapsed() - waits - again;
+    assert_eq!(third, FIRST_RETRY * 16, "four seconds behind the third");
     keeper.stop().await;
 }
 

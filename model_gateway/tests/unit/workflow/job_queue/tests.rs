@@ -2901,6 +2901,12 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
         // second 44 to second 64, across the end of the wait.
         let mut spec = WorkerSpec::new(url.as_str());
         spec.health.timeout_secs = Some(30);
+        // The connect is bound as long as the probe. The paused clock can
+        // leap past a loopback handshake the kernel has yet to finish, and
+        // the default connect bound of ten seconds then ends a probe at
+        // half its step's bound: two such probes put the pause between
+        // probes on the DELETE's cancel, and the run ends before the wait.
+        spec.http_pool.connect_timeout_secs = Some(30);
         let job = Job::AddWorker {
             asker,
             config: Box::new(spec),
@@ -3353,6 +3359,21 @@ async fn a_removal_job_holds_its_url_through_a_long_drain_window() {
     );
 
     tokio::time::sleep(Duration::from_secs(300)).await;
+    // The job's cache purge takes one of the permits every case of this
+    // process shares. While it waits for one another case holds, this
+    // runtime has nothing to run and the paused clock leaps to the end of
+    // the sleep above. Wait on real time from here: the job reads the end
+    // of its run by sleeps of this clock, and the bounds of the run lie
+    // further off than the deadline.
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while queue
+        .get_status(url)
+        .is_some_and(|status| matches!(status.status.as_str(), "pending" | "processing"))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         queue.get_status(url).is_none(),
         "the job ended without a failure"
@@ -3374,6 +3395,14 @@ fn a_removal_job_waits_for_the_bound_of_every_step() {
         removal_wait(),
         SETTLE_STEP_TIMEOUT + Duration::from_secs(330)
     );
+}
+
+/// A worker update and a label refresh wait for every step of the update
+/// workflow: the selection, the label read and its second attempt, the
+/// property update and the policy update, 10 seconds each.
+#[test]
+fn an_update_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(update_wait(), Duration::from_secs(50));
 }
 
 /// A step that may run twice counts twice, so the wait holds through a

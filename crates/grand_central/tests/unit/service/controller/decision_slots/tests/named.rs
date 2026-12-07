@@ -8,9 +8,13 @@ use super::{
     sides_of, Bed, Step, GATEWAY, MODEL,
 };
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, Bounds, Override, PolicySpec},
     engine::view::{Role, WireModes, WorkerId},
-    service::proto::{self, busy::Reason, decision::Outcome},
+    service::{
+        controller::Controller,
+        proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
+    },
+    stages::registry::StageRegistry,
     store::LeaseState,
     tracking::lease::{LeaseId, Side, DISPATCH_TTL},
 };
@@ -80,6 +84,12 @@ async fn held_later(bed: &mut Bed, id: u8, number: Option<u32>) -> u64 {
         Some(number) => naming(frame, number),
         None => frame,
     };
+    held(bed, frame).await
+}
+
+/// A pair asked by `frame`, which states its decode later, and its prefill
+/// dispatched: the lease's id.
+async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
     let answer = bed.ask(frame).await;
     let lease = sides_of(&answer).first().expect("the prefill's lease").0;
     let at = bed.script.taken;
@@ -87,6 +97,34 @@ async fn held_later(bed: &mut Bed, id: u8, number: Option<u32>) -> u64 {
         .store
         .dispatched(GATEWAY, LeaseId(lease), sent(Side::Prefill), at));
     lease
+}
+
+/// The stock pair of two hash rings as `generation`, stated by two
+/// bindings over a catalog that says its host keys a request by its own
+/// binding. A prompt of eight token ids or more pairs under the first,
+/// which names the ring's target source, and every other request under
+/// the second, whose key names no target source.
+fn rings_by_size(generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
+    document.generation = generation;
+    let mut rest = document.bindings[0].clone();
+    let key = rest.routing_key.as_mut().expect("the ring's key");
+    key.sources.retain(|source| !source.target);
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.push(rest);
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    applied.expect("the document validates")
+}
+
+/// `frame` with a prompt of `tokens` token ids.
+fn sized(mut frame: proto::DecideRequest, tokens: u32) -> proto::DecideRequest {
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.prompt_tokens = tokens;
+    frame
 }
 
 /// A pair's frame that names its two workers keeps its word of its later
@@ -194,4 +232,182 @@ async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_t
     assert!(chosen(&bed, fourth), "the side stands chosen");
     let counted = bed.counts.busy[Reason::DecodeNotChosen as usize].load(Ordering::Relaxed);
     assert_eq!(counted, 2, "each refusal at its reason");
+}
+
+/// Under a spec whose pair bindings ask a fact of the request, a frame's
+/// number is read off the binding the frame's own facts find, at a pair's
+/// first frame and at a decode call alike. A long prompt's binding names
+/// the target source, and a short prompt's names none.
+///
+/// A long prompt's frame that names its worker is held to the two workers
+/// at its number, and a number past them sheds it. A short prompt's frame
+/// names nobody: with a number past the workers it is answered a pick.
+///
+/// A decode call is a request of its own. One whose frame states a long
+/// prompt and the number is refused as one whose decode never stood
+/// chosen, and its side stands chosen. One whose frame states a short
+/// prompt is decided again, though it states the number and its pair's
+/// first frame named its worker: the binding its own facts find names no
+/// target source. One that leaves the number out is decided again, as
+/// under any spec.
+#[tokio::test]
+async fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
+    let (mut bed, [prefills, decodes]) = rings_bed();
+    let by_size = rings_by_size(2);
+    bed.store.apply(by_size).expect("a later generation");
+    let long = |id: u8, later: bool, number: u32| {
+        let frame = sized(pair_frame(id, later), 8);
+        naming(frame, number)
+    };
+
+    let answer = bed.ask(long(1, false, 1)).await;
+    let (targets, _) = pair_of(&answer);
+    let named = [(prefills[1].0, Some(decodes[1].0))];
+    assert_eq!(targets, named, "held to the two workers");
+    let past = bed.ask(long(2, false, 7)).await;
+    assert!(!matches!(outcome(&past), Outcome::Pick(_)), "{past:?}");
+    let short = bed.ask(naming(pair_frame(3, false), 7)).await;
+    assert!(matches!(outcome(&short), Outcome::Pick(_)), "{short:?}");
+
+    let first = held(&mut bed, long(4, true, 0)).await;
+    let second = held(&mut bed, long(5, true, 1)).await;
+    let third = held(&mut bed, long(6, true, 0)).await;
+    let decided = |answer: &proto::DecideAnswer, lease: u64| {
+        assert!(matches!(outcome(answer), Outcome::Pick(_)), "{answer:?}");
+        assert_eq!(sides_of(answer), [(lease, proto::Side::Decode, 0)]);
+    };
+    let refused = bed.ask(naming(sized(call(7, first), 8), 0)).await;
+    assert_eq!(busy(&refused), Reason::DecodeNotChosen);
+    let on_file = decode_on_file(&bed, first).0;
+    assert!(on_file.is_chosen(), "the side stands chosen");
+    decided(&bed.ask(naming(call(8, second), 1)).await, second);
+    decided(&bed.ask(sized(call(9, third), 8)).await, third);
+}
+
+/// The plain hash ring and the rotation as `generation`, under the names
+/// `ring` and `turns`, over the catalog a stock controller serves. The
+/// stock pair's binding names the ring's target source, runs `own` on both
+/// sides and lets a request name its profile. Where `by_size`, that binding
+/// takes a prompt of eight token ids or more, and a second one, locked,
+/// whose key names no target source, takes every other request.
+fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
+    document.generation = generation;
+    document.profiles.clear();
+    for (name, preset) in [("ring", RING), ("turns", "round_robin")] {
+        let mut stock = PolicySpec::preset(preset).expect("a preset of this build");
+        let profile = stock.profiles.remove(preset).expect("the preset's profile");
+        document.profiles.insert(name.to_owned(), profile);
+    }
+    let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
+    document.bindings[0].profiles = sides.into();
+    if by_size {
+        let mut rest = document.bindings[0].clone();
+        let key = rest.routing_key.as_mut().expect("the ring's key");
+        key.sources.retain(|source| !source.target);
+        document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+            min: Some(8),
+            max: None,
+        });
+        document.bindings.push(rest);
+    }
+    document.bindings[0].profile_override = Override::Allowed;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    applied.expect("the document validates")
+}
+
+/// `frame` with its request's profile named `name`.
+fn named_to(mut frame: proto::DecideRequest, name: &str) -> proto::DecideRequest {
+    frame.named_profile = name.as_bytes().to_vec();
+    frame
+}
+
+/// `frame` under a session key that hashes to `key`: the routing value a
+/// hash ring places it by.
+fn keyed_by(mut frame: proto::DecideRequest, key: u64) -> proto::DecideRequest {
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.session_key = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(key)),
+    });
+    frame
+}
+
+/// The reason `answer` is `Busy` under, and `None` for a decision.
+fn refusal(answer: &proto::DecideAnswer) -> Option<Reason> {
+    match &answer.answer {
+        Some(Answer::Busy(busy)) => Some(busy.reason()),
+        _ => None,
+    }
+}
+
+/// A decode call that names a profile is judged under that profile, as its
+/// pair's first frame was decided under it: under a spec that matches by
+/// the model alone, and under one whose pair bindings ask a prompt's size.
+///
+/// The binding's own profile takes turns and reads no number. A pair that
+/// names the plain hash ring and its worker is held to the two workers at
+/// its number, and its decode side is filed chosen on the decode it named:
+/// here a decode its routing value does not own. Its decode call states
+/// the name and the number again. It is refused as one whose decode never
+/// stood chosen, and the side stands on that decode: a call decided again
+/// would move it to the routing value's owner. A call that names no
+/// profile goes by the binding's own, and is decided again.
+///
+/// Under a binding whose own profile is the ring, a call that names the
+/// rotation is decided again: the profile that decides it reads no number.
+/// One that names no profile is refused, as under any spec of two rings.
+#[tokio::test]
+async fn a_decode_call_that_names_a_profile_is_judged_under_that_profile() {
+    for by_size in [false, true] {
+        let (mut bed, [_, decodes]) = rings_bed();
+        let turns = rings_allowed("turns", by_size, 2);
+        bed.store.apply(turns).expect("a later generation");
+        // The case's frames, each under an id of its own: a long prompt
+        // under one routing value, a pair's first frame or the decode call
+        // of `lease`.
+        let mut asked = 0_u8;
+        let mut pair = |later: bool, lease: Option<u64>| {
+            asked += 1;
+            let frame = match lease {
+                Some(lease) => call(asked, lease),
+                None => pair_frame(asked, later),
+            };
+            keyed_by(sized(frame, 8), 17)
+        };
+        // The decode the routing value owns under the ring, and the number
+        // of one it does not own.
+        let owned = bed.ask(named_to(pair(false, None), "ring")).await;
+        let owner = pair_of(&owned).0[0].1.expect("a pair's decode");
+        let number = decodes.iter().position(|decode| decode.0 != owner);
+        let number = number.expect("a decode the value does not own");
+        let off = (LeaseState::Chosen, decodes[number]);
+        let number = u32::try_from(number).expect("a small number");
+
+        let first = named_to(naming(pair(true, None), number), "ring");
+        let ringed = held(&mut bed, first).await;
+        assert_eq!(decode_on_file(&bed, ringed), off, "held to its number");
+        let again = named_to(naming(pair(false, Some(ringed)), number), "ring");
+        let ring_call = bed.ask(again).await;
+        let own = held(&mut bed, naming(pair(true, None), number)).await;
+        let own_call = bed.ask(naming(pair(false, Some(own)), number)).await;
+
+        let rings = rings_allowed("ring", by_size, 3);
+        bed.store.apply(rings).expect("a later generation");
+        let first = named_to(naming(pair(true, None), number), "turns");
+        let turned = held(&mut bed, first).await;
+        let again = named_to(naming(pair(false, Some(turned)), number), "turns");
+        let turned_call = bed.ask(again).await;
+        let own_ring = held(&mut bed, naming(pair(true, None), number)).await;
+        let own_ring_call = bed.ask(naming(pair(false, Some(own_ring)), number)).await;
+
+        let refused = Some(Reason::DecodeNotChosen);
+        let said = [&ring_call, &own_call, &turned_call, &own_ring_call].map(refusal);
+        assert_eq!(said, [refused, None, None, refused], "by size: {by_size}");
+        assert_eq!(decode_on_file(&bed, ringed), off, "the side stands");
+        for (answer, lease) in [(&own_call, own), (&turned_call, turned)] {
+            assert!(matches!(outcome(answer), Outcome::Pick(_)), "{answer:?}");
+            assert_eq!(sides_of(answer), [(lease, proto::Side::Decode, 0)]);
+        }
+    }
 }

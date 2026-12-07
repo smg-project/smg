@@ -53,7 +53,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, LiftedVeto, Pick, Placing, Survivors, Targets, Trace},
+        decision::{Decision, LiftedVeto, Pick, Placing, Targets, Trace},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role},
     },
@@ -181,7 +181,7 @@ impl Engine {
         let buf = &mut scratch.single;
         // The rule's own mark of this decision, read back below: none until
         // one of its tiers picks.
-        buf.lifted = LiftedVeto::None;
+        buf.no_lift();
         // Over a pool whose host lists its engines the ring places the key
         // by its walk, the veto lifted in it as in the pass: the rows it
         // hands are the whole pass's, and `buf` holds the rows it kept.
@@ -296,8 +296,8 @@ pub(super) fn all_vetoed(
     buf: &mut Buffers,
 ) -> bool {
     let candidates = set.candidates;
-    let stands = |&row: &u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
-    !buf.kept.iter().any(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
+    let stands = |row: u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
+    !buf.any_kept(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
 }
 
 /// Whether the veto of the stage `veto` stood in the pass the stage
@@ -349,8 +349,11 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 /// its host lifted none does, and that tier ends there. The liveness veto
 /// is lifted next, under either word of the binding, where the doubt alone
 /// refuses a row ([`doubted_alone`], [`mask_doubts`]) and the health stage
-/// stood in the pass that ended empty. That pass reads the rows with no
-/// doubt ([`undoubted`]) and is otherwise as the pass before it: a steering
+/// stood in the pass that ended empty. Each tier's test reads the rows the
+/// request may take ([`places::rows`]): a row at no place of a request
+/// held to places opens no pass. The pass that lifts the liveness veto
+/// reads the rows with no doubt ([`undoubted`]) and is otherwise as the
+/// pass before it: a steering
 /// binding has the overload veto lifted there too, a binding that sheds
 /// keeps it. So under a binding that sheds a doubted worker under its
 /// thresholds takes the request. A pool that pass leaves nobody is shed at
@@ -393,12 +396,12 @@ pub(super) fn emptied(
     // where it leaves nobody, its own stage stands.
     let mut ended = emptied_by;
     // A pool with no row over its thresholds gains nobody when the overload
-    // veto is lifted: that tier is one look at the whole set.
+    // veto is lifted: that tier is one look at the rows the request may
+    // take ([`places::rows`]). Each pass of the rule opens its set with the
+    // places a request is held to, so a row at no place gains it nobody.
     if steers
         && veto_ran(profile, NotOverloaded.name(), emptied_by)
-        && candidates
-            .iter()
-            .any(|row| !NotOverloaded.keep(facts, row, cx))
+        && places::rows(candidates, cx).any(|row| !NotOverloaded.keep(facts, row, cx))
     {
         let pass = lifted_cx(cx, true, false);
         // On a retry a chosen prefill's partners keep to the ones the
@@ -410,14 +413,14 @@ pub(super) fn emptied(
         // answer here. A profile that lists no such filter has none that
         // stood aside. With no tried list the pass is the one below, and
         // is not run.
-        let untried = |&at: &u32| NotTried.keep(facts, &candidates[at as usize], &pass);
+        let untried = |at: u32| NotTried.keep(facts, &candidates[at as usize], &pass);
         let listed = || profile.filters.iter().any(|f| f.name() == NotTried.name());
         if set.class.is_some()
             && !facts.tried.is_empty()
             && filter(profile, facts, &pass, buf, set.shedding()).is_none()
-            && (!listed() || buf.kept.iter().all(untried))
+            && (!listed() || buf.all_kept(untried))
         {
-            buf.lifted = LiftedVeto::Overload;
+            buf.lift_overload();
             return emptied_by;
         }
         let whole = RequestFacts {
@@ -426,7 +429,7 @@ pub(super) fn emptied(
         };
         match overload_pass(profile, &whole, &pass, buf, set.shedding()) {
             None => {
-                buf.lifted = LiftedVeto::Overload;
+                buf.lift_overload();
                 return emptied_by;
             }
             Some(stage) => ended = stage,
@@ -436,9 +439,10 @@ pub(super) fn emptied(
     // the tier opens for a row the doubt alone refuses. A doubt on a row a
     // harder veto refuses too gains nobody when it is lifted. Nor does a
     // row a hold of the host stands on, whichever doubt it carries: it
-    // stays masked, and both tests pass it by.
-    let own = candidates
-        .iter()
+    // stays masked, and both tests pass it by. Nor does a row at no place
+    // of a request held to places: both tests read the rows the request
+    // may take.
+    let own = places::rows(candidates, cx)
         .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
     // The two lengths answer for the rows only where every held row is a
     // row of the mask, named once: a host that fills the constraints
@@ -516,21 +520,19 @@ fn doubted(
     };
     let pass = lifted_cx(cx, set.vetoed == AllVetoed::Steer, true);
     let stage = if own {
-        let mut rows = std::mem::take(&mut buf.undoubted);
-        undoubted(set.candidates, &mut rows);
-        let lifted = Set {
-            candidates: &rows,
-            ..set.shedding()
-        };
-        let stage = filter(profile, &whole, &pass, buf, lifted);
-        buf.undoubted = rows;
-        stage
+        buf.with_undoubted(set.candidates, |buf, rows| {
+            let lifted = Set {
+                candidates: rows,
+                ..set.shedding()
+            };
+            filter(profile, &whole, &pass, buf, lifted)
+        })
     } else {
         filter(profile, &whole, &pass, buf, set.shedding())
     };
     match stage {
         None => {
-            buf.lifted = LiftedVeto::Liveness;
+            buf.lift_liveness();
             emptied_by
         }
         Some(stage) => stage,
@@ -560,6 +562,26 @@ fn lifted_cx<'a>(cx: &Constraints<'a>, steers: bool, doubt: bool) -> Constraints
 fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
     rows.clear();
     rows.extend(candidates.iter().map(with_no_doubt));
+}
+
+impl Buffers {
+    /// `pass`, lent these buffers and the rows of `candidates` as they read
+    /// with no doubt ([`undoubted`]): what it answers comes back. The rows
+    /// are written into the buffer these buffers keep for them, which is
+    /// taken out for the pass and put back behind it. So the pass writes
+    /// every other buffer freely, and the next such pass finds the room
+    /// this one sized.
+    fn with_undoubted<R>(
+        &mut self,
+        candidates: &[Candidate],
+        pass: impl FnOnce(&mut Self, &[Candidate]) -> R,
+    ) -> R {
+        let mut rows = std::mem::take(&mut self.undoubted);
+        undoubted(candidates, &mut rows);
+        let answer = pass(self, &rows);
+        self.undoubted = rows;
+        answer
+    }
 }
 
 /// A row as it reads with no doubt: its stalled bit cleared where its
@@ -616,13 +638,18 @@ const fn doubted_alone(health: Health) -> bool {
         .routable_ignoring_overload()
 }
 
-/// Whether the host's mask alone refuses a row: a row of the mask no hold
-/// stands on whose own bits refuse nothing. Both lists are in order, so a
-/// held row is found by a search. Asked only of a pool the rule was put
-/// to, and only where the mask is longer than the held list.
+/// Whether the host's mask alone refuses a row the request may take: a row
+/// of the mask no hold stands on whose own bits refuse nothing, at one of
+/// the places where the request is held to any. The lists are in order,
+/// so a held row and a place are each found by a search. Asked only of a
+/// pool the rule was put to, and only where the mask is longer than the
+/// held list.
 fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     cx.stalled.iter().any(|&at| {
         cx.held.binary_search(&at).is_err()
+            && cx
+                .places
+                .is_none_or(|places| places.binary_search(&at).is_ok())
             && candidates
                 .get(at as usize)
                 .is_some_and(|row| row.health.routable_ignoring_overload())
@@ -909,16 +936,74 @@ impl<'a> Half<'a> {
         let pass = lifted_cx(self.cx, steers, doubt);
         // The rows are written again only where one carries a doubt.
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
-        let mut rows = std::mem::take(&mut buf.undoubted);
+        // The mark is left with the rows the pass keeps.
+        let keep = |buf: &mut Buffers, read: &[Candidate]| {
+            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
+        };
         if own {
-            undoubted(self.rows, &mut rows);
+            buf.with_undoubted(self.rows, keep);
+        } else {
+            keep(buf, self.rows);
         }
-        let read = if own { &rows[..] } else { self.rows };
-        buf.keep_none();
-        buf.open(read.len(), self.cx);
-        buf.retain(|at| self.stands(&read[at as usize], &pass));
-        buf.undoubted = rows;
-        buf.lifted = lifted;
+    }
+
+    /// The side's row that `at` names: an index of the side's rows, as a
+    /// pass leaves them in a buffer ([`Self::usable`]).
+    ///
+    /// In line, as every operation below it: the steps of the pair's
+    /// default call them ([`paired`]), and hold the lines they held.
+    #[inline(always)]
+    fn at(&self, at: u32) -> &'a Candidate {
+        &self.rows[at as usize]
+    }
+
+    /// The side's row at `position`, as a target counts it: none past the
+    /// side's rows.
+    #[inline(always)]
+    fn row(&self, position: u32) -> Option<&'a Candidate> {
+        self.rows.get(position as usize)
+    }
+
+    /// Whether `row`, a prefill, has a decode to pair with anywhere in
+    /// this side's rows, the decode side's, in whatever state and at
+    /// whatever place ([`pairs_in`]).
+    #[inline(always)]
+    fn pairs(&self, row: &Candidate, table: &PairTable<'_>) -> bool {
+        pairs_in(row, table, self.rows)
+    }
+
+    /// Whether the side's hard filters keep `row` as the side's own
+    /// constraints read it, with no veto lifted ([`Self::stands`]).
+    #[inline(always)]
+    fn stands_unlifted(&self, row: &Candidate) -> bool {
+        self.stands(row, self.cx)
+    }
+
+    /// The constraints of the side's pass that lifts a veto
+    /// ([`lifted_cx`]).
+    #[inline(always)]
+    fn lifted(&self, steers: bool, doubt: bool) -> Constraints<'a> {
+        lifted_cx(self.cx, steers, doubt)
+    }
+
+    /// The rule's pick among the side's rows that `buf.kept` holds
+    /// ([`steered`]).
+    #[inline(always)]
+    fn steered(&self, pool: &PoolFacts<'_>, buf: &mut Buffers) -> Decision {
+        steered(self.index, self.facts, pool, self.rows, buf)
+    }
+
+    /// The side's admission limit where it refuses `row` under the side's
+    /// own constraints: the hard filter of that name, where the profile
+    /// lists one. It is asked whether or not the limit is set aside where a
+    /// row is judged: the pair's default asks it of the one prefill it
+    /// takes, behind its pick.
+    #[inline(always)]
+    fn limit_refusing(&self, row: &Candidate) -> Option<&'a dyn Filter> {
+        let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
+        let limit = hard.find(|f| f.name() == HasCapacity.name());
+        let refusing = limit.filter(|limit| !limit.keep(self.facts, row, self.cx));
+        refusing.map(|limit| &**limit)
     }
 }
 
@@ -987,7 +1072,7 @@ pub(super) fn paired(
         return Some(step);
     };
     let first = *taken.targets.first()?;
-    let class = prefill.rows.get(first.position as usize)?.pair_class;
+    let class = prefill.row(first.position)?.pair_class;
     let mut pair = paired_decode::<false>(&decode, table, class, pool, &mut scratch.decode);
     if let Decision::Pick(pick) = &mut pair {
         pick.targets
@@ -1019,18 +1104,17 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let prefill = prefill.limit_aside();
-    let lift = lifted_cx(prefill.cx, steers && weighs, false);
+    let lift = prefill.lifted(steers && weighs, false);
     let open = |row: &&Candidate| classed(&scratch.classes, row.pair_class);
     let mut partnered = prefill.places().filter(open);
     // The pools as the gateway judges them: the prefills at the places that
     // have a decode to pair with, in whatever state and at whatever place,
     // and every decode at the places.
-    let pairs = |row: &&Candidate| pairs_in(row, table, decode.rows);
+    let pairs = |row: &&Candidate| decode.pairs(row, table);
     let mut prefills = prefill.places().filter(pairs);
-    let stands = |side: &Half<'_>, row: &Candidate| side.stands(row, side.cx);
     if partnered.any(|row| prefill.stands(row, &lift))
-        || (prefills.any(|row| stands(&prefill, row))
-            && decode.places().any(|row| stands(&decode, row)))
+        || (prefills.any(|row| prefill.stands_unlifted(row))
+            && decode.places().any(|row| decode.stands_unlifted(row)))
     {
         return None;
     }
@@ -1041,33 +1125,29 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         // Each usable prefill with the fewest requests among its usable
         // partners. The prefills of the least pair stay. A pair's rows hold
         // their own counts: they are read off the rows.
-        let (prefills, decodes) = (&mut scratch.single.kept, &scratch.decode.kept);
-        let loads = |at: &u32| {
-            let row = &prefill.rows[*at as usize];
+        let (prefills, decodes) = (&mut scratch.single, &scratch.decode.kept);
+        let loads = |at: u32| {
+            let row = prefill.at(at);
             let classes = table.of(&row.pair_class);
-            let partners = decodes.iter().map(|&at| &decode.rows[at as usize]);
+            let partners = decodes.iter().map(|&at| decode.at(at));
             let partners = partners.filter(|partner| classed(classes, partner.pair_class));
             let fewest = partners.map(|partner| partner.in_flight).min()?;
             Some((row.in_flight, fewest))
         };
-        let Some(least) = prefills.iter().filter_map(loads).min() else {
+        let Some(least) = prefills.least_kept(loads) else {
             continue;
         };
-        let usable = Survivors::counted(prefills.len() as u32);
+        let usable = prefills.survivors();
         prefills.retain(|at| loads(at) == Some(least));
         let buf = &mut scratch.single;
-        let Decision::Pick(mut taken) =
-            steered(prefill.index, prefill.facts, pool, prefill.rows, buf)
-        else {
+        let Decision::Pick(mut taken) = prefill.steered(pool, buf) else {
             return None;
         };
         // The trace counts the prefills the pass kept, not the least pair's.
         taken.trace.survivors = usable;
         let first = *taken.targets.first()?;
-        let row = prefill.rows.get(first.position as usize)?;
-        let mut hard = prefill.profile.filters.iter().filter(|f| !f.soft());
-        let limit = hard.find(|f| f.name() == HasCapacity.name());
-        if let Some(limit) = limit.filter(|limit| !limit.keep(prefill.facts, row, prefill.cx)) {
+        let row = prefill.row(first.position)?;
+        if let Some(limit) = prefill.limit_refusing(row) {
             let trace = Trace {
                 lifted: LiftedVeto::None,
                 ..taken.trace
@@ -1150,8 +1230,8 @@ pub(super) fn paired_decode<const SHADOW: bool>(
     buf: &mut Buffers,
 ) -> Decision {
     let classes = table.of(&class);
-    buf.retain(|at| classed(classes, decode.rows[at as usize].pair_class));
-    steered(decode.index, decode.facts, pool, decode.rows, buf)
+    buf.retain(|at| classed(classes, decode.at(at).pair_class));
+    decode.steered(pool, buf)
 }
 
 #[cfg(test)]

@@ -105,7 +105,7 @@ fn engine_with(document: &PolicySpec) -> (InProcess, Arc<AtomicU32>) {
 /// asked first, and whether its draw is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.drawn_by_request)
+    (in_force.single_first, in_force.first_ask.drawn_by_request)
 }
 
 /// [`asked_first`] of the engine of `document`.
@@ -317,11 +317,11 @@ fn held_by_its_binding(
             seed,
             ..matched_of(&request)
         };
-        let profile = spec.engine().drawn_profile_of(&facts);
+        let (profile, _) = spec.engine().drawn_profile_of(&facts);
         let profile = profile.expect("a binding takes the request");
         assert_eq!(loaded.label_at(profile.0), label);
         let target = loaded.place_drawn(own, profile, &mut facts, now);
-        let mut whole = loaded.made(&made);
+        let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;
         let decision =

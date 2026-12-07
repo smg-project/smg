@@ -285,7 +285,8 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
 /// The session's count stands in the place of the lease's (`said`): what
 /// such an end records is bounded there ([`OwnFailed::record`]), and the
 /// answer is that call's. An end that added a row to the count holds the
-/// count to the holder's rows behind it ([`OwnFailed::held_to`]).
+/// count to the holder's rows behind it ([`OwnFailed::held_to`]). The
+/// count does both in one call ([`OwnFailed::record_held`]).
 ///
 /// Its caller is the session that read the frame, and holds no file's
 /// turn. The holder's table is read for the lookup alone and is let go
@@ -309,12 +310,7 @@ fn ended_own(
         );
         return None;
     };
-    let rows = said.in_a_row.len();
-    let named = said.record(&*worker, outcome.served, status);
-    if said.in_a_row.len() > rows {
-        said.held_to(objects);
-    }
-    named
+    said.record_held(objects, &*worker, outcome.served, status)
 }
 
 /// What one session recorded of its gateway's failed ends under own ids
@@ -364,6 +360,24 @@ impl Row {
 }
 
 impl OwnFailed {
+    /// Records an end under an own id ([`Self::record`]), and holds the
+    /// count to the rows of `objects` behind an end that added a row
+    /// ([`Self::held_to`]). The answer is the record's.
+    fn record_held(
+        &mut self,
+        objects: &Objects<Members>,
+        worker: &dyn Worker,
+        id: WorkerId,
+        status: u16,
+    ) -> Option<WorkerId> {
+        let rows = self.in_a_row.len();
+        let named = self.record(worker, id, status);
+        if self.in_a_row.len() > rows {
+            self.held_to(objects);
+        }
+        named
+    }
+
     /// Records an end under an own id on the breaker of `worker`, the
     /// object of the row `id`, under the status `status`, inside the
     /// session's bound.
@@ -620,6 +634,9 @@ fn outcome(frame: &proto::Completed) -> Result<(LeaseId, Outcome), Status> {
             tokens_in: frame.tokens_in,
             tokens_out: frame.tokens_out,
             duration_micros: frame.duration_micros,
+            // A gateway built before the field states none: zero, and the
+            // input counts as uncached, whole.
+            tokens_cached: frame.tokens_cached,
         },
     ))
 }

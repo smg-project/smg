@@ -59,7 +59,7 @@ fn a_shared_tables_asked_variant_is_kept_and_read_with_by_the_next_request() {
         "a table nobody else holds is not kept: nothing pins it"
     );
 }
-use symphony::formats::Table;
+use symphony::{formats::Table, CallEnd};
 
 use crate::routers::grpc::{
     regular::symphony::testing::{assign, constraint, *},
@@ -2543,12 +2543,101 @@ fn every_table_reads_the_json_a_schema_forces_as_the_older_arm_does() {
 
 #[test]
 fn the_engines_finish_reasons_map_and_the_rest_carry_through() {
-    assert_eq!(engine_finish("stop"), EngineFinish::Stop);
-    assert_eq!(engine_finish("length"), EngineFinish::Length);
-    assert_eq!(engine_finish("abort"), EngineFinish::Abort);
+    assert_eq!(engine_finish("stop", None), EngineFinish::Stop);
+    assert_eq!(engine_finish("length", None), EngineFinish::Length);
+    assert_eq!(engine_finish("abort", None), EngineFinish::Abort);
     assert_eq!(
-        engine_finish("failed"),
+        engine_finish("failed", None),
         EngineFinish::Other("failed".to_string())
+    );
+    let stop_sequence = Value::String("END".to_string());
+    let stop_token = Value::from(7);
+    assert_eq!(
+        engine_finish("stop", Some(&stop_sequence)),
+        EngineFinish::Other("stop".to_string()),
+        "a stop sequence's stop is another finish than the model's, which closes no call"
+    );
+    assert_eq!(
+        engine_finish("stop", Some(&stop_token)),
+        EngineFinish::Stop,
+        "a matched token id is the model's stop"
+    );
+    assert_eq!(
+        engine_finish("length", Some(&stop_sequence)),
+        EngineFinish::Length,
+        "a matched string leaves any other reason as it is"
+    );
+}
+
+/// How each call in `output` ended, read over `format` after `prompt` and ended by the engine's
+/// `stop`, with or without a stop sequence matched.
+fn call_ends(format: Format, prompt: &str, output: &str, stop_sequence: bool) -> Vec<CallEnd> {
+    let matched = Value::String("<days>".to_string());
+    read_pieces(
+        format,
+        prompt,
+        &[output],
+        engine_finish("stop", stop_sequence.then_some(&matched)),
+    )
+    .iter()
+    .filter_map(|event| match event {
+        Event::ToolCallEnd { ended, .. } => Some(*ended),
+        _ => None,
+    })
+    .collect()
+}
+
+/// A stop sequence never completes a call. Under a table's stop row (gpt-oss, Muse Spark) the
+/// model's stop closes the call it finds open, as the call's stop token would, and a stop
+/// sequence that matched at the same place leaves the call cut; MiniMax M3's call, which the
+/// model's stop finds open between two parameters, is cut by the stop sequence too.
+#[test]
+fn a_stop_sequence_leaves_cut_the_call_the_models_stop_would_close() {
+    let gpt_oss = concat!(
+        "<|channel|>commentary to=functions.lookup <|constrain|>json<|message|>",
+        "{\"city\": \"Paris\"}"
+    );
+    let muse_spark = concat!(
+        " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n",
+        "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+    );
+    for (table, format, prompt, output) in [
+        (
+            "gpt_oss",
+            symphony::formats::gpt_oss(),
+            "<|start|>assistant",
+            gpt_oss,
+        ),
+        (
+            "muse_spark",
+            symphony::formats::muse_spark(),
+            "<|start|>assistant",
+            muse_spark,
+        ),
+    ] {
+        assert_eq!(
+            call_ends(format.clone(), prompt, output, false),
+            [CallEnd::Closed],
+            "{table}: the stop row closes the call at the model's stop"
+        );
+        assert_eq!(
+            call_ends(format, prompt, output, true),
+            [CallEnd::Cut],
+            "{table}: a stop sequence leaves the call cut"
+        );
+    }
+    let minimax_m3 = "<tool_call>\n<invoke name=\"lookup\">\n<city>Seattle</city>\n";
+    let format = symphony::formats::minimax_m3;
+    let stopped = call_ends(format(), "", minimax_m3, false);
+    assert!(
+        matches!(stopped[..], [CallEnd::Stop | CallEnd::Closed]),
+        "minimax_m3: the model's stop ends the call it finds open, as the syntax reads it: \
+         {stopped:?}"
+    );
+    assert_eq!(
+        call_ends(format(), "", minimax_m3, true),
+        [CallEnd::Cut],
+        "minimax_m3: a stop sequence leaves the call cut"
     );
 }
 

@@ -1983,7 +1983,7 @@ fn test_remove_tenant_all_prunes_unrelated_subtrees() {
 
     let tenant = Arc::from("target");
     let mut nodes = Vec::new();
-    tree.collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
+    Tree::collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
 
     assert_eq!(nodes.len(), 1);
 
@@ -3030,4 +3030,23 @@ fn test_present_tenant_writes_no_root_row() {
         4,
         "a tenant the fused insert entered writes no row again"
     );
+}
+
+#[test]
+fn dropping_the_tree_leaves_a_held_entry_its_children() {
+    let tree = Tree::new();
+    for text in ["aaa", "aa", "a"] {
+        tree.insert_text(text, "w0");
+    }
+    let first = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let middle = Arc::clone(first.children.get(&'a').unwrap().value());
+    drop(first);
+    let leaf = Arc::downgrade(middle.children.get(&'a').unwrap().value());
+
+    drop(tree);
+    assert_eq!(middle.children.len(), 1, "a held entry keeps its children");
+    assert!(leaf.upgrade().is_some());
+
+    drop(middle);
+    assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }

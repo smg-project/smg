@@ -1,17 +1,29 @@
 //! The cases of a request with an encode request's three lists.
 
+#[path = "encode/admission/admitted.rs"]
 mod admitted;
 mod budget;
+mod by_estimate;
 mod by_request;
 mod canary;
+mod canary_by_request;
+#[path = "encode/admission/encoders_load_limit.rs"]
+mod encoders_load_limit;
+#[path = "encode/admission/held.rs"]
+mod held;
+#[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;
 mod overriding;
 mod ring_by_request;
 mod rows;
+#[path = "encode/rule/ruled.rs"]
 mod ruled;
 mod sessions;
 mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
+#[path = "encode/rule/turns.rs"]
 mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -878,6 +890,7 @@ fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     placement.sent(Side::Encode);
     placement.ended(Side::Encode, served);

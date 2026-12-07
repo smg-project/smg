@@ -636,3 +636,332 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
         "two places, two workers"
     );
 }
+
+/// A stock controller takes a spec whose two bindings read a hash ring by
+/// two rules for one model's frames: `ring` places by the routing key's
+/// own text, and `near` by a prompt's first two blocks. Each frame is
+/// decided by the rule of its own binding's profile, whichever of the two
+/// the model's first binding names.
+///
+/// A frame of `ring`'s binding goes where its key sends it under `ring`
+/// alone. One that states where its key stands on its gateway's ring is
+/// sent by that place: two places the wire contract records, under one
+/// key, go to two workers. A frame of `near`'s binding that states its
+/// heads' places is sent by the first of them too, as under `near` alone:
+/// its gateway cut them by that binding's rule. One that states none is
+/// placed by the stage's own ring: its key leads its prompt there, and a
+/// frame that carries no key goes where its first blocks send it.
+#[test]
+fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
+    let spec = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "near":{{"score":[{{"consistent-hash":{{"prefix_tokens":32}}}}],
+                          "pick":"best"}},
+                  "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        )
+    };
+    let fleet_under = |bindings: &str| {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store
+            .apply(spec(bindings))
+            .expect("above the unbound start");
+        (store, objects)
+    };
+    let by_key = fleet_under(r#"{"profile":"ring"}"#);
+    let by_heads = fleet_under(r#"{"profile":"near"}"#);
+    let now = Instant::now();
+    type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
+    // Where the `id`th frame of `key` and `tokens` is sent, with `place`
+    // stated as where its key stands on its gateway's ring.
+    let placed = |fleet: &Fleet, id: u8, key: u64, tokens: u32, place: Option<u64>| {
+        let (store, objects) = fleet;
+        let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), key);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        facts.ring_positions = place.into_iter().collect();
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    // Where the `id`th frame that carries no key is sent: a short one, of
+    // eight blocks from `lead` on.
+    let unkeyed = |fleet: &Fleet, id: u8, lead: u64| {
+        let (store, objects) = fleet;
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = 8 * 16;
+        facts.block_hashes = (lead..lead + 8).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    // Each profile alone, under one binding that asks nothing: where eight
+    // keys go under either, and where two places the wire contract records
+    // go under `ring`.
+    let places = [
+        (10_u8, 0xf73b_ad05_1bc2_1359_u64),
+        (20, 0xdda2_2bac_6f8c_d08f),
+    ];
+    let alone = |fleet: &Fleet| -> Vec<_> {
+        let owner = |key: u8| placed(fleet, key, u64::from(key), 8, None);
+        (1..=8_u8).map(owner).collect()
+    };
+    let (ringed, headed) = (alone(&by_key), alone(&by_heads));
+    for owners in [&ringed, &headed] {
+        assert!(owners.iter().all(Option::is_some), "{owners:?}");
+        let distinct: BTreeSet<_> = owners.iter().collect();
+        assert!(distinct.len() > 1, "eight keys on one worker: {owners:?}");
+    }
+    let stated = places.map(|(n, place)| placed(&by_key, 100 + n, 17, 8, Some(place)));
+    assert!(
+        stated[0].is_some() && stated[0] != stated[1],
+        "two places, two workers"
+    );
+    // The same two places as a frame of `near` alone states them: the
+    // first of its heads' places.
+    let headed_at = places.map(|(n, place)| placed(&by_heads, 120 + n, 17, 8, Some(place)));
+    assert!(
+        headed_at[0].is_some() && headed_at[0] != headed_at[1],
+        "two heads' places, two workers"
+    );
+    // The key's ring on the long frames, then on the short ones: the size
+    // of a frame of the key's binding, and of one of the heads'.
+    for (long, short, by_text, by_head) in [("ring", "near", 4_096, 8), ("near", "ring", 8, 4_096)]
+    {
+        let bindings = format!(
+            r#"{{"match":{{"prompt_tokens":{{"min":1024}}}},"profile":"{long}"}},
+               {{"profile":"{short}"}}"#
+        );
+        let matched = fleet_under(&bindings);
+        for (at, key) in (1..=8_u8).enumerate() {
+            // A frame of the key's binding that states no place: its key.
+            let own = placed(&matched, key, u64::from(key), by_text, None);
+            assert_eq!(own, ringed[at], "{long}: key {key}");
+            // A frame of the heads' binding that states no place: its key
+            // leads its prompt on the stage's own ring.
+            let own = placed(&matched, 30 + key, u64::from(key), by_head, None);
+            assert_eq!(own, headed[at], "{long}: key {key} under the heads");
+        }
+        // A frame of either binding that states a place: that place, as
+        // under its own binding's profile alone.
+        for (at, (n, place)) in places.into_iter().enumerate() {
+            let own = placed(&matched, 100 + n, 17, by_text, Some(place));
+            assert_eq!(own, stated[at], "{long}: a stated place");
+            let own = placed(&matched, 120 + n, 17, by_head, Some(place));
+            assert_eq!(own, headed_at[at], "{long}: a head's stated place");
+        }
+        // A short frame of the heads' binding that carries no key: its
+        // first blocks, whatever seed it carries.
+        if short == "near" {
+            let mut owners = BTreeSet::new();
+            for turn in 1..=8_u8 {
+                let lead = u64::from(turn) * 100;
+                let owner = unkeyed(&by_heads, 200 + turn, lead);
+                assert!(owner.is_some(), "blocks from {lead}");
+                let again = unkeyed(&by_heads, 210 + turn, lead);
+                assert_eq!(again, owner, "blocks from {lead}: another seed");
+                let beside = unkeyed(&matched, 200 + turn, lead);
+                assert_eq!(beside, owner, "blocks from {lead}: beside the key's");
+                owners.insert(owner);
+            }
+            assert!(owners.len() > 1, "the blocks have more than one owner");
+        }
+    }
+}
+
+/// A stock controller takes a spec whose two bindings place by a prompt's
+/// heads at two depths for one model's frames: `near` by its first two
+/// blocks and `far` by its first four. Each frame is decided by the depth
+/// of its own binding's profile, whichever of the two the model's first
+/// binding names.
+///
+/// A frame that states no place goes where its blocks send it on the
+/// stage's own ring, as under its own profile alone. The case's frames
+/// begin with the same two blocks and part behind them: under `near` they
+/// share one worker, and under `far` they have more than one. A frame that
+/// states its heads' places is sent by the first of them under either
+/// binding: its gateway cut them by that binding's rule.
+#[test]
+fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
+    let near = r#""near":{"score":[{"consistent-hash":{"prefix_tokens":32}}],"pick":"best"}"#;
+    let far = r#""far":{"score":[{"consistent-hash":{"prefix_tokens":64}}],"pick":"best"}"#;
+    let fleet_under = |profiles: &str, bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{{profiles}}},"bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let spec = staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        );
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store.apply(spec).expect("above the unbound start");
+        (store, objects)
+    };
+    let by_near = fleet_under(near, r#"{"profile":"near"}"#);
+    let by_far = fleet_under(far, r#"{"profile":"far"}"#);
+    let now = Instant::now();
+    type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
+    // Where the `id`th frame of `blocks` blocks is sent, with no key and no
+    // place: its first two blocks are every frame's, and the rest count up
+    // from `lead`.
+    let unkeyed = |fleet: &Fleet, id: u8, lead: u64, blocks: usize| {
+        let (store, objects) = fleet;
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = u32::try_from(blocks * 16).expect("a small prompt");
+        let rest = (lead..).take(blocks - 2);
+        facts.block_hashes = [7_u64, 8].into_iter().chain(rest).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    // Eight such frames of one length, under ids from `base` on.
+    let eight = |fleet: &Fleet, base: u8, blocks: usize| -> Vec<_> {
+        let owner = |turn: u8| unkeyed(fleet, base + turn, u64::from(turn) * 100, blocks);
+        (1..=8_u8).map(owner).collect()
+    };
+    // A short frame is of eight blocks, and a long one of 1,024 tokens.
+    let (short, long) = (8, 64);
+    let near_alone = [eight(&by_near, 0, short), eight(&by_near, 10, long)];
+    let far_alone = [eight(&by_far, 0, short), eight(&by_far, 10, long)];
+    for owners in &near_alone {
+        assert!(owners[0].is_some(), "{owners:?}");
+        let distinct: BTreeSet<_> = owners.iter().collect();
+        assert_eq!(distinct.len(), 1, "two blocks alike: {owners:?}");
+    }
+    for owners in &far_alone {
+        let distinct: BTreeSet<_> = owners.iter().collect();
+        assert!(distinct.len() > 1, "eight heads on one worker: {owners:?}");
+    }
+    // Where the `id`th frame of `tokens` tokens is sent that states `place`
+    // as the first of its heads' places on its gateway's ring.
+    let placed = |fleet: &Fleet, id: u8, tokens: u32, place: u64| {
+        let (store, objects) = fleet;
+        let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), 17);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        facts.ring_positions = vec![place];
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    let places = [
+        (10_u8, 0xf73b_ad05_1bc2_1359_u64),
+        (20, 0xdda2_2bac_6f8c_d08f),
+    ];
+    let stated = places.map(|(n, place)| placed(&by_near, 100 + n, 8, place));
+    assert!(
+        stated[0].is_some() && stated[0] != stated[1],
+        "two places, two workers"
+    );
+    let under_far = places.map(|(n, place)| placed(&by_far, 100 + n, 8, place));
+    assert_eq!(under_far, stated, "one lay of the ring under either depth");
+    // `far` on the long frames, then on the short ones.
+    for (of_long, of_short) in [("far", "near"), ("near", "far")] {
+        let bindings = format!(
+            r#"{{"match":{{"prompt_tokens":{{"min":1024}}}},"profile":"{of_long}"}},
+               {{"profile":"{of_short}"}}"#
+        );
+        let matched = fleet_under(&format!("{near},{far}"), &bindings);
+        let (long_alone, short_alone) = if of_long == "far" {
+            (&far_alone[1], &near_alone[0])
+        } else {
+            (&near_alone[1], &far_alone[0])
+        };
+        // A frame that states no place: its own binding's depth.
+        assert_eq!(&eight(&matched, 10, long), long_alone, "{of_long}: long");
+        assert_eq!(&eight(&matched, 0, short), short_alone, "{of_long}: short");
+        // A frame of either binding that states a place: that place.
+        for (at, (n, place)) in places.into_iter().enumerate() {
+            let own = placed(&matched, 100 + n, 4_096, place);
+            assert_eq!(own, stated[at], "{of_long}: a long frame's place");
+            let own = placed(&matched, 120 + n, 8, place);
+            assert_eq!(own, stated[at], "{of_long}: a short frame's place");
+        }
+    }
+}
+
+/// A frame is lent the replica's ring by the word of its own binding's
+/// profile, and not by the model's first: a stock controller takes a spec
+/// one of whose two bindings names `both`, a profile whose two scorers cut
+/// a prompt's heads at two depths, and the other `ring`, which places by
+/// the routing key's own text. A profile of two depths is stated no place,
+/// so a frame of its binding is lent no ring.
+///
+/// With `both` on the long frames, a short frame that states where its
+/// key stands on its gateway's ring is sent by that place, as under
+/// `ring` alone: two places the wire contract records, under one key, go
+/// to two workers. With `ring` on the long frames a short frame is
+/// `both`'s: it is lent no ring whatever place it states, and goes where
+/// its key sends it under `both` alone.
+#[test]
+fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
+    let fleet_under = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "both":{{"score":[{{"consistent-hash":{{"prefix_tokens":32}}}},
+                                    {{"consistent-hash":{{"prefix_tokens":64}}}}],
+                          "pick":"best"}},
+                  "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let spec = staged(
+            &document,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        );
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store.apply(spec).expect("above the unbound start");
+        (store, objects)
+    };
+    let now = Instant::now();
+    type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
+    // Where the `id`th short frame of key 17 is sent, with `place` stated
+    // as where its key stands on its gateway's ring.
+    let placed = |(store, objects): &Fleet, id: u8, place: u64| {
+        let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), 17);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = 8;
+        facts.ring_positions = vec![place];
+        first(&served(store, objects, frame, GATEWAY, (now, now), None))
+    };
+    let places = [
+        (10_u8, 0xf73b_ad05_1bc2_1359_u64),
+        (20, 0xdda2_2bac_6f8c_d08f),
+    ];
+    let under = |fleet: &Fleet, base: u8| places.map(|(n, place)| placed(fleet, base + n, place));
+    // `ring` alone sends the two places to two workers, and `both` alone
+    // sends the one key to one worker whatever place its frame states.
+    let by_ring = under(&fleet_under(r#"{"profile":"ring"}"#), 0);
+    assert!(
+        by_ring[0].is_some() && by_ring[0] != by_ring[1],
+        "two places, two workers"
+    );
+    let by_both = under(&fleet_under(r#"{"profile":"both"}"#), 0);
+    assert!(
+        by_both[0].is_some() && by_both[0] == by_both[1],
+        "one key, one worker"
+    );
+    let long = |of_long: &str, of_short: &str| {
+        fleet_under(&format!(
+            r#"{{"match":{{"prompt_tokens":{{"min":1024}}}},"profile":"{of_long}"}},
+               {{"profile":"{of_short}"}}"#
+        ))
+    };
+    // A short frame of `ring`'s binding behind `both`: the place it states.
+    // A short frame of `both`'s binding behind `ring`: no ring is lent.
+    let of_ring = under(&long("both", "ring"), 100);
+    let of_both = under(&long("ring", "both"), 100);
+    assert_eq!((of_ring, of_both), (by_ring, by_both), "ring's, both's");
+}

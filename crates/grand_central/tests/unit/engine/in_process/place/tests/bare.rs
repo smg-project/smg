@@ -220,7 +220,7 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 let (bare, later) = whole.expect("the decision");
                 assert!(!later, "a single request states no later decode");
 
-                let mut whole = loaded.made(&made);
+                let mut whole = loaded.made(&made, true, true);
                 whole.facts.seed = seed;
                 let mut said = None;
                 let decision = loaded.decide_made(

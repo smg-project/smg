@@ -13,7 +13,7 @@
 //! The owner keeps the trees in the store type the classic policy keeps its
 //! own in, under the numbers of the document in force. Its block size is a
 //! token tree's page, and a model's `index` entry states the size its trees
-//! are held to and how often. A store keeps the page it was made with: a
+//! are held to and how often. A store keeps the page it was made with. A
 //! document that follows with another block size moves the page, and a
 //! retirement lets the stores of the page before go
 //! ([`LentTrees::retire`]). The one size holds a token tree in tokens and
@@ -38,7 +38,7 @@
 //! A pair's sides have token trees of their own: one of the prompts sent
 //! to a model's prefills and one of those sent to its decodes. A store
 //! keeps a map of trees for each side beside its own, of the same store
-//! type and under the same keys, and makes it at the side's first ask. The
+//! type and under the same keys. Each is made at its side's first ask. The
 //! pass, the task that follows the registry and a retirement go over each
 //! map that was made. What a host keeps of a tree's size by its model's
 //! name is then written by the pass over the map that ran last.
@@ -52,10 +52,10 @@
 //! WHAT THE OWNER STARTS. The engine starts nothing: its one task is handed
 //! to its host, which spawns it. The owner starts three things for its
 //! host. One task follows the registry, on the runtime the owner is made
-//! on: it ends with the registry, at the first event after the owner is
+//! on. It ends with the registry, at the first event after the owner is
 //! gone, or with that runtime. One blocking task runs each purge, on the
-//! same runtime: it ends with the purge. One thread runs each store's
-//! timer: it ends where a retirement lets the store go, or with the owner.
+//! same runtime. It ends with the purge. One thread runs each store's
+//! timer. It ends where a retirement lets the store go, or with the owner.
 //!
 //! The owner writes no log line and no series. What a host keeps of a
 //! tree's size it writes in its own two passes, and what the owner has to
@@ -87,9 +87,10 @@ use crate::{
     policies::cache_aware::Gates,
 };
 
-/// What the owner of the lent trees asks of its host ([`LentTrees`]): the
-/// host's own two passes, what it keeps of a tree or a map a retirement let
-/// go, the key it keeps the unnamed model under, and its words for what
+/// What the owner of the lent trees asks of its host ([`LentTrees`]). It
+/// asks for the host's own two passes, and for what the host keeps of a
+/// tree or a map a retirement let go. It asks for the key the host
+/// keeps the unnamed model under, and for the host's words for what
 /// the owner says.
 ///
 /// A pass runs on its store's timer, a thread of the store's own, and a
@@ -99,17 +100,17 @@ use crate::{
 /// owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
     /// One pass over every tree of `trees`, a map of trees of one of the
-    /// owner's stores: each token tree is held to `max_size` tokens and
+    /// owner's stores. Each token tree is held to `max_size` tokens and
     /// each string tree to that size in its own unit. It is the pass the
-    /// host's classic policy runs over its own trees, so what the host
+    /// host's classic policy runs over its own trees. So what the host
     /// keeps of a tree's size is written here, in one place for both
     /// keepers. A store's timer calls it for the store's own map and then
-    /// for each side's map that was made: a host that keeps a size by the
+    /// for each side's map that was made. A host that keeps a size by the
     /// model's name alone reads the map called last.
     fn hold_to_size(&self, trees: &ModelTrees, max_size: usize);
 
     /// One sweep over every placement map of `maps`, a store of the
-    /// owner's: a holder touched more than `ttl` before `now` is dropped,
+    /// owner's. A holder touched more than `ttl` before `now` is dropped,
     /// and a key left with none goes with it. It is the sweep the host's
     /// classic policy runs over its own map, so what the host keeps of a
     /// map's size is written here. A purge behind events that went unheard
@@ -122,7 +123,7 @@ pub trait TreeHost: Send + Sync + 'static {
     /// host sets it to nothing here. The call carries the tree's kind, so
     /// a host that keeps a series a kind writes none for a kind the model
     /// never had. A tree of a side of the model's pair is told as the
-    /// model's token tree, by the model's name alone: a model whose sides
+    /// model's token tree, by the model's name alone. A model whose sides
     /// had trees in that store is told once for each tree.
     fn tree_let_go(&self, model: &str, tree: LentTree);
 
@@ -135,7 +136,7 @@ pub trait TreeHost: Send + Sync + 'static {
     /// other id is kept under itself, and the host is not asked: a
     /// retirement reads a model's `index` entry by the key it is kept
     /// under. The owner asks at every ask for a tree or a map of the empty
-    /// id, and takes one answer for its whole life: a key answered two ways
+    /// id, and takes one answer for its whole life. A key answered two ways
     /// stands in two trees. A retirement reads a model kept under this key
     /// as the empty id's too.
     fn unnamed_key(&self) -> &str;
@@ -209,11 +210,11 @@ pub enum TreeWord<'a> {
 }
 
 /// The owner of the trees the engine is lent: a token tree and a string
-/// tree a model, a token tree for each side of a model's pair, and a
-/// placement map for a model under a hash index. It is
-/// a host's own: the host makes it, holds it and lends through it, over
-/// what the owner asks of it ([`TreeHost`]). The engine holds nothing of
-/// it, and reads what it lends through the one object the host hands it
+/// tree a model, and a token tree for each side of a model's pair. It owns
+/// the placement map of a model under a hash index too. It is a host's own:
+/// the host makes it, holds it and lends through it, over what the owner
+/// asks of it ([`TreeHost`]). The engine holds nothing of it, and reads
+/// what it lends through the one object the host hands it
 /// ([`EngineCaches`]).
 #[derive(Debug)]
 pub struct LentTrees<H> {
@@ -246,7 +247,7 @@ struct InForce {
     /// owner's maker is handed it beside its document
     /// ([`LentTrees::lend`]), and every follow reads it from the document
     /// it is handed ([`page_of`]). Every document of a process's own
-    /// making states one block size: the settings' builder holds one for
+    /// making states one block size. The settings' builder holds one for
     /// the sides of a document, a label's among them, and refuses a label
     /// that names another. So in a process whose maker was handed its
     /// document's block size, the page moves under a controller's pushed
@@ -276,14 +277,14 @@ struct TimedPlacements {
 
 impl TimedPlacements {
     /// A store of placement maps whose holders live `ttl_s` seconds, swept
-    /// by `host`'s sweep every `sweep_s` seconds ([`TreeHost::sweep`]): a
+    /// by `host`'s sweep every `sweep_s` seconds ([`TreeHost::sweep`]). A
     /// holder past its lifetime and a key left with none are dropped, and
     /// the host sets each model's gauge. The document's longest cadence
-    /// spawns no sweep, as it spawns no size pass: a read still passes a
+    /// spawns no sweep, as it spawns no size pass. A read still passes a
     /// holder past its lifetime and a write drops it, so such a map answers
     /// the same and is bounded by nothing. The routing settings write that
     /// cadence for an interval of zero, and an interval of that many
-    /// seconds reads the same: the classic policy starts a timer there, of
+    /// seconds reads the same. The classic policy starts a timer there, of
     /// over 136 years, and this store starts none.
     fn new<H: TreeHost>(host: &Arc<H>, ttl_s: u32, sweep_s: u32) -> Self {
         let maps = Arc::new(ModelPlacements::new());
@@ -304,10 +305,10 @@ impl TimedPlacements {
 }
 
 /// The token trees a store keeps for the two sides of a pair, beside its
-/// own map of trees: a map for the prefills and one for the decodes, each
-/// of the store's own type and under the store's own keys. A side's map is
-/// made at the side's first ask, so a store no side asked holds neither,
-/// and no pass goes over one.
+/// own map of trees. They are a map for the prefills and one for the
+/// decodes, each of the store's own type and under the store's own keys. A
+/// side's map is made at the side's first ask, so a store no side asked
+/// holds neither, and no pass goes over one.
 #[derive(Debug, Default)]
 struct SideTrees {
     prefills: OnceLock<ModelTrees>,
@@ -361,7 +362,7 @@ struct SizedTrees {
 
 impl SizedTrees {
     /// The store's own map of trees and its sides', as handles of their
-    /// own: a caller takes them under the lock of the stores and walks
+    /// own. A caller takes them under the lock of the stores and walks
     /// them with the lock let go.
     fn maps(&self) -> (Arc<ModelTrees>, Arc<SideTrees>) {
         (Arc::clone(&self.trees), Arc::clone(&self.sides))
@@ -369,14 +370,14 @@ impl SizedTrees {
 
     /// A store of trees, a token tree of `page` tokens a page, each held to
     /// `max_size` by `host`'s pass every `sweep_s` seconds
-    /// ([`TreeHost::hold_to_size`]): a token tree to that many tokens, a
-    /// string tree to that size in its own unit (its chars and a weight for
-    /// each node). The document's longest cadence spawns no pass: the
-    /// routing settings' interval of zero is written as that cadence, and
-    /// the classic policy runs no pass at that interval. A store with no
-    /// pass holds its trees to no size, whatever `max_size` reads. The pass
-    /// goes over the store's own map and over each side's map that was
-    /// made by then, each a call of the host's.
+    /// ([`TreeHost::hold_to_size`]). A token tree is held to that many
+    /// tokens, a string tree to that size in its own unit (its chars and a
+    /// weight for each node). The document's longest cadence spawns no
+    /// pass: the routing settings' interval of zero is written as that
+    /// cadence, and the classic policy runs no pass at that interval. A
+    /// store with no pass holds its trees to no size, whatever `max_size`
+    /// reads. The pass goes over the store's own map and over each side's
+    /// map that was made by then, each a call of the host's.
     fn new<H: TreeHost>(host: &Arc<H>, page: usize, max_size: u64, sweep_s: u32) -> Self {
         let trees = Arc::new(ModelTrees::new(page));
         let sides = Arc::new(SideTrees::default());
@@ -441,7 +442,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// long as it stands. A registry of another type can hand a
     /// subscription that closes while the registry stands
     /// ([`Members`](crate::engine::Members)). Behind such a close
-    /// nothing would take a worker that leaves out of the trees, so the
+    /// nothing would take a worker that leaves out of the trees. So the
     /// maker takes no such registry, and a host of one has no maker yet.
     ///
     /// ```
@@ -550,7 +551,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// the change still writes it, until that table is read again, and a
     /// model timed the first way again is handed it again. That store's
     /// sweep, where it has one, drops its holders as their lifetime ends
-    /// and still sets the model's gauge by it, beside the new store's: the
+    /// and still sets the model's gauge by it, beside the new store's. The
     /// gauge then reads the store swept last. Every document of a process's
     /// own making comes from its one configuration, whose sides share one
     /// index entry: the settings time a model one way for its life. A
@@ -558,16 +559,16 @@ impl<H: TreeHost> LentTrees<H> {
     /// apply the stores it leaves are let go, and a store that stays is
     /// emptied of what it held for a model that left it ([`Self::retire`]).
     ///
-    /// A token tree's page moves with the document: from here on it is
+    /// A token tree's page moves with the document. From here on it is
     /// `document`'s own block size, the stated one or the default where it
     /// states none, as its applied form answers it
     /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)),
     /// whatever the document reads. The two change in one hold of their
     /// lock. A model asked behind a follow of another block size is handed
-    /// the trees of that page's store, made empty at its first ask: its
-    /// token tree, each side's, and its string tree, which takes no page
-    /// and stands in the store of the token tree. A follow lets nothing
-    /// go. The stores of the page before keep their trees until a
+    /// the trees of that page's store, made empty at its first ask. They
+    /// are its token tree, each side's, and its string tree, which takes no
+    /// page and stands in the store of the token tree. A follow lets
+    /// nothing go. The stores of the page before keep their trees until a
     /// retirement, so a follow back, behind a refused apply, finds each
     /// tree with its prompts.
     pub fn follow(&self, document: PolicySpec) -> PolicySpec {
@@ -575,40 +576,41 @@ impl<H: TreeHost> LentTrees<H> {
         std::mem::replace(&mut *self.in_force.lock(), InForce { document, page }).document
     }
 
-    /// Lets go of every store the document in force names no more: a store
-    /// of trees whose size and cadence no `index` entry of that document
-    /// states, nor the entry's defaults, a store of trees of another page
-    /// than that document's, whole, and a store of placement maps whose
-    /// lifetime and cadence none states. A store's timer ends here,
-    /// with its thread, and its trees go with the last table of the engine
-    /// that still holds one. The store's pass sets its models' gauges no
-    /// more, so the host sets each to nothing here, behind the drop
-    /// ([`TreeHost::tree_let_go`], [`TreeHost::map_let_go`]). A model that
-    /// took another store reads its own numbers again at that store's next
-    /// pass.
+    /// Lets go of every store the document in force names no more. There
+    /// are three kinds. The first is a store of trees whose size and
+    /// cadence no `index` entry of that document states, nor the entry's
+    /// defaults. The second is a store of trees of another page than that
+    /// document's, which goes whole. The third is a store of placement maps
+    /// whose lifetime and cadence no entry states, nor the entry's
+    /// defaults. A store's timer ends here, with its thread, and its trees
+    /// go with the last table of the engine that still holds one. The
+    /// store's pass sets its models' gauges no more, so the host sets each
+    /// to nothing here, behind the drop ([`TreeHost::tree_let_go`],
+    /// [`TreeHost::map_let_go`]). A model that took another store reads its
+    /// own numbers again at that store's next pass.
     ///
     /// A store that stays, for another model's entry, is emptied of what it
     /// holds for a model that left it: one whose own entry states other
-    /// numbers now. The model's two trees, and the tree of each side of
-    /// its pair, are emptied by the size pass's own call at no size
-    /// ([`TokenTree::evict_tenant_by_size`]), as a purge empties a tree,
-    /// and its placement map loses every holder. So
-    /// what a model keeps stands in one store of each kind: the one its
-    /// entry names. The emptied tree and map stay under the model's name,
-    /// since a store takes no model out. A table the engine read before the
-    /// change can still write a prompt there, which the store bounds as it
-    /// bounds every tree. The store's pass still sets the model's gauges,
-    /// by the emptied tree, beside the pass of the store the model took:
-    /// such a gauge reads the pass that ran last.
+    /// numbers now. The model's two trees are emptied by the size pass's
+    /// own call at no size ([`TokenTree::evict_tenant_by_size`]), as a
+    /// purge empties a tree. The tree of each side of its pair is emptied
+    /// the same way, and its placement map loses every holder. So what a
+    /// model keeps stands in one store of each kind: the one its entry
+    /// names. The emptied tree and map stay under the model's name, since a
+    /// store takes no model out. A table the engine read before the change
+    /// can still write a prompt there, which the store bounds as it bounds
+    /// every tree. The store's pass still sets the model's gauges, by the
+    /// emptied tree, beside the pass of the store the model took: such a
+    /// gauge reads the pass that ran last.
     ///
     /// A host calls it behind the apply of a spec its controller pushed,
     /// and behind nothing else. A push can write a model's entry anew each
-    /// time, and state another block size, and each page, size and cadence
-    /// a model took would keep its prompts, its store and its timer for
-    /// the host's life. A model whose entry goes back to numbers it had
-    /// starts from an empty tree, and so does every model behind a push of
-    /// another block size. A spec a worker's label builds leaves no store
-    /// behind ([`Self::follow`]).
+    /// time, and state another block size. Without a retirement, each page,
+    /// size and cadence a model took would keep its prompts, its store and
+    /// its timer for the host's life. A model whose entry goes back to
+    /// numbers it had starts from an empty tree, and so does every model
+    /// behind a push of another block size. A spec a worker's label builds
+    /// leaves no store behind ([`Self::follow`]).
     pub fn retire(&self) {
         let (page, (sized, timed)): (usize, (Vec<_>, Vec<_>)) = {
             let in_force = self.in_force.lock();
@@ -799,7 +801,7 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     /// The page in force and `model`'s `index` entry ([`Self::entry_of`]),
-    /// read in one hold of the document's lock: a follow changes the two
+    /// read in one hold of the document's lock. A follow changes the two
     /// together, so an ask finds its store by the page and the numbers of
     /// one document.
     fn sized_by(&self, model: &str) -> (usize, IndexSpec) {
@@ -824,7 +826,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// entry, which times the map, and once the store is made, for the
     /// word's names. The engine asks under an entry of the hash kind in the
     /// document it decides by. Another may be in force here at either read
-    /// ([`Self::follow`]): the map is then timed by an entry of either
+    /// ([`Self::follow`]). The map is then timed by an entry of either
     /// kind, and the word names the hash entries of the document its own
     /// read finds. It can name none.
     fn placement_map_of(&self, model: &str) -> Arc<PlacementMap> {
@@ -872,7 +874,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// first ask: every later ask under the same `index` entry is handed
     /// the same tree. It stands with the trees of its size and its cadence
     /// ([`Self::store_of`]). A side's tree stands in the side's own map of
-    /// that store, which its first ask makes: a single request's tree and
+    /// that store, which its first ask makes. A single request's tree and
     /// the two sides' are three trees, each held to the store's size on its
     /// own. The engine asks when it builds a model's table, not for a
     /// request.
@@ -881,7 +883,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// ([`SizedTrees::new`]) is lent with one word to the host that says so
     /// ([`TreeWord::NoSizePass`]). The word names the `index` entries of
     /// the tree kind that state that size and that cadence in the document
-    /// in force when it is said: under an entry of the hash kind no tree is
+    /// in force when it is said. Under an entry of the hash kind no tree is
     /// asked for.
     fn token_tree_of(&self, model: &str, kept: Kept) -> Arc<TokenTree> {
         let mut store = self.store_of(model);
@@ -930,8 +932,8 @@ impl<H: TreeHost> LentTrees<H> {
         tree
     }
 
-    /// The string tree of `model`, for the prompts sent as text: made at
-    /// its first ask, handed again at every later one, and kept in the
+    /// The string tree of `model`, for the prompts sent as text. It is made
+    /// at its first ask, handed again at every later one, and kept in the
     /// store that keeps the model's token tree. The engine asks when it
     /// builds a model's table, whatever the model's index holds.
     fn string_tree_of(&self, model: &str) -> Arc<StringTree> {
@@ -971,14 +973,14 @@ impl<H: TreeHost> LentTrees<H> {
     /// Starts the task that takes a worker the registry lost out of the
     /// trees, on `runtime`. It wakes on the registry's events, and at a
     /// removal it purges ([`Self::forget_the_removed`]). The registry sends
-    /// the event for every removal, whichever way the worker left: a
-    /// removal of this process's, or a mesh peer's word, which runs no step
-    /// of a removal here. The events that wait together are one purge.
-    /// Events the task did not hear may hold a removal, so they are one
-    /// too, of every address. A registration, a replacement and a status
-    /// change purge nothing. A purge walks a tree for each worker that
-    /// left, so it runs off the runtime's own threads, and the task reads
-    /// no event until it ends.
+    /// the event for every removal, whichever way the worker left. A worker
+    /// leaves by a removal of this process's, or by a mesh peer's word,
+    /// which runs no step of a removal here. The events that wait together
+    /// are one purge. Events the task did not hear may hold a removal, so
+    /// they are one too, of every address. A registration, a replacement
+    /// and a status change purge nothing. A purge walks a tree for each
+    /// worker that left, so it runs off the runtime's own threads, and the
+    /// task reads no event until it ends.
     ///
     /// The task holds the trees weakly, and of the registry its events
     /// alone. It ends with the registry, at the first event after the
@@ -995,13 +997,13 @@ impl<H: TreeHost> LentTrees<H> {
                 let mut left = Left::default();
                 match events.recv().await {
                     Ok(event) => left.note(&event),
-                    Err(RecvError::Lagged(lost)) => left.unheard += lost,
+                    Err(RecvError::Lagged(lost)) => left.missed(lost),
                     Err(RecvError::Closed) => return,
                 }
                 loop {
                     match events.try_recv() {
                         Ok(event) => left.note(&event),
-                        Err(TryRecvError::Lagged(lost)) => left.unheard += lost,
+                        Err(TryRecvError::Lagged(lost)) => left.missed(lost),
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                     }
                 }
@@ -1028,13 +1030,13 @@ impl<H: TreeHost> LentTrees<H> {
 
     /// Takes the workers `left` says left out of every tree and every
     /// placement map. No decision made behind its leaving writes a worker
-    /// again, so the size pass alone would keep its prompts for good, and
+    /// again. So the size pass alone would keep its prompts for good, and
     /// a map would name it a holder until its lifetime ends. A decision
     /// under way at the leaving can still write the worker behind the
-    /// purge, as the classic policy's can: it writes behind its pick, and
-    /// its own purge of a removed worker runs beside that write. A map
-    /// passes such a holder while no worker stands at its address, and
-    /// names it for a worker registered there again inside the holder's
+    /// purge, as the classic policy's can. That policy writes behind its
+    /// pick, and its own purge of a removed worker runs beside that write.
+    /// A map passes such a holder while no worker stands at its address,
+    /// and names it for a worker registered there again inside the holder's
     /// lifetime. Past that lifetime the key's next read, write or sweep
     /// drops it.
     ///
@@ -1042,40 +1044,38 @@ impl<H: TreeHost> LentTrees<H> {
     /// whether or not a worker is registered under it again by now. The
     /// purge runs behind the removal's event. A worker registered at the
     /// address again is named by the old entries until the purge has run,
-    /// and behind it by none but one such a decision wrote: its cache may
+    /// and behind it by none but one such a decision wrote. Its cache may
     /// not have outlived the worker that left.
     ///
     /// Where events went unheard, every prompt leaves every tree, and the
     /// host is told so ([`TreeWord::Unheard`]). A removal may be among
     /// those events, and a registration under its address behind it. The
     /// worker that stands there is then not the one the prompts were sent
-    /// to, and no event that was heard tells the two apart: the registry's
+    /// to, and no event that was heard tells the two apart. The registry's
     /// word keeps no address. The trees fill again from the requests that
     /// follow.
     ///
     /// The trees are emptied by the size pass's own call, at no size, of
     /// one name on a token tree and on a string tree
-    /// ([`TokenTree::evict_tenant_by_size`]): one pass, where a purge by
-    /// name makes up to three for each address. The call takes one leaf
-    /// out at a time and debits it from its worker. A prompt a request
-    /// writes meanwhile is never left uncounted. It stays, with the prompt
-    /// it extends, as it was sent to the worker that stands. Or it leaves
-    /// with its count kept, where the pass takes it between its attach
-    /// and its count. The call ends where the tree's total reads zero.
-    /// Every address stays listed at no tokens, but one a removal named:
-    /// that one is purged by name behind the pass.
+    /// ([`TokenTree::evict_tenant_by_size`]). That call makes one pass,
+    /// where a purge by name makes up to three for each address. The call
+    /// takes one leaf out at a time and debits it from its worker. A prompt
+    /// a request writes meanwhile is never left uncounted. It stays, with
+    /// the prompt it extends, as it was sent to the worker that stands. Or
+    /// it leaves with its count kept, where the pass takes it between its
+    /// attach and its count. The call ends where the tree's total reads
+    /// zero. Every address stays listed at no tokens, but one a removal
+    /// named: that one is purged by name behind the pass.
     ///
     /// A placement map loses a named address by the store's own removal
     /// ([`ModelPlacements::remove_worker`]). Where events went unheard it
     /// loses every holder touched before the purge's instant, by the
-    /// sweep's own rule at no lifetime: a holder a decision touches at
+    /// sweep's own rule at no lifetime. A holder a decision touches at
     /// that instant or behind it stays, as one of the registry the purge
     /// stands behind.
     fn forget_the_removed(&self, left: &Left) {
-        if left.unheard > 0 {
-            self.host.says(TreeWord::Unheard {
-                events: left.unheard,
-            });
+        if let Some(events) = left.unheard() {
+            self.host.says(TreeWord::Unheard { events });
         }
         // The stores are copied out and the lock is let go ahead of the
         // purge: a purge makes up to three passes over a tree for every
@@ -1134,12 +1134,24 @@ impl Left {
     /// Notes `event`: a removal names the address that left. A
     /// registration, a replacement and a status change take no worker
     /// away. A worker replaced at its address keeps what the trees and
-    /// maps hold for it, for a model it no longer serves too: the classic
+    /// maps hold for it, for a model it no longer serves too. The classic
     /// policy purges at a removal alone, by its registry's own step.
     fn note(&mut self, event: &WorkerEvent) {
         if let WorkerEvent::Removed { worker, .. } = event {
             self.addresses.push(worker.url().to_owned());
         }
+    }
+
+    /// Notes that `events` went unheard. A removal may be among them, and
+    /// no event that was heard names the worker it took.
+    fn missed(&mut self, events: u64) {
+        self.unheard += events;
+    }
+
+    /// How many events went unheard, where any did: what the host is told
+    /// ahead of the purge of every address.
+    fn unheard(&self) -> Option<u64> {
+        (self.unheard > 0).then_some(self.unheard)
     }
 
     /// Whether the events ask for a purge: a removal was heard, or events
@@ -1149,7 +1161,7 @@ impl Left {
     }
 
     /// The purge of one tree, of either kind, or of one store of placement
-    /// maps: `empty` is the tree's size pass at no size or the maps' sweep
+    /// maps. `empty` is the tree's size pass at no size or the maps' sweep
     /// at no lifetime, and `forget` the purge of one worker by name.
     fn purge(&self, empty: impl FnOnce(), forget: impl Fn(&TenantId)) {
         if self.unheard > 0 {
@@ -1166,9 +1178,9 @@ impl Left {
     }
 }
 
-/// What a host answers the engine of its workers' caches, as one object:
-/// its indexes of cache events (`E`), and the trees and placement maps it
-/// lends through their owner ([`LentTrees`]).
+/// What a host answers the engine of its workers' caches, as one object. It
+/// holds the host's indexes of cache events (`E`), and the trees and
+/// placement maps the host lends through their owner ([`LentTrees`]).
 pub struct EngineCaches<E, H> {
     /// The host's indexes of cache events, where its process keeps them.
     events: Option<Arc<E>>,
@@ -1206,11 +1218,11 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
     }
 
     /// The tree of the prompts sent to the workers that serve the model at
-    /// the phase: a single request's model's tree, and for each side of a
-    /// pair a tree of the side's own, of the prompts sent to the model's
-    /// prefills or to its decodes. The three are apart: no side reads the
-    /// single requests' tree or the other side's. The encode phase is lent
-    /// none.
+    /// the phase. For a single request it is the model's tree, and for each
+    /// side of a pair a tree of the side's own. A side's tree holds the
+    /// prompts sent to the model's prefills or to its decodes. The three
+    /// are apart: no side reads the single requests' tree or the other
+    /// side's. The encode phase is lent none.
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
         let kept = match phase {
             Phase::Single => Kept::Own,

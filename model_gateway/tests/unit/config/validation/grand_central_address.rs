@@ -134,8 +134,9 @@ fn a_root_needs_a_controllers_address() {
     assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
-/// The follower dials through the crate's client, which this build takes:
-/// each case below reads past the refusal of a target that takes none.
+/// On a target that is neither Linux nor macOS the validator refuses a
+/// controller's address ahead of what the cases below read. So each of
+/// them stands on those two targets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod followed_here {
     use super::*;

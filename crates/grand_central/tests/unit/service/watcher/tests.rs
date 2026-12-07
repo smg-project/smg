@@ -22,7 +22,7 @@ use crate::{
             tests::{key_of, poll, Peer},
             Link,
         },
-        controller::worker_wire,
+        controller::workers::worker_wire,
         proto::{self, gateway_frame, gateway_veto, worker_event::Event},
         replication::Log,
     },

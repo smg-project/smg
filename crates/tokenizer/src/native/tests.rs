@@ -8428,3 +8428,123 @@ fn a_piece_without_an_opening_byte_is_final_before_its_image() {
         }
     }
 }
+
+/// [`run_fits`] refuses the stores a walk of one slot a step out of the
+/// empty slot both ways refuses, which ends at the count of
+/// [`PROBE_SLOTS`]: on runs that end on both sides of the count, across the
+/// end of the table and at every offset of a word of eight tags, and on
+/// random tables at the fill bound; with the true entry count and with one
+/// that sends every store through the walk.
+#[test]
+fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
+    fn walked(tags: &[u8], mask: usize, slot: usize) -> bool {
+        let mut taken = 1;
+        let mut at = slot;
+        loop {
+            at = at.wrapping_sub(1) & mask;
+            if tags[at] == 0 {
+                break;
+            }
+            taken += 1;
+            if taken == PROBE_SLOTS {
+                return false;
+            }
+        }
+        at = slot;
+        loop {
+            at = (at + 1) & mask;
+            if tags[at] == 0 {
+                return true;
+            }
+            taken += 1;
+            if taken == PROBE_SLOTS {
+                return false;
+            }
+        }
+    }
+    fn same(tags: &[u8], slot: usize) {
+        let mask = tags.len() - 1;
+        let len = tags.iter().filter(|&&tag| tag != 0).count();
+        let want = walked(tags, mask, slot);
+        assert_eq!(
+            run_fits(tags, mask, slot, len),
+            want,
+            "slot {slot}, {len} entries"
+        );
+        assert_eq!(
+            run_fits(tags, mask, slot, PROBE_SLOTS),
+            want,
+            "slot {slot}, walked"
+        );
+    }
+    let slots = 4_096;
+    let mask = slots - 1;
+    let edges = [
+        0,
+        1,
+        6,
+        7,
+        8,
+        9,
+        2_047,
+        slots - 9,
+        slots - 8,
+        slots - 2,
+        slots - 1,
+    ];
+    let sides = [
+        0,
+        1,
+        7,
+        8,
+        9,
+        PROBE_SLOTS - 10,
+        PROBE_SLOTS - 2,
+        PROBE_SLOTS - 1,
+        PROBE_SLOTS,
+    ];
+    for slot in edges {
+        for behind in sides {
+            let near = PROBE_SLOTS.saturating_sub(behind);
+            for ahead in [
+                0,
+                1,
+                8,
+                near.saturating_sub(2),
+                near.saturating_sub(1),
+                near,
+            ] {
+                let mut tags = vec![0u8; slots];
+                for i in 1..=behind {
+                    tags[slot.wrapping_sub(i) & mask] = (i % 255) as u8 + 1;
+                }
+                for i in 1..=ahead {
+                    tags[(slot + i) & mask] = (i % 255) as u8 + 1;
+                }
+                tags[slot] = 0;
+                same(&tags, slot);
+            }
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for slots in [8, 16, 64, 1_024, 2_048] {
+        for _ in 0..4 {
+            let mut tags = vec![0u8; slots];
+            for _ in 0..slots / 4 * 3 - 1 {
+                let at = next() as usize & (slots - 1);
+                tags[at] = (next() % 255) as u8 + 1;
+            }
+            for (slot, &tag) in tags.iter().enumerate() {
+                if tag == 0 {
+                    same(&tags, slot);
+                }
+            }
+        }
+    }
+}

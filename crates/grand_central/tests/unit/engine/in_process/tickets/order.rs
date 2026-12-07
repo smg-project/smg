@@ -1,0 +1,460 @@
+//! The order inside a band, in the file of tickets: under an entry of
+//! `bands` that says `first-fit`, the earliest ticket of the order's first
+//! band that fits takes its turn where the first one does not. Nobody
+//! passes a starved ticket, and bands stay strict among themselves.
+
+use super::*;
+use crate::engine::framework::admission::BandTerms;
+
+/// The age the cases' entries state: half a second.
+const AGE: Duration = Duration::from_millis(500);
+
+/// A part too large for the cases' rooms, which take one of eight tokens
+/// at the most ([`fitting`]).
+const LARGE: Part = Part {
+    tokens: 64,
+    uncached: 0,
+};
+
+/// One entry for the bands from `bands.0` to `bands.1`, which ages at half
+/// a second and reserves nothing.
+fn entry(bands: (i32, i32)) -> BandTerms {
+    BandTerms {
+        bands,
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 64,
+        reserved_share: 0.0,
+    }
+}
+
+/// A document whose one room has no free place, takes a part of eight
+/// tokens at the most and holds 64 tickets. It lists an entry for each
+/// range of `entries`, with whether the entry's order is `first-fit`.
+fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
+    let listed = BandEntries::of(entries.iter().map(|(bands, _)| entry(*bands)));
+    let pool = Pool {
+        entries: listed.choosing(entries.iter().map(|(_, first_fit)| *first_fit)),
+        largest: Cell::new(PART.tokens),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    Spec::default().with(ADMISSION, MODEL, pool)
+}
+
+/// A new arrival of `band` whose part is too large for the room.
+fn large(band: i32, seed: u64) -> Asked<'static> {
+    Asked {
+        part: LARGE,
+        ..asked(band, seed)
+    }
+}
+
+/// The request of `band` that was issued the ticket `id`, asking again
+/// with it.
+fn again(band: i32, id: u64) -> Asked<'static> {
+    Asked {
+        ticket: Some(id),
+        ..asked(band, id)
+    }
+}
+
+/// Where room opens that the band's first ticket does not fit, the
+/// earliest ticket behind it that fits takes its turn, and the first one
+/// waits on. The turn books the ticket's part as any turn does, and its
+/// request takes it up on that booking, counted as a turn.
+#[test]
+fn the_earliest_ticket_that_fits_goes_where_the_first_does_not() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let next = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "it fits");
+    assert_eq!(stands(&tickets, first), None, "the first one waits on");
+    assert_eq!(stands(&tickets, next), None, "the room went once");
+    assert_eq!(spec.pool().booked.get(), 1, "the turn books its part");
+    assert!(spec.pool().waits.get(), "tickets wait still");
+
+    let passed = tickets.admit(&again(-100, small), spec.pool(), &spec, now);
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+    assert_eq!(
+        ended(spec.pool()),
+        [(-100, TicketEnd::Turn, Duration::ZERO)]
+    );
+}
+
+/// An entry that states no order is `fifo`, whatever another entry says
+/// of its own bands: no ticket passes the band's first one, and no look is
+/// taken at any.
+#[test]
+fn under_fifo_no_ticket_passes_the_first() {
+    let spec = fitting(&[((-100, -100), false), ((-50, -50), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), None, "it waits behind the first");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().looks.get(), 0, "`fifo` takes no look");
+}
+
+/// A pass reads the band's first 32 tickets and no more: a ticket that
+/// fits stands behind 32 that do not, and waits. Once one of them leaves,
+/// it stands inside the reach, and the room is its own.
+#[test]
+fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let ahead: Vec<u64> = (1..=32)
+        .map(|seed| held(tickets.admit(&large(-100, seed), spec.pool(), &spec, now)))
+        .collect();
+    let small = held(tickets.admit(&asked(-100, 33), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), None, "the 33rd is not read");
+    assert_eq!(spec.pool().looks.get(), 32, "one look a ticket");
+
+    tickets.give_up(ahead[0], &spec, now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "the 32nd is");
+    assert_eq!(spec.pool().looks.get(), 64);
+}
+
+/// Nobody passes a starved ticket. At its threshold the band's first
+/// ticket is starved: it is tried first, and where it does not fit the
+/// band is `fifo` again. A millisecond under that age a ticket passes it.
+#[test]
+fn nobody_passes_a_starved_ticket() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, first), None, "and it does not fit");
+    assert_eq!(spec.pool().looks.get(), 0, "no look is taken behind it");
+
+    let under = now + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+}
+
+/// A pass ends at a starved ticket wherever it stands in the reach: the
+/// tickets ahead of it are read, and none behind it.
+#[test]
+fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    // The first ticket was filed half a second behind the second one's
+    // clock: an older leader's number stands so in a new leader's file.
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now + AGE));
+    let starved = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now + AGE));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
+    for id in [first, starved, small] {
+        assert_eq!(stands(&tickets, id), None, "nobody passes ticket 2");
+    }
+}
+
+/// Bands stay strict. Where no ticket of the order's first band fits, no
+/// ticket of a lower band goes, whatever fits there. And the order that
+/// counts is the first band's own: a lower band's `first-fit` lets nobody
+/// pass while a ticket of a `fifo` band stands first.
+#[test]
+fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
+    let spec = fitting(&[((-50, -50), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
+    let lower = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lower), None, "a lower band waits");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().looks.get(), 1, "the first band alone is read");
+
+    let spec = fitting(&[((-100, -100), true)]);
+    let tickets = Tickets::default();
+    let first = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
+    let _large = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), None, "the first band is `fifo`");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().looks.get(), 0);
+}
+
+/// The pass is the band's where the order stops, whichever band stood
+/// first as the turn began. The tickets of a higher band go first, each
+/// while it fits, and the pass then reads the band whose first ticket does
+/// not fit.
+#[test]
+fn a_pass_reads_the_band_where_the_order_stops() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let higher = held(tickets.admit(&asked(-50, 1), spec.pool(), &spec, now));
+    let first = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, higher), Some(Wait::Now), "its band's turn");
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "it passes");
+    assert_eq!(stands(&tickets, first), None, "the first one waits on");
+    assert_eq!(spec.pool().looks.get(), 2, "the lower band alone is read");
+}
+
+/// An arrival passes no waiting ticket of its band: it takes a ticket.
+/// Where its part would fit, the order's pass runs behind its filing, and
+/// its turn comes at once: its request reads the ticket, then the turn, on
+/// the turn's booking.
+#[test]
+fn an_arrival_that_fits_is_chosen_behind_its_filing() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    let small = held(tickets.admit_choosing(&asked(-100, 2), spec.pool(), &spec, now));
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "at its filing");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().looks.get(), 3, "its own, then the pass's two");
+    assert!(spec.pool().waits.get(), "the first one waits still");
+
+    let passed = tickets.admit(&again(-100, small), spec.pool(), &spec, now);
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+}
+
+/// The pass behind a filing is the order's own. It passes no starved
+/// ticket, reaches no further, reads no band but the order's first, and
+/// runs on the room of the document in force alone. Each line states what
+/// became of the ticket filed, and the looks taken: its own comes first.
+#[test]
+fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
+    let now = Instant::now();
+    let filed = |spec: &Spec, tickets: &Tickets, seed: u64, at: Instant| {
+        let id = held(tickets.admit_choosing(&asked(-100, seed), spec.pool(), spec, at));
+        (stands(tickets, id), spec.pool().looks.get())
+    };
+
+    // Behind a starved ticket: the pass ends there.
+    let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
+    let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    assert_eq!(filed(&spec, &tickets, 2, now + AGE), (None, 1));
+
+    // Behind 32 tickets of its band: each of them is read, and no more.
+    let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
+    for seed in 1..=32 {
+        let _ahead = held(tickets.admit(&large(-100, seed), spec.pool(), &spec, now));
+    }
+    spec.pool().free.set(1);
+    assert_eq!(filed(&spec, &tickets, 33, now), (None, 33));
+
+    // Behind a ticket of a higher band, which is `fifo`.
+    let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
+    let _higher = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    assert_eq!(filed(&spec, &tickets, 2, now), (None, 1));
+
+    // Under a document that the file has not heard put in force.
+    let later = fitting(&[((-100, -100), true)]).later();
+    let tickets = Tickets::default();
+    let _first = held(tickets.admit(&large(-100, 1), later.pool(), &later, now));
+    later.pool().free.set(1);
+    assert_eq!(filed(&later, &tickets, 2, now), (None, 0));
+}
+
+/// The pass behind a filing gives the earliest ticket that fits its turn,
+/// whichever one was filed. Room opened, and the new ticket's filing came
+/// ahead of the order's own pass: the ticket that waited ahead of it goes,
+/// and the new one waits where the room went.
+#[test]
+fn the_pass_behind_a_filing_takes_the_earliest_ticket_that_fits() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let earlier = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    let new = held(tickets.admit_choosing(&asked(-100, 3), spec.pool(), &spec, now));
+    assert_eq!(stands(&tickets, earlier), Some(Wait::Now), "the earliest");
+    assert_eq!(stands(&tickets, new), None, "the room went");
+    assert_eq!(stands(&tickets, first), None);
+}
+
+/// A ticket whose part would not fit asks no pass: one look, at its own
+/// part, and no ticket on file is read, whatever fits there.
+#[test]
+fn a_filing_that_would_not_fit_asks_no_pass() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    let _new = held(tickets.admit_choosing(&large(-100, 3), spec.pool(), &spec, now));
+    assert_eq!(stands(&tickets, small), None, "no pass ran");
+    assert_eq!(spec.pool().looks.get(), 1);
+}
+
+/// A look judges a part under its band's own ceiling, as the booking
+/// does. An entry over the band reserves half of the room, so the band
+/// reads two of the room's four places, and two requests hold them. A
+/// small ticket's filing takes its look: two places stand free, and none
+/// under its band's ceiling, so no pass runs. A place of the band frees,
+/// and the order's pass takes that ticket past the large one.
+#[test]
+fn a_look_judges_a_part_under_its_bands_ceiling() {
+    let reserving = BandTerms {
+        reserved_share: 0.5,
+        ..entry((-10, -1))
+    };
+    let listed = BandEntries::of([entry((-100, -100)), reserving]);
+    let pool = Pool {
+        entries: listed.choosing([true, false]),
+        largest: Cell::new(PART.tokens),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(2);
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit_choosing(&asked(-100, 2), spec.pool(), &spec, now));
+    assert_eq!(stands(&tickets, small), None, "none under its ceiling");
+    assert_eq!(spec.pool().looks.get(), 1, "its own look, and no pass");
+
+    spec.pool().booked.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "it fits now");
+    assert_eq!(stands(&tickets, first), None, "the large one waits on");
+}
+
+/// The pass behind a filing is a filing's alone: an ask that states its
+/// waiting ticket again files nothing, and runs none.
+#[test]
+fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    let stated = tickets.admit_choosing(&again(-100, small), spec.pool(), &spec, now);
+    assert!(matches!(stated, Admitted::Held { filed: false, .. }));
+    assert_eq!(stands(&tickets, small), None, "it waits for its turn");
+    assert_eq!(spec.pool().looks.get(), 0);
+}
+
+/// The entries say `first-fit` where one of them does: the one word that
+/// an order and a filing read of them. A band reads its own entry's
+/// order, with the entry's threshold, and a band that no entry names is
+/// `fifo`.
+#[test]
+fn the_entries_say_first_fit_where_one_of_them_does() {
+    let (low, high) = ((-100, -100), (-50, -50));
+    let listed = || BandEntries::of([entry(low), entry(high)]);
+    assert!(!BandEntries::NONE.chooses());
+    assert!(!listed().chooses());
+    assert!(!listed().choosing([false, false]).chooses());
+
+    let second = listed().choosing([false, true]);
+    assert!(second.chooses());
+    assert_eq!(second.first_fit(-50), Some(500), "its entry's threshold");
+    assert_eq!(second.first_fit(-100), None, "its entry is `fifo`");
+    assert_eq!(second.first_fit(0), None, "no entry names it");
+}
+
+/// A look writes no sum, so its room may go to another request ahead of
+/// the booking. That booking judges again and books nothing, and the pass
+/// goes on to the next ticket that fits. Two bookings fail here: the first
+/// ticket's own try, and the one behind the look.
+#[test]
+fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let lost = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let next = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    spec.pool().loses.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lost), None, "its booking found no room");
+    assert_eq!(stands(&tickets, next), Some(Wait::Now), "the pass went on");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().booked.get(), 1);
+}
+
+/// A pushed document that says `fifo` again puts no ticket out: each one
+/// stays on file, and the next pass reads the later word. A later document
+/// that says `first-fit` lets the ticket that fits pass.
+#[test]
+fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
+    let before = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), before.pool(), &before, now));
+    let small = held(tickets.admit(&asked(-100, 2), before.pool(), &before, now));
+
+    let fifo = fitting(&[((-100, -100), false)]).later();
+    fifo.pool().free.set(1);
+    tickets.applied(&fifo, now);
+    assert_eq!(stands(&tickets, small), None, "`fifo`: it waits");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 2)]);
+
+    let fits = fitting(&[((-100, -100), true)]).later().later();
+    fits.pool().free.set(1);
+    tickets.applied(&fits, now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "the later word");
+    assert_eq!(stands(&tickets, first), None);
+}
+
+/// A controller's file runs the same pass: a gateway's ticket that passes
+/// the first one is listed for that gateway's session, and the first one
+/// is not.
+#[test]
+fn a_gateways_ticket_that_passes_is_listed_for_its_session() {
+    let spec = fitting(&[((-100, -100), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let north = GatewayId(7);
+    let of = |asked: Asked<'static>| Asked {
+        gateway: north,
+        ..asked
+    };
+    let _first = held(tickets.admit(&of(large(-100, 1)), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&of(asked(-100, 2)), spec.pool(), &spec, now));
+    let turns = tickets.turned_of(north);
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(turns.take(), [small], "the turn of the ticket that fits");
+}

@@ -1,3 +1,4 @@
+mod client_file_input;
 mod cut_jpeg;
 mod decode_limit;
 mod exif_orientation;
@@ -8,12 +9,14 @@ mod max_long_side_pixel;
 mod named_containers;
 mod opaque_composite;
 mod plain_bmp;
+mod png_profile;
 mod pooled_general;
 mod pooled_png;
 mod seek_decode;
 mod sixteen_bit_colour;
 mod sixteen_bit_grey;
 mod transparency;
+mod video_decode_count;
 mod video_decoder_gap;
 mod video_frame_cap;
 mod video_sampling;
@@ -1538,6 +1541,10 @@ fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
             "-nostdin",
             "-threads",
             "3",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            super::CLIENT_FILE_FORMATS,
             "-i"
         ]
     );

@@ -3,7 +3,11 @@
 
 use super::*;
 use crate::{
-    engine::{decision_engine::DecodeRefused, in_process::encode::EncodeLists, view::Session},
+    engine::{
+        decision_engine::DecodeRefused,
+        in_process::{encode::EncodeLists, sheds::tests::rows as shed_rows},
+        view::Session,
+    },
     tracking::lease::TransportClass,
 };
 
@@ -26,6 +30,7 @@ const SERVED: Outcome = Outcome {
     tokens_in: 0,
     tokens_out: 0,
     duration_micros: 0,
+    tokens_cached: 0,
 };
 
 /// One word a stage heard of a lease, as [`InOrder`] writes it.
@@ -603,6 +608,10 @@ fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen()
 /// was issued for it, so the stages hear nothing. The first decision's
 /// decode still stands chosen, and its caller sends it ahead of the
 /// prefill's end.
+///
+/// The call refuses no request, so its shed counts nothing among the
+/// refusals on the engine's page. A request of its own that the same lists
+/// shed is refused, and counts.
 #[test]
 fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -632,6 +641,7 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
     );
     assert!(by_name, "{answer:?}");
     assert_eq!(said(&heard), at_send, "a shed issues nothing");
+    assert!(shed_rows(engine).is_empty(), "the call refused no request");
 
     placement.sent(Side::Decode);
     placement.ended(Side::Prefill, SERVED);
@@ -646,6 +656,235 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
             word("completed Ok", decode),
         ]
     );
+
+    // A request that the same lists shed is refused, and counts once: its
+    // prefill has no partner, which the pair's own stage says.
+    let refused = engine.place(&again).map(|_| ());
+    assert!(matches!(refused, Err(Unplaced::Shed { .. })), "{refused:?}");
+    let shed = r#"smg_policy_sheds_total{reason="no-endpoints",name="partnered"} 1"#;
+    assert_eq!(shed_rows(engine), [shed]);
+}
+
+/// A ready prefill at `url`, built as [`Lists::of`] builds its own.
+fn prefill_at(url: &str) -> Arc<dyn Worker> {
+    let worker = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+        worker_type: WorkerType::Prefill,
+        ..WorkerSpec::new(url)
+    })
+    .health_config(no_health_check())
+    .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+/// The lists of `first` as their caller holds them at a later call, over
+/// other `prefills`: each list published anew, the decodes the objects
+/// they were.
+fn relisted(first: &Lists, prefills: Vec<Arc<dyn Worker>>) -> Lists {
+    let prefills: Arc<[Arc<dyn Worker>]> = prefills.into();
+    let decodes = Arc::clone(&first.decodes);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    Lists {
+        prefills,
+        decodes,
+        published,
+    }
+}
+
+/// The lists of `first`, whose one prefill was registered again at its
+/// address: another worker object stands there.
+fn registered_again(first: &Lists) -> Lists {
+    relisted(first, vec![prefill_at(first.prefills[0].url())])
+}
+
+/// Whether `answer` is the shed of a decode call whose held prefill left
+/// its list: no endpoint, under `prefill-gone`, of the prefill side.
+fn prefill_gone(answer: Unplaced) -> bool {
+    matches!(
+        answer,
+        Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "prefill-gone",
+            side: Some(PairSide::Prefill),
+            ..
+        }
+    )
+}
+
+/// A decode call is held to the worker object its pair's first pick placed
+/// the prefill on. A prefill registered again at its address is another
+/// object there, with pairing facts of its own: here its class pairs it
+/// with the other decode, and in a second run with the same decode. The
+/// call takes no worker either way. It is shed under `prefill-gone`, of
+/// the prefill side, and no stage hears a word of it. The placement stands
+/// on the first decision's decode, still chosen, and its send books it.
+///
+/// The classic router picks no decode again: its sequential dispatch
+/// sends the decode its one selection named ahead of the prefill
+/// (`model_gateway/src/routers/grpc/sequential_pd.rs:948-957`).
+#[test]
+fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
+    for partner in [1_u32, 0] {
+        let (engine, heard) = asked_again();
+        let lists = Lists::of(1, 2);
+        let first = PartnerClasses::number(2, [&[0_u32][..]]);
+        let request = later(lists.under(&first, &Open));
+        let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0));
+        placement.sent(Side::Prefill);
+        let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
+        let at_send = [
+            word("issued at 0", prefill),
+            word("dispatched at 0", prefill),
+        ];
+
+        // The prefill is registered again behind its send. The caller's
+        // list holds another object at its address, and its classes pair
+        // that one with the decode `partner`.
+        let again = registered_again(&lists);
+        assert_eq!(again.prefill_id(0), prefill, "one address, one id");
+        let classes = PartnerClasses::number(2, [&[partner][..]]);
+        let call = later(again.under(&classes, &Open));
+        let answer = untaken(&lists, &mut placement, &call);
+        assert!(prefill_gone(answer), "partner {partner}: {answer:?}");
+        assert_eq!(said(&heard), at_send, "a shed issues nothing");
+        assert!(placement.decode_chosen(), "partner {partner}");
+
+        placement.sent(Side::Decode);
+        assert_eq!(
+            said(&heard)[at_send.len()..],
+            [word("issued at 0", decode), word("dispatched at 0", decode)],
+            "partner {partner}"
+        );
+    }
+}
+
+/// The held prefill is its object, wherever its list holds it. A list that
+/// grew ahead of the prefill lends the same object a place later, and the
+/// call picks among its decodes as before.
+#[test]
+fn a_decode_call_finds_its_prefills_object_at_another_place() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let request = later(lists.under(&classes, &Open));
+    let mut placement = engine.place(&request).expect("a placement");
+    assert_eq!(lists.places(&placement), (0, 0));
+    placement.sent(Side::Prefill);
+    lists.decodes[0].set_status(WorkerStatus::NotReady);
+
+    // One more prefill was registered ahead of the pair's own.
+    let ahead = prefill_at("grpc://prefill-ahead:9000");
+    let grown = relisted(&lists, vec![ahead, Arc::clone(&lists.prefills[0])]);
+    let both = grown.every();
+    let call = later(grown.under(&both, &Open));
+    assert_eq!(placement.decode_again(&call), Ok(()));
+    assert_eq!(lists.places(&placement), (0, 1));
+}
+
+/// A prefill that left its list is named by the decode's own decision, as
+/// before: no worker stands under its id, and the call is shed under
+/// `prefill-gone`, of the prefill side.
+#[test]
+fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let request = later(lists.under(&classes, &Open));
+    let mut placement = engine.place(&request).expect("a placement");
+    placement.sent(Side::Prefill);
+
+    let other = relisted(&lists, vec![prefill_at("grpc://prefill-other:9000")]);
+    let call = later(other.under(&classes, &Open));
+    let answer = untaken(&lists, &mut placement, &call);
+    assert!(prefill_gone(answer), "{answer:?}");
+}
+
+/// A list that holds an id twice names no id's place, and the decode's
+/// decision then reads the held prefill at the first row that carries its
+/// id. The call's test reads that row too. Here another prefill is listed
+/// twice. Beside it, a prefill registered again is another object under
+/// the held id, and the call is shed as over any other list. Behind it,
+/// the placement's own object is the row, and the call picks among its
+/// decodes.
+#[test]
+fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_reads() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let request = later(lists.under(&classes, &Open));
+    let mut placement = engine.place(&request).expect("a placement");
+    assert_eq!(lists.places(&placement), (0, 0));
+    placement.sent(Side::Prefill);
+    lists.decodes[0].set_status(WorkerStatus::NotReady);
+
+    let other = prefill_at("grpc://prefill-other:9000");
+    let again = prefill_at(lists.prefills[0].url());
+    let doubled = relisted(&lists, vec![again, Arc::clone(&other), Arc::clone(&other)]);
+    let all = doubled.every();
+    let call = later(doubled.under(&all, &Open));
+    let answer = untaken(&lists, &mut placement, &call);
+    assert!(prefill_gone(answer), "{answer:?}");
+
+    let own = Arc::clone(&lists.prefills[0]);
+    let moved = relisted(&lists, vec![Arc::clone(&other), other, own]);
+    let all = moved.every();
+    let call = later(moved.under(&all, &Open));
+    assert_eq!(placement.decode_again(&call), Ok(()));
+    assert_eq!(lists.places(&placement), (0, 1));
+}
+
+/// Every decode call of a placement is held alike: the call that answers
+/// the key it read, a call over an encode request's three lists, and the
+/// call of the pair's decode side behind a split. The call's turn is read
+/// first: ahead of its prefill's send it is refused by the turn's name,
+/// over such a list as over any.
+#[test]
+fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let request = later(lists.under(&classes, &Open));
+    let again = registered_again(&lists);
+    let pair = again.under(&classes, &Open);
+    let call = later(pair);
+
+    let mut placement = engine.place(&request).expect("a placement");
+    let waits = DecisionRefused::Decode(DecodeRefused::PrefillNotHeld);
+    let answer = untaken(&lists, &mut placement, &call);
+    assert_eq!(answer, Unplaced::Refused(waits));
+    placement.sent(Side::Prefill);
+    let answer = placement.decode_again_keyed(&call);
+    let answer = answer.expect_err("no decode is taken");
+    assert!(prefill_gone(answer), "the keyed call: {answer:?}");
+
+    let encoders = PublishedList::new(pool(0));
+    let three = EncodeLists {
+        pair,
+        encoders: encoders.lent(),
+        encoders_places: None,
+        encoders_stalled: &[],
+        encoders_held: &[],
+        facts: &[],
+        prefill_classes: &[],
+    };
+    let encode = PlaceRequest {
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let answer = untaken(&lists, &mut placement, &encode);
+    assert!(
+        prefill_gone(answer),
+        "an encode request's lists: {answer:?}"
+    );
+
+    let split = engine.place(&request).expect("a placement");
+    let (mut prefill, decode) = split.kept().sides();
+    let mut decode = decode.expect("a pair's decode side");
+    prefill.sent();
+    let answer = decode.decode_again(&call).err();
+    let answer = answer.expect("no decode is taken");
+    assert!(prefill_gone(answer), "the decode side's call: {answer:?}");
 }
 
 /// A decode call out of turn is refused by name, with no decision made and

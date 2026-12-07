@@ -331,13 +331,12 @@ impl Step3VLProcessor {
             // pastes it, with the image's own long side: it is held to the
             // allocation limit the loader reserves every decoded image against
             // (`image::Limits::default()`, the decoder's), so a strip's long
-            // side can ask for no more memory than a decoded image may.
-            let bytes = u64::from(side)
-                .saturating_mul(u64::from(side))
-                .saturating_mul(3);
-            if let Some(limit) = image::Limits::default()
-                .max_alloc
-                .filter(|limit| *limit < bytes)
+            // side can ask for no more memory than a decoded image may. It is
+            // the largest buffer of the path past that limit: the float views
+            // are cut from the view under the cap.
+            let square = u64::from(side);
+            if let Some((bytes, limit)) =
+                transforms::buffer_over_decoder_limit(square, square, transforms::RGB_PIXEL_BYTES)
             {
                 return Err(TransformError::ShapeError(format!(
                     "a {width}x{height} image pads a {side}x{side} square of {bytes} bytes before its resize, above the {limit} bytes the image decoder admits for one decoded image"
@@ -383,18 +382,15 @@ impl Step3VLProcessor {
                 planes.extend(rest.iter().map(|&pixel| value(pixel)));
             }
         } else {
-            let resized = transforms::resize_bilinear_torch_aa_normalized(
+            transforms::resize_bilinear_torch_aa_normalized(
                 transforms::rgb_pixels(rgb),
                 width,
                 height,
                 side,
                 side,
                 &self.table,
+                planes,
             )?;
-            let (pixels, _) = resized.as_chunks::<3>();
-            for channel in 0..3 {
-                planes.extend(pixels.iter().map(|pixel| pixel[channel]));
-            }
         }
         Ok(())
     }

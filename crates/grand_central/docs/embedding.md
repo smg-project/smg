@@ -14,6 +14,10 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - Validate a `PolicySpec` to get an `Engine`.
 
+- A host that reads a spec file of its own asks `PolicySpec::writes_no_audit_profile` ahead of the validator, which does not ask it.
+  The prefix `audit/` is kept for the profiles an audit adds.
+  A spec that a controller pushes is not asked: an audit's own spec writes such profiles.
+
 - A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`).
   The validator asks it first, at every door that validates over the catalog.
   [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
@@ -22,6 +26,12 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
   [What a host says a spec cannot hold](extending.md#what-a-host-says-a-spec-cannot-hold) has the two calls.
 
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
+
+A host that builds its spec from routing settings can ask which kinds of request a spec serves for no model.
+The kinds are three, one for each plan: a single request (`single`), a pair (`pd-pair`) and a request with encode items (`epd`).
+`RoutingSettings::left_out` answers them by plan name, as `LeftOut` records.
+A record of the settings' own spec carries the reason its plan was kept out: a setting that no spec says, or the check's refusal.
+A supplied spec's record carries none.
 
 **With booking.**
 
@@ -44,6 +54,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A host that tells a request's end through a handle (`RequestEnd`) states the answer's tokens once, ahead of that end: `RequestEnd::add_tokens`, or `SharedEnd::add_tokens` for one of several readers.
   The outcome a stage hears carries the sums.
   A zero says that none was stated.
+
+- Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
+  It is a part of the request's tokens, and a zero says that the whole counts as uncached.
 
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
@@ -87,6 +100,10 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - A decode or an encode request is refused as `DecisionRefused::PairSide` where it is a side of its plan's pair, or hands more than one list.
 
+- A rate limit's refusal names the amount that had no room ([the answer](rate-limit.md#the-answer)), where the host lends the call a cell for it (`PlaceRequest::refusal_amount_kept`).
+  `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
+  The call writes the cell at a limit's refusal alone, and nothing clears it.
+
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
   A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
 
@@ -117,7 +134,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.
-  Under `spill.uncached_credit` its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
+  Under `spill.uncached_credit`, or an admission's load limit of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
   A host observes no cache series from that source.
 
 - The word on the prefix margin stays `false`.
@@ -128,7 +145,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - A request decided inside a tree its host lends is given the rows the tree's match names, and the match's own two numbers.
 
-- The two are the match's size and the request's, in the tree's unit: tokens or characters.
+- The two are the match's size and the request's, in the tree's unit: tokens or UTF-8 bytes.
 
 - A pick of a worker named among the match's holders states those two numbers, and names the tree as their source (`OverlapSource::Tree`).
 
@@ -138,6 +155,8 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Any other worker is a miss of the request's blocks.
 
 - Past the profile's sample the holders named are a draw.
+  A draw full of holders that the decision's own pass refuses is read past once.
+  Four samples more of the other holders are asked, and those that pass stand, a sample of them at most.
 
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
@@ -341,6 +360,12 @@ The last column names the crate's own features that a feature turns on directly.
 
 - The stock controller is built with it: its binary requires `controller`, which enables it.
 
+**The `protocol` feature.**
+
+- Its generated messages, enums and oneofs (`service::proto`) are non-exhaustive.
+  Build a message from `Default::default()` and set its fields by name, and end a pattern of one in `..`.
+  A `match` on a wire enum or oneof takes a `_` arm.
+
 [Cargo features](../Cargo.toml)
 
 ## A decode chosen after its prefill
@@ -497,7 +522,7 @@ A placement made by a controller's answer asks that decode again over the link i
 An admission under `mode: enforce` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
-A line that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a line spawns it.
+A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
 
 1. `InProcess::place` answers `Unplaced::Held(ticket)`.
    The host keeps the request and its connection, and sends its client nothing.
@@ -538,10 +563,32 @@ Under a controller the same word promises the same four steps.
 The controller tells the turn, and the longest wait runs on the host's clock.
 A host that does not say the word is issued no ticket: its controller sheds the request where it would hold it, under `admission`, with a retry hint.
 
-A request that passes books its part on the admission's lines until its send is counted.
+A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
+It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
+An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
+That wait ends behind a `Busy` answer's retry time, or one second on at the latest where no time was named.
+The wait a host gives an ask sets no pace.
+
+An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
+So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
+A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
+
+The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
+Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
+That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
+So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
+The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+
+Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
+That wait ends one second on at the latest.
+At each grant of credit the link ends one such wait for each credit it then holds, the lowest ticket number first.
+A ticket past that room waits for the next grant.
+A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
+
+A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no line from that decision to its send.
+Such a request is in no load limit from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.
@@ -801,17 +848,19 @@ The lists below take the rows in that order.
 - A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
 
 - Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request.
-  [The cache records](design.md#45-the-cache-records) in the design has the rule.
+  [The cache records](design-worker-data.md#45-the-cache-records) in the design has the rule.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
-- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
+- Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
-  One hashed by its text names none, and neither does one that holds no whole block.
+  One hashed by its text names its windows the same way, and its match is stated in bytes.
+
+- A frame that holds no whole block names none, and neither does a text frame whose window is no whole number of four bytes.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
-  [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the rules and what the tree does not do.
 
 - Under an accounting time a placement names its worker for that many milliseconds after its last send.
   Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
@@ -843,7 +892,7 @@ The lists below take the rows in that order.
 
 - On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page.
   Where the two sizes differ the two can answer apart.
-  [The cache records](design.md#45-the-cache-records) has the limit.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the limit.
 
 - Readers of the record wait for a writer.
   Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.
@@ -910,6 +959,11 @@ These calls belong to a host's own code, not to a spec.
 
 - An answer a host keeps hands its load guard to the decode call (`Placed::decode_again`).
   The call reads its first decode without the request under the key that guard counts under: the engine's key, or the route's own where the first decision named none.
+
+- A pair's later decode is held to the worker object its placement names as the prefill.
+  Where the prefill list holds another object in its stead, as after the worker registered again, the call is shed `prefill-gone`.
+  The host sends the first decode.
+  Its lists hold each worker once.
 
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.
 
@@ -1026,6 +1080,9 @@ These calls belong to a host's own code, not to a spec.
 
 - One own id is one session id.
   A host may lend a request a new value at each call: each answers the same id.
+
+- A host that asks a controller lends the request a value the same way where it asks.
+  Its frame then states the issued id as the request's key.
 
 - A request that was not placed may hold an id with no pin under it.
   [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.

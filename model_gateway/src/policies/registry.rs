@@ -12,11 +12,10 @@ use http::{header::HeaderName, HeaderMap};
 use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::worker_follower::{self, UnderControllerCell};
 use smg_grand_central::{
     document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, Phase},
+    service::worker_follower::{self, UnderControllerCell},
 };
 use smg_worker::{
     identity::{
@@ -25,6 +24,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 /// Policy Registry for managing model-to-policy mappings
@@ -62,7 +62,6 @@ use crate::{
 /// link the gateway holds, and the holder of the worker objects the
 /// controller's list lays, which names each followed worker's record. It
 /// is the crate's record, which the link's keeper hands in a cell.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) type UnderController = worker_follower::UnderController<ModelWorkerSnapshot>;
 
 /// A side of a pair deployment: the place of one of the registry's side
@@ -372,7 +371,6 @@ pub struct PolicyRegistry {
     /// link is dialed. The keeper empties it once, where the gateway
     /// leaves its controller. A request's ask of the controller goes
     /// through it. Never set, it costs a request the read of one word.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
 
     /// The trees Grand Central is lent, in their cell: filled where a
@@ -437,6 +435,12 @@ pub struct PolicyRegistry {
     /// decides ([`Callers`]): its two flags are stored with the engine's
     /// spec ([`Self::read_spec_again`]). A classic registry never reads it.
     callers: Arc<Callers>,
+    /// The room of the requests this gateway holds on a ticket under a
+    /// controller's address ([`Self::wait_place`]): fewer than its bound
+    /// on requests in flight (`RouterConfig::hold_room`). `None` where
+    /// nothing bounds them here: with that bound off, and with no
+    /// controller, where the spec's own check holds its caps under it.
+    hold_room: Option<Arc<Semaphore>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -601,6 +605,10 @@ impl PolicyRegistry {
         // it there. A pair under no address reads the field it always
         // read.
         registry.under_controller = under_controller;
+        // Under a controller the gateway keeps its bound on requests in
+        // flight by its own count of the requests it holds on a ticket.
+        let room = |room| Arc::new(Semaphore::new(room));
+        registry.hold_room = config.hold_room().map(room);
         registry.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
 
@@ -645,7 +653,6 @@ impl PolicyRegistry {
             mesh_tree_sync: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             controller: Arc::new(OnceLock::new()),
             lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
@@ -660,6 +667,7 @@ impl PolicyRegistry {
             rings: Arc::new(KeptRings::default()),
             labels: Arc::default(),
             callers: Arc::default(),
+            hold_room: None,
         }
     }
 
@@ -1075,6 +1083,16 @@ impl PolicyRegistry {
         &self.callers
     }
 
+    /// A place among the requests this gateway holds on a ticket, for one
+    /// that starts its first wait: its hold keeps it to the request's
+    /// placement or end, and frees it there. `Ok(None)` where nothing
+    /// bounds them here. `Err` where one more would reach the gateway's
+    /// bound on requests in flight: that request does not wait.
+    pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        let room = self.hold_room.clone();
+        room.map(Semaphore::try_acquire_owned).transpose()
+    }
+
     /// The gateway's side of its controller, where the start set one and
     /// the gateway has not left it: the gateway is under a controller's
     /// address. `None` for every other gateway, which reads one word for
@@ -1082,7 +1100,6 @@ impl PolicyRegistry {
     /// the keeper's cell lets go of its own at the gateway's leave
     /// ([`crate::server::leave_the_controller`]). A request behind that
     /// asks no controller: the gateway's own engine decides it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[inline]
     pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
         self.controller.get()?.get()
@@ -1091,7 +1108,6 @@ impl PolicyRegistry {
     /// Hands the registry the cell of the gateway's side of its controller,
     /// once, where the start dials the gateway's one link: a second one is
     /// not taken.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn set_controller(&self, cell: UnderControllerCell<ModelWorkerSnapshot>) {
         if self.controller.set(cell).is_err() {
             warn!("A controller's link is already set: the second one is not taken");
@@ -1143,9 +1159,7 @@ impl PolicyRegistry {
     /// binding's own, and a binding that sheds loses the routes' re-check
     /// of the chosen worker alone.
     ///
-    /// Only a gateway under a controller calls it, on the two targets that
-    /// build the controller's client.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Only a gateway under a controller calls it.
     pub(crate) fn put_pushed(
         &self,
         engine: &InProcess,

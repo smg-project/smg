@@ -112,6 +112,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    #[cfg(feature = "gateway-api")]
+    pub fn gateway_api(mut self, gateway_api: crate::gateway_api::GatewayApiConfig) -> Self {
+        self.config.gateway_api = gateway_api;
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -273,6 +279,11 @@ impl RouterConfigBuilder {
     /// no bound.
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.config.max_connections = max_connections;
+        self
+    }
+
+    pub fn enable_responses_websocket(mut self, enable: bool) -> Self {
+        self.config.enable_responses_websocket = enable;
         self
     }
 

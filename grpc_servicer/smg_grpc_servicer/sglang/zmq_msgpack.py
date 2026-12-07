@@ -171,6 +171,9 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     # config without both.
     vision_patch_size: int | None = None
     vision_downsample_ratio: int | None = None
+    # Role and layout advertised by the opt-in managed EPD scheduler plugin;
+    # None when managed EPD is disabled.
+    sglang_managed: dict[str, Any] | None = None
 
 
 # ----------------------------------------------------------------------------

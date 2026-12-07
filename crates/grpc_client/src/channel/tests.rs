@@ -163,7 +163,10 @@ where
 
 /// A channel over `io` with the given receive windows, the connection
 /// driven with the production keep-alive; the peer is the test's.
-async fn channel_over(io: DuplexStream, stream_window: u32, connection_window: u32) -> Channel {
+async fn channel_over<IO>(io: IO, stream_window: u32, connection_window: u32) -> Channel
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     channel_over_with(
         io,
         stream_window,
@@ -175,13 +178,16 @@ async fn channel_over(io: DuplexStream, stream_window: u32, connection_window: u
 }
 
 /// `channel_over` with the keep-alive of the test's choice.
-async fn channel_over_with(
-    io: DuplexStream,
+async fn channel_over_with<IO>(
+    io: IO,
     stream_window: u32,
     connection_window: u32,
     interval: Duration,
     timeout: Duration,
-) -> Channel {
+) -> Channel
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     let (requests, mut driver) = open(io, stream_window, connection_window)
         .await
         .expect("h2 handshake");
@@ -618,6 +624,120 @@ async fn a_one_message_request_is_one_data_frame_that_ends_the_stream() {
     assert_eq!(
         frames[1].2, 5,
         "a gRPC frame of an empty message: {frames:?}"
+    );
+}
+
+/// The client's side of a pipe that keeps where each of its writes ended
+/// in the byte stream; a vectored write is taken whole, as a socket takes
+/// it.
+struct WriteEnds {
+    io: DuplexStream,
+    written: usize,
+    ends: Arc<Mutex<Vec<usize>>>,
+}
+
+impl tokio::io::AsyncRead for WriteEnds {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for WriteEnds {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let whole: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+        let this = &mut *self;
+        let written = std::task::ready!(Pin::new(&mut this.io).poll_write(cx, &whole))?;
+        this.written += written;
+        this.ends.lock().expect("the write ends").push(this.written);
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The HEADERS and the DATA of a one-message request leave in one write:
+/// h2 gives a stream no send capacity before it has written the stream's
+/// HEADERS, so a body write that waited for capacity let the connection
+/// write the HEADERS alone and the DATA in a second write.
+#[tokio::test]
+async fn a_one_message_request_leaves_in_one_write() {
+    const HEADERS: u8 = 0x1;
+    const END_STREAM: u8 = 0x1;
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let io = WriteEnds {
+        io: client_io,
+        written: 0,
+        ends: Arc::clone(&ends),
+    };
+    let mut channel = channel_over(io, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let peer = tokio::spawn(async move {
+        let mut preface = [0u8; 24];
+        server_io
+            .read_exact(&mut preface)
+            .await
+            .expect("the preface");
+        // The server's SETTINGS, so the client's request goes out.
+        write_frame(&mut server_io, 0x4, 0, 0, &[]).await;
+        let mut read = preface.len();
+        let mut headers_at = None;
+        loop {
+            let (kind, flags, id, payload) = read_frame(&mut server_io).await.expect("a frame");
+            let at = read;
+            read += 9 + payload.len();
+            if id != 0 && kind == HEADERS {
+                headers_at = Some(at);
+            }
+            if id != 0 && flags & END_STREAM != 0 {
+                // The pipe goes back open: its close would end the call.
+                return (
+                    headers_at.expect("the HEADERS ahead of the end"),
+                    read,
+                    server_io,
+                );
+            }
+        }
+    });
+    let body = tonic::body::Body::new(OneFrame(Some(Bytes::from(vec![1u8; 1024]))));
+    let answer = tokio::time::timeout(
+        Duration::from_millis(500),
+        call(&mut channel, request("/a.B/C", body)),
+    );
+    let (headers_at, end, _server_io) = tokio::select! {
+        sent = peer => sent.expect("peer task"),
+        _ = answer => panic!("the peer answers nothing"),
+    };
+    let ends = ends.lock().expect("the write ends").clone();
+    assert!(
+        !ends.iter().any(|&at| headers_at < at && at < end),
+        "a write ended inside the request ({headers_at}..{end}): {ends:?}"
     );
 }
 

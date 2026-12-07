@@ -974,6 +974,189 @@ fn the_template_value_leaves_long_media_text_out() {
     assert!(allocated < 1 << 20, "{allocated} bytes allocated");
 }
 
+/// Text beside longer media text is copied once, into the template value:
+/// the media text stays out of the value and the text is not copied twice.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn text_beside_longer_media_text_is_copied_once() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(768 << 10);
+    let url = format!("data:image/png;base64,{}", "A".repeat(1 << 20));
+    let messages = vec![ChatMessage::User {
+        ext: Default::default(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text { text: text.clone() },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: url.into(),
+                    detail: None,
+                    max_long_side_pixel: None,
+                },
+            },
+        ]),
+        name: None,
+    }];
+    let mut result = Vec::new();
+    let allocated = bytes_allocated_during(|| {
+        result = process_content_format_with_order(
+            &messages,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        result[0]["content"],
+        json!([{"type": "text", "text": text}, {"type": "image"}])
+    );
+    assert!(
+        allocated < text.len() as u64 * 5 / 4,
+        "{allocated} bytes allocated for {} bytes of text",
+        text.len()
+    );
+}
+
+/// A message whose long media text stays out of the template value has the
+/// value it serializes to with the text of each media part emptied, for
+/// every role that takes a parts list and every kind of part.
+#[test]
+fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
+    let long = Arc::new(format!(
+        "data:image/png;base64,{}",
+        "A".repeat(MEDIA_TEXT_LEFT_OUT)
+    ));
+    let parts = |emptied: bool| {
+        let media = || {
+            if emptied {
+                Arc::default()
+            } else {
+                long.clone()
+            }
+        };
+        vec![
+            ContentPart::Text {
+                text: "question".to_string(),
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: media(),
+                    detail: Some("high".to_string()),
+                    max_long_side_pixel: Some(512),
+                },
+            },
+            ContentPart::AudioUrl {
+                audio_url: AudioUrl { url: media() },
+            },
+            ContentPart::InputAudio {
+                input_audio: InputAudio {
+                    data: media(),
+                    format: "wav".to_string(),
+                },
+            },
+            ContentPart::VideoUrl {
+                video_url: VideoUrl {
+                    url: media(),
+                    detail: None,
+                    fps: Some(2.0),
+                    max_long_side_pixel: None,
+                },
+            },
+            ContentPart::Refusal {
+                refusal: "no".to_string(),
+            },
+            ContentPart::Unknown(serde_json::Map::from_iter([
+                ("type".to_string(), json!("custom")),
+                ("weight".to_string(), json!(1)),
+            ])),
+        ]
+    };
+    let roles = |emptied: bool| {
+        let content = || MessageContent::Parts(parts(emptied));
+        vec![
+            ChatMessage::System {
+                content: content(),
+                name: Some("system".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::User {
+                content: content(),
+                name: Some("user".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::Tool {
+                content: content(),
+                tool_call_id: "call_1".to_string(),
+            },
+            ChatMessage::Developer {
+                content: content(),
+                name: None,
+                ext: Default::default(),
+            },
+            ChatMessage::Root {
+                content: content(),
+                name: None,
+                current_date: Some("2026-01-01".to_string()),
+                current_location: Some("here".to_string()),
+            },
+        ]
+    };
+    for (message, emptied) in roles(false).iter().zip(roles(true)) {
+        let value = without_media_text(message)
+            .expect("long media text is left out")
+            .expect("a value");
+        assert_eq!(value, serde_json::to_value(&emptied).unwrap());
+    }
+}
+
+/// The OpenAI format writes each media part's placeholder where the part
+/// sits and leaves every other part in the message's value: a text part
+/// reaches the template uncopied, so the transform allocates the
+/// placeholders and not the text.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_openai_transform_leaves_a_text_part_uncopied() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(1 << 20);
+    let mut content = json!([
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        {"type": "refusal", "refusal": "no"},
+    ]);
+    let allocated = bytes_allocated_during(|| {
+        transform_content_field(
+            &mut content,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        content,
+        json!([
+            {"type": "text", "text": text},
+            {"type": "image"},
+            {"type": "text", "text": "no"},
+        ])
+    );
+    assert!(
+        allocated < text.len() as u64 / 16,
+        "{allocated} bytes allocated for a text part of {} bytes",
+        text.len()
+    );
+}
+
 /// The string format with placeholders gives long media text the value short
 /// media text gives, in either media order; without placeholders a media-only
 /// message keeps its URL, long or not.
@@ -1345,6 +1528,7 @@ fn kwargs_for(request: &ChatCompletionRequest) -> HashMap<String, Value> {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     )
 }
 
@@ -1355,6 +1539,7 @@ fn kwargs_for_switch(request: &ChatCompletionRequest) -> HashMap<String, Value> 
         ProviderProfile::for_model(&request.model),
         Some(ThinkingKeyName::ThinkingMode),
         |_| true,
+        &|| false,
     )
 }
 
@@ -1373,14 +1558,58 @@ fn effort_request(reasoning_effort: Option<&str>) -> ChatCompletionRequest {
 
 #[test]
 fn reasoning_effort_is_forwarded_verbatim() {
-    // The chat template owns level->value mapping, defaulting, and validation;
-    // the router forwards the string and omits it when absent so the template
-    // applies its own default.
-    let kwargs = kwargs_for(&effort_request(Some("high")));
-    assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!("high")));
+    // Where the template takes the effort as written (every table but the one
+    // that knows three tiers alone), the chat template owns level->value
+    // mapping, defaulting, and validation; the router forwards the string and
+    // omits it when absent so the template applies its own default.
+    for effort in ["none", "minimal", "high", "xhigh", "max", "deep"] {
+        let kwargs = kwargs_for(&effort_request(Some(effort)));
+        assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!(effort)));
+    }
 
     let kwargs = kwargs_for(&effort_request(None));
     assert!(!kwargs.contains_key(REASONING_EFFORT_KEY));
+}
+
+/// A template that takes the effort in three tiers alone is handed an outer
+/// word clamped inward and a word outside the tiers as `medium`; the table is
+/// asked for such a word alone, so `low`, `medium` and `high` ask nothing and
+/// reach the template as they stand.
+#[test]
+fn a_template_of_three_tiers_is_asked_for_an_outer_word_alone() {
+    let effort_kwarg = |effort: &str, clamps_effort: &dyn Fn() -> bool| {
+        let request = effort_request(Some(effort));
+        build_chat_template_kwargs(
+            &request,
+            ProviderProfile::for_model(&request.model),
+            None,
+            |_| true,
+            clamps_effort,
+        )
+        .remove(REASONING_EFFORT_KEY)
+    };
+    for (effort, handed) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("xhigh", "high"),
+        ("max", "high"),
+        ("deep", "medium"),
+    ] {
+        assert_eq!(
+            effort_kwarg(effort, &|| true),
+            Some(json!(handed)),
+            "{effort}"
+        );
+    }
+    for effort in ["low", "medium", "high"] {
+        let asked = std::cell::Cell::new(false);
+        let handed = effort_kwarg(effort, &|| {
+            asked.set(true);
+            true
+        });
+        assert_eq!(handed, Some(json!(effort)));
+        assert!(!asked.get(), "{effort} asked the table");
+    }
 }
 
 /// The request-level `reasoning_effort` is written over a
@@ -1429,6 +1658,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     );
     assert_eq!(read_all[TOOL_CHOICE_KEY], json!("auto"));
     assert_eq!(
@@ -1441,6 +1671,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert!(unread.is_empty(), "{unread:?}");
     assert_eq!(
@@ -1453,6 +1684,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |name| name == RESPONSE_FORMAT_KEY,
+        &|| false,
     );
     assert!(!only_format.contains_key(TOOL_CHOICE_KEY));
     assert_eq!(
@@ -1467,6 +1699,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert_eq!(unread.get(REASONING_EFFORT_KEY), Some(&json!("high")));
     assert_eq!(unread.get("custom"), Some(&json!(true)));
@@ -2674,8 +2907,8 @@ fn a_batch_encodes_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
     // offloaded one somewhere else.
     let (tokenizer, ran_on) = thread_recording_tokenizer();
     let here = thread::current().id();
-    let batch = |texts: Vec<String>| {
-        block_on(encode_texts_blocking(tokenizer.clone(), &texts, false)).unwrap();
+    let batch = |mut texts: Vec<String>| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
         std::mem::take(&mut *ran_on.lock().unwrap())
     };
 
@@ -2731,7 +2964,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     let here = thread::current().id();
     let spends_the_share = "word ".repeat((ENCODE_OFFLOAD_MIN_BYTES - 512) / 5);
     let short = "word ".repeat(20); // 100 bytes, under the break-even size
-    let texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
+    let mut texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
 
     // One by one, as the tokenize loop awaits them.
     let mut budget = InPlaceBudget::default();
@@ -2755,7 +2988,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     // As one call's batch, placed in one pass.
     let ((), polls) = block_on(Polls(
         Box::pin(async {
-            encode_texts_blocking(tokenizer.clone(), &texts, false)
+            encode_texts_blocking(tokenizer.clone(), &mut texts, false)
                 .await
                 .unwrap();
         }),
@@ -2771,6 +3004,35 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     assert!(
         (12..=16).contains(&polls),
         "the batch runs about one share of short inputs per pass and yields between passes: {polls} passes"
+    );
+}
+
+/// A batch lends each text it places on the pool to its job and takes it
+/// back: the calling thread allocates no copy of a text, and every text comes
+/// back whole.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_batch_lends_its_pooled_texts_and_takes_them_back() {
+    use crate::routers::grpc::testing::{bytes_allocated_during, thread_recording_tokenizer};
+
+    let (tokenizer, ran_on) = thread_recording_tokenizer();
+    // Sixteen prompts of a quarter mebibyte, each over the bound: all go to
+    // the pool.
+    let sent = vec!["word ".repeat(256 * 1024 / 5); 16];
+    let mut texts = sent.clone();
+    let allocated = bytes_allocated_during(|| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
+    });
+    assert_eq!(ran_on.lock().unwrap().len(), 16, "every text is encoded");
+    assert_eq!(texts, sent, "every text comes back whole");
+    let total: usize = sent.iter().map(String::len).sum();
+    assert!(
+        allocated < total as u64 / 16,
+        "{allocated} bytes allocated for a batch of {total} bytes of text"
     );
 }
 
@@ -2891,7 +3153,7 @@ fn resolved_template_thinking(request: &ChatCompletionRequest) -> Option<bool> {
 #[test]
 fn the_render_reads_the_carried_profile_not_the_model() {
     let effort_kwarg = |request: &ChatCompletionRequest, provider: ProviderProfile| {
-        build_chat_template_kwargs(request, provider, None, |_| true)
+        build_chat_template_kwargs(request, provider, None, |_| true, &|| false)
             .get(REASONING_EFFORT_KEY)
             .cloned()
     };
@@ -3554,6 +3816,34 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
             .unwrap_or_else(|| panic!("no text: {turn}"));
         assert!(text.contains("first") && text.contains("second"), "{turn}");
     }
+}
+
+/// A tool result of text parts alone reaches a renderer of the openai content
+/// format as its parts: a template's render joins them (the tokenizer crate),
+/// and a native renderer reads them by its own rule; under the string format
+/// the parts are one text, joined by a newline.
+#[test]
+fn a_tool_result_of_text_parts_reaches_the_renderer_as_its_parts() {
+    let parts = json!([
+        {"type": "text", "text": "Sunny, "},
+        {"type": "text", "text": "21 C"}
+    ]);
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": parts.clone()},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "tool", "tool_call_id": "call_2", "content": [
+            {"type": "text", "text": "you see"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+        ]}
+    ]))
+    .unwrap();
+    let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
+    assert_eq!(turns[1]["content"][1]["text"], json!("21 C"));
+    assert!(turns[0]["content"].is_array(), "{}", turns[0]);
+    assert!(turns[2]["content"].is_array(), "{}", turns[2]);
+    let turns =
+        process_content_format(&messages[..2], ChatTemplateContentFormat::String, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
 }
 
 /// A root message reaches the template with its date and its location beside
@@ -4255,7 +4545,8 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4265,6 +4556,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4315,7 +4607,8 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             provider,
             &CallTurns::default,
             &|| false,
-            || (CallTurns::default, || false),
+            &|| false,
+            || (CallTurns::default, || false, || false),
         ))
         .unwrap();
     assert_ne!(
@@ -4337,6 +4630,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap()
@@ -4385,7 +4679,8 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
                 .err()
                 .map(|error| (error.to_string(), error.answer().status()))
@@ -4452,7 +4747,8 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
         })
@@ -4524,7 +4820,8 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4534,6 +4831,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4679,7 +4977,8 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
                 .unwrap();
         }
@@ -4802,7 +5101,8 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
             .unwrap();
@@ -4841,7 +5141,8 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             for _ in 0..2 {
                 assert!(
@@ -4885,7 +5186,8 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             // The polls take the last permit and hand the render to the
             // blocking pool, where it parks.
@@ -4970,7 +5272,8 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ));
                 assert!(
                     futures::poll!(render.as_mut()).is_pending(),
@@ -5068,6 +5371,7 @@ fn rendered_in_place(
             ..CallTurns::default()
         },
         &|| descriptions,
+        &|| false,
     )
     .unwrap();
     in_place.text
@@ -5115,6 +5419,7 @@ fn rendered_with_told_askers(
                 tell(&told, "borrowed descriptions");
                 descriptions
             },
+            &|| false,
             || {
                 tell(&told, "made");
                 let (of_turns, of_descriptions) = (Arc::clone(&told), Arc::clone(&told));
@@ -5127,6 +5432,7 @@ fn rendered_with_told_askers(
                         tell(&of_descriptions, "owned descriptions");
                         descriptions
                     },
+                    || false,
                 )
             },
         ))

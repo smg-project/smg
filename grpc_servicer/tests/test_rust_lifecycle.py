@@ -1111,6 +1111,57 @@ def test_the_ports_are_drawn_from_below_the_ephemeral_range(tmp_path, monkeypatc
     rust_lifecycle._warn_inside_ephemeral_range.cache_clear()
 
 
+def test_the_kv_events_draw_keeps_its_block_clear_of_the_excluded_ports(monkeypatch):
+    """A port this process is about to bind (the gRPC or the metrics port) is
+    free while the publishers' block is drawn, so the bind check alone would
+    pass it: a block that holds one, at any rank, is drawn again."""
+    monkeypatch.setattr(rust_lifecycle, "_ephemeral_low", lambda: 32768)
+    monkeypatch.setattr(rust_lifecycle, "_bindable", lambda port: True)
+    draws = iter([29999, 30000, 20000])
+    monkeypatch.setattr(rust_lifecycle._port_draw, "randrange", lambda low, high: next(draws))
+    endpoint = rust_lifecycle.free_kv_events_endpoint(ranks=2, exclude=(30000, None))
+    assert endpoint == "tcp://*:20000"
+
+    monkeypatch.setattr(rust_lifecycle, "KV_EVENTS_PORT_ATTEMPTS", 3)
+    draws = iter([30000] * 3)
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="after 3 draws"):
+        rust_lifecycle.free_kv_events_endpoint(exclude=(30000,))
+
+
+def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch):
+    """The rule keeps the publishers off the gRPC port the launcher binds
+    (``target.port``: SGLang's default is 30000, inside the draw's range) and
+    off the ports the caller names."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    target = types.SimpleNamespace(kv_events_config=None, port=30000)
+    rust_lifecycle.apply_kv_events_default(
+        target, lambda e: e, env_name="X", environ={}, exclude=(29100,)
+    )
+    assert {30000, 29100} <= asked[-1]
+    assert target.kv_events_config == "tcp://*:20000"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "ranks", "ports"),
+    [
+        ("tcp://*:20000", 1, (20000,)),
+        ("tcp://127.0.0.1:20000", 3, (20000, 20001, 20002)),
+        ("tcp://*:20000", 0, (20000,)),
+        ("tcp://*:0", 2, ()),
+        ("ipc:///tmp/kv", 2, ()),
+        ("", 1, ()),
+    ],
+)
+def test_the_kv_events_ports_are_one_per_rank_from_a_tcp_endpoint(endpoint, ranks, ports):
+    assert rust_lifecycle.kv_events_ports(endpoint, ranks) == ports
+
+
 def test_the_probe_sees_what_a_zmq_publisher_holds():
     """The probe binds the way libzmq binds (``SO_REUSEADDR``), so a port a
     ZMQ publisher listens on is taken to it, and a port nothing holds is free

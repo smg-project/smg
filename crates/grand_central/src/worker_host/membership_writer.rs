@@ -15,7 +15,7 @@ use smg_worker::{
     settings::UnhealthyRemovalScope,
 };
 
-use super::found::KV_ENGINE_ID_LABEL;
+use super::object::KV_ENGINE_ID_LABEL;
 use crate::{
     engine::{
         view::{Phase, Role, WireModes, WorkerId},

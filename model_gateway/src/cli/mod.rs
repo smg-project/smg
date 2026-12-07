@@ -12,6 +12,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
     secrets::process_env,
@@ -28,6 +29,7 @@ use crate::{
         AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
         DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
+    observability::log_format::TextFields,
     secrets::SecretFiles,
     server::{self, posture::SecretSources, Extensions, ServerConfig, DEFAULT_SHUTDOWN_GRACE_SECS},
     version,
@@ -175,6 +177,9 @@ struct CliArgs {
     model: ModelArgs,
     #[command(flatten)]
     integrations: IntegrationArgs,
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
 }
 
 /// The routing flags a policy document replaces. `--policy-spec` conflicts
@@ -774,8 +779,10 @@ struct RoutingArgs {
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
     /// engine places every other request over that list. On those routes it
     /// also decides a request when it has no session with the controller, no
-    /// answer in time or no target it can send to. Needs --grand-central on
-    /// and Linux or macOS, and is refused beside worker URLs, a discovery
+    /// answer in time or no target it can send to. A request that an
+    /// admission of the policy spec holds waits on a ticket where no answer
+    /// comes, and the gateway asks again. Needs --grand-central on and
+    /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
@@ -819,6 +826,25 @@ struct RoutingArgs {
     /// the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
+
+    /// Check the file of --policy-spec as a start of this command line
+    /// checks it, say the result in one line, and exit. The whole line is
+    /// read as a start reads it, since a spec's checks read it too: the
+    /// priority scheduler's flags, the tenant header's and the overload
+    /// thresholds. A spec that a start would take is one line on stdout and
+    /// exit 0. One that a start would refuse is the start's own error line
+    /// on stderr and exit 1. A warning that a start logs while it checks
+    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
+    /// started: no listener, no worker and no dial of a controller. Needs
+    /// --policy-spec, and is refused beside --print-policy-spec
+    #[arg(
+        long,
+        default_value_t = false,
+        help_heading = "Routing Policy",
+        requires = "policy_spec",
+        conflicts_with = "print_policy_spec"
+    )]
+    check_policy_spec: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1002,12 +1028,12 @@ struct WorkerArgs {
     /// `auto` (worker when the model spec and the worker both allow it,
     /// else router), `router` (always the gateway), `worker` (the engine,
     /// except that a request whose items carry per-item hints
-    /// (max_long_side_pixel, fps) is preprocessed by the gateway, which
-    /// applies them, unless every media-processing worker of the model
-    /// applies them itself (mm_item_hints) and the request sets no image
-    /// detail, carries no audio and is not pinned to SGLang (a LoRA adapter,
-    /// scoring); models without worker expansion are rejected). Falls back to
-    /// `SMG_MM_PROCESSING`, then `auto`.
+    /// (max_long_side_pixel, fps, detail) is preprocessed by the gateway,
+    /// which applies them, unless every media-processing worker of the model
+    /// applies the required hints itself (mm_item_hints / mm_item_detail)
+    /// and the request carries no audio and is not pinned to SGLang (a LoRA
+    /// adapter, scoring); models without worker expansion are rejected).
+    /// Falls back to `SMG_MM_PROCESSING`, then `auto`.
     #[arg(long, value_parser = parse_mm_processing, help_heading = "Multimodal")]
     mm_processing: Option<MmProcessingMode>,
 
@@ -1487,6 +1513,10 @@ struct ServingArgs {
     /// no bound
     #[arg(long, default_value_t = 0, help_heading = "Request Handling")]
     max_connections: usize,
+
+    /// Enable authenticated GET upgrades on /v1/responses for store:false sessions
+    #[arg(long, help_heading = "Request Handling")]
+    enable_responses_websocket: bool,
 
     /// Most client connections the admin listener (--admin-port) holds open
     /// at once, the bound --max-connections puts on the data listener: a
@@ -2221,15 +2251,46 @@ fn refused_print(refusal: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
+/// check, so this one writes to `out` each warning that a start logs while
+/// it checks the spec: an event at the warning level or above. A warning is
+/// one row in the shape of the command line's own warnings: the word
+/// `WARNING:`, then the event's message and its fields as a line of a
+/// start's text log ends, `message name=value`. The fields are written by
+/// that log's own format ([`TextFields`]), which spells out a line break,
+/// so a warning stays one row. The word stands where the format writes its
+/// clock, so a row holds no time. It holds no level, source or colour.
+fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
+    let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
+    tracing_subscriber::fmt()
+        .with_writer(out)
+        .with_max_level(tracing::Level::WARN)
+        .with_timer(word)
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .fmt_fields(TextFields)
+        .finish()
+}
+
 /// The start-up sequence: parse, resolve the secrets' sources, announce,
 /// configure, serve. The version flags are answered first, before clap sees
 /// the line. `--print-policy-spec` is answered right after the parse, ahead
 /// of the secrets and the banner: its output is the document alone, it
 /// reads no secret, and nothing is started. A refusal of it is a failing
 /// exit with its sentence on stderr; every other failure is the error return.
+///
+/// `--check-policy-spec` is answered behind the secrets' sources and ahead
+/// of the banner. The configuration is built as a start builds it, which
+/// reads the spec's file, and the spec is checked as a start checks it
+/// ([`server::policy_spec_checked`]). A spec that passes is one line on
+/// stdout. A refusal is the error return, so its line is a start's own.
+/// A warning that a start logs in that check is a `WARNING:` row on
+/// stderr ([`warning_rows`]): its subscriber stands from that call to the
+/// answer, and the configuration's build runs ahead of it.
 #[expect(
     clippy::print_stdout,
-    reason = "the answers of the version flags and of --print-policy-spec"
+    reason = "the answers of the version flags and of the two policy spec switches"
 )]
 pub(super) fn main_from_args(
     extensions: Extensions,
@@ -2253,6 +2314,15 @@ pub(super) fn main_from_args(
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
+    if cli_args.routing.check_policy_spec {
+        let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
+        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+        server::policy_spec_checked(&config, extensions)?;
+        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
+        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        return Ok(ExitCode::SUCCESS);
+    }
     cli_args.announce(
         igw_enabled_for_discovery,
         &command_line.prefill_urls,
@@ -2428,12 +2498,13 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 10] = [
+    const BESIDE_A_DOCUMENT: [&str; 11] = [
         "grand_central",
         "grand_central_address",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
+        "check_policy_spec",
         "dp_aware",
         "routing_key_headers",
         "enable_igw",
@@ -3752,6 +3823,17 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.max_connections, 0);
+    }
+
+    #[test]
+    fn responses_websocket_requires_the_cli_flag() {
+        let config = |flags: &[&str]| {
+            cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .unwrap()
+        };
+        assert!(!config(&[]).enable_responses_websocket);
+        assert!(config(&["--enable-responses-websocket"]).enable_responses_websocket);
     }
 
     /// `--admin-max-connections` is the admin listener's own bound and must
@@ -6298,3 +6380,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/warning_rows_tests.rs"]
+mod warning_rows_tests;

@@ -1269,6 +1269,7 @@ impl CliArgs {
             .header_read_timeout_secs(self.serving.header_read_timeout_secs)
             .idle_connection_timeout_secs(self.serving.idle_connection_timeout_secs)
             .max_connections(self.serving.max_connections)
+            .enable_responses_websocket(self.serving.enable_responses_websocket)
             .admin_max_connections(self.serving.admin_max_connections)
             .request_timeout_secs(self.serving.request_timeout_secs)
             .grpc_request_timeout_secs(self.serving.grpc_request_timeout_secs)
@@ -1424,6 +1425,8 @@ impl CliArgs {
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
             );
+        #[cfg(feature = "gateway-api")]
+        let builder = builder.gateway_api(self.gateway_api.to_config());
 
         builder.build()
     }
@@ -1537,11 +1540,11 @@ impl CliArgs {
         }
     }
 
-    /// The banner's policy line: the document where one decides, else the
+    /// The banner's policy line: the spec where one decides, else the
     /// policy the line means.
     fn policy_line(&self) -> String {
         match &self.routing.policy_spec {
-            Some(path) => format!("Policy: document {path}"),
+            Some(path) => format!("Policy: spec {path}"),
             None => format!("Policy: {}", self.routing_policy().name()),
         }
     }

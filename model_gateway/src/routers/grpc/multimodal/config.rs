@@ -1,7 +1,12 @@
 //! Multimodal model configuration: the shared config-file registry and the
 //! per-router component bundle (media connector + model registry).
 
-use std::{collections::HashMap, fmt, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -16,6 +21,7 @@ use parking_lot::RwLock;
 use smg_worker::{
     connection::http_client::build_with,
     identity::basic::{RuntimeType, WorkerType},
+    pd::pairing::PdPairingMode,
 };
 use tracing::{debug, warn};
 
@@ -26,7 +32,7 @@ use super::{
     process::preprocessor_config_for,
     settings::MultimodalSettings,
 };
-use crate::observability::metrics::Metrics;
+use crate::{observability::metrics::Metrics, policies::PolicyRegistry};
 
 /// Cached model configuration files loaded from the tokenizer directory.
 #[derive(Debug)]
@@ -721,17 +727,43 @@ pub(crate) struct MultimodalComponents {
     /// (`Mode::pixels_go_to`); the regular workers unless the router says
     /// otherwise.
     pub pixels_go_to: WorkerType,
+    /// Shared policy registry wired by the gRPC router so media-ref capability
+    /// resolution reads the live [`PdPairingMode`] (including controller-pushed
+    /// policy specs) when checking for compatible prefill/decode pairs.
+    pub policy_registry: Option<Arc<PolicyRegistry>>,
 }
 
 impl MultimodalComponents {
-    /// Create multimodal components with default registries and a reference
-    /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
-    /// `settings` is the resolved flag > env > default bundle.
+    /// Create multimodal components with a media connector of their own.
+    #[cfg(test)]
     pub fn new(
         config_registry: Arc<MultimodalConfigRegistry>,
         image_limit_override: Option<usize>,
         max_inflight_bytes: Option<usize>,
         settings: &MultimodalSettings,
+    ) -> Result<Self> {
+        Self::with_shared_connector(
+            config_registry,
+            image_limit_override,
+            max_inflight_bytes,
+            settings,
+            &OnceLock::new(),
+        )
+    }
+
+    /// Create multimodal components with default registries and a reference
+    /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
+    /// `settings` is the resolved flag > env > default bundle. The media
+    /// connector is taken from `shared_connector` where one is set there, and
+    /// set there when these components build, so every call that shares one
+    /// `shared_connector` must pass the same `settings`: a connector taken
+    /// from it enforces the settings it was built from.
+    pub fn with_shared_connector(
+        config_registry: Arc<MultimodalConfigRegistry>,
+        image_limit_override: Option<usize>,
+        max_inflight_bytes: Option<usize>,
+        settings: &MultimodalSettings,
+        shared_connector: &OnceLock<Arc<MediaConnector>>,
     ) -> Result<Self> {
         // The router fetches client-supplied media URLs itself here: the
         // connector's host policy (the allow-list and the address policy)
@@ -756,13 +788,21 @@ impl MultimodalComponents {
             fetch_max_retries = connector_config.fetch_retry.max_retries,
             "media fetch policy for router-side processing"
         );
-        let media_connector = build_with(
-            || crate::server::http_client_builder().timeout(std::time::Duration::from_secs(30)),
-            false,
-            "media HTTP client",
-            |client| MediaConnector::new(client, connector_config.clone()),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let media_connector = match shared_connector.get() {
+            Some(connector) => Arc::clone(connector),
+            None => Arc::new(
+                build_with(
+                    || {
+                        crate::server::http_client_builder()
+                            .timeout(std::time::Duration::from_secs(30))
+                    },
+                    false,
+                    "media HTTP client",
+                    |client| MediaConnector::new(client, connector_config.clone()),
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+        };
 
         super::report_jpeg_decoder();
         super::enforce_jpeg_decoder_policy(settings.turbojpeg.value)?;
@@ -802,8 +842,12 @@ impl MultimodalComponents {
             })
             .transpose()?;
 
+        // The next router of the context takes it: set only here, where the
+        // components built, so a components build that fails leaves no
+        // connector behind.
+        let media_connector = Arc::clone(shared_connector.get_or_init(|| media_connector));
         Ok(Self {
-            media_connector: Arc::new(media_connector),
+            media_connector,
             model_registry: Arc::new(ModelRegistry::default()),
             config_registry,
             pixel_cache: pixel_cache_with_budget(settings.pixel_cache_mb.value),
@@ -816,7 +860,19 @@ impl MultimodalComponents {
             video_frame_budget: None,
             video_start_fps: None,
             pixels_go_to: WorkerType::Regular,
+            policy_registry: None,
         })
+    }
+
+    /// Live PD pairing mode for checking compatible prefill/decode pairs in
+    /// the routing snapshot; falls back to [`PdPairingMode::default`] when no
+    /// policy registry is attached (for example, standalone unit harnesses).
+    pub(crate) fn pd_pairing_mode(&self) -> PdPairingMode {
+        self.policy_registry
+            .as_ref()
+            .map_or_else(PdPairingMode::default, |policies| {
+                policies.pd_pairing_mode()
+            })
     }
 }
 

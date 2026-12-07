@@ -3,7 +3,8 @@
 //! inside its noise. An exact-cache hit hands out one copy of the prompt's
 //! ids; a decode step on a byte-level vocabulary allocates nothing; a decode
 //! step on a byte-fallback vocabulary allocates nothing either on its plain-piece
-//! path, the piece going from the table into the stream's buffer. Each
+//! path, the piece going from the table into the stream's buffer, nor across a
+//! byte run, its window rendered into buffers the thread keeps. Each
 //! pin states the count it reads today and what moves it, so the change that
 //! removes a copy flips the pin in the same commit. A separate executable, so
 //! it can declare the counting allocator the pins need.
@@ -18,6 +19,7 @@ use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
+    encoders::kimi_k25_tools::encode_tools_to_typescript,
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -58,7 +60,7 @@ const LONG_PIECES: std::ops::Range<u32> = 7..12;
 /// A small sentencepiece-style vocabulary with the Llama-class decoder chain
 /// (`Replace(U+2581 -> " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1, 0)`):
 /// word pieces behind the word marker, short ones first, the byte tokens of
-/// one two-byte character, and two special tokens.
+/// a two-byte and a three-byte character, and two special tokens.
 fn byte_fallback() -> Arc<dyn Tokenizer> {
     let pieces = [
         "<unk>",
@@ -75,6 +77,9 @@ fn byte_fallback() -> Arc<dyn Tokenizer> {
         "\u{2581}lazy",
         "<0xC3>",
         "<0xA9>",
+        "<0xE4>",
+        "<0xB8>",
+        "<0xAD>",
     ];
     let mut vocab = Vocab::default();
     for (id, piece) in pieces.iter().enumerate() {
@@ -261,6 +266,43 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_on_a_plain_piec
             distinct(steady)
         );
     }
+}
+
+#[test]
+fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_run() {
+    let tokenizer = byte_fallback();
+    // Words with the three byte tokens of `中` and the two of `é` between
+    // them: the leading bytes hold, the last closes the run, and each takes
+    // the full step that renders the window, five times in every line.
+    let line = [3, 14, 15, 16, 4, 12, 13, 6];
+    let ids: Vec<u32> = line.iter().copied().cycle().take(700).collect();
+    let mut sequence = Sequence::new(Arc::clone(&tokenizer));
+    let mut out = String::with_capacity(64);
+    let mut text = String::new();
+    let mut steps = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        out.clear();
+        let (_, calls) =
+            allocations_during(|| sequence.append_token_into(id, &mut out).expect("a step"));
+        steps.push(calls);
+        text.push_str(&out);
+    }
+    assert_eq!(
+        text,
+        tokenizer.decode(&ids, false).expect("a decode"),
+        "the stream is the decode"
+    );
+    let (warm, steady) = steps.split_at(2 * line.len());
+    assert!(
+        steady.iter().all(|&calls| calls == 0),
+        "a 700-token stream through byte runs on a byte-fallback vocabulary allocated {:?} \
+         times per steady step (and {warm:?} in its first two lines): today a window step \
+         renders into buffers its thread keeps and appends its text to the stream's buffer, \
+         the new prefix copied into the one the stream keeps; a step that renders into a new \
+         string, collects a byte run into a new buffer or returns its text as a string of its \
+         own takes the held step to 2 and the closing one to 5",
+        distinct(steady)
+    );
 }
 
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control
@@ -933,4 +975,41 @@ fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
             "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
         );
     }
+}
+
+/// One tool whose `references` properties each name the definition `D`, an
+/// object of `fields` string properties.
+fn tools_of_references(references: usize, fields: usize) -> Vec<serde_json::Value> {
+    let definition: serde_json::Map<String, serde_json::Value> = (0..fields)
+        .map(|at| (format!("f{at}"), serde_json::json!({"type": "string"})))
+        .collect();
+    let properties: serde_json::Map<String, serde_json::Value> = (0..references)
+        .map(|at| (format!("r{at}"), serde_json::json!({"$ref": "#/$defs/D"})))
+        .collect();
+    vec![
+        serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object",
+            "$defs": {"D": {"type": "object", "properties": definition}},
+            "properties": properties
+        }}}),
+    ]
+}
+
+/// A reference in a tool's schema reads its definition in place, so what 64
+/// more references allocate in the TypeScript tools text does not grow with
+/// the definition they name, which the text writes once, as its own interface.
+#[test]
+fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
+    let more_references = |fields| {
+        let encoded = |references| {
+            let tools = tools_of_references(references, fields);
+            allocations_during(|| encode_tools_to_typescript(&tools).expect("a TypeScript text")).1
+        };
+        encoded(65) - encoded(1)
+    };
+    let (small, large) = (more_references(1), more_references(256));
+    assert!(
+        large < small + 64,
+        "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
+    );
 }

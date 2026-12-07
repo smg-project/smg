@@ -315,13 +315,13 @@ fn no_warming_row_named_slices_nothing_and_moves_no_counter() {
     );
 }
 
-/// A hit the slice diverts behind a draw reads the rows named by a
-/// search too: its holders' load, its warming rows and a busy warming
-/// row's entry look behind no cursor, where a whole read asked in that
-/// order does, and the two divert to the same row.
+/// A hit the slice diverts behind a draw reads the rows named as the
+/// walk of a whole read asked in that order reads them: its holders'
+/// load, its warming rows and a busy warming row's entry, and the two
+/// divert to the same row. That a read behind a draw keeps no cursor is
+/// the feed's own case.
 #[test]
-fn behind_a_draw_a_diverted_hit_searches_the_rows_named_and_keeps_no_cursor() {
-    use crate::engine::affinity_feed::LOOKS_BEHIND;
+fn behind_a_draw_a_diverted_hit_reads_the_rows_named_as_a_whole_read_does() {
     // Rows 1 and 4 hold the request deep. Of the thin rows 3 and 0 are
     // busier than the holders, so the entry of each is read, and row 2
     // takes the hit.
@@ -340,7 +340,6 @@ fn behind_a_draw_a_diverted_hit_searches_the_rows_named_and_keeps_no_cursor() {
         ..whole
     };
     let [by_walk, by_search] = [whole, drawn].map(|named| {
-        LOOKS_BEHIND.with(|looks| looks.set(0));
         let facts = RequestFacts {
             named: Some(named),
             ..facts(16)
@@ -349,12 +348,10 @@ fn behind_a_draw_a_diverted_hit_searches_the_rows_named_and_keeps_no_cursor() {
         // A stage of its own a read: a diversion reserves its row's
         // window. Its first hit is due.
         warmup(0.25, 1).score(&facts, &pool, &order, &mut out);
-        (out, LOOKS_BEHIND.with(std::cell::Cell::get))
+        out
     });
-    assert_eq!(by_walk.0, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(by_search.0, by_walk.0);
-    assert!(by_walk.1 > 0, "the walk looks behind");
-    assert_eq!(by_search.1, 0, "a search keeps no cursor");
+    assert_eq!(by_walk, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(by_search, by_walk);
 }
 
 /// A host that names a pool's warming rows enters the stage's own

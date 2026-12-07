@@ -45,7 +45,9 @@ use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{
-    schema::{has_local_reference, keyword, kind, sent_bytes, shape, string_enum, Definitions},
+    schema::{
+        has_local_reference, keyword, kind, sent_bytes, shape, string_enum, Definitions, Required,
+    },
     words, CallMarkers, Count, Grammar, Tag,
 };
 
@@ -286,6 +288,7 @@ impl Writer<'_> {
             .and_then(Value::as_array)
             .map(|names| names.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        let required = Required::from(required);
         // Each property classified once, for the count of those that write (one element is held
         // for each of them after the one being written) and for the writing itself.
         let classified: Vec<(&String, &Value, String, Option<Writes>)> = properties
@@ -318,7 +321,7 @@ impl Writer<'_> {
                 value,
                 Grammar::ConstString(format!("{}{own}", self.separator)),
             ]);
-            elements.push(if required.contains(&key.as_str()) {
+            elements.push(if required.holds(key) {
                 element
             } else {
                 Grammar::Optional(Box::new(element))
@@ -1235,5 +1238,27 @@ mod tests {
             k,
             "every top-level property has its element"
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let tools = |required: Vec<&str>| {
+            [tool(
+                "f",
+                value!({"type": "object", "properties": {
+                    "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"},
+                }, "required": required}),
+            )]
+        };
+        let comparisons =
+            || super::super::schema::REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = first_invoke(&tools(vec!["a"; 64]));
+        let compared = comparisons();
+        let once = first_invoke(&tools(vec!["a"]));
+        assert!(compared >= 3, "every property is looked up");
+        assert_eq!(compared, comparisons(), "one comparison a property");
+        assert_eq!(repeated, once);
     }
 }

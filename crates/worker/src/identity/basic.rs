@@ -35,7 +35,7 @@ use crate::{
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
-        resilience::ResolvedResilience,
+        resilience::{ResolvedResilience, StatusTables},
     },
     identity::error::{WorkerError, WorkerResult},
     metrics::writers::{Metrics, WorkerHandles},
@@ -1173,7 +1173,11 @@ pub struct BasicWorker {
     /// on first use (see [`LazyHttpClient`]).
     pub http_client: Arc<LazyHttpClient>,
     /// Resolved resilience config (retry + circuit breaker settings).
+    /// The breaker accounting reads its two status sets as they stand at the
+    /// build.
     pub resilience: ResolvedResilience,
+    /// The status sets of `resilience` as bit tables, made with them.
+    pub(crate) status_tables: StatusTables,
     /// Request-completion observer, installed by the policy registry; shared
     /// by clones so a DP-rank view reports to the same sink.
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
@@ -1206,6 +1210,7 @@ impl Clone for BasicWorker {
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
             http_client: Arc::clone(&self.http_client),
             resilience: self.resilience.clone(),
+            status_tables: self.status_tables.clone(),
         }
     }
 }
@@ -1238,6 +1243,22 @@ impl BasicWorker {
 
     fn update_running_requests_metrics(&self, load: usize) {
         Metrics::set_worker_requests_active(&self.metric_handles, load);
+    }
+
+    /// Whether `status` is in the retryable set of the settings, asked of
+    /// its bit table.
+    fn is_retryable_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_retryable(status)
+            .unwrap_or_else(|| self.resilience.is_retryable_status(status))
+    }
+
+    /// Whether `status` is in the capacity set of the settings, asked of its
+    /// bit table.
+    fn is_capacity_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_capacity(status)
+            .unwrap_or_else(|| self.resilience.is_capacity_status(status))
     }
 
     fn shared_runtime(&self) -> Arc<WorkerRuntime> {
@@ -2072,6 +2093,20 @@ impl Worker for BasicWorker {
         self.publish_state_under(&self.runtime.load(), true);
     }
 
+    // The reading of the default method, each set asked of its table.
+    fn record_outcome(&self, status_code: u16) {
+        if self.is_capacity_status(status_code) {
+            return;
+        }
+        // Past the capacity return, a breaker failure is a retryable status.
+        self.record_circuit_breaker_outcome(!self.is_retryable_status(status_code));
+    }
+
+    // The reading of the default method, each set asked of its table.
+    fn is_breaker_failure(&self, status_code: u16) -> bool {
+        self.is_retryable_status(status_code) && !self.is_capacity_status(status_code)
+    }
+
     fn resilience(&self) -> &ResolvedResilience {
         &self.resilience
     }
@@ -2154,9 +2189,24 @@ impl Worker for BasicWorker {
                 // its allocation once; every later call's future holds a
                 // pointer where it held kilobytes.
                 let cell = self.engine_connection.load_full();
+                // A connected worker answers from the cell, with no read of
+                // the failed connects.
+                if let Some(client) = cell.get() {
+                    return Ok(Some(Arc::clone(client)));
+                }
+                let failed_before = self.engine_connection.failed.count();
                 let client = cell
                     .get_or_try_init(|| {
                         Box::pin(async {
+                            let failure = |e: &str| WorkerError::ConnectionFailed {
+                                url: self.metadata.spec.url.clone(),
+                                reason: format!("Failed to connect to gRPC server: {e}"),
+                            };
+                            // A connect that failed while this caller queued
+                            // is its answer too (`FailedConnects`).
+                            if let Some(e) = self.engine_connection.failed.since(failed_before) {
+                                return Err(failure(&e));
+                            }
                             let runtime_str = self.metadata.spec.runtime_type.to_string();
                             tracing::info!(
                                 "Lazily initializing gRPC client ({}) for worker: {}",
@@ -2190,10 +2240,7 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    Err(WorkerError::ConnectionFailed {
-                                        url: self.metadata.spec.url.clone(),
-                                        reason: format!("Failed to connect to gRPC server: {e}"),
-                                    })
+                                    Err(failure(&self.engine_connection.failed.record(e)))
                                 }
                             }
                         })

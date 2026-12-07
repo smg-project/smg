@@ -12,11 +12,14 @@
 //! among the workers that advertise it. A controller's shed is the
 //! set-up's answer. No set-up writes a row of the selection metric,
 //! whoever decides it. A set-up states its caller, at the ask and where
-//! its answer is placed.
+//! its answer is placed. It is issued no session id at either.
 //! A set-up that an admission holds waits in its route under a
-//! controller's address too.
+//! controller's address too, and one that its controller's admission
+//! holds waits for the turn it tells.
+//! A gateway that starts again under its name gives its controller's load
+//! limit back the session that its process before left.
 //!
-//! The cases stand on the two targets that build the controller's client.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -39,12 +42,17 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
     app_context::worker_follower_tests::{
-        binding_the_tenant_alone, controller_config, gateway_no_controller_answers, link, until,
-        MODEL, PUSHED,
+        binding_the_tenant_alone, controller_config, gateway_no_controller_answers,
+        kept_by_the_controller, link, proven_from_its_first_lead, until, until_one_waits, MODEL,
+        PUSHED,
     },
     config::types::RouterConfig,
+    middleware::request_id::OWN_REQUEST_ID,
     observability::cache_trace,
-    routers::{common::placement::hold::holding_spec_by, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::hold::{holding_spec, holding_spec_by},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
@@ -54,6 +62,8 @@ const WITHIN: Duration = Duration::from_secs(20);
 
 /// A worker the controller is told, which advertises the `realtime` label.
 const LABELLED: &str = "http://told-realtime:8000";
+/// A second worker the controller is told, which advertises the label too.
+const LABELLED_TOO: &str = "http://told-realtime-too:8000";
 /// A worker the controller is told, which advertises no such label.
 const PLAIN: &str = "http://told-plain:8000";
 /// A worker that advertises the label and stands in the gateway's registry
@@ -61,10 +71,11 @@ const PLAIN: &str = "http://told-plain:8000";
 const HERE: &str = "http://held-here:8000";
 
 /// What a case holds of a served controller: the address of its gateway
-/// listener, its store, the holder of its worker objects, and the word
-/// that stops it ahead of the case's end.
-struct Served {
-    address: SocketAddr,
+/// listener, the address of its admin listener, its store, the holder of
+/// its worker objects, and the word that stops it ahead of the case's end.
+pub(super) struct Served {
+    pub(super) address: SocketAddr,
+    pub(super) admin: SocketAddr,
     store: Arc<MemoryStore>,
     holder: Arc<Objects<Members>>,
     stop: Arc<Notify>,
@@ -74,10 +85,33 @@ struct Served {
 /// it is told.
 const TURNS: &str = PUSHED[1];
 
+/// [`TURNS`] under a sessions rule that issues ids: a request that brings
+/// no key under `x-talk` is issued one, and pinned by it.
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+
 /// Serves a controller for the time of `cases`, leading, over the policy
 /// spec `spec`. It takes a gateway's name as told.
-async fn under_a_controller<Cases: Future<Output = ()>>(
+pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,
+    cases: impl FnOnce(Served) -> Cases,
+) {
+    under_a_controller_behind(spec, |_| {}, cases).await;
+}
+
+/// [`under_a_controller`] for a controller whose list of workers is proven
+/// from its first lead ([`proven_from_its_first_lead`]).
+async fn under_a_proven_controller<Cases: Future<Output = ()>>(
+    spec: &str,
+    cases: impl FnOnce(Served) -> Cases,
+) {
+    under_a_controller_behind(spec, proven_from_its_first_lead, cases).await;
+}
+
+/// [`under_a_controller`] behind `ahead`, which is handed the controller
+/// once it is bound, before it serves.
+async fn under_a_controller_behind<Cases: Future<Output = ()>>(
+    spec: &str,
+    ahead: fn(&Controller),
     cases: impl FnOnce(Served) -> Cases,
 ) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -85,6 +119,7 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    ahead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");
@@ -92,8 +127,8 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
         .spec_file(file.path())
         .await
         .expect("the controller takes the file's spec");
-    let address = controller
-        .addresses()
+    let addresses = controller.addresses();
+    let address = addresses
         .of(Scope::Gateway)
         .expect("the gateway scope is mounted");
     let mut readiness = controller.readiness();
@@ -107,6 +142,7 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let served = Served {
             address,
+            admin: addresses.admin,
             store,
             holder,
             stop: Arc::clone(&stop),
@@ -123,7 +159,7 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
 /// there as a registration makes one, and answers the id of the row it
 /// keeps of it. The worker advertises the `realtime` label where
 /// `realtime` says so, as a registration's label states one.
-fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
+pub(super) fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
     let mut stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
@@ -152,12 +188,19 @@ fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
 /// A gateway under the controller at `address`, started, with its regular
 /// HTTP router: it follows the `told` workers of its controller, each
 /// ready, and its session stands.
-async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some(address.to_string()),
-        ..RouterConfig::default()
-    };
+pub(super) async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
+    Box::pin(gateway_of(RouterConfig::default(), address, told)).await
+}
+
+/// [`gateway`] with the settings of `config` beside its controller's
+/// address. Its future holds those settings: a case awaits it boxed.
+pub(super) async fn gateway_of(
+    mut config: RouterConfig,
+    address: SocketAddr,
+    told: usize,
+) -> (Arc<AppContext>, Router) {
+    config.grand_central = true;
+    config.grand_central_address = Some(address.to_string());
     let app = AppContext::from_config(config, 60, None, None).await;
     let app = Arc::new(app.expect("the gateway starts"));
     let followed = || {
@@ -202,16 +245,17 @@ async fn set_up(
     recorder: &PrometheusRecorder,
     caller: Option<&TenantRequestMeta>,
 ) -> (SetUp, bool) {
-    let (answer, by_controller, _) = set_up_counted(router, recorder, caller).await;
+    let (answer, by_controller, _) = set_up_counted(router, recorder, None, caller).await;
     (answer, by_controller)
 }
 
-/// [`set_up`], and the times the route looked its caller's record up. A
-/// statement of the caller looks it up once, under a spec that reads a
-/// caller, and never under another.
+/// [`set_up`] under `headers`, and the times the route looked its caller's
+/// record up. A statement of the caller looks it up once, under a spec that
+/// reads a caller, and never under another.
 async fn set_up_counted(
     router: &Router,
     recorder: &PrometheusRecorder,
+    headers: Option<&HeaderMap>,
     caller: Option<&TenantRequestMeta>,
 ) -> (SetUp, bool, usize) {
     let lookups = AtomicUsize::new(0);
@@ -219,7 +263,7 @@ async fn set_up_counted(
         lookups.fetch_add(1, Ordering::Relaxed);
         caller
     };
-    let selection = router.select_realtime_worker(MODEL, None, looked_up);
+    let selection = router.select_realtime_worker(MODEL, headers, looked_up);
     let (answer, by_controller) = traced(recorder, selection).await;
     let lookups = lookups.load(Ordering::Relaxed);
     (answer, by_controller, lookups)
@@ -282,7 +326,7 @@ fn selection_rows(recorder: &PrometheusRecorder) -> usize {
 /// The controller's own count on its object of the worker `row`, which its
 /// leases step: a side that is issued or dispatched books one there, and
 /// its end or its release gives the count back.
-fn booked(served: &Served, row: WorkerId) -> usize {
+pub(super) fn booked(served: &Served, row: WorkerId) -> usize {
     let object = served.holder.object(row);
     let object = object.expect("the controller holds the row's object");
     let worker = served.holder.registry().get(&object);
@@ -487,7 +531,10 @@ async fn a_model_with_no_realtime_worker_at_the_controller_is_shed_under_the_dem
 /// controller sheds inside the wait is refused as a pool that is down,
 /// with its retry hint, and the gateway's own engine is not asked. One
 /// whose answer came behind the wait is decided here and lands on that
-/// worker, so the case asks until one is shed.
+/// worker, so the case asks until one is shed. The controller's list is
+/// proven from its first lead ([`under_a_proven_controller`]): under an
+/// unproven list it would answer `Busy`, and shed nothing for want of a
+/// worker.
 #[tokio::test]
 async fn a_controllers_shed_is_a_set_ups_answer() {
     let case = |served: Served| async move {
@@ -516,7 +563,7 @@ async fn a_controllers_shed_is_a_set_ups_answer() {
         let hint = shed.headers().get(RETRY_AFTER);
         assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("1"));
     };
-    under_a_controller(TURNS, case).await;
+    under_a_proven_controller(TURNS, case).await;
 }
 
 /// A set-up asked of a controller states its caller, at the ask and where
@@ -557,7 +604,7 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
 
         let theirs = async {
             loop {
-                let asked = set_up_counted(&router, &recorder, Some(&acme)).await;
+                let asked = set_up_counted(&router, &recorder, None, Some(&acme)).await;
                 let (answer, by_controller, lookups) = asked;
                 let handle = answer.expect("the tenant's set-up");
                 assert_eq!(handle.url(), LABELLED);
@@ -586,13 +633,13 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
     under_a_controller(&binding_the_tenant_alone("auth:acme"), case).await;
 }
 
-/// A set-up that an admission holds waits in its route under a
-/// controller's address too. Nobody serves the address here, so the ask
-/// finds no answer and the gateway's own engine decides the set-up, lent
-/// its hold. The spec's line reads a load report, and none reaches a
-/// gateway under a controller: the line stands crossed. The set-up takes a
-/// ticket of the gateway's own, whose turn never comes, waits its whole
-/// wait and is answered the hold's 429 with the admission's retry hint.
+/// A set-up that an admission holds waits in its route under a controller's
+/// address too. Nobody serves the address here, so the ask finds no answer
+/// and the gateway places no set-up of a held band by itself: only the
+/// controller places one, and the gateway reads no load limit for it. This
+/// spec's load limit reads a load report. The set-up takes a ticket
+/// of the gateway's own, whose turn never comes, waits its whole wait and
+/// is answered the hold's 429 with the admission's retry hint.
 #[tokio::test]
 async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let spec = holding_spec_by(true, 300, false);
@@ -607,4 +654,181 @@ async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let hint = late.headers().get(RETRY_AFTER);
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
+}
+
+/// A set-up is issued no session id where its controller is asked either:
+/// its ask lends its request no value, so its frame states no issued id
+/// and the controller pins none for it. Here the controller's spec issues
+/// ids and takes turns over two workers that both advertise the label, and
+/// every set-up bears one own id. A set-up that was issued an id would
+/// state it as its key, and each one behind the first would follow that
+/// id's pin to one worker. The case asks until the controller's answers
+/// placed four set-ups in a row: its turns reach both workers.
+#[tokio::test]
+async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
+    let case = |served: Served| async move {
+        let rows = [
+            tell(&served, LABELLED, true),
+            tell(&served, LABELLED_TOO, true),
+        ];
+        let (app, router) = gateway(served.address, 2).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        until("the pushed spec that issues ids", || {
+            engine.issues_session_ids()
+        })
+        .await;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let mut headers = HeaderMap::new();
+        headers.insert(&OWN_REQUEST_ID, "set-up-1".parse().expect("an id"));
+
+        let asked = async {
+            let mut in_a_row = Vec::new();
+            while in_a_row.len() < 4 {
+                let asked = set_up_counted(&router, &recorder, Some(&headers), None).await;
+                let (answer, by_controller, _) = asked;
+                let handle = answer.expect("a realtime worker");
+                if by_controller {
+                    in_a_row.push(handle.url().to_owned());
+                } else {
+                    in_a_row.clear();
+                }
+                // As above: a set-up that asked nobody awaited nothing.
+                tokio::task::yield_now().await;
+            }
+            in_a_row
+        };
+        let placed = tokio::time::timeout(WITHIN, asked).await;
+        let placed = placed
+            .unwrap_or_else(|_| panic!("timed out waiting for the controller's four in a row"));
+        assert!(
+            placed.iter().any(|url| *url != placed[0]),
+            "{placed:?}: no pin holds the set-ups of one own id to one worker"
+        );
+        let left = || rows.iter().all(|row| booked(&served, *row) == 0);
+        until("every lease to leave the controller's file", left).await;
+    };
+    under_a_controller(TURNS_ISSUING, case).await;
+}
+
+/// A gateway that starts again under its name gives its controller's load
+/// limit back the session that the process before left. The controller's
+/// spec holds a request behind one send on a worker ([`holding_spec`]). A
+/// first gateway's set-up is placed, and its handle is kept: the session's
+/// lease stands dispatched on the controller's file ([`dispatched`]), as
+/// the first case of this file tells. A second gateway's set-up then waits
+/// on the controller's ticket, behind that send.
+///
+/// The first gateway goes with no word: the address it dialed ends its
+/// streams ([`front_that_ends`]), so the controller hears no end of its
+/// session. Inside the grace period a link keeper says `Hello` under the
+/// name the first gateway stated ([`keeper_under`]). It holds nothing, and
+/// its `Hello` says so. The controller releases the lease that the process
+/// before left, which ends its send: the set-up that waited is told its
+/// turn and is placed, while the case still keeps the first handle.
+///
+/// Each gateway asks behind the controller's spec in force there, so the
+/// controller alone places a set-up: one whose ask got no answer in time
+/// waits on a ticket of the gateway's own and asks again.
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left() {
+    use crate::app_context::worker_follower_tests::{front_that_ends, keeper_under};
+
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let spec = serde_json::to_string(&spec).expect("the spec's text");
+    let case = |served: Served| async move {
+        let told = tell(&served, LABELLED, true);
+        let took = |app: &AppContext| {
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            engine.spec().digest() == Some(pushed)
+        };
+
+        // The process before: its session's lease stands dispatched. A
+        // set-up whose dispatch had not crossed the link at the sweep is
+        // passed over, and the next one asked.
+        let (front, end) = front_that_ends(served.address).await;
+        let (before, router) = gateway(front, 1).await;
+        until("the spec at the first gateway", || took(&before)).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let stands = async {
+            loop {
+                let answer = router.select_realtime_worker(MODEL, None, || None).await;
+                let handle = answer.expect("a realtime worker");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if dispatched(&served, told) == 1 {
+                    break handle;
+                }
+                drop(handle);
+                let left = || booked(&served, told) == 0;
+                until("a set-up passed over to leave the controller's file", left).await;
+            }
+        };
+        let handle = tokio::time::timeout(WITHIN, stands).await;
+        let handle = handle.expect("the session's lease, dispatched");
+
+        // Another gateway's set-up waits behind that send. Under port 0
+        // that gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let (other, asked) = Box::pin(gateway_of(settings, served.address, 1)).await;
+        until("the spec at the second gateway", || took(&other)).await;
+        let set_up = || Box::pin(asked.select_realtime_worker(MODEL, None, || None));
+        let (ahead, held) = until_one_waits(set_up).await;
+        assert!(ahead.is_empty(), "the set-up waits behind the session");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let again = keeper_under(served.address, name).await;
+
+        // The controller released the lease that the process before left:
+        // the set-up that waited is told its turn, and is placed.
+        let placed = tokio::time::timeout(WITHIN, held).await;
+        let placed = placed.expect("the controller tells the turn");
+        assert!(placed.is_ok(), "the set-up is placed at its turn");
+        drop(handle);
+        again.stop().await;
+    };
+    Box::pin(under_a_controller(&spec, case)).await;
+}
+
+/// A set-up its controller's admission holds waits in its route, ahead of
+/// the upgrade's answer, and is asked of the controller again at the turn
+/// the controller tells. The controller's catalog says that it holds
+/// requests, and its spec holds a request behind one send on a worker
+/// ([`holding_spec`]). A placement ahead keeps that send, unsent: its
+/// lease books the load limit's one place. The first set-up is answered the
+/// controller's ticket and waits on it. Once the placement ahead is let go
+/// the controller tells the turn, and the set-up that waited is placed.
+///
+/// The placement ahead is no set-up, which is sent where it is placed: the
+/// case holds the route's wait and its turn, and no rule of a send's end.
+/// It asks behind the controller's spec in force at the gateway: a set-up
+/// whose ask got no answer in time then waits on a ticket of the gateway's
+/// own, where a spec that holds nothing would place it.
+#[tokio::test]
+async fn a_set_up_its_controller_holds_waits_for_its_turn_and_is_placed() {
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let spec = serde_json::to_string(&spec).expect("the spec's text");
+    let case = |served: Served| async move {
+        let _told = tell(&served, LABELLED, true);
+        let (app, router) = gateway(served.address, 1).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        until("the controller's spec in force", || {
+            engine.spec().digest() == Some(pushed)
+        })
+        .await;
+        let ahead = kept_by_the_controller(&app).await;
+        let set_up = || Box::pin(router.select_realtime_worker(MODEL, None, || None));
+        let (placed_ahead, held) = until_one_waits(set_up).await;
+        assert!(placed_ahead.is_empty(), "the first set-up waits");
+        drop(ahead);
+        let placed = tokio::time::timeout(WITHIN, held).await;
+        let placed = placed.expect("the controller tells the turn");
+        assert!(placed.is_ok(), "the set-up is placed at its turn");
+    };
+    under_a_controller(&spec, case).await;
 }

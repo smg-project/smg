@@ -5,9 +5,8 @@
 //! tenant rate limiter states the limiter's estimate and is not walked
 //! again, that a route which charges no tenant states no size, and that
 //! the streamed relay hands back a request whose body it would not read.
-//! No spec that validates states such a limit in an admission that is on
-//! yet, so each case sets the callers' word by hand
-//! ([`limiting_tokens_on`]).
+//! A spec sets the callers' word by an admission that is on and states
+//! such a limit; each case sets it by hand ([`limiting_tokens_on`]).
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

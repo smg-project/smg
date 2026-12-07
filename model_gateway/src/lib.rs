@@ -30,6 +30,8 @@ mod cli;
 pub mod config;
 mod discovery_host;
 pub mod endpoints;
+#[cfg(feature = "gateway-api")]
+pub mod gateway_api;
 pub mod mesh;
 pub mod middleware;
 pub mod observability;

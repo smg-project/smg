@@ -20,7 +20,7 @@ use crate::routers::{
         context::{CompletionItem, PreparationOutput, RequestContext},
         regular::stages::token_ids::{
             decodable_ids, reject_unknown_token_id, reported_embedding_rows,
-            validate_logit_bias_token_ids,
+            validate_logit_bias_token_ids, validate_stop_token_ids,
         },
         utils,
     },
@@ -37,7 +37,8 @@ impl PipelineStage for CompletionPreparationStage {
             utils::resolve_tokenizer(ctx, "CompletionPreparationStage::execute").map_err(|e| *e)?;
 
         // The embedding table the model's workers report, read only after an id the
-        // tokenizer does not know (the bound of the `logit_bias` keys and of `token_prompt`).
+        // tokenizer does not know (the bound of the `logit_bias` keys, of `stop_token_ids`
+        // and of `token_prompt`).
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -48,6 +49,12 @@ impl PipelineStage for CompletionPreparationStage {
             embedding_rows,
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
+        validate_stop_token_ids(
+            request.stop_token_ids.as_deref(),
+            tokenizer.as_ref(),
+            embedding_rows,
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         // Empty arrays are rejected at the boundary (`validate_completion_prompt`).
         let items = match &request.prompt {
@@ -103,11 +110,13 @@ impl PipelineStage for CompletionPreparationStage {
 
 /// The text prompts encoded (without special tokens: a completion's text is
 /// sent as written), one item per prompt.
+/// Each prompt is copied once, ahead of the encode, and lent to it.
 async fn encode_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     prompts: &[String],
 ) -> Result<Vec<CompletionItem>, Response> {
-    let encodings = utils::encode_texts_blocking(tokenizer.clone(), prompts, false)
+    let mut texts = prompts.to_vec();
+    let encodings = utils::encode_texts_blocking(tokenizer.clone(), &mut texts, false)
         .await
         .map_err(|e| {
             error!(
@@ -118,11 +127,11 @@ async fn encode_prompts(
             error::bad_request("tokenization_failed", format!("Tokenization failed: {e}"))
         })?;
 
-    Ok(prompts
-        .iter()
+    Ok(texts
+        .into_iter()
         .zip(encodings)
         .map(|(text, encoding)| CompletionItem {
-            text: text.clone(),
+            text,
             token_ids: encoding.into_token_ids(),
         })
         .collect())

@@ -455,6 +455,7 @@ class RouterArgs:
     enable_igw: bool = False  # Enable IGW (Inference Gateway) mode for multi-model support
     # The mesh server (the mesh_* fields configure it)
     enable_mesh: bool = False
+    enable_responses_websocket: bool = False
     enable_rl: bool = False  # Mount the RL control plane under /v1/rl
     # Tracing (otlp_traces_endpoint names the collector)
     enable_trace: bool = False
@@ -1090,7 +1091,9 @@ class RouterArgs:
                 " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
                 " them). The gateway's own engine places every other request over that list."
                 " On those routes it also decides a request when it has no session with the"
-                " controller, no answer in time or no target it can send to."
+                " controller, no answer in time or no target it can send to. A request that"
+                " an admission of the policy spec holds waits on a ticket where no answer"
+                " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
             ),
@@ -1920,11 +1923,11 @@ class RouterArgs:
                 " (worker when the model spec and the worker both allow it, else"
                 " router), router (always the gateway), worker (the engine, except"
                 " that a request whose items carry per-item hints"
-                " (max_long_side_pixel, fps) is preprocessed by the gateway, which"
-                " applies them, unless every media-processing worker of the model"
-                " applies them itself (mm_item_hints) and the request sets no image"
-                " detail, carries no audio and is not pinned to SGLang (a LoRA"
-                " adapter, scoring); models without worker"
+                " (max_long_side_pixel, fps, detail) is preprocessed by the gateway,"
+                " which applies them, unless every media-processing worker of the"
+                " model applies the required hints itself (mm_item_hints /"
+                " mm_item_detail) and the request carries no audio and is not pinned"
+                " to SGLang (a LoRA adapter, scoring); models without worker"
                 " expansion are rejected unless"
                 " every media-processing worker runs the gateway's own pipeline,"
                 " mm_processor=smg)."
@@ -2481,6 +2484,12 @@ class RouterArgs:
                 " not pre-open. 0 keeps idle connections open until the client"
                 " closes them"
             ),
+        )
+        request_group.add_argument(
+            f"--{prefix}enable-responses-websocket",
+            action="store_true",
+            default=RouterArgs.enable_responses_websocket,
+            help="Enable authenticated GET upgrades on /v1/responses for store:false sessions",
         )
         request_group.add_argument(
             f"--{prefix}max-connections",

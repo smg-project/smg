@@ -66,7 +66,7 @@ use std::{collections::VecDeque, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::Key;
+use super::{FirstSaid, Key};
 use crate::{
     store::{
         leases::{LeaseState, Sides},
@@ -92,6 +92,11 @@ pub(super) struct Kept {
     /// such word, so it is kept here: filed again, the pair's decode call
     /// follows the same decision. No single's lease says it.
     pub(super) canary: bool,
+    /// The pair's first decision's word of the row of its prefill, as that
+    /// door filed it beside the decode side: kept here as the canary's
+    /// word is, so the pair filed again is held to the same row. `0` says
+    /// none, and no single's lease says one.
+    pub(super) prefill_row: u64,
     /// When the deadline's pass ended it: its age counts from here.
     ended: Instant,
 }
@@ -121,8 +126,9 @@ const AGED_AN_END: usize = 2;
 
 impl Remembered {
     /// Keeps the lease the deadline's pass ended at `ended`, under `key`,
-    /// as the pass found it: with `keyed`, and with `canary`, a pair's
-    /// word of its first decision ([`Kept::canary`]). Aged places leave
+    /// as the pass found it: with `keyed`, and with `said`, a pair's two
+    /// words of its first decision ([`Kept::canary`],
+    /// [`Kept::prefill_row`]). Aged places leave
     /// first, [`AGED_AN_END`] of them at most, then the oldest place where
     /// the file holds [`REMEMBERED`]. `true` where the first place is new:
     /// its file's pass is asked for it.
@@ -131,7 +137,7 @@ impl Remembered {
         key: Key,
         sides: Sides,
         keyed: bool,
-        canary: bool,
+        said: FirstSaid,
         ended: Instant,
     ) -> bool {
         self.let_aged_go(ended, AGED_AN_END);
@@ -142,10 +148,12 @@ impl Remembered {
         let tables = self.0.get_or_insert_with(Box::default);
         let first = tables.order.is_empty();
         tables.order.push_back((ended, key));
+        let (canary, prefill_row) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
+            prefill_row,
             ended,
         };
         tables.leases.insert(key, Box::new(kept));
@@ -169,21 +177,24 @@ impl Remembered {
     /// bound of the places lets it go for no later end, and the dispatch
     /// its restore hands in the same step finds it ([`Self::take`]). Its
     /// age counts from `held` all the same. One the file remembers under
-    /// the key leaves its place behind, empty, and its pair's word of the
-    /// canary stays with the lease (`canary`): a page states none.
+    /// the key leaves its place behind, empty, and its pair's two words
+    /// of its first decision stay with the lease (`said`): a page states
+    /// neither.
     #[cfg(feature = "controller")]
     pub(super) fn hold(
         &mut self,
         key: Key,
         sides: Sides,
         keyed: bool,
-        canary: bool,
+        said: FirstSaid,
         held: Instant,
     ) {
+        let (canary, prefill_row) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
+            prefill_row,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
@@ -301,20 +312,6 @@ impl Remembered {
         if tables.order.is_empty() && tables.leases.is_empty() {
             self.clear();
         }
-    }
-
-    /// How many leases the file remembers, and how many places stand.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> (usize, usize) {
-        let held = |tables: &Tables| (tables.leases.len(), tables.order.len());
-        self.0.as_deref().map_or((0, 0), held)
-    }
-
-    /// The room each of the two tables holds, in leases and in places.
-    #[cfg(test)]
-    fn room(&self) -> (usize, usize) {
-        let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
-        self.0.as_deref().map_or((0, 0), room)
     }
 }
 

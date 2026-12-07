@@ -29,7 +29,7 @@ use engine_zmq_client::{
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
         EngineLoad, EngineProtocol,
     },
-    ConnectedEngine, EngineCount, LoadSignal, StartupBudget,
+    ConnectedEngine, EngineCount, HandshakeConfig, LoadSignal, StartupBudget,
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
@@ -358,11 +358,11 @@ pub async fn connect_with_eos(
     model_id: String,
     runtime: RuntimeType,
     handshake: Handshake<'_>,
-    engine_count: impl Into<EngineCount>,
+    handshake_config: impl Into<HandshakeConfig>,
     eos: EosTokenIds,
     startup: impl Into<StartupBudget>,
 ) -> Result<ZmqEngineClient, String> {
-    let engine_count = engine_count.into();
+    let handshake_config = handshake_config.into();
     let (handshake, input, output) = zmq_socket_addresses(base_url, handshake)?;
     ensure_ipc_socket_dir(base_url).await?;
     // ZMQ refuses to bind over an existing ipc socket file, so leftovers from
@@ -383,13 +383,14 @@ pub async fn connect_with_eos(
         }
     }
     tracing::info!(
-        "Binding ZMQ client for worker {base_url} (handshake={handshake}, engines={engine_count:?})"
+        "Binding ZMQ client for worker {base_url} (handshake={handshake}, engines={:?})",
+        handshake_config.engine_count
     );
     ZmqEngineClient::connect(
         &handshake,
         &input,
         &output,
-        engine_count,
+        handshake_config,
         model_id,
         eos,
         runtime,
@@ -665,11 +666,12 @@ impl ZmqEngineClient {
     ///
     /// `input_address`/`output_address` are the data-plane endpoints SMG binds
     /// and the engines connect to (`ipc://` for a same-host engine, `tcp://`
-    /// for engines on other hosts). `engine_count` is the number of DP
-    /// ranks to await ([`EngineCount`]; a plain count is exact). `runtime` selects the wire protocol spoken over the shared
-    /// transport (vLLM EngineCore vs TokenSpeed). `startup` bounds the
-    /// handshake (see [`StartupBudget`]; a plain [`Duration`] is a per-message
-    /// timeout).
+    /// for engines on other hosts). `handshake_config` carries the number of DP
+    /// ranks to await ([`EngineCount`]; a plain count is exact) and optional
+    /// leader `parallel_config` values for `INIT`. `runtime` selects the wire
+    /// protocol spoken over the shared transport (vLLM EngineCore vs
+    /// TokenSpeed). `startup` bounds the handshake (see [`StartupBudget`]; a
+    /// plain [`Duration`] is a per-message timeout).
     #[expect(
         clippy::too_many_arguments,
         reason = "transport constructor: endpoints, engine count, and runtime are all irreducible connection inputs"
@@ -678,7 +680,7 @@ impl ZmqEngineClient {
         handshake_address: &str,
         input_address: &str,
         output_address: &str,
-        engine_count: impl Into<EngineCount>,
+        handshake_config: impl Into<HandshakeConfig>,
         model_id: String,
         eos: EosTokenIds,
         runtime: RuntimeType,
@@ -697,7 +699,7 @@ impl ZmqEngineClient {
 
         let transport = connect_handshake(
             handshake_address,
-            engine_count,
+            handshake_config,
             input_address,
             output_address,
             startup,

@@ -3119,4 +3119,43 @@ mod tests {
             ]
         );
     }
+
+    /// A tool whose parameters are declared as a list, not an object, declares no parameter by
+    /// name: the arguments of a call are an object, so an `<item>` element inside a parameter
+    /// read as a string stays text of that string, never a parameter of its own that ends it,
+    /// and every element is kept, tags and all.
+    #[test]
+    fn a_tool_whose_parameters_are_a_list_keeps_every_item_as_text() {
+        let sep = SEPARATOR;
+        let read = |pieces: &[&str]| {
+            run_with(
+                declared(
+                    "search_recipes",
+                    value!({"type": "array", "items": {"type": "string"}}),
+                ),
+                "",
+                pieces,
+            )
+        };
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"search_recipes\">{sep}<ingredients>\
+             {sep}<item>chicken{sep}</item>{sep}<item>bell peppers{sep}</item>{sep}<item>onions\
+             {sep}</item>{sep}<item>tomatoes{sep}</item>{sep}</ingredients>{sep}</invoke>\n\
+             {sep}</tool_call>"
+        );
+        let said = crate::testing::the_same_at_every_cut(read, &output);
+        let events = read(&[&output]);
+        assert_eq!(
+            said.calls,
+            [("search_recipes".to_string(), arguments_of(&events, 0))]
+        );
+        assert_eq!(
+            arguments(&events),
+            value!({
+                "ingredients": "<item>chicken</item><item>bell peppers</item><item>onions</item>\
+                                <item>tomatoes</item>"
+            })
+        );
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+    }
 }

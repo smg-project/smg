@@ -19,6 +19,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        scratch,
         transforms::TransformError,
     },
 };
@@ -368,11 +369,9 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         Self::batch(
             images,
-            |elements| {
-                let mut output = Vec::new();
-                output.try_reserve_exact(elements).map_err(refused)?;
-                Ok(output)
-            },
+            // From the thread's float pool, where the tensor a sent request
+            // wrote out went back.
+            |elements| scratch::try_take_f32_cap(elements).map_err(refused),
             |raw, channel| [Self::normalized(raw, channel)],
             |output, total| {
                 ArrayD::from_shape_vec(IxDyn(&[total, 2, 40, 40, 3]), output)

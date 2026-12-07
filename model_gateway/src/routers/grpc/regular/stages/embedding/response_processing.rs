@@ -89,14 +89,35 @@ impl ProcessStage for EmbeddingResponseProcessingStage {
     }
 }
 
+/// Values `base64_of` encodes at a time: 48 values are 192 bytes, a multiple
+/// of three, so every part but the last encodes with no padding and the parts
+/// join into the encoding of the whole vector.
+const BASE64_VALUES_A_PART: usize = 48;
+
 /// The public API's `base64` encoding of a vector: the base64 of its
-/// little-endian f32 bytes, four per value, in order.
+/// little-endian f32 bytes, four per value, in order. The bytes pass through
+/// a buffer on the stack, so no byte vector of the whole vector is allocated:
+/// a vector of one part is encoded in one call, a longer one a part at a time
+/// into the one text.
 fn base64_of(vector: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(vector.len() * 4);
-    for value in vector {
-        bytes.extend_from_slice(&value.to_le_bytes());
+    let mut bytes = [0u8; BASE64_VALUES_A_PART * 4];
+    if vector.len() <= BASE64_VALUES_A_PART {
+        return BASE64_STANDARD.encode(le_bytes_of(vector, &mut bytes));
     }
-    BASE64_STANDARD.encode(bytes)
+    let mut text = String::with_capacity((vector.len() * 4).div_ceil(3) * 4);
+    for part in vector.chunks(BASE64_VALUES_A_PART) {
+        BASE64_STANDARD.encode_string(le_bytes_of(part, &mut bytes), &mut text);
+    }
+    text
+}
+
+/// The little-endian bytes of `part`, at most one part, written into the
+/// front of `bytes`.
+fn le_bytes_of<'a>(part: &[f32], bytes: &'a mut [u8; BASE64_VALUES_A_PART * 4]) -> &'a [u8] {
+    for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(part) {
+        *slot = value.to_le_bytes();
+    }
+    &bytes[..part.len() * 4]
 }
 
 /// The response to the request: the engine's answers as the list of

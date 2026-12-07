@@ -99,7 +99,7 @@ fn validate_names_the_field_at_fault() {
         refusal(with(
             |config| config.ipc_base_url = "/tmp/not-ipc".to_string()
         )),
-        "ipc_base_url must be ipc://<path>"
+        "ipc_base_url must be ipc://<path> or tcp://<host>:<port>"
     );
     assert_eq!(
         refusal(with(|config| {
@@ -146,4 +146,49 @@ fn validate_names_the_field_at_fault() {
         refusal(with(|config| config.warmup_nonce = Some("a-b".to_string()))),
         "warmup_nonce must be ASCII letters and digits"
     );
+}
+
+/// A `tcp://<host>:<port>` base serves engines on other hosts: the handshake
+/// binds at that same address and the data plane binds ephemeral ports on
+/// `<host>`. Wildcards, port 0, userinfo, and a mismatched `handshake_address`
+/// are refused before anything binds.
+#[test]
+fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
+    for address in [
+        "tcp://10.0.0.5:13345",
+        "tcp://[fd00::5]:13345",
+        "tcp://leader:13345",
+    ] {
+        let config = ServicerConfig::new("127.0.0.1:0", address, address);
+        config
+            .validate()
+            .unwrap_or_else(|err| panic!("expected {address} to be valid, got {err}"));
+    }
+
+    let mismatched = ServicerConfig::new(
+        "127.0.0.1:0",
+        "tcp://10.0.0.5:13345",
+        "tcp://127.0.0.1:13345",
+    );
+    match mismatched.validate() {
+        Err(ServicerError::InvalidConfig(message)) => {
+            assert_eq!(message, "handshake_address must match tcp:// ipc_base_url");
+        }
+        other => panic!("expected mismatched handshake refusal, got {other:?}"),
+    }
+
+    for invalid_tcp in [
+        "tcp://*:13345",
+        "tcp://0.0.0.0:13345",
+        "tcp://[::]:13345",
+        "tcp://10.0.0.5:0",
+        "tcp://10.0.0.5",
+        "tcp://secret@10.0.0.5:13345",
+    ] {
+        let config = ServicerConfig::new("127.0.0.1:0", invalid_tcp, invalid_tcp);
+        assert!(
+            matches!(config.validate(), Err(ServicerError::InvalidConfig(_))),
+            "expected {invalid_tcp} to be rejected"
+        );
+    }
 }

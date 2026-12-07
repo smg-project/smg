@@ -296,7 +296,8 @@ What the table says beyond the DSML ones:
   written, then the arguments object alone. The call's close is its own terminal, so the object's
   bytes end at the object and `<｜tool▁call▁end｜>` is wrapping; a new `<｜tool▁call▁begin｜>` before
   the close ends the call that was open and starts the next, and the block's close ends a call
-  still open, as the DSML tables have it.
+  still open, as the DSML tables have it; a marker spelled inside one of the object's strings is
+  that string's text, as the object is still open.
 - **A calls block ends the thought** (`reasoning + calls_open = calls`), as the V4 table reads it;
   the template closes the thought before the block.
 - **The prompt opens or closes the thought.** The template ends the generation prompt with
@@ -702,9 +703,10 @@ What the table says beyond the others:
 - **A call has no closing marker.** `[TOOL_CALLS]` opens the call state, and the state's own rows
   are the next `[TOOL_CALLS]` and the end of the turn: the arguments object's close ends the call
   (`json::named`, reading the arguments alone), the next opener or the turn's end ends the
-  region. Text after a closed object and before the next opener is the template's wrapping:
-  whitespace dropped, anything else malformed. The tool's name is the text between the opener and
-  `[ARGS]`, taken as written; the object after `[ARGS]` is the arguments alone, so
+  region; an opener spelled inside one of the object's strings is that string's text, as the
+  object is still open. Text after a closed object and before the next opener is the template's
+  wrapping: whitespace dropped, anything else malformed. The tool's name is the text between the
+  opener and `[ARGS]`, taken as written; the object after `[ARGS]` is the arguments alone, so
   `ToolCallStart` carries the name and the marker as its source, and the fragments are the
   object's bytes.
 - **The prompt ends at `[/INST]`, or after a tool result.** The template writes no assistant opener
@@ -911,6 +913,19 @@ says, and a value written bare, a single-quoted string included, reads as Python
 structural tag of a forced call writes a string between double quotes as it is, `True`,
 `False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
 template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
+
+## LFM2.5, the single-quoted values (`lfm2.5_single_quoted`)
+
+The `lfm2.5_quoted` table with the quotes the other way round, for a template that writes a
+string argument between single quotes as it is, with no escape
+(`[open(path='C:\tmp\', title='the 'draft' copy')]`), and every other value as Python writes it.
+Its calls read in `Dialect::LFM2_5_SINGLE_QUOTED` (`Values::QuotedStrings` with the single
+quote): the text between the single quotes reads as written and is always a string, whatever the
+tool declares, a value that ends in a backslash closes at its quote, a single quote right after
+a backslash is the model's own escaped quote unless the value's end follows it, and a value
+written bare, a double-quoted string included, reads as Python's. The structural tag of a forced
+call writes a string between single quotes as it is, an option that holds a single quote as a
+Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does.
 
 ## Sarashina (`sarashina`)
 
@@ -1267,7 +1282,9 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   holds it, on the commentary channel or the analysis channel, and the name runs to the next space
   or marker, so a name with a dash or a dot is read whole.
 - **Everything between two messages is framing.** The headers, `<|start|>assistant` and a channel
-  the table does not name are dropped; the body of an unnamed channel is content.
+  the table does not name are dropped; the body of an unnamed channel is content. The table names
+  `analysis` and `commentary` by their prefix, so a channel whose name begins with either and runs
+  on (`analysisX`) is read as that channel: its body is the thought.
 - **A preamble and the model's own tools are the thought.** A commentary message with no recipient,
   a message to `python`, `browser` or `container` on any channel, and an analysis or commentary
   message to any other recipient that is no function read as reasoning, as the gateway's former
@@ -1444,3 +1461,20 @@ own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the famil
 The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
 by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
 template ends the generation prompt inside an open thought, as Qwen 3.5's does.
+
+## Beam (`beam`)
+
+The turn is the message frame of gpt-oss: a thought on the `analysis` channel, the answer on
+`final`, each message closed by `<|end|>`, the turn ended by `<|return|>` or, after a call,
+`<|call|>`. A call is a message of its own addressed to the tool by its bare name, ` to=NAME`
+before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` channel under
+`<|constrain|>xml`; its arguments are one `<rfl:parameter name="KEY">` element a key, the value
+on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
+between two of them.
+
+The tag takes the newline the template writes after it and the end the one before
+`</rfl:parameter>`, so neither is the value's. The table names no reader, so a value reads as the
+tagged tables read theirs, not by the parser the template declares: a value read as text keeps
+the rest of its whitespace. The layout writes a forced call as the template renders one. The template closes every message with
+`<|end|>`, the system's and the developer's too, so every generation prompt ends with it and the
+turn's opener.

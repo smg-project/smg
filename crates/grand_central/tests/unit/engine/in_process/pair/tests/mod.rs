@@ -266,6 +266,60 @@ fn unvetoed(places: Option<&[u32]>) -> Beside<'_> {
     }
 }
 
+/// A pair's first decision over the two lists' records, each side as a
+/// host states it beside its list. Each side's own constraints are
+/// stated ahead of the decision where either side states a place or a
+/// mask, as the pass states them, and the decision reads them
+/// ([`decide_records`]). The decision's room is made here, and a road
+/// that left it unwritten fails the case.
+fn decide_stated(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    (cx, [prefills, decodes]): (&Constraints<'_>, [Beside<'_>; 2]),
+    pool: &PoolFacts<'_>,
+    pools: PairPools<'_>,
+    scratch: &mut Scratch,
+) -> Decision {
+    let stated = !(prefills.states_nothing() && decodes.states_nothing());
+    let own = stated.then(|| [prefills.of(cx), decodes.of(cx)]);
+    let sides = match &own {
+        Some([prefills, decodes]) => [prefills, decodes],
+        None => [cx, cx],
+    };
+    let unmet = [prefills.unmet, decodes.unmet];
+    let mut decision = undecided();
+    decide_records(
+        engine,
+        facts,
+        (cx, sides),
+        unmet,
+        pool,
+        pools,
+        scratch,
+        &mut decision,
+    );
+    assert!(written(&decision), "{UNWRITTEN_ROOM}");
+    decision
+}
+
+/// The decode asked again over the two lists' records, the decodes as a
+/// host states them beside their list. Their own constraints are stated
+/// ahead of the call where they state a place or a mask, as the pass
+/// states them, and the call reads them ([`decide_decode_records`]).
+fn decode_stated(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    (cx, decodes): (&Constraints<'_>, Beside<'_>),
+    pool: &PoolFacts<'_>,
+    pools: PairPools<'_>,
+    held: Held<'_>,
+    scratch: &mut Scratch,
+) -> Decision {
+    let own = (!decodes.states_nothing()).then(|| decodes.of(cx));
+    let side = (cx, own.as_ref().unwrap_or(cx), decodes.unmet);
+    decide_decode_records(engine, facts, side, pool, pools, held, scratch)
+}
+
 /// The pair decided now over the two lists' records.
 fn decide_over(
     spec: &AppliedSpec,
@@ -275,7 +329,7 @@ fn decide_over(
     classes: &PartnerClasses,
 ) -> Decision {
     let free = Constraints::default();
-    decide_records(
+    decide_stated(
         spec.engine(),
         facts,
         (&free, [unvetoed(None); 2]),
@@ -682,6 +736,7 @@ fn outcome(side: Side, served: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 

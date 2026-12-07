@@ -731,14 +731,6 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
-        let stop_params = (
-            chat_request.stop.clone(),
-            chat_request.stop_token_ids.clone(),
-            skip_special_tokens,
-            chat_request.no_stop_trim,
-            chat_request.ignore_eos,
-        );
-
         // A wire that bounds its events' delta sizes (MiniMax's) has the
         // channel re-chunked on its way out by its own numbers: the HTTP
         // relay re-slices the upstream body, here the gateway encodes the
@@ -780,7 +772,7 @@ impl StreamingProcessor {
                         stream,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         None,
@@ -817,7 +809,7 @@ impl StreamingProcessor {
                         *decode,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         pd_timing,
@@ -885,13 +877,19 @@ impl StreamingProcessor {
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
+        // The stream reads its stop rules from the spec.
+        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        original_request.stop = stop;
+        original_request.stop_token_ids = stop_token_ids;
+        original_request.no_stop_trim = no_stop_trim;
+        original_request.ignore_eos = ignore_eos;
         self.process_streaming_chunks_inner(
             Instant::now(),
             None,
             grpc_stream,
             &dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             &mut original_request,
             tx,
             None,
@@ -922,7 +920,7 @@ impl StreamingProcessor {
         mut grpc_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -935,7 +933,7 @@ impl StreamingProcessor {
             self,
             dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             original_request,
             tx,
             pd_timing,
@@ -988,7 +986,7 @@ impl StreamingProcessor {
         decode_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
@@ -1020,7 +1018,7 @@ impl StreamingProcessor {
                 decode_stream,
                 dispatch,
                 tokenizer,
-                stop_params,
+                skip_special_tokens,
                 original_request,
                 tx,
                 Some(pd_timing),
@@ -1432,7 +1430,7 @@ impl StreamingProcessor {
         ctx: GenerateStreamContext,
         tx: &SseSender,
         pd_timing: context::PdTiming,
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
@@ -3847,7 +3845,7 @@ impl<'a> ChatStream<'a> {
         processor: &'a StreamingProcessor,
         dispatch: &'a context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         spec: &'a ChatResponseSpec,
         tx: &'a SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -3856,13 +3854,14 @@ impl<'a> ChatStream<'a> {
         prompt_text: Option<String>,
     ) -> Self {
         let model = &dispatch.model;
-        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        // The stop rules are read from the spec the stream borrows: the
+        // request's stop strings and ids are copied once, into the rules.
         let stop_rules = utils::stop_rules(
             &tokenizer,
-            stop.as_ref(),
-            stop_token_ids.as_ref(),
-            no_stop_trim,
-            ignore_eos,
+            spec.stop.as_ref(),
+            spec.stop_token_ids.as_ref(),
+            spec.no_stop_trim,
+            spec.ignore_eos,
         );
 
         // The wire's rules for this stream, decided once here.
@@ -4585,12 +4584,13 @@ impl<'a> ChatStream<'a> {
 
     /// A choice Symphony reads ends: the decoder's last text (`flushed`) is
     /// the reader's, then its output ends with the choice's finish reason
-    /// (the engine's, or the "stop" a local stop pinned). The `Finish` event
-    /// says what the Complete frame would have: the calls made, for the
-    /// finish reason, and the reasoning tokens, for the usage. A choice
-    /// without a reader yet (its first engine output is its Complete) gets
-    /// one for its end, so an output of no tokens is recorded as every
-    /// output is.
+    /// (the engine's, or the "stop" a local stop pinned), a stop sequence's
+    /// as another finish than the model's stop ([`engine_finish`]). The
+    /// `Finish` event says what the Complete frame would have: the calls
+    /// made, for the finish reason, and the reasoning tokens, for the usage.
+    /// A choice without a reader yet (its first engine output is its
+    /// Complete) gets one for its end, so an output of no tokens is recorded
+    /// as every output is.
     async fn end_reader(
         &mut self,
         index: u32,
@@ -4604,12 +4604,14 @@ impl<'a> ChatStream<'a> {
         let mut events: Events<'_> = std::mem::take(&mut self.spare);
         let ChoiceState {
             finish_reason,
+            matched_stop,
             reader,
             has_tool_calls,
             parsed_reasoning_tokens,
             ..
         } = &mut self.choices[index as usize];
         let reason = finish_reason.as_deref().unwrap_or("stop");
+        let finish = engine_finish(reason, matched_stop.as_ref());
         let reader = match reader {
             Some(reader) => reader,
             None => reader.insert(
@@ -4630,7 +4632,7 @@ impl<'a> ChatStream<'a> {
             model: &self.dispatch.model,
             choice: index,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(finish, who, &mut events)?;
         if let Some(finished) = finished(events.as_slice()) {
             *has_tool_calls = finished.tool_calls > 0;
             *parsed_reasoning_tokens = finished.reasoning_tokens;
@@ -4689,7 +4691,7 @@ impl<'a> ChatStream<'a> {
     /// abort RPC or frame, and the worker's end of the stream drained off
     /// this task), so the slot goes back to the engine's batch within a step
     /// instead of running to `max_tokens` for nobody. Its end states this
-    /// reader's two counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// reader's three counts ([`ProtoStream::abort_past_stop`]). An engine
     /// that ended on its own is marked completed, so that its drop sends no
     /// abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream, endpoint: &'static str) {
@@ -4706,7 +4708,7 @@ impl<'a> ChatStream<'a> {
         });
         grpc_stream.abort_past_stop(|| {
             let counts = self.counts();
-            (counts.prompt, counts.completion)
+            (counts.prompt, counts.completion, counts.cached)
         });
     }
 
@@ -5860,9 +5862,9 @@ impl<'a> MessagesStream<'a> {
     /// An engine the gateway's own stop outlived is aborted now: dropping
     /// the stream un-marked is the abort path a client disconnect takes, so
     /// the slot goes back to the engine's batch within a step instead of
-    /// running to `max_tokens` for nobody. Its end states this reader's two
-    /// counts ([`ProtoStream::abort_past_stop`]). An engine that ended on
-    /// its own is marked completed, so that its drop sends no abort.
+    /// running to `max_tokens` for nobody. Its end states this reader's
+    /// three counts ([`ProtoStream::abort_past_stop`]). An engine that ended
+    /// on its own is marked completed, so that its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -5875,7 +5877,10 @@ impl<'a> MessagesStream<'a> {
             endpoint: metrics_labels::ENDPOINT_MESSAGES,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop(|| (self.prompt_tokens, self.completion_tokens.total()));
+        grpc_stream.abort_past_stop(|| {
+            let completion = self.completion_tokens.total();
+            (self.prompt_tokens, completion, self.cached_tokens)
+        });
     }
 
     /// Phase 1: the `message_start` with the skeleton message.
@@ -6144,7 +6149,7 @@ impl<'a> MessagesStream<'a> {
                     &mut self.machine_input,
                 ),
                 flushed,
-                engine_finish(&self.finish_reason_str),
+                engine_finish(&self.finish_reason_str, self.matched_stop.as_ref()),
                 Who {
                     request_id: &self.dispatch.request_id,
                     model: &self.dispatch.model,
@@ -6184,14 +6189,17 @@ impl<'a> MessagesStream<'a> {
         };
         if let Some((reader, machine)) = self.symphony.as_mut() {
             // A stream that ends without Complete is cut: the reader ends on an
-            // abort, which leaves an open call cut, as the message says.
+            // abort, which leaves an open call cut, as the message says. A
+            // stop the decoder matched first ends it as the stop it was: a
+            // stop sequence leaves the call cut as well, and the model's stop
+            // token closes what the table closes at the stop.
             if reader.ended() {
                 return Ok(None);
             }
             let finish = if self.finish_reason_str.is_empty() {
                 EngineFinish::Abort
             } else {
-                engine_finish(&self.finish_reason_str)
+                engine_finish(&self.finish_reason_str, self.matched_stop.as_ref())
             };
             self.symphony_stop = StreamingProcessor::end_symphony_message(
                 self.tx,

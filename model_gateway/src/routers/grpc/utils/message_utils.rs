@@ -23,12 +23,13 @@ use openai_protocol::{
 use serde_json::{json, Value};
 
 use super::{
-    chat_utils::{self, PromptError},
+    chat_utils::{self, CallTurns, PromptError},
     prepared_tools::{prepare_tools_with_calls, ForcedCalls},
 };
 use crate::routers::grpc::{
     context::SharedComponents,
     multimodal::{self, anchor_rendered_markers, resolve_media, PlaceholderTokens, ResolvedMedia},
+    regular::stages::reading,
     ProcessedMessages,
 };
 
@@ -97,7 +98,10 @@ impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
 /// Anthropic Messages API types. Converts InputMessages to JSON values
 /// that the chat template expects, then applies the template, with
 /// `reasoning_effort` as the template kwarg of that name when set. The
-/// second element says how the tokenize step must encode the prompt.
+/// second element says how the tokenize step must encode the prompt. The
+/// caller holds no worker's cards: what the model's template takes of a turn
+/// with calls and of a tool with no description is read from the table that
+/// reads the model's name alone, as for Chat.
 pub fn process_messages(
     request: &CreateMessageRequest,
     tokenizer: &dyn Tokenizer,
@@ -113,6 +117,8 @@ pub fn process_messages(
         placeholder_tokens,
         media_order,
         provider,
+        &|| reading::call_turns_of_model(&request.model),
+        &|| reading::needs_tool_descriptions_of_model(&request.model),
     )
     .map(|(processed, encoding, _)| (processed, encoding))
 }
@@ -121,6 +127,14 @@ pub fn process_messages(
 /// its forced calls (`prepared_tools`), where the table keeps the set: the
 /// Messages preparation hands it to the constraint of a forced call, which
 /// reads the list the template rendered and then walks no tools.
+/// `call_turns` and `needs_tool_descriptions` are the askers of the chat
+/// render (`chat_utils::process_chat_messages_with_kept_calls`), asked as
+/// there: once a request at most, and only where the turns or the tools
+/// need them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of the render, and its two askers as the chat render takes them"
+)]
 pub(crate) fn process_messages_with_kept_calls(
     request: &CreateMessageRequest,
     tokenizer: &dyn Tokenizer,
@@ -128,6 +142,8 @@ pub(crate) fn process_messages_with_kept_calls(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
+    call_turns: &dyn Fn() -> CallTurns,
+    needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     process_messages_prompt(
         MessagesPrompt::for_request(request, provider),
@@ -135,6 +151,8 @@ pub(crate) fn process_messages_with_kept_calls(
         chat_tools,
         placeholder_tokens,
         media_order,
+        call_turns,
+        needs_tool_descriptions,
     )
 }
 
@@ -164,15 +182,18 @@ fn process_messages_prompt(
     chat_tools: Option<&[ChatTool]>,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
+    call_turns: &dyn Fn() -> CallTurns,
+    needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let content_format = tokenizer.chat_template_content_format_for_request(chat_tools.is_some());
 
     // Step 1: Convert InputMessages to chat template JSON values
-    let mut transformed_messages = process_message_content_format(
+    let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
         content_format,
         placeholder_tokens,
         media_order,
+        call_turns,
     )?;
 
     // Step 2: Prepend system message if present
@@ -209,8 +230,12 @@ fn process_messages_prompt(
 
     // Step 4: the tools as the template reads them, prepared once per
     // distinct tool set and shared by every request that carries the same
-    // tools.
-    let (prepared_tools, forced_calls) = chat_tools
+    // tools; the empty description where the template requires one, as for
+    // Chat.
+    let described = chat_utils::described_tools(chat_tools, needs_tool_descriptions);
+    let (prepared_tools, forced_calls) = described
+        .as_deref()
+        .or(chat_tools)
         .map(prepare_tools_with_calls)
         .transpose()?
         .unzip();
@@ -354,13 +379,16 @@ pub(crate) enum CountError {
 /// preparation stage, without media processing (an image counts as the
 /// placeholder the template writes for it; the image itself is not fetched). A text or content-source
 /// document counts as its rendered text; a source with no text is refused,
-/// as `/v1/messages` refuses it.
+/// as `/v1/messages` refuses it. `call_turns` and `needs_tool_descriptions`
+/// are the askers of that render ([`process_messages_with_kept_calls`]).
 pub(crate) async fn count_input_tokens(
     prompt: MessagesPrompt<'_>,
     tokenizer: Arc<dyn Tokenizer>,
     tools: &[ChatTool],
     placeholders: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
+    call_turns: &(dyn Fn() -> CallTurns + Sync),
+    needs_tool_descriptions: &(dyn Fn() -> bool + Sync),
 ) -> Result<u32, CountError> {
     let (mut processed, encoding, _) = process_messages_prompt(
         prompt,
@@ -368,6 +396,8 @@ pub(crate) async fn count_input_tokens(
         (!tools.is_empty()).then_some(tools),
         placeholders,
         media_order,
+        call_turns,
+        needs_tool_descriptions,
     )
     .map_err(CountError::Render)?;
     let encoded = chat_utils::encode_prompt_blocking(tokenizer, &mut processed.text, encoding)
@@ -394,47 +424,95 @@ pub(crate) async fn count_input_tokens(
 /// - User messages with Blocks → text/image blocks stay as user content,
 ///   ToolResult blocks become separate `{"role": "tool", ...}` messages
 /// - Assistant messages → `{"role": "assistant", "content": ..., "tool_calls": [...], "reasoning_content": ...}`
+///
+/// `call_turns` says what the model's template takes of an assistant turn
+/// with calls, as for Chat (`chat_utils::CallTurns`): the thought of a turn
+/// with calls and no content under the key the table names, and a turn of
+/// several calls as one message a call, each followed by its results. Asked
+/// once a walk at most, by the first turn that needs it.
+fn process_message_content_format_keyed(
+    messages: &[InputMessage],
+    content_format: ChatTemplateContentFormat,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    call_turns: &dyn Fn() -> CallTurns,
+) -> Result<Vec<Value>, PromptError> {
+    let table = std::cell::OnceCell::new();
+    let mut several_calls = false;
+    let values =
+        messages
+            .iter()
+            .enumerate()
+            .try_fold(Vec::new(), |mut result, (index, message)| {
+                match message.role {
+                    messages::Role::User => {
+                        convert_user_message(
+                            index,
+                            &message.content,
+                            content_format,
+                            placeholder_tokens,
+                            media_order,
+                            &mut result,
+                        )?;
+                    }
+                    messages::Role::Assistant => {
+                        let mut turn =
+                            convert_assistant_message(index, &message.content, content_format)?;
+                        if let Some(obj) = turn.as_object_mut() {
+                            let calls = obj
+                                .get("tool_calls")
+                                .and_then(Value::as_array)
+                                .map_or(0, Vec::len);
+                            several_calls |= calls > 1;
+                            let thought = obj
+                                .get("reasoning_content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| !text.is_empty());
+                            chat_utils::hand_thought_beside_calls(
+                                obj,
+                                calls > 0 && thought,
+                                &table,
+                                call_turns,
+                            );
+                        }
+                        result.push(turn);
+                    }
+                    // A `system`-role message in `messages[]` (e.g. from Claude Code) is
+                    // forwarded in place, preserving its position in the conversation so
+                    // inline-`system` chat templates render it where it was sent.
+                    // See https://github.com/smg-project/smg/issues/1795. A renderer
+                    // that writes no turn for a system message past the leading run
+                    // gets it as a user turn there instead, once the system prompt is
+                    // in (`system_messages_after_the_first_as_user_turns`).
+                    messages::Role::System => {
+                        result.push(convert_system_message(index, &message.content)?);
+                    }
+                }
+                Ok::<_, PromptError>(result)
+            })?;
+    // As for Chat: only a walk that met a turn of several calls asks.
+    if several_calls && table.get_or_init(call_turns).one_call_a_message {
+        return Ok(chat_utils::one_call_a_message(values, content_format));
+    }
+    Ok(values)
+}
+
+/// [`process_message_content_format_keyed`] for a caller that holds no
+/// table's answer on a turn with calls.
+#[cfg(test)]
 fn process_message_content_format(
     messages: &[InputMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
 ) -> Result<Vec<Value>, PromptError> {
-    messages
-        .iter()
-        .enumerate()
-        .try_fold(Vec::new(), |mut result, (index, message)| {
-            match message.role {
-                messages::Role::User => {
-                    convert_user_message(
-                        index,
-                        &message.content,
-                        content_format,
-                        placeholder_tokens,
-                        media_order,
-                        &mut result,
-                    )?;
-                }
-                messages::Role::Assistant => {
-                    result.push(convert_assistant_message(
-                        index,
-                        &message.content,
-                        content_format,
-                    )?);
-                }
-                // A `system`-role message in `messages[]` (e.g. from Claude Code) is
-                // forwarded in place, preserving its position in the conversation so
-                // inline-`system` chat templates render it where it was sent.
-                // See https://github.com/smg-project/smg/issues/1795. A renderer
-                // that writes no turn for a system message past the leading run
-                // gets it as a user turn there instead, once the system prompt is
-                // in (`system_messages_after_the_first_as_user_turns`).
-                messages::Role::System => {
-                    result.push(convert_system_message(index, &message.content)?);
-                }
-            }
-            Ok(result)
-        })
+    process_message_content_format_keyed(
+        messages,
+        content_format,
+        placeholder_tokens,
+        media_order,
+        &CallTurns::default,
+    )
 }
 
 /// Convert a `system`-role message's content to a chat-template JSON value,
@@ -499,6 +577,11 @@ fn system_messages_after_the_first_as_user_turns(messages: &mut [Value]) {
 /// User messages may contain mixed content: text, images, and tool results.
 /// Tool results are split into separate "tool" role messages (the chat template
 /// expects tool results as their own messages, not embedded in user content).
+///
+/// The messages follow the order of the blocks: a run of blocks renders as one
+/// user message of the content it gathered, then the tool messages of its
+/// results; a text, image or document block behind a tool result starts the
+/// next run, so it renders behind that result, as the request orders it.
 fn convert_user_message(
     index: usize,
     content: &InputContent,
@@ -514,7 +597,24 @@ fn convert_user_message(
         InputContent::Blocks(blocks) => {
             let mut user_parts = Vec::new();
             let mut tool_msgs = Vec::new();
+            // The runs that a block behind a tool result closed, in block
+            // order. They render once every block is read, so a refused block
+            // is still named ahead of a missing image placeholder.
+            let mut closed = Vec::new();
             for (position, block) in blocks.iter().enumerate() {
+                if !tool_msgs.is_empty()
+                    && matches!(
+                        block,
+                        InputContentBlock::Text(_)
+                            | InputContentBlock::Image(_)
+                            | InputContentBlock::Document(_)
+                    )
+                {
+                    closed.push((
+                        std::mem::take(&mut user_parts),
+                        std::mem::take(&mut tool_msgs),
+                    ));
+                }
                 match block {
                     InputContentBlock::Text(t) => {
                         user_parts.push(json!({"type": "text", "text": t.text}));
@@ -540,10 +640,10 @@ fn convert_user_message(
                         }));
                         // A tool result may carry images (a screenshot a
                         // browser or shell tool returned). They join the
-                        // user content here, in block order, so the model
-                        // sees them; `media_plan_messages` lists them at
-                        // the same position, which keeps the plan aligned
-                        // with the placeholders this message renders.
+                        // user content of the run, in block order, so the
+                        // model sees them; `media_plan_messages` lists them
+                        // at the same position, which keeps the plan aligned
+                        // with the placeholders the turn renders.
                         for image in tool_result_image_blocks(tr) {
                             file_image_refusal(image, index, position)?;
                             user_parts.push(json!({"type": "image"}));
@@ -573,16 +673,18 @@ fn convert_user_message(
                 }
             }
 
-            if !user_parts.is_empty() {
-                let content = format_content_parts(
-                    user_parts,
-                    content_format,
-                    placeholder_tokens,
-                    media_order,
-                )?;
-                result.push(json!({"role": "user", "content": content}));
+            for (user_parts, tool_msgs) in closed.into_iter().chain([(user_parts, tool_msgs)]) {
+                if !user_parts.is_empty() {
+                    let content = format_content_parts(
+                        user_parts,
+                        content_format,
+                        placeholder_tokens,
+                        media_order,
+                    )?;
+                    result.push(json!({"role": "user", "content": content}));
+                }
+                result.extend(tool_msgs);
             }
-            result.extend(tool_msgs);
         }
     }
     Ok(())

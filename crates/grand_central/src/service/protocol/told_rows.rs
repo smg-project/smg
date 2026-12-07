@@ -10,7 +10,7 @@
 //! never guessed.
 //!
 //! The cases of these items are a controller build's: they stand with the
-//! cases of `service::controller::worker_wire`, the file that writes the
+//! cases of `service::controller::workers::worker_wire`, the file that writes the
 //! rows read here.
 
 use std::time::{Duration, Instant};

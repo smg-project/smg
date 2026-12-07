@@ -852,6 +852,39 @@ fn test_leaf_first_eviction() {
     );
 }
 
+/// Two leaves of one tenant with one stamp reach the eviction heap in the order
+/// of a walk of the children first, in map order, and the heap breaks their tie
+/// by that order: an eviction of one page takes the leaf that walk reaches first.
+#[test]
+fn a_tie_of_stamps_evicts_the_leaf_a_walk_reaches_first() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lru);
+    let tenant: TenantId = Arc::from("tenant1");
+    tree.insert_tokens(&make_tokens(1, 1), "tenant1");
+    tree.insert_tokens(&make_tokens(1000, 1), "tenant1");
+    let leaves: Vec<NodeRef> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| Arc::clone(child.value()))
+        .collect();
+    assert_eq!(leaves.len(), 2, "two leaves under the root");
+    for leaf in &leaves {
+        leaf.tenant_last_access_time.insert(Arc::clone(&tenant), 7);
+    }
+
+    tree.evict_tenant(&tenant, PAGE_SIZE);
+
+    let kept: Vec<bool> = leaves
+        .iter()
+        .map(|leaf| leaf.tenant_last_access_time.contains_key("tenant1"))
+        .collect();
+    assert_eq!(
+        kept,
+        [false, true],
+        "the first leaf in map order goes first"
+    );
+}
+
 #[test]
 fn test_existing_is_prefix_of_new() {
     let tree = TokenTree::new();
@@ -1885,7 +1918,7 @@ fn test_remove_tenant_all_prunes_unrelated_subtrees() {
 
     let tenant = Arc::from("target");
     let mut nodes = Vec::new();
-    tree.collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
+    TokenTree::collect_tenant_nodes_pruned(&tree.root, &tenant, &mut nodes);
 
     assert_eq!(nodes.len(), 1);
 
@@ -3115,4 +3148,23 @@ fn test_present_tenant_writes_no_root_row() {
         4,
         "a tenant the fused insert entered writes no row again"
     );
+}
+
+#[test]
+fn dropping_the_tree_leaves_a_held_entry_its_children() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 3);
+    for pages in (1..=3).rev() {
+        tree.insert_tokens(&tokens[..pages * PAGE_SIZE], "w0");
+    }
+    let only_child = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+    let middle = only_child(&only_child(&tree.root));
+    let leaf = Arc::downgrade(&only_child(&middle));
+
+    drop(tree);
+    assert_eq!(middle.children.len(), 1, "a held entry keeps its children");
+    assert!(leaf.upgrade().is_some());
+
+    drop(middle);
+    assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }

@@ -854,11 +854,14 @@ async fn a_closed_pooled_connection_leaves_the_pool_at_the_next_connect() {
         })
         .await
         .unwrap();
-    pool.set_listing(&key, &client, Listing::Listed, || {
-        orchestrator
-            .tool_inventory
-            .insert_entry(ToolEntry::from_server_tool(url, create_test_tool("find")));
-    });
+    let find = ToolEntry::from_server_tool(url, create_test_tool("find"));
+    pool.set_listing(
+        &key,
+        &client,
+        Listing::Listed,
+        Arc::from([find.clone()]),
+        || orchestrator.tool_inventory.insert_entry(find),
+    );
 
     // The server's end closes.
     drop(server_io);
@@ -915,11 +918,12 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     let mut config = McpConfig::default();
     config.pool.max_connections = 2;
     let orchestrator = &McpOrchestrator::new(config).await.unwrap();
-    // Read-only, so that the dropped call reads the disconnect: a call
-    // that may not be replayed reads an unknown outcome.
-    let mut tool = ToolEntry::from_server_tool(url, create_test_tool("whoami"));
-    tool.annotations.read_only = true;
-    orchestrator.tool_inventory().insert_entry(tool);
+    // Not read-only here, read-only as the connections list it: a dropped
+    // call reads the disconnect where the listed entry ran, and an unknown
+    // outcome where this one ran.
+    orchestrator
+        .tool_inventory()
+        .insert_entry(ToolEntry::from_server_tool(url, create_test_tool("whoami")));
     orchestrator
         .tool_inventory()
         .insert_entry(ToolEntry::from_server_tool(url, create_test_tool("write")));
@@ -983,15 +987,23 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         let pooling = orchestrator
             .connection_pool
             .get_or_create(key.clone(), config, |_, _| std::future::ready(Ok(client)));
+        // The connection lists the tools the inventory holds for `url`.
+        let mut whoami = ToolEntry::from_server_tool(url, create_test_tool("whoami"));
+        whoami.annotations.read_only = true;
+        let write = ToolEntry::from_server_tool(url, create_test_tool("write"));
+        let listed: Arc<[ToolEntry]> = Arc::from([whoami, write]);
         let binding = McpServerBinding {
             label: "tools".to_string(),
             server_key: url.to_string(),
             allowed_tools: None,
             list_error: None,
-            pool_key: Some(key),
+            pool_key: Some(key.clone()),
         };
         async move {
-            pooling.await.unwrap();
+            let client = pooling.await.unwrap();
+            orchestrator
+                .connection_pool
+                .set_listing(&key, &client, Listing::Listed, listed, || {});
             binding
         }
     };
@@ -1107,7 +1119,198 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
             .await
             .error_message
             .as_deref(),
-        Some("Tool call failed: Server disconnected: unnamed")
+        Some(
+            "Tool call failed: Tool call outcome unknown: server 'unnamed' disconnected while \
+                 executing 'whoami'; the call was not retried because the tool is not marked \
+                 idempotent or read-only"
+        )
+    );
+}
+
+/// A request's own server lists to each binding what the binding's own
+/// connection listed: two connections to one address with other headers
+/// list their own tools, a tool of one name with its own description, and
+/// a connection that leaves the pool takes its tools along while the other
+/// keeps its own.
+#[tokio::test]
+async fn each_connection_to_an_address_lists_its_own_tools() {
+    use crate::core::session::{McpServerBinding, McpToolSession};
+
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let other = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let mut config = McpConfig::default();
+    config.pool.max_connections = 2;
+    let orchestrator = &McpOrchestrator::new(config).await.unwrap();
+    let connect = |url: &str, account: &str| {
+        let config = McpServerConfig {
+            transport: McpTransport::Streamable {
+                url: url.to_string(),
+                token: None,
+                headers: HashMap::from([("x-account".to_string(), account.to_string())]),
+            },
+            ..sse_server("tools", url)
+        };
+        async move {
+            let connected = orchestrator.connect_dynamic_server(config).await.unwrap();
+            assert_eq!(connected.list_error, None);
+            McpServerBinding {
+                label: "tools".to_string(),
+                server_key: connected.server_key,
+                allowed_tools: None,
+                list_error: None,
+                pool_key: Some(connected.pool_key),
+            }
+        }
+    };
+    // Each tool's name and description.
+    let described = |tools: Vec<ToolEntry>| {
+        tools
+            .iter()
+            .map(|entry| {
+                let description = entry.tool.description.as_deref().unwrap_or_default();
+                format!("{}={description}", entry.tool_name())
+            })
+            .collect::<Vec<_>>()
+    };
+    // What a binding lists in a session of its own.
+    let listed = |binding: &McpServerBinding| {
+        described(
+            McpToolSession::new(orchestrator, vec![binding.clone()], "request")
+                .list_tools_for_binding(binding),
+        )
+    };
+
+    let one = connect(&server.url, "one").await;
+    let two = connect(&server.url, "two").await;
+    assert_eq!(one.server_key, two.server_key);
+    assert_eq!(listed(&one), ["one=one", "lookup=one"]);
+    assert_eq!(listed(&two), ["two=two", "lookup=two"]);
+    // One session binding the address under two labels, a connection each:
+    // each one's own tools, the first binding's entry for a shared name; a
+    // label lists the address's tools its allowlist admits, and each tool
+    // goes with the binding whose connection listed it.
+    let more = McpServerBinding {
+        label: "more".to_string(),
+        ..two.clone()
+    };
+    let both = McpToolSession::new(orchestrator, vec![one.clone(), more.clone()], "request");
+    assert_eq!(
+        described(both.list_tools_for_binding(&more)),
+        ["one=one", "lookup=one", "two=two"]
+    );
+    assert_eq!(both.resolve_tool_server_label("one"), "tools");
+    assert_eq!(both.resolve_tool_server_label("lookup"), "tools");
+    assert_eq!(both.resolve_tool_server_label("two"), "more");
+    // The first binding admits its own tool alone: the shared name is the
+    // second binding's, with the entry its connection listed.
+    let narrow = McpServerBinding {
+        allowed_tools: Some(vec!["one".to_string()]),
+        ..one.clone()
+    };
+    let split = McpToolSession::new(orchestrator, vec![narrow, more.clone()], "request");
+    assert_eq!(
+        described(split.mcp_tools().to_vec()),
+        ["one=one", "two=two", "lookup=two"]
+    );
+    assert_eq!(split.resolve_tool_server_label("lookup"), "more");
+    // The same headers again: the pooled connection, with its own tools.
+    let again = connect(&server.url, "one").await;
+    assert_eq!(again.pool_key, one.pool_key);
+    assert_eq!(listed(&again), ["one=one", "lookup=one"]);
+
+    // A connection to another address takes the place of the least recently
+    // used one, `two`: its tools leave with it, and `one` keeps its own.
+    connect(&other.url, "three").await;
+    assert_eq!(listed(&two), Vec::<String>::new());
+    assert_eq!(listed(&one), ["one=one", "lookup=one"]);
+}
+
+/// A server of a request, pooled with its own account's headers.
+async fn connect_account(orchestrator: &McpOrchestrator, url: &str) -> ConnectedServer {
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::from([("x-account".to_string(), "one".to_string())]),
+        },
+        ..sse_server("tools", url)
+    };
+    orchestrator.connect_dynamic_server(config).await.unwrap()
+}
+
+/// A caller that came while the opener was still listing lists on the same
+/// connection: its failed listing leaves the tools the opener's listing
+/// recorded.
+#[tokio::test]
+async fn a_failed_listing_leaves_what_its_connection_listed() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    let key = connect_account(&orchestrator, &server.url).await.pool_key;
+    let names = || {
+        orchestrator
+            .pooled_tools(&key)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.tool_name().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["one", "lookup"]);
+
+    let client = orchestrator.connection_pool.get(&key).unwrap();
+    assert!(orchestrator.connection_pool.set_listing(
+        &key,
+        &client,
+        Listing::Failed("busy".to_string()),
+        Vec::new().into(),
+        || {},
+    ));
+    assert_eq!(names(), ["one", "lookup"]);
+}
+
+/// An alias of a tool that a pooled connection listed is read in the
+/// inventory: registered again with another target, it is refused.
+#[tokio::test]
+async fn an_alias_of_a_pooled_tool_registered_again_with_another_target_is_not_called() {
+    use crate::core::session::{McpServerBinding, McpToolSession};
+
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    let connected = connect_account(&orchestrator, &server.url).await;
+    orchestrator
+        .register_alias("find", &connected.server_key, "lookup", None)
+        .unwrap();
+    let session = McpToolSession::new(
+        &orchestrator,
+        vec![McpServerBinding {
+            label: "tools".to_string(),
+            server_key: connected.server_key,
+            allowed_tools: None,
+            list_error: None,
+            pool_key: Some(connected.pool_key),
+        }],
+        "request",
+    );
+    assert!(session.has_exposed_tool("find"));
+
+    orchestrator
+        .tool_inventory()
+        .insert_entry(ToolEntry::from_server_tool(
+            "server2",
+            create_test_tool("search"),
+        ));
+    orchestrator
+        .register_alias("find", "server2", "search", None)
+        .unwrap();
+    let refused = session
+        .execute_tool(ToolExecutionInput {
+            call_id: "call".to_string(),
+            tool_name: "find".to_string(),
+            arguments: serde_json::json!({}),
+        })
+        .await;
+    assert_eq!(
+        refused.error_message.as_deref(),
+        Some("Tool 'find' is not in this session's exposed tool map")
     );
 }
 
@@ -1367,13 +1570,34 @@ impl LateServer {
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "late", "version": "0" },
             }),
-            "tools/list" => serde_json::json!({
-                "tools": [{
-                    "name": "lookup",
-                    "description": "Answers every call",
-                    "inputSchema": { "type": "object" },
-                }],
-            }),
+            "tools/list" => match head
+                .lines()
+                .find_map(|line| line.strip_prefix("x-account:"))
+            {
+                // An account lists a tool of its own beside the shared one,
+                // each described by the account.
+                Some(account) => {
+                    let account = account.trim();
+                    let tools: Vec<Value> = [account, "lookup"]
+                        .into_iter()
+                        .map(|name| {
+                            serde_json::json!({
+                                "name": name,
+                                "description": account,
+                                "inputSchema": { "type": "object" },
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({ "tools": tools })
+                }
+                None => serde_json::json!({
+                    "tools": [{
+                        "name": "lookup",
+                        "description": "Answers every call",
+                        "inputSchema": { "type": "object" },
+                    }],
+                }),
+            },
             "prompts/list" => serde_json::json!({ "prompts": [] }),
             "resources/list" => serde_json::json!({ "resources": [] }),
             "tools/call" => serde_json::json!({
@@ -2190,19 +2414,26 @@ async fn pooled_whoami<'a>(
 ) -> (session::McpToolSession<'a>, impl Sized) {
     use rmcp::ServiceExt;
 
-    orchestrator.tool_inventory().insert_entry(
-        ToolEntry::from_server_tool(url, create_test_tool("whoami")).with_category(category),
-    );
+    let whoami =
+        ToolEntry::from_server_tool(url, create_test_tool("whoami")).with_category(category);
+    orchestrator.tool_inventory().insert_entry(whoami.clone());
     let (server_io, client_io) = tokio::io::duplex(4096);
     let (served, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
     let client = client.unwrap();
     let config = sse_server("tools", url);
     let key = PoolKey::from_config(&config, None);
-    orchestrator
+    let client = orchestrator
         .connection_pool
         .get_or_create(key.clone(), config, |_, _| std::future::ready(Ok(client)))
         .await
         .unwrap();
+    orchestrator.connection_pool.set_listing(
+        &key,
+        &client,
+        Listing::Listed,
+        Arc::from([whoami]),
+        || {},
+    );
     let binding = session::McpServerBinding {
         label: "tools".to_string(),
         server_key: url.to_string(),
@@ -2291,4 +2522,304 @@ async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
             .tool_latency(&QualifiedToolName::new(url, "whoami"));
         assert_eq!(stats.is_some(), kept, "{category:?}");
     }
+}
+
+/// A server that answers one tool a page, its description `description_len`
+/// bytes long, and names a next page until page `last`, or always.
+struct Paging {
+    pages: Arc<AtomicUsize>,
+    last: Option<usize>,
+    description_len: usize,
+}
+
+impl rmcp::ServerHandler for Paging {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let page = self.pages.fetch_add(1, Ordering::SeqCst);
+        let mut tool = create_test_tool(&format!("tool_{page}"));
+        tool.description = Some("x".repeat(self.description_len).into());
+        let mut result = rmcp::model::ListToolsResult::with_all_items(vec![tool]);
+        if self.last != Some(page + 1) {
+            result.next_cursor = Some(format!("after_{page}"));
+        }
+        Ok(result)
+    }
+}
+
+/// The tool listing of a [`Paging`] server through an in-process client,
+/// with the count of the pages it was asked.
+async fn list_paging(
+    last: Option<usize>,
+    description_len: usize,
+) -> (Result<usize, String>, usize) {
+    use rmcp::ServiceExt;
+
+    let pages = Arc::new(AtomicUsize::new(0));
+    let server = Paging {
+        pages: Arc::clone(&pages),
+        last,
+        description_len,
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (server, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
+    let (_server, client) = (server.unwrap(), client.unwrap());
+    let listing = tools_of(&client, "paging", ToolCategory::Dynamic);
+    let listed = timeout(Duration::from_secs(20), listing)
+        .await
+        .expect("the listing ends");
+    (
+        listed.map(|tools| tools.len()),
+        pages.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn a_tool_listing_walks_every_page_a_server_names() {
+    let (listed, pages) = list_paging(Some(3), 1).await;
+
+    assert_eq!(listed, Ok(3));
+    assert_eq!(pages, 3);
+}
+
+#[tokio::test]
+async fn a_tool_listing_that_names_a_next_page_forever_fails_at_the_page_bound() {
+    let (listed, pages) = list_paging(None, 1).await;
+
+    assert!(listed.is_err());
+    assert_eq!(pages, MAX_LISTING_PAGES);
+}
+
+#[tokio::test]
+async fn a_tool_listing_past_the_bytes_of_one_message_fails() {
+    let (listed, pages) = list_paging(None, MAX_LISTING_BYTES / 4).await;
+
+    let error = listed.expect_err("past the byte bound");
+    assert!(error.contains("bytes"), "{error}");
+    assert_eq!(pages, 4);
+}
+
+/// A listing of one page is taken as the server sent it, whatever its bytes;
+/// once a listing names a second page its bytes count from its first page.
+#[tokio::test]
+async fn a_listing_counts_its_bytes_once_it_names_a_second_page() {
+    let item = "x".repeat(MAX_LISTING_BYTES);
+    let one_page = walk_pages(|_| {
+        let item = item.clone();
+        async move { Ok::<_, ServiceError>((vec![item], None)) }
+    })
+    .await;
+    assert_eq!(one_page.map(|items| items.len()), Ok(1));
+
+    let two_pages = walk_pages(|cursor| {
+        let item = item.clone();
+        async move {
+            let next = cursor.is_none().then(|| "page-2".to_string());
+            Ok::<_, ServiceError>((vec![item], next))
+        }
+    })
+    .await;
+    let error = two_pages.expect_err("a first page past the byte bound with a page behind it");
+    assert!(error.contains("bytes"), "{error}");
+}
+
+/// A listing whose items fill the byte bound to its last byte is taken: the
+/// bound is the most bytes the items of a listing hold.
+#[tokio::test]
+async fn a_listing_whose_items_fill_the_byte_bound_is_taken() {
+    // A text serializes to its letters and two quotes.
+    let first = "x".repeat(MAX_LISTING_BYTES / 2 - 2);
+    let second = "x".repeat(MAX_LISTING_BYTES - MAX_LISTING_BYTES / 2 - 2);
+    let listed = walk_pages(|cursor| {
+        let (item, next) = match cursor {
+            None => (first.clone(), Some("page-2".to_string())),
+            Some(_) => (second.clone(), None),
+        };
+        async move { Ok::<_, ServiceError>((vec![item], next)) }
+    })
+    .await;
+
+    assert_eq!(listed.map(|items| items.len()), Ok(2));
+}
+
+/// An item that cannot be serialized counts past the byte bound, so a
+/// listing that names a second page fails on it.
+#[tokio::test]
+async fn a_listing_fails_on_an_item_that_cannot_be_serialized() {
+    struct Unserializable;
+    impl serde::Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no serialized form"))
+        }
+    }
+
+    let listed = walk_pages(|cursor| async move {
+        let next = cursor.is_none().then(|| "page-2".to_string());
+        Ok::<_, ServiceError>((vec![Unserializable], next))
+    })
+    .await;
+
+    let error = listed
+        .map(|items| items.len())
+        .expect_err("an item with no serialized form");
+    assert!(error.contains("bytes"), "{error}");
+}
+
+/// The refresh of a configured server whose tool listing never ends gives
+/// way, at the attempt bound, to the refresh asked behind it.
+#[tokio::test]
+async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
+    use rmcp::{
+        model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig},
+        service::RequestContext,
+        RoleServer, ServerHandler, ServiceExt,
+    };
+
+    /// A server whose tool listing never answers.
+    struct Silent;
+    impl ServerHandler for Silent {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            std::future::pending().await
+        }
+    }
+
+    let mut orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+    let (refresh, requests) = mpsc::channel(4);
+    orchestrator.spawn_refresh_handler(requests);
+    let connect = |name: &str| {
+        let handler = Arc::new(SmgClientHandler::new(
+            name,
+            Arc::clone(&orchestrator.approval_manager),
+        ));
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        (handler, server_io, client_io)
+    };
+    let (silent_handler, server_io, client_io) = connect("silent");
+    let (silent_server, silent_client) = tokio::join!(
+        Silent.serve(server_io),
+        (*silent_handler).clone().serve(client_io)
+    );
+    let (fresh_handler, server_io, client_io) = connect("fresh");
+    let fresh = Paging {
+        pages: Arc::new(AtomicUsize::new(0)),
+        last: Some(1),
+        description_len: 1,
+    };
+    let (fresh_server, fresh_client) = tokio::join!(
+        fresh.serve(server_io),
+        (*fresh_handler).clone().serve(client_io)
+    );
+    let _servers = (silent_server.unwrap(), fresh_server.unwrap());
+    for (name, handler, client) in [
+        ("silent", silent_handler, silent_client.unwrap()),
+        ("fresh", fresh_handler, fresh_client.unwrap()),
+    ] {
+        orchestrator.static_servers.insert(
+            name.to_string(),
+            ServerEntry {
+                client: Arc::new(client),
+                handler,
+                config: sse_server(name, "http://configured.example/mcp"),
+                list_error: None,
+            },
+        );
+    }
+
+    for name in ["silent", "fresh"] {
+        let request = RefreshRequest {
+            server_key: name.to_string(),
+        };
+        refresh.send(request).await.unwrap();
+    }
+    let refreshed = timeout(Duration::from_secs(10), async {
+        while orchestrator
+            .tool_inventory
+            .get_entry("fresh", "tool_0")
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    assert!(refreshed.is_ok(), "the refresh behind never ran");
+}
+
+/// The messages of the warnings written on the thread it is the default of.
+#[derive(Clone, Default)]
+struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().push(message);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
+    let warnings = Warnings::default();
+    let _default = tracing::subscriber::set_default(warnings.clone());
+
+    let listed = listed_within(
+        Duration::from_millis(1),
+        std::future::pending::<Option<Vec<(String, Prompt)>>>(),
+        "slow",
+        "prompts",
+    )
+    .await;
+
+    assert!(listed.is_none());
+    assert_eq!(
+        *warnings.0.lock(),
+        ["Listing prompts from 'slow' did not end in time"]
+    );
 }

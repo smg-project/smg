@@ -61,6 +61,83 @@ impl ResolvedResilience {
     }
 }
 
+/// The two status sets of a [`ResolvedResilience`] as bit tables of the
+/// codes below 1024, made with the worker that keeps them: a question of the
+/// outcome record tests a bit where a set hashes the code. A code from 1024
+/// up has no bit and is asked of its set. Workers whose tables are those of
+/// the default sets share one static pair; other workers keep theirs in a
+/// box.
+#[derive(Clone, Debug)]
+pub(crate) struct StatusTables(Option<Box<Tables>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tables {
+    retryable: [u64; 16],
+    capacity: [u64; 16],
+}
+
+/// The tables of the default sets, made at compile time.
+static DEFAULT_TABLES: Tables = Tables {
+    retryable: table_of(DEFAULT_RETRYABLE_STATUS_CODES),
+    capacity: table_of(DEFAULT_CAPACITY_STATUS_CODES),
+};
+
+impl StatusTables {
+    pub(crate) fn of(resilience: &ResolvedResilience) -> Self {
+        let tables = Tables {
+            retryable: set_table(&resilience.retryable_status_codes),
+            capacity: set_table(&resilience.capacity_status_codes),
+        };
+        Self((tables != DEFAULT_TABLES).then(|| Box::new(tables)))
+    }
+
+    fn tables(&self) -> &Tables {
+        self.0.as_deref().unwrap_or(&DEFAULT_TABLES)
+    }
+
+    /// Whether `status` is retryable; `None` for a code past the tables.
+    pub(crate) fn is_retryable(&self, status: u16) -> Option<bool> {
+        bit(&self.tables().retryable, status)
+    }
+
+    /// Whether `status` is capacity pushback; `None` for a code past the
+    /// tables.
+    pub(crate) fn is_capacity(&self, status: u16) -> Option<bool> {
+        bit(&self.tables().capacity, status)
+    }
+}
+
+const fn table_of(codes: &[u16]) -> [u64; 16] {
+    let mut table = [0; 16];
+    let mut i = 0;
+    while i < codes.len() {
+        table = with_bit(table, codes[i]);
+        i += 1;
+    }
+    table
+}
+
+fn set_table(codes: &HashSet<u16>) -> [u64; 16] {
+    codes
+        .iter()
+        .fold([0; 16], |table, &code| with_bit(table, code))
+}
+
+/// `table` with the bit of `code` set; a code from 1024 up has none.
+const fn with_bit(mut table: [u64; 16], code: u16) -> [u64; 16] {
+    let word = (code / 64) as usize;
+    if word < table.len() {
+        table[word] |= 1 << (code % 64);
+    }
+    table
+}
+
+fn bit(table: &[u64; 16], code: u16) -> Option<bool> {
+    table
+        .get(usize::from(code / 64))
+        .map(|word| (word >> (code % 64)) & 1 == 1)
+}
+
 /// Resolve per-worker resilience config by merging router defaults with worker overrides.
 pub fn resolve_resilience(
     base_retry: &RetryConfig,
@@ -155,6 +232,17 @@ pub fn resolve_resilience(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_tables_of_the_default_sets_are_shared() {
+        assert!(StatusTables::of(&ResolvedResilience::default()).0.is_none());
+
+        let resilience = ResolvedResilience {
+            capacity_status_codes: [429, 503].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(StatusTables::of(&resilience).0.is_some());
+    }
 
     #[test]
     fn test_default_resilience() {

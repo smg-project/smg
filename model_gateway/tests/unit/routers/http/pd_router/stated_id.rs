@@ -53,9 +53,9 @@ const CHAT_ANSWER: &str = r#"{"object":"chat.completion"}"#;
 
 /// What the scorer and the prefill's server said, in the order they said
 /// it.
-type Said = Arc<Mutex<Vec<String>>>;
+pub(super) type Said = Arc<Mutex<Vec<String>>>;
 
-fn say(said: &Said, word: impl Into<String>) {
+pub(super) fn say(said: &Said, word: impl Into<String>) {
     let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
     said.push(word.into());
 }
@@ -115,6 +115,17 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
         source.rid = true;
         binding.routing_key = Some(RoutingKeySpec::of(vec![source]));
     }
+    pair_router_under(document, Some(stages))
+}
+
+/// A pair router of a gateway that runs Grand Central under the supplied
+/// `document`, and the load monitor its engine reads. The gateway's own
+/// start checks the document and starts the engine, over `stages` or over
+/// the gateway's own table.
+pub(super) fn pair_router_under(
+    document: PolicySpec,
+    stages: Option<&StageRegistry>,
+) -> (PDRouter, WorkerMonitor) {
     let config = RouterConfig {
         mode: RoutingMode::PrefillDecode {
             prefill_urls: Vec::new(),
@@ -139,12 +150,12 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     );
     AppContextBuilder::start_engine_by_hand(
         &config,
-        Some(stages),
+        stages,
         &router.policy_registry,
         &router.worker_registry,
         &monitor,
     )
-    .expect("the table holds the stage the document names");
+    .expect("the gateway's own start takes the document");
     (router, monitor)
 }
 

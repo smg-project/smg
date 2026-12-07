@@ -24,6 +24,7 @@
 
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -679,7 +680,7 @@ struct EngineShared {
     /// Hands a request's events to the delivery task with their release time
     /// (the per-request overhead); unused when the overhead is zero.
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-    kv_replay: Mutex<VecDeque<common::KvEventBatch>>,
+    kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     prefix_cache: bool,
     block_size: u32,
     /// The engine's KV cache groups, for the prefix hit over the mirror.
@@ -692,13 +693,16 @@ struct EngineShared {
     /// (one bit per group index), so sibling engines and the admin API can
     /// read it without entering the actor: the fleet oracle ("which worker
     /// holds the most of this prompt") is a read over these.
-    cache_mirror: RwLock<HashMap<u64, u8>>,
+    cache_mirror: RwLock<KeyMap<u8>>,
     /// Fault hooks, switched on through the admin API.
     faults: Faults,
     /// Ends every open event stream when its value changes (the cut hook).
     cut_streams: watch::Sender<u64>,
     /// Wakes a paused actor.
     resume: Notify,
+    /// Wakes, at the resume, every answer the worker holds outside the actor
+    /// while the engine is paused ([`Engine::until_resumed`]).
+    resumed: Notify,
     /// The actor's last pass (or the dispatch onto an idle engine), in
     /// milliseconds on `output_clock`, and the requests it holds (running or
     /// queued): what a servicer's own bookkeeping knows about a frozen
@@ -933,7 +937,9 @@ pub(crate) struct CacheTruth {
 /// A batch as the publisher releases it to every transport.
 #[derive(Clone, Debug)]
 pub(crate) struct Published {
-    pub batch: common::KvEventBatch,
+    /// Shared with the replay buffer: a transport that needs its own copy
+    /// makes it.
+    pub batch: Arc<common::KvEventBatch>,
     /// The whole token span of each sparse cache-group store in `batch`, by
     /// event index: what the engine's `cache_full_blocks` writes as a
     /// masked group's `token_ids` (the step's full range) while the store's
@@ -1032,7 +1038,7 @@ const MAX_LOAD_LAG_MS: u64 = 60_000;
 /// prefix hit.
 #[derive(Default)]
 struct GlobalL3 {
-    tick_of: HashMap<u64, u64>,
+    tick_of: KeyMap<u64>,
     lru: BTreeSet<(u64, u64)>,
     tick: u64,
     /// Tokens restored from the tier, process-wide.
@@ -1247,10 +1253,11 @@ impl Engine {
             kv_cache_groups: params.kv_cache_groups.clone(),
             global_l3: params.prefix_cache && params.global_l3_blocks > 0,
             name,
-            cache_mirror: RwLock::new(HashMap::new()),
+            cache_mirror: RwLock::new(KeyMap::default()),
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
+            resumed: Notify::new(),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1493,6 +1500,22 @@ impl Engine {
     pub(crate) fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
+        self.shared.resumed.notify_waiters();
+    }
+
+    /// Returns once the engine is not paused: an answer the worker sends
+    /// without the actor (a scripted one) waits here, as a request queued on
+    /// the paused engine waits for its passes.
+    pub(crate) async fn until_resumed(&self) {
+        loop {
+            // Taken ahead of the read: a resume between the read and the
+            // wait still wakes it.
+            let resumed = self.shared.resumed.notified();
+            if !self.shared.faults.paused.load(Ordering::Relaxed) {
+                return;
+            }
+            resumed.await;
+        }
     }
 
     /// Answer every load poll of this engine with `status` instead of a
@@ -1817,25 +1840,30 @@ impl Engine {
     /// dedups any overlap by `sequence_number`).
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let replay: Vec<common::KvEventBatch> = {
+        // Handles to the batches past `start_seq` (the buffer runs in sequence
+        // order) are taken under its lock; the stream copies a batch only
+        // while another holder keeps it.
+        let replay: Vec<Arc<common::KvEventBatch>> = {
             let buf = self
                 .shared
                 .kv_replay
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            buf.iter()
-                .filter(|b| b.sequence_number > start_seq)
-                .cloned()
-                .collect()
+            let first = buf.partition_point(|b| b.sequence_number <= start_seq);
+            buf.range(first..).cloned().collect()
         };
-        let replay_stream = stream::iter(replay.into_iter().map(Ok));
+        let replay_stream = stream::iter(
+            replay
+                .into_iter()
+                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
+        );
         let live_stream = stream::unfold(live_rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     // A batch lost on the wire (drop hook) never reaches a live
                     // subscriber; it waits in the replay buffer.
                     Ok(item) if item.dropped => continue,
-                    Ok(item) => return Some((Ok(item.batch), rx)),
+                    Ok(item) => return Some((Ok(Arc::unwrap_or_clone(item.batch)), rx)),
                     // A lagged slow consumer leaves a gap; the gateway detects it
                     // and reconnects, replaying from the buffer. Skip and continue.
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1929,16 +1957,19 @@ async fn run(
         // The step's outputs become observable only after its simulated time,
         // plus the fixed per-request overhead when one is calibrated (every
         // event of a stream shifts by the same amount, so order is kept).
+        let mut sends = step.sends;
         if params.request_overhead_ms > 0.0 {
             let at = Instant::now() + Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = shared.deliver_tx.send((at, tx, ev));
             }
         } else {
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = tx.send(ev);
             }
         }
+        // The emptied vector goes back for the next pass to fill.
+        state.spare_sends = sends;
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -1969,13 +2000,20 @@ async fn run(
             });
         }
         if let Some(batch) = step.batch {
-            {
+            // One batch for the replay buffer and every transport. The buffer
+            // lets go of the batch it drops at its bound after the lock, as it
+            // may hold the last handle.
+            let batch = Arc::new(batch);
+            let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
-                buf.push_back(batch.clone());
+                buf.push_back(Arc::clone(&batch));
+                let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
-                    buf.pop_front();
+                    evicted = buf.pop_front();
                 }
-            }
+                evicted
+            };
+            drop(evicted);
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -2073,9 +2111,11 @@ fn handle_msg(
 ) {
     match msg {
         EngineMsg::Request(req, key_ids) => {
+            // The prompt is hashed once: the oracle reads its keys, the
+            // waiting request holds them.
+            let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
+            let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
             let oracle_tokens = if params.prefix_cache {
-                let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-                let keys = prompt_blocks(ids, params.block_size as usize).0;
                 let fleet_best = fleet_shared()
                     .iter()
                     .map(|e| e.match_prefix(&keys))
@@ -2116,7 +2156,7 @@ fn handle_msg(
             if state.is_idle() {
                 shared.note_output();
             }
-            state.enqueue_with_oracle(req, key_ids, params, oracle_tokens);
+            state.enqueue_with_oracle(req, key_ids, (keys, rolling_hash), params, oracle_tokens);
             shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         }
         EngineMsg::Abort(request_id) => {
@@ -2272,14 +2312,14 @@ struct Admitted {
 /// counts every physical block: referenced, idle-cached and anonymous.
 #[derive(Default)]
 struct BlockPool {
-    refs: HashMap<u64, u32>,
-    tick_of: HashMap<u64, u64>,
+    refs: KeyMap<u32>,
+    tick_of: KeyMap<u64>,
     free_lru: BTreeSet<(u64, u64)>,
     tick: u64,
     allocated: u64,
     /// The KV cache groups that stored each cached block, one bit per group
     /// index, so an eviction is published once per group as vLLM does.
-    groups: HashMap<u64, u8>,
+    groups: KeyMap<u8>,
 }
 
 impl BlockPool {
@@ -2423,7 +2463,7 @@ struct SchedulerState {
     /// `n` choices of one request share it), by the hash of the id: an abort
     /// of an id this engine holds nothing of reads neither list. Two ids of
     /// one hash share a count, which costs an abort a longer walk alone.
-    held_ids: HashMap<u64, usize>,
+    held_ids: KeyMap<usize>,
     pool: BlockPool,
     kv_seq: u64,
     kv_event_id: u64,
@@ -2438,6 +2478,10 @@ struct SchedulerState {
     /// The longest prompt any pass has run: the shapes the engine has built
     /// for (the cold-shape hook holds before a longer one).
     longest_run: u32,
+    /// The sends vector of the last pass, emptied and handed back by the
+    /// engine loop: the next pass fills it, so a pass that sends allocates
+    /// no new vector.
+    spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
 }
 
 /// The result of one pass.
@@ -2495,7 +2539,7 @@ impl SchedulerState {
         Self {
             running: Vec::new(),
             waiting: VecDeque::new(),
-            held_ids: HashMap::new(),
+            held_ids: KeyMap::default(),
             pool: BlockPool::default(),
             kv_seq: 0,
             kv_event_id: 0,
@@ -2505,6 +2549,7 @@ impl SchedulerState {
             preemptions: 0,
             reset_pending: false,
             longest_run: 0,
+            spare_sends: Vec::new(),
         }
     }
 
@@ -2548,7 +2593,7 @@ impl SchedulerState {
     }
 
     /// One entry of `request_id` left: it finished or its client went away.
-    fn forget(held_ids: &mut HashMap<u64, usize>, request_id: &str) {
+    fn forget(held_ids: &mut KeyMap<usize>, request_id: &str) {
         if let Entry::Occupied(mut held) = held_ids.entry(fnv_hash_str(request_id)) {
             *held.get_mut() -= 1;
             if *held.get() == 0 {
@@ -2635,22 +2680,31 @@ impl SchedulerState {
     /// Queue a request with no oracle information (tests).
     #[cfg(test)]
     fn enqueue(&mut self, req: NewRequest, p: &EngineParams) {
-        self.enqueue_with_oracle(req, None, p, 0);
+        self.enqueue_hashed(req, p, 0);
+    }
+
+    /// Hash the prompt, then queue the request with `oracle_tokens` (tests).
+    #[cfg(test)]
+    fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
+        let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
+        self.enqueue_with_oracle(req, None, (keys, rolling_hash), p, oracle_tokens);
     }
 
     /// Queue a request, recording the queued token-work it contributes, together
     /// with the fleet oracle's cached-token count at arrival (what the
-    /// best-informed router could have obtained).
+    /// best-informed router could have obtained). `blocks` are the block keys
+    /// and the rolling hash of the prompt (or of `key_ids` where given), as
+    /// [`prompt_blocks`] reads them.
     fn enqueue_with_oracle(
         &mut self,
         req: NewRequest,
         key_ids: Option<Vec<u32>>,
+        blocks: (Vec<u64>, u64),
         p: &EngineParams,
         oracle_tokens: u32,
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
-        let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-        let (keys, rolling_hash, _) = prompt_blocks(ids, p.block_size as usize);
+        let (keys, rolling_hash) = blocks;
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
         } else {
@@ -2738,7 +2792,7 @@ impl SchedulerState {
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
         let mut evicted: Vec<u64> = Vec::new();
-        let mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> = Vec::new();
+        let mut sends = std::mem::take(&mut self.spare_sends);
         let mut admitted: Vec<Admitted> = Vec::new();
         let bs = p.block_size.max(1);
 
@@ -3022,8 +3076,8 @@ impl SchedulerState {
         }
 
         // ---- 4. Completion: release references, emit the terminal event ----
-        let mut still = Vec::with_capacity(self.running.len());
-        for r in std::mem::take(&mut self.running) {
+        let mut running = std::mem::take(&mut self.running);
+        running.retain(|r| {
             if r.finished() || r.events.is_closed() {
                 if r.finished() {
                     sends.push((
@@ -3036,13 +3090,14 @@ impl SchedulerState {
                         },
                     ));
                 }
-                self.release(&r, p);
+                self.release(r, p);
                 Self::forget(&mut self.held_ids, &r.request_id);
+                false
             } else {
-                still.push(r);
+                true
             }
-        }
-        self.running = still;
+        });
+        self.running = running;
         debug_assert_eq!(
             self.held_ids.values().sum::<usize>(),
             self.in_flight(),
@@ -3183,7 +3238,7 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let (keys, rolling_hash, _) = prompt_blocks(
+        let (keys, rolling_hash) = prompt_blocks(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
         );
@@ -3241,16 +3296,21 @@ impl SchedulerState {
         let r = &mut self.running[idx];
         let start = r.computed as usize;
         let end = start + chunk as usize;
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         for pos in start..end {
             r.pending.push(r.seq_prompt[pos]);
             if r.pending.len() == bs {
                 let index = r.held.len();
                 let key = r.seq_keys[index];
-                let tokens = std::mem::take(&mut r.pending);
                 r.held.push(key);
                 if p.prefix_cache && self.pool.register(key) {
+                    let tokens = std::mem::take(&mut r.pending);
                     stored.push(Completed { index, key, tokens });
+                    if pos + 1 < end {
+                        r.pending.reserve(bs);
+                    }
+                } else {
+                    r.pending.clear();
                 }
             }
         }
@@ -3279,15 +3339,17 @@ impl SchedulerState {
         r.generated += 1;
         r.output_ids.push(token_id);
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
         if r.pending.len() == bs {
             let index = r.held.len();
             let key = r.rolling_hash;
-            let tokens = std::mem::take(&mut r.pending);
             r.held.push(key);
             if p.prefix_cache && self.pool.register(key) {
+                let tokens = std::mem::take(&mut r.pending);
                 stored.push(Completed { index, key, tokens });
+            } else {
+                r.pending.clear();
             }
         }
         let r = &mut self.running[idx];
@@ -3523,6 +3585,38 @@ fn fnv_hash_str(s: &str) -> u64 {
     h
 }
 
+/// A map keyed by an FNV digest (a block key, the hash of a request id),
+/// which is hashed already: [`KeyHasher`] only folds its high half down,
+/// since the map takes its bucket from the low bits.
+type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
+
+/// The hasher of [`KeyMap`].
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    // Keys are u64 digests and hash via `write_u64`; fold any other input
+    // through the FxHash multiply so the hasher stays total.
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        // FNV-1a's low bits see only the low bits of each byte, and the map
+        // takes its bucket from the low bits: fold the mixed high half down.
+        self.0 = key ^ (key >> 32);
+    }
+}
+
 /// The mask of a cached block without a recorded one: the main-attention
 /// group alone, at whatever index the engine publishes it, since it stores
 /// every block; nothing when the engine has no main group, since a window or
@@ -3602,22 +3696,23 @@ fn hit_over_groups(
 }
 
 /// Chunk `ids` into `block_size`-token blocks, returning each full block's
-/// cumulative-prefix content key, the rolling hash after all tokens, and the
-/// trailing partial block. The partial (< block_size) tail is never a block —
-/// matching real engines, which only cache full pages.
-fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64, Vec<u32>) {
-    let mut h = FNV_OFFSET;
-    let mut keys = Vec::new();
-    let mut pending = Vec::new();
-    for &t in ids {
-        h = fnv_step(h, t);
-        pending.push(t);
-        if block_size > 0 && pending.len() == block_size {
-            keys.push(h);
-            pending.clear();
-        }
+/// cumulative-prefix content key and the rolling hash after all tokens. The
+/// partial (< block_size) tail is never a block — matching real engines,
+/// which only cache full pages.
+fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
+    let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
+    if block_size == 0 {
+        return (Vec::new(), hash(FNV_OFFSET, ids));
     }
-    (keys, h, pending)
+    let blocks = ids.chunks_exact(block_size);
+    let tail = blocks.remainder();
+    let mut keys = Vec::with_capacity(ids.len() / block_size);
+    let mut h = FNV_OFFSET;
+    for block in blocks {
+        h = hash(h, block);
+        keys.push(h);
+    }
+    (keys, hash(h, tail))
 }
 
 /// The synthetic output ids: the draw takes one of `OUTPUT_ID_COUNT` ids
@@ -3982,6 +4077,29 @@ mod tests {
             (rate - own).abs() < 1e-6,
             "{rate} vs the pass's own {own}: the first pass's {first} expired by the end"
         );
+    }
+
+    #[test]
+    fn the_requests_that_go_on_stay_in_their_vector_in_order() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut events = Vec::new();
+        // With two requests behind b, a swap_remove of b would read a, d, c.
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8), ("d", 8)] {
+            let (r, rx) = req(id, vec![7; 8], max_new);
+            st.enqueue(r, &p);
+            events.push(rx);
+        }
+        st.step(&p);
+        let buffer = st.running.as_ptr();
+        st.step(&p);
+        assert_eq!(
+            st.running.as_ptr(),
+            buffer,
+            "the requests that go on stay in their vector"
+        );
+        let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
+        assert_eq!(ids, ["a", "c", "d"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
@@ -4943,7 +5061,7 @@ mod tests {
         let p = EngineParams::default();
         let mut st = SchedulerState::new();
         let (r1, rx1) = req("first", vec![9; 64], 1);
-        st.enqueue_with_oracle(r1, None, &p, 48);
+        st.enqueue_hashed(r1, &p, 48);
         let step = st.step(&p);
         assert_eq!(step.admitted.len(), 1);
         assert_eq!(step.admitted[0].prompt_tokens, 64);
@@ -4959,7 +5077,7 @@ mod tests {
         // The same prompt again: every block is cached, and the last one is
         // recomputed anyway (vLLM's rule), so 48 of 64 tokens are served.
         let (r2, rx2) = req("second", vec![9; 64], 1);
-        st.enqueue_with_oracle(r2, None, &p, 0);
+        st.enqueue_hashed(r2, &p, 0);
         let step = st.step(&p);
         let admitted = step
             .admitted
@@ -5039,7 +5157,7 @@ mod tests {
             admitted_later.is_empty(),
             "a queued request whose client left is never admitted: {admitted_later:?}"
         );
-        let (keys, _, _) = prompt_blocks(&second_prompt, p.block_size as usize);
+        let (keys, _) = prompt_blocks(&second_prompt, p.block_size as usize);
         assert_eq!(
             st.pool.match_prefix(&keys, &p),
             0,
@@ -5698,6 +5816,36 @@ mod tests {
         }
     }
 
+    /// Every block of a prompt of one repeated id shares the low bits of its
+    /// FNV digest, and a [`KeyMap`] takes its bucket from the low bits.
+    #[test]
+    fn the_block_keys_of_one_repeated_id_spread_over_the_buckets() {
+        let keys = prompt_blocks(&[42; 16 * 1024], 16).0;
+        let buckets: BTreeSet<u64> = keys
+            .iter()
+            .map(|&key| {
+                let mut hasher = KeyHasher::default();
+                hasher.write_u64(key);
+                hasher.finish() & 2047
+            })
+            .collect();
+        assert_eq!(keys.len(), 1024);
+        assert!(buckets.len() > 512, "{} of 2048 buckets", buckets.len());
+    }
+
+    #[test]
+    fn prompt_blocks_key_each_full_block_and_hash_the_partial_tail() {
+        let after = |tokens: &[u32]| tokens.iter().fold(FNV_OFFSET, |h, &t| fnv_step(h, t));
+        let ids = [7, 8, 9, 10, 11];
+        let keys = vec![after(&ids[..2]), after(&ids[..4])];
+        assert_eq!(prompt_blocks(&ids, 2), (keys.clone(), after(&ids)));
+        assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
+        assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
+        assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
+        // The keys are sized once, to the full blocks: no growth on the way.
+        assert_eq!(prompt_blocks(&ids, 2).0.capacity(), 2);
+    }
+
     #[test]
     fn prompt_blocks_emit_one_chained_stored_event() {
         let p = EngineParams {
@@ -5731,6 +5879,113 @@ mod tests {
         assert_eq!(stored[0].blocks.len(), 1, "only the third block is new");
         let second_key = Engine::block_keys(&(0..8).collect::<Vec<_>>(), 4)[1];
         assert_eq!(stored[0].parent_block_hash, Some(second_key as i64));
+    }
+
+    /// A filled block starts the next one empty: a stored block hands its
+    /// tokens on and leaves no room behind it (the next token makes the
+    /// room), and a block that is not stored is cleared in place, so a long
+    /// output keeps one block of room.
+    #[test]
+    fn a_filled_block_starts_the_next_one_empty() {
+        let on = EngineParams {
+            block_size: 4,
+            output_prefix: vec![50, 51, 52],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..6).collect(), 3);
+        st.enqueue(r, &on);
+        let batch = st.step(&on).batch.expect("the prompt block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(st.running[0].pending, vec![4, 5, 50]);
+        let batch = st
+            .step(&on)
+            .batch
+            .expect("the first output block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![4, 5, 50, 51]
+        );
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind a stored block"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..6).collect(), 9);
+        st.enqueue(r, &off);
+        for pass in 1..=8 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (4..8).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
+    }
+
+    /// A prompt chunk fills its blocks as the output does: behind a stored
+    /// block inside the chunk the room of the next block is taken at once,
+    /// behind the stored block that ends the chunk none is left, a block that
+    /// is not stored is cleared in place, and a chunk that starts on a part
+    /// block reserves only the rest of it, so a long prompt keeps one block of
+    /// room. Each prompt here is longer than its passes, so no output token
+    /// makes the room.
+    #[test]
+    fn a_prompt_chunk_keeps_one_block_of_room_and_none_behind_its_last_block() {
+        let on = EngineParams {
+            block_size: 8,
+            max_batched_tokens: 10,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..30).collect(), 1);
+        st.enqueue(r, &on);
+        st.step(&on);
+        assert_eq!(st.running[0].pending, vec![8, 9]);
+        let room = st.running[0].pending.capacity();
+        assert!(
+            (8..16).contains(&room),
+            "one block of room behind a stored block, not {room}"
+        );
+
+        let tight = EngineParams {
+            max_batched_tokens: 8,
+            ..on.clone()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("tight", (0..30).collect(), 1);
+        st.enqueue(r, &tight);
+        st.step(&tight);
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind the stored block that ends the chunk"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..30).collect(), 1);
+        st.enqueue(r, &off);
+        for pass in 1..=2 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (8..16).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
     }
 
     /// A hybrid engine's step stores one event per group, each naming the
@@ -6239,6 +6494,29 @@ mod tests {
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
     }
 
+    /// The replay buffer holds the published batch itself, not a copy.
+    #[tokio::test]
+    async fn a_published_batch_shares_its_events_with_its_replay_entry() {
+        let engine = live();
+        let mut published = engine.subscribe_published();
+        let _rx = submit(&engine, "a", vec![1; 64]);
+        let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+            .await
+            .expect("a published batch")
+            .expect("the stream stays open");
+        assert!(!item.batch.events.is_empty(), "the batch stores blocks");
+        let replay = engine
+            .shared
+            .kv_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = replay
+            .iter()
+            .find(|entry| entry.sequence_number == item.batch.sequence_number)
+            .expect("the batch waits in the replay buffer");
+        assert_eq!(entry.events.as_ptr(), item.batch.events.as_ptr());
+    }
+
     #[tokio::test]
     async fn duplicate_hook_publishes_a_batch_twice_and_keeps_one_for_replay() {
         let engine = live();
@@ -6474,7 +6752,11 @@ mod tests {
     async fn pause_freezes_the_engine_until_resume() {
         let engine = live();
         engine.pause();
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight when the
+        // silence is read after its first token.
+        let dispatched = Instant::now();
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
                 .await
@@ -6503,11 +6785,15 @@ mod tests {
         assert!(matches!(event, GenEvent::Token { .. }));
         assert!(!engine.fault_status().paused);
         tokio::task::yield_now().await;
+        // A pass after the resume stamped the silence: it reads at least the
+        // paused time under the time since the dispatch, however late the
+        // test thread reads it.
+        let silence = engine
+            .output_silence()
+            .expect("the request is still in flight");
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_millis(150)),
-            "a pass ran"
+            silence + Duration::from_millis(150) <= dispatched.elapsed(),
+            "a pass ran: {silence:?}"
         );
     }
 
@@ -6638,18 +6924,21 @@ mod tests {
         let engine = live();
         // A 16-token prompt runs before the hook is set: a shape run.
         let mut rx = submit(&engine, "short", vec![3; 16]);
-        assert!(first_token_after(&mut rx).await < Duration::from_millis(500));
+        first_token_after(&mut rx).await;
         drain(&mut rx).await;
-        engine.fault_cold_shape_ms(400);
-        assert_eq!(engine.fault_status().cold_shape_ms, 400);
+        // Where no hold may come the hook stands at 4 s, so a first token
+        // inside that shows none was paid; the holds themselves take 400 ms.
+        engine.fault_cold_shape_ms(4_000);
+        assert_eq!(engine.fault_status().cold_shape_ms, 4_000);
         // The same length again: no hold.
         let mut rx = submit(&engine, "short-again", vec![3; 16]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape run before the hook was set runs at once"
         );
         drain(&mut rx).await;
         // A longer prompt: the hold, with the engine silent on it meanwhile.
+        engine.fault_cold_shape_ms(400);
         let mut rx = submit(&engine, "long", vec![3; 64]);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let silence = engine.output_silence().expect("a request is in flight");
@@ -6664,12 +6953,14 @@ mod tests {
         );
         drain(&mut rx).await;
         // Once: another 64-token prompt runs at once; a longer one holds again.
+        engine.fault_cold_shape_ms(4_000);
         let mut rx = submit(&engine, "long-again", vec![3; 64]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape built once is built"
         );
         drain(&mut rx).await;
+        engine.fault_cold_shape_ms(400);
         let mut rx = submit(&engine, "longer", vec![3; 96]);
         assert!(
             first_token_after(&mut rx).await >= Duration::from_millis(400),
@@ -6684,7 +6975,9 @@ mod tests {
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
         assert_eq!(engine.output_silence(), None, "nothing in flight");
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight at the read.
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a token")
@@ -6692,10 +6985,8 @@ mod tests {
         assert!(matches!(first, GenEvent::Token { .. }));
         tokio::task::yield_now().await;
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_secs(1)),
-            "a running engine is never silent for long"
+            engine.output_silence().is_some(),
+            "the request is still in flight"
         );
         while let Some(event) = rx.recv().await {
             if matches!(event, GenEvent::Done { .. }) {
@@ -6762,14 +7053,13 @@ mod tests {
 
     #[tokio::test]
     async fn admission_hooks_hold_and_pace_requests_before_the_engine_sees_them() {
+        use futures::FutureExt;
+
         let engine = live();
-        // Neither hook set: a request is admitted at once.
-        let t0 = Instant::now();
-        engine.admit().await;
+        // Neither hook set: a request is admitted at once, on its first poll.
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait"
         );
         // The hold: every admission waits the delay.
         engine.fault_admit_delay_ms(150);
@@ -6796,12 +7086,9 @@ mod tests {
         assert_eq!((status.admit_delay_ms, status.admit_per_sec), (0, 10));
         // Cleared: at once again.
         engine.fault_admit_per_sec(0);
-        let t0 = Instant::now();
-        engine.admit().await;
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait once cleared"
         );
     }
 

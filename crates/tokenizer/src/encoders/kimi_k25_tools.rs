@@ -227,14 +227,18 @@ impl SchemaRegistry {
         }
     }
 
-    fn resolve_ref(&mut self, reference: &str) -> Option<Value> {
+    /// What `reference` names, read in place: `Some(true)` for the root schema
+    /// (`#`) or a definition that holds `"$self_ref": true`, `Some(false)` for
+    /// any other definition, `None` for a reference that names nothing or has
+    /// another form (the schema is then marked unsupported).
+    fn resolve_ref(&mut self, reference: &str) -> Option<bool> {
         if reference == "#" {
             self.has_self_ref = true;
-            return Some(serde_json::json!({"$self_ref": true}));
+            return Some(true);
         }
         if let Some(name) = reference.strip_prefix("#/$defs/") {
-            match self.definitions.get(name).cloned() {
-                Some(v) => return Some(v),
+            match self.definitions.get(name) {
+                Some(v) => return Some(v.get("$self_ref").and_then(Value::as_bool) == Some(true)),
                 // Upstream: `raise ValueError(f"Reference not found: {ref}")`.
                 None => {
                     self.unsupported = true;
@@ -426,6 +430,20 @@ enum AdditionalProperties {
     Schema(Box<ParameterType>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The required names this thread compared to tell whether a property is
+    /// required: the work a unit test counts, with the harness running each
+    /// test on a thread of its own.
+    static REQUIRED_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one required name compared to a property's name.
+#[cfg(test)]
+fn count_required_compared() {
+    REQUIRED_COMPARED.with(|count| count.set(count.get() + 1));
+}
+
 impl ParameterTypeObject {
     fn parse(schema: &Value, registry: &mut SchemaRegistry) -> Self {
         let base = BaseType::from_extra_props(schema, &[]);
@@ -443,18 +461,27 @@ impl ParameterTypeObject {
         };
 
         let props_map = schema.get("properties").and_then(Value::as_object);
-        let required: Vec<&str> = schema
+        // Sorted and made unique, so each property is one search of the names.
+        let mut required: Vec<&str> = schema
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        required.sort_unstable();
+        required.dedup();
 
         let properties: Vec<Parameter> = props_map
             .map(|props| {
                 props
                     .iter()
                     .map(|(name, prop_schema)| {
-                        let optional = !required.contains(&name.as_str());
+                        let optional = required
+                            .binary_search_by(|held| {
+                                #[cfg(test)]
+                                count_required_compared();
+                                held.cmp(&name.as_str())
+                            })
+                            .is_err();
                         let default = prop_schema.get("default").cloned();
                         let typ = parse_parameter_type(prop_schema, registry);
                         Parameter {
@@ -649,12 +676,9 @@ impl ParameterTypeUnion {
 impl ParameterTypeRef {
     fn parse(schema: &Value, registry: &mut SchemaRegistry) -> Self {
         let reference = schema.get("$ref").and_then(Value::as_str).unwrap_or("");
-        let resolved = registry.resolve_ref(reference);
-        let ref_name = match resolved {
-            Some(ref v) if v.get("$self_ref").and_then(Value::as_bool) == Some(true) => {
-                "parameters".to_string()
-            }
-            Some(_) => reference.rsplit('/').next().unwrap_or("").to_string(),
+        let ref_name = match registry.resolve_ref(reference) {
+            Some(true) => "parameters".to_string(),
+            Some(false) => reference.rsplit('/').next().unwrap_or("").to_string(),
             None => "any".to_string(),
         };
         Self {
@@ -758,5 +782,45 @@ fn json_inline(v: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Null => "null".to_string(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use serde_json::{json, Map};
+
+    use super::*;
+
+    /// The required names compared while one tool of `parameters` is
+    /// encoded, and the TypeScript text.
+    fn required_compared_by(parameters: Value) -> (usize, String) {
+        let tools =
+            [json!({"type": "function", "function": {"name": "f", "parameters": parameters}})];
+        let before = REQUIRED_COMPARED.with(Cell::get);
+        let text = encode_tools_to_typescript(&tools).expect("a TypeScript text");
+        (REQUIRED_COMPARED.with(Cell::get) - before, text)
+    }
+
+    /// Each property of an object is one search of its required names, each
+    /// name held once, however long the list and however often it repeats a
+    /// name.
+    #[test]
+    fn a_property_searches_the_required_names_held_once_each() {
+        for (size, search) in [(256, 9), (1024, 11), (4096, 13)] {
+            let properties: Map<String, Value> = (0..size)
+                .map(|at| (format!("k{at}"), json!({"type": "string"})))
+                .collect();
+            let required: Vec<String> = (0..2 * size).map(|at| format!("k{}", at % size)).collect();
+            let (compared, text) = required_compared_by(
+                json!({"type": "object", "properties": properties, "required": required}),
+            );
+            assert!(text.contains(&format!("  k{}: string", size - 1)), "{text}");
+            assert!(
+                compared <= size * search,
+                "{size} properties compared {compared} required names"
+            );
+        }
     }
 }

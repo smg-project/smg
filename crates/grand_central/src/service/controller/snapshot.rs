@@ -1,18 +1,23 @@
 //! The operators' snapshot (design 5.1 and 8): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves eight slices: the worker rows, their
-//! health, their load reports, the leases in flight, the spec's status,
-//! the gateways, the cache index's summary, and where the sessions a call
-//! asks are pinned.
+//! snapshot carries. This build serves the contract's nine slices: the
+//! worker rows, their health, their load reports, the leases in flight,
+//! the spec's status, the plugins, the gateways, the cache index's
+//! summary, and where the sessions a call asks are pinned.
 //!
-//! **A slice asked for and not served is refused by its name, never
-//! answered empty.** An empty slice reads as a controller that holds
-//! nothing of the kind. A request that names no slice asks for every one,
-//! so it is refused too until every slice is served.
+//! **A request that names no slice asks for every one.** The sessions
+//! slice tells the keys a call states, so such a request is told the keys
+//! it states, and no session row where it states none. A slice this
+//! replica cannot tell is refused by its name, never answered empty: an
+//! empty slice reads as a controller that holds nothing of the kind. So
+//! a request that names no slice is refused where one that names that
+//! slice is: by a controller with no spec source, for the spec's status,
+//! and by a standby, for its leader's own state.
 //!
-//! **A standby that is synced with its leader's log serves three slices**:
-//! the worker rows, the spec's status and the cache index's summary. The
-//! rows and the status are its leader's, as the log told them, and the
+//! **A standby that is synced with its leader's log serves four slices**:
+//! the worker rows, the spec's status, the plugins and the cache index's
+//! summary. The rows and the status are its leader's, as the log told
+//! them. The plugins are the ones its own catalog was handed, and the
 //! summary is of its own tables. The other five are its leader's own
 //! state, which no entry of the log carries: a request that names one is
 //! refused whole, by the slices' names
@@ -89,6 +94,23 @@
 //! carries a presence row. On a standby the leases and the gateways do not
 //! ride along either.
 //!
+//! **The plugins slice tells each plugin this replica's catalog was
+//! handed** ([`plugin_rows`]): its name, the digest of the bytes it was
+//! loaded from, what stands of it, its traps, its budget hits, its
+//! declines and whether its breaker is open. The rows come in the order
+//! the host handed the plugins over, which stands while the process does,
+//! and `limit` keeps the first of that order. A sixteenth of a page's
+//! bytes bounds the slice ([`PLUGINS_BYTES`]). Models name no plugin: the
+//! slice tells every plugin whatever models are asked.
+//!
+//! The stock controller hands its catalog no plugin, so its slice is
+//! empty, and that is true of it. A row's `state` is empty in this build:
+//! a plugin can be asked for no dump yet.
+//!
+//! The plugins are this replica's own, a standby's too: each replica
+//! loads its own, and a row's counts are of the decisions this replica
+//! made. The read takes no lock and waits for no decision ([`Shown`]).
+//!
 //! **The cache index's summary is five counts and no row**
 //! ([`kv_summary`]): the indexes the workers' cache events write, their
 //! rows, their blocks, and how many rows are live or resyncing. With models
@@ -100,9 +122,10 @@
 //! **The sessions slice tells where the keys a call asks are pinned**
 //! ([`session_rows`]), and never the table, which holds up to 4,194,304
 //! keys. A call asks [`SESSION_KEYS`] keys at most, each a session's value
-//! (`session_keys`). The slice asked with no key is refused by that
-//! field's name, and so are keys stated with the slice not asked: an empty
-//! slice would read as a controller that holds no pin.
+//! (`session_keys`). The slice named with no key is refused by that
+//! field's name, and so are keys stated beside other slices' names: an
+//! empty slice would read as a controller that holds no pin. A request
+//! that names no slice asks this one by the keys it states.
 //!
 //! A key tells one row for each pin a decision at the take finds: its
 //! preferred worker first, its failover behind it. A key the table does
@@ -122,7 +145,7 @@
 //!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
-//! ([`Feed::rows_at_head`](super::watch_workers::Feed::rows_at_head)).
+//! ([`Feed::rows_at_head`](super::workers::watch_workers::Feed::rows_at_head)).
 //! Where another call is let in or a watch is open, the first read at a
 //! place cuts every row from the worker objects and keeps the copy, and
 //! each read that starts there shares it: calls that come together take the
@@ -233,9 +256,9 @@ use tonic::Status;
 use super::{
     decide::Streams,
     gateways::{Gateways, Seen},
-    generations::Generations,
-    watch_workers::Readers,
+    policy::generations::Generations,
     wire,
+    workers::watch_workers::Readers,
 };
 use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
@@ -244,7 +267,7 @@ use crate::{
         view::{Health, Session, SignalSource, WorkerId},
     },
     load::load_row,
-    plugins::grpc::view,
+    plugins::{grpc::view, shared::Shown},
     service::proto::{self, snapshot_request::Slice},
     store::{memory::SideOnFile, GatewayId, MemoryStore},
     worker_host::{Members, Objects},
@@ -289,32 +312,23 @@ const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
 
 /// The bytes the gateway rows of one answer measure at most: a quarter of
 /// a page's. A page of worker rows with their health and their loads is
-/// 2 MiB, the leases 1 MiB and the gateways 512 KiB. That leaves 512 KiB
-/// of a frame's 4 MiB to the spec's status, the session rows, the header
-/// and a first worker row past its page.
+/// 2 MiB, the leases 1 MiB, the gateways 512 KiB and the plugins 128 KiB
+/// ([`PLUGINS_BYTES`]). That leaves 384 KiB of a frame's 4 MiB to the
+/// spec's status, the session rows, the header and a first worker row
+/// past its page.
 const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
+
+/// The bytes the plugin rows of one answer measure at most: a sixteenth
+/// of a page's, 128 KiB. A row measures 182 bytes under a name of 63
+/// bytes with every number at its widest: 720 such rows are under the
+/// bound. No rule bounds a plugin's name, so the bound is of bytes and
+/// cuts whatever a name measures.
+const PLUGINS_BYTES: usize = snapshot::PAGE_BYTES / 16;
 
 /// The session keys one call asks at most. A key tells two rows at most,
 /// and a row measures 30 bytes at its largest: the rows of a call are
 /// under 8 KiB.
 pub(crate) const SESSION_KEYS: usize = 128;
-
-/// Whether this build serves `slice`: the worker rows, their health, their
-/// load reports, the sessions a call asks, the leases in flight, the
-/// spec's status, the gateways and the cache index's summary.
-const fn served(slice: Slice) -> bool {
-    matches!(
-        slice,
-        Slice::Workers
-            | Slice::Health
-            | Slice::Loads
-            | Slice::Sessions
-            | Slice::Leases
-            | Slice::Spec
-            | Slice::KvIndex
-            | Slice::Gateways
-    )
-}
 
 /// Whether `slice` tells a leader's own state, which no entry of the log
 /// carries: the workers' health, their load reports, the sessions' pins,
@@ -372,11 +386,13 @@ pub(crate) struct SnapshotQuery {
     loads: bool,
     leases: bool,
     spec: bool,
+    plugins: bool,
     gateways: bool,
     kv_index: bool,
     /// The keys asked of the sessions slice, each once and in the
-    /// request's order. None where the slice is not asked: the slice asked
-    /// with no key is refused ([`session_keys`]).
+    /// request's order. None where the slice is not asked: the slice named
+    /// with no key is refused ([`session_keys`]), and a request that names
+    /// no slice asks it by the keys it states ([`asked`]).
     sessions: Vec<Session>,
     rows: WorkerRowsQuery,
 }
@@ -413,18 +429,22 @@ impl SnapshotQuery {
         Ok(())
     }
 
-    /// Whether this request asks `slice`, of the slices this build serves.
+    /// Whether this request asks `slice`. The match names every slice of
+    /// the contract: one the contract gains does not build here until its
+    /// step says how a request asks it, so none is answered empty in
+    /// silence.
     const fn asks(&self, slice: Slice) -> bool {
         match slice {
+            Slice::Unspecified => false,
             Slice::Workers => self.workers,
             Slice::Health => self.health,
             Slice::Loads => self.loads,
             Slice::Sessions => !self.sessions.is_empty(),
             Slice::Leases => self.leases,
             Slice::Spec => self.spec,
+            Slice::Plugins => self.plugins,
             Slice::KvIndex => self.kv_index,
             Slice::Gateways => self.gateways,
-            _ => false,
         }
     }
 
@@ -437,7 +457,7 @@ impl SnapshotQuery {
         (!own.is_empty()).then(|| {
             format!(
                 "slices: a standby does not serve its leader's own state ({own}): it serves {}",
-                names(|slice| served(slice) && !leaders_own(slice))
+                names(|slice| !leaders_own(slice))
             )
         })
     }
@@ -445,8 +465,9 @@ impl SnapshotQuery {
 
 /// The keys `stated` ask of the sessions slice, each once and in their
 /// order, or the refusal by the field's name: the caller's error.
-/// `sliced` says whether the request asks the slice. The slice asked with
-/// no key is refused, and so are keys stated with the slice not asked: no
+/// `sliced` says whether the request asks the slice: it names it, or it
+/// names no slice and states a key ([`asked`]). The slice named with no
+/// key is refused, and so are keys stated beside other slices' names: no
 /// other slice reads them, and an answer with no session row would read
 /// as a controller that holds no pin. A call asks [`SESSION_KEYS`] keys at
 /// most, and 0 is no session's value.
@@ -480,10 +501,11 @@ fn session_keys(stated: &[u64], sliced: bool) -> Result<Vec<Session>, Status> {
 
 /// What `request` asks for, or the refusal of a field by its name, the
 /// fields in the contract's order. A number that names no slice is the
-/// caller's error. A slice this build does not serve, and identifiers in
-/// clear, are this build's: `UNIMPLEMENTED`. The models are held to a
-/// watch's bounds: the list is read at each row. The session keys come
-/// last ([`session_keys`]).
+/// caller's error. No slice named is every slice, and the sessions slice
+/// by the keys the request states: it is not asked where none is stated.
+/// Identifiers in clear are this build's: `UNIMPLEMENTED`. The models are
+/// held to a watch's bounds: the list is read at each row. The session
+/// keys come last ([`session_keys`]).
 pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, Status> {
     let mut named = 0;
     for &number in &request.slices {
@@ -496,21 +518,11 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
             }
         }
     }
-    let every = request.slices.is_empty();
-    if every {
+    if request.slices.is_empty() {
         named = SLICES.into_iter().fold(0, |set, slice| set | bit(slice));
-    }
-    let unserved = names(|slice| named & bit(slice) != 0 && !served(slice));
-    if !unserved.is_empty() {
-        let none = if every {
-            "none named is every slice, and "
-        } else {
-            ""
-        };
-        return Err(Status::unimplemented(format!(
-            "slices: {none}this build does not serve {unserved}: it serves {}",
-            names(served)
-        )));
+        if request.session_keys.is_empty() {
+            named &= !bit(Slice::Sessions);
+        }
     }
     if let Some(why) = WorkerRowsQuery::refused(&request.models) {
         return Err(Status::invalid_argument(format!("models: {why}")));
@@ -526,6 +538,7 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
         loads: named & bit(Slice::Loads) != 0,
         leases: named & bit(Slice::Leases) != 0,
         spec: named & bit(Slice::Spec) != 0,
+        plugins: named & bit(Slice::Plugins) != 0,
         gateways: named & bit(Slice::Gateways) != 0,
         kv_index: named & bit(Slice::KvIndex) != 0,
         sessions,
@@ -576,7 +589,8 @@ pub(crate) fn read(
 /// read. The leases are read first ([`lease_rows`]), and the gateways last
 /// ([`gateway_rows`]): they read no worker row. The cache index is summed
 /// behind them ([`kv_summary`]), and reads no worker row either. Nor do the
-/// sessions, read behind the gateways ([`session_rows`]).
+/// sessions, read behind the gateways ([`session_rows`]), and the plugins,
+/// read off the catalog the generations validate over ([`plugin_rows`]).
 ///
 /// The spec slice of a controller with no spec source is refused ahead of
 /// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
@@ -621,6 +635,11 @@ pub(crate) fn taken(
         Default::default()
     };
     let (sessions, short) = session_rows(asked, held, now);
+    let (plugins, lost) = if asked.plugins {
+        plugin_rows(asked, generations.catalog().plugins_shown())
+    } else {
+        Default::default()
+    };
     Ok(proto::Snapshot {
         term,
         generation: spec
@@ -633,9 +652,10 @@ pub(crate) fn taken(
         sessions,
         leases,
         spec,
+        plugins,
         gateways,
         kv_index: asked.kv_index.then(|| kv_summary(asked, held)),
-        truncated: truncated || cut || shed || short,
+        truncated: truncated || cut || shed || short || lost,
         ..proto::Snapshot::default()
     })
 }
@@ -794,6 +814,59 @@ fn gateway_row(
         protocol: seen.protocol,
         gateway_id: seen.subject,
         zone: seen.zone,
+    }
+}
+
+/// The rows of the plugins slice: each plugin of `shown`, in its order,
+/// which is the order their host handed them to this replica's catalog
+/// ([`StageRegistry::plugins_shown`]). They are the caller's limit of them
+/// at most, and they stop short of [`PLUGINS_BYTES`] whatever a name
+/// measures. Whether a bound left a plugin out comes with them. Models
+/// name no plugin.
+///
+/// No lock is taken and no decision waits: a row is read off its plugin's
+/// atomic counters ([`Shown`]).
+///
+/// [`StageRegistry::plugins_shown`]: crate::stages::registry::StageRegistry::plugins_shown
+fn plugin_rows<'a>(
+    asked: &SnapshotQuery,
+    shown: impl Iterator<Item = (&'a str, Option<Shown>)>,
+) -> (Vec<proto::PluginState>, bool) {
+    let mut rows = Vec::new();
+    let mut bytes = 0_usize;
+    for (name, shown) in shown {
+        if rows.len() == asked.rows.limit {
+            return (rows, true);
+        }
+        let row = plugin_row(name, shown);
+        bytes = bytes.saturating_add(message::encoded_len(11, &row));
+        if bytes > PLUGINS_BYTES {
+            return (rows, true);
+        }
+        rows.push(row);
+    }
+    (rows, false)
+}
+
+/// A plugin as the plugins slice tells it: its name in clear, and what it
+/// shows an operator at the take. The digest is written as the spec's is,
+/// and reads empty of a plugin that was handed no bytes. `state` is empty
+/// and `state_truncated` false: this build asks a plugin for no dump. A
+/// plugin that shows nothing is told by its name alone
+/// ([`plugins::shown`](crate::plugins::shown)).
+fn plugin_row(name: &str, shown: Option<Shown>) -> proto::PluginState {
+    let shown = shown.unwrap_or_default();
+    proto::PluginState {
+        plugin: name.to_owned(),
+        digest: shown
+            .digest
+            .map_or_else(String::new, |digest| digest.to_string()),
+        instances: shown.instances,
+        traps: shown.traps,
+        budget_hits: shown.budget_hits,
+        declines: shown.declines,
+        breaker_open: shown.breaker_open,
+        ..proto::PluginState::default()
     }
 }
 

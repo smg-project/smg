@@ -6,7 +6,7 @@
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{BindingAdmission, DecodePick, PolicySpec},
+    document::{DecodePick, PolicySpec},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -19,6 +19,7 @@ use crate::{
     middleware::scheduler::{Class, StaticTenantPolicyResolver},
     routers::common::{
         place_request::callers::{asking, OWN_TENANT},
+        placement::hold::{limited_spec, until},
         snapshot::WorkerMonitor,
     },
 };
@@ -58,6 +59,16 @@ fn pair_router_beside(
     canary: Option<(&str, Value)>,
     beside_a_match: bool,
 ) -> (PDRouter, WorkerMonitor) {
+    let document = pair_document(decode, canary, beside_a_match);
+    pair_router_started(&pair_config(document, false), stages)
+}
+
+/// The document of [`pair_router_beside`].
+fn pair_document(
+    decode: DecodePick,
+    canary: Option<(&str, Value)>,
+    beside_a_match: bool,
+) -> PolicySpec {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
@@ -78,7 +89,7 @@ fn pair_router_beside(
         document.bindings.insert(0, long);
     }
     document.plans.pd_pair.decode = decode;
-    pair_router_started(&pair_config(document, false), stages)
+    document
 }
 
 /// The configuration of a pair gateway that runs Grand Central under
@@ -731,6 +742,55 @@ async fn a_pairs_canary_beside_a_match_is_the_canarys_at_both_decisions() {
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
+/// A gateway's start takes two decode profiles beside a pair's canary, in
+/// a document that matches on a fact of the request. A binding of the long
+/// prompts stands ahead of the chat's own and names a decode profile of
+/// its own, a twin of the stock one. Each binding names the one canary of
+/// every pair. The chat's pair is its binding's canary's at both of its
+/// decisions: the scorer that the canary's decode profile alone names is
+/// asked at the pair's first decision, and again behind the prefill's
+/// answer.
+#[tokio::test]
+async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-d".into(), twin);
+        let long = &mut document.bindings[0].profiles;
+        long.insert("decode".to_owned(), "long-d".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+/// A canary's pair is asked for its decode again by the canary of its own
+/// binding, where a fact of the request chooses the canary's decode
+/// profile. A binding of the long prompts stands ahead of the chat's own,
+/// and each names a canary of every pair. The long prompts' canary names a
+/// twin of the stock decode profile, and the chat's own names the profile
+/// the case's scorer ranks. The chat's pair is its own binding's canary's
+/// at both of its decisions: the scorer is asked at the pair's first
+/// decision, and again behind the prefill's answer.
+#[tokio::test]
+async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-next".into(), twin);
+        let long = document.bindings[0].canary.as_mut();
+        let long = &mut long.expect("the long prompts' canary").profiles;
+        long.insert("decode".to_owned(), "long-next".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
 // ---- the ask keeps the shape the two sides were built for ----------------------------------
 
 /// A pair goes out prefill first under a document that picks its decode
@@ -1010,29 +1070,13 @@ fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
-    let limits = json!({
-        "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
-    });
-    let limits = serde_json::from_value(limits).expect("an admission");
-    document.admissions.insert("batch".into(), limits);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".into()));
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let document = limited_spec(document, limits);
     let stages = StageRegistry::builtin();
     let (mut router, monitor) = pair_router_started(&pair_config(document, false), &stages);
     let admission = Arc::new(PrefillAdmission::new(1, 1, PENDING_ANSWER));
     router.prefill_admission = Some(Arc::clone(&admission));
     (router, monitor, admission)
-}
-
-/// Waits until `reached` says so, ten seconds at the most.
-async fn until(what: &str, mut reached: impl FnMut() -> bool) {
-    let waits = async {
-        while !reached() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    };
-    let bound = std::time::Duration::from_secs(10);
-    assert!(tokio::time::timeout(bound, waits).await.is_ok(), "{what}");
 }
 
 /// A chat that waits for a prefill's slot under a limit in `enforce` is

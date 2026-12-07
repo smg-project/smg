@@ -97,11 +97,19 @@
 //! guard is held while its holders are named, and let go ahead of the
 //! pass's test of them and of the decision.
 //!
+//! One decision takes a lock of another module inside the naming: a held
+//! request that its admission's load limits size by its estimate takes its
+//! admission step there (`deepest`, the module `hold`), and that step may
+//! take the lock of the file of tickets. It is taken under no lock of
+//! this module, by the paragraph above, and the file takes none of these.
+//!
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    fmt, mem,
+    fmt,
+    hash::BuildHasher,
+    mem,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -116,7 +124,7 @@ use kv_index::{
     GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
 
 use crate::{
@@ -125,11 +133,11 @@ use crate::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
-        framework::NamedBy,
+        framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
+            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
             Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
@@ -157,6 +165,22 @@ const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
 
 /// The stream the cut of the warming rows is drawn from.
 const WARMING_STREAM: u64 = 0xa54f_f53a_5f1d_36f1;
+
+/// The stream a naming's second read is drawn from ([`Table::name_kept`]),
+/// apart from the holders' own: the second read draws other rows of the
+/// depth its cap cuts, and asks one depth's holders in an order of its own.
+const SECOND_READ_STREAM: u64 = 0x510e_527f_ade6_82d1;
+
+/// How many caps of holders a naming reads once more, where the pass
+/// refuses every holder of a full cap. With the first naming five caps of
+/// holders are asked at most, and past them the first naming stands.
+const MORE_CAPS: usize = 4;
+
+/// The place of `key`, a holder's number or its row, in the order a second
+/// read asks the holders of one depth: a value of `seed`'s stream for it.
+fn drawn(seed: u64, key: u32) -> u64 {
+    Draw::new(seed ^ u64::from(key)).next_u64()
+}
 
 /// A value under `under` from the draw's stream.
 fn below(draw: &mut Draw, under: u32) -> u32 {
@@ -1449,9 +1473,10 @@ struct Table {
     /// counted by for a request its host counted with none
     /// ([`Self::blocks_of`]).
     block: u32,
-    /// The list's workers by the fingerprint of their address, each with
-    /// its row: where a worker a tree or a placement map names stands.
-    /// Empty where the host lends the list neither.
+    /// The list's workers by the word of their address
+    /// ([`address_word`]), each with its row: where a worker a tree or a
+    /// placement map names stands. Empty where the host lends the list
+    /// neither.
     by_address: Box<[(u64, u32)]>,
     /// The list's workers by id, each with its row: where a worker of the
     /// record stands. Empty where the list keeps no record.
@@ -1514,12 +1539,49 @@ fn tokens_behind(
     }
 }
 
-/// A list's workers by the fingerprint of their address, each with its row,
-/// ascending: where a worker stands that a tree or a placement map names by
-/// its address ([`Table::rows_at`]).
+/// The match of a lent token tree as a decision's rows state it
+/// ([`TreeMatch`]), of the two counts [`tokens_behind`] answers. A key of
+/// token ids states them as they are. Under a unit, a request hashed by
+/// its text was named by its windows, a page each, and a page stood for
+/// the window's bytes at the crate's bytes a token: its counts are stated
+/// in bytes again ([`units_within`]), in whole windows. The kind is read
+/// under a unit alone, which no key of token ids states.
+///
+/// The unit is asked first, as [`tokens_behind`] asks it, and each arm
+/// narrows its own counts: a key that states none is answered on that one
+/// test.
+#[inline]
+fn stated_by(key: &TokenKey<'_>, kind: HashKind, matched: usize, of: usize) -> TreeMatch {
+    match key.page_tokens {
+        0 => TreeMatch::new(count(matched), count(of)),
+        _ => TreeMatch::new(
+            units_within(count(matched), kind),
+            units_within(count(of), kind),
+        ),
+    }
+}
+
+/// The word a table finds an address by ([`Table::rows_at`]): the hash the
+/// crate's maps key a string by, which reads the address sixteen bytes at
+/// a step. A key's fingerprint
+/// ([`fingerprint`](crate::engine::view::fingerprint)) reads a byte at a
+/// step: its loop ran 97 instructions a decision made inside a lent tree in
+/// the crate's bench, where an address is 23 bytes, counted with Callgrind.
+///
+/// The word stays in the table that keeps it. One process builds the table
+/// and reads it, a row the word finds is held to the address itself, and
+/// the rows at one address are handed in their own order under any word.
+/// No answer, trace row, kept record or wire word holds it.
+fn address_word(address: &str) -> u64 {
+    FxBuildHasher.hash_one(address)
+}
+
+/// A list's workers by the word of their address ([`address_word`]), each
+/// with its row, ascending: where a worker stands that a tree or a placement
+/// map names by its address ([`Table::rows_at`]).
 fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
-    let print = |worker: &Arc<dyn Worker>| fingerprint(worker.url().as_bytes());
-    let mut by_address: Vec<(u64, u32)> = workers.iter().map(print).zip(0u32..).collect();
+    let word = |worker: &Arc<dyn Worker>| address_word(worker.url());
+    let mut by_address: Vec<(u64, u32)> = workers.iter().map(word).zip(0u32..).collect();
     by_address.sort_unstable();
     by_address.into()
 }
@@ -1605,7 +1667,18 @@ impl Table {
         };
         // A list of no worker names no holder and writes no prefix, and its
         // model would be the request's own word: nothing is read for it.
-        let Some(first) = workers.first().filter(|_| reads) else {
+        // Under a document a binding of which matches by a request's
+        // estimated uncached tokens the list's own table of a single
+        // request's place is read all the same, and so is the table of a
+        // pair's prefill list: the estimate asks it for the deepest prefix
+        // a worker of the list holds ([`Self::deepest_held`]), whatever
+        // the place's stages read. A single's decision still passes such a
+        // table by ([`Self::decide`]). A pair's prefill side fills its
+        // column from that table where a stage of the phase reads one, and
+        // a decode list's table is read for no estimate.
+        let estimated = matches!(phase, Phase::Single | Phase::Prefill);
+        let estimates = !LATER && estimated && engine.matches_by_estimate();
+        let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;
         };
         // The index is its workers' model's, by the id they registered
@@ -1858,6 +1931,38 @@ impl Table {
             && (!self.holds || index.numbers_reused() == self.reused)
     }
 
+    /// The deepest prefix of the request a worker of the list holds by the
+    /// index, in blocks ([`deepest_held`]): the leading blocks of the
+    /// index's one deepest holder among the rows it speaks for, each of
+    /// the size the request's blocks were counted with. `0` for a request
+    /// hashed by its text and for one that states no block, under a table
+    /// whose index speaks for no row, and behind a lookup under which a
+    /// number of the index changed hands ([`Self::numbered`]).
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+        let index = self.index.as_deref();
+        let Some(index) = index.filter(|_| tokens && self.heard_any) else {
+            return 0;
+        };
+        // One holder is asked for, the deepest. No draw is made among the
+        // holders of that depth: each of them holds the same blocks.
+        index.deepest_into(
+            facts.block_hashes,
+            facts.block_size,
+            &self.within,
+            1,
+            &mut |_| 0,
+            kept,
+        );
+        if !self.numbered() {
+            return 0;
+        }
+        // A request states 8,190 block hashes at the most
+        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+        let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
+        u16::try_from(blocks).unwrap_or(u16::MAX)
+    }
+
     /// Whom the record of sent prefixes speaks for on a request hashed by
     /// `kind`, to a reader of the word `reader`, one that reads sent
     /// prefixes alone or one that reads cache events too: the one rule
@@ -1981,13 +2086,14 @@ impl Table {
     }
 
     /// Calls `each` with the row of every worker of the list at `address`,
-    /// the address a tree names a worker by: found by the address's
-    /// fingerprint and held to the address itself.
+    /// the address a tree names a worker by, in ascending rows: found by
+    /// the address's word ([`address_word`]) and held to the address
+    /// itself.
     fn rows_at(&self, workers: &[Arc<dyn Worker>], address: &str, mut each: impl FnMut(u32)) {
-        let print = fingerprint(address.as_bytes());
-        let from = self.by_address.partition_point(|&(other, _)| other < print);
+        let word = address_word(address);
+        let from = self.by_address.partition_point(|&(other, _)| other < word);
         for &(other, row) in self.by_address.iter().skip(from) {
-            if other != print {
+            if other != word {
                 break;
             }
             let worker = workers.get(row as usize);
@@ -2008,7 +2114,9 @@ impl Table {
     /// held to `places` is named the rows among them, and the cap counts no
     /// other. A placement map's read names its rows the same way: `sent`
     /// is then the addresses of a head's live holders, each holding the
-    /// blocks of that head ([`Self::decide_in_map`]).
+    /// blocks of that head ([`Self::decide_in_map`]). Returns how many rows
+    /// the match held among the places: past the cap a tree's caller holds
+    /// the draw to the pass's own test ([`Self::sent_kept`]).
     fn name_sent<'a>(
         &self,
         sent: impl IntoIterator<Item = &'a str>,
@@ -2017,7 +2125,7 @@ impl Table {
         facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
         buffers: &mut Buffers,
-    ) {
+    ) -> usize {
         let Buffers {
             holders,
             warming,
@@ -2025,13 +2133,42 @@ impl Table {
             live,
             ..
         } = buffers;
-        holders.clear();
         warming.clear();
         let mut draw = Draw::new(facts.seed ^ HOLDERS_STREAM);
+        let all = |_| false;
+        let cap = self.cap;
+        let seen = self.draw_sent(sent, blocks, workers, places, all, cap, &mut draw, holders);
+        self.name_warming(facts, places, warming, picked, live);
+        seen
+    }
+
+    /// The draw of a tree's match into `holders`, emptied first: the rows
+    /// of the list among `sent` and `places` that `refused` does not name,
+    /// each holding its first `blocks` blocks, ascending by row. All of
+    /// them stand up to `cap`. Past it each is as likely to stand as
+    /// another, by `draw`. Returns how many rows there were.
+    // In place in the naming: its test of a refused row is no test there.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the match's tenants and their depth, the list, the request's places, the rows refused, the cap, the draw, and the holders"
+    )]
+    fn draw_sent<'a>(
+        &self,
+        sent: impl IntoIterator<Item = &'a str>,
+        blocks: u32,
+        workers: &[Arc<dyn Worker>],
+        places: Option<&[u32]>,
+        refused: impl Fn(u32) -> bool,
+        cap: usize,
+        draw: &mut Draw,
+        holders: &mut Vec<AffinityHolder>,
+    ) -> usize {
+        holders.clear();
         let mut seen = 0usize;
         for address in sent {
             self.rows_at(workers, address, |row| {
-                if !among(places, row) {
+                if !among(places, row) || refused(row) {
                     return;
                 }
                 let holder = AffinityHolder {
@@ -2040,9 +2177,9 @@ impl Table {
                     predicted_blocks: blocks,
                 };
                 seen += 1;
-                if seen <= self.cap {
+                if seen <= cap {
                     holders.push(holder);
-                } else if let Some(slot) = holders.get_mut(below(&mut draw, count(seen)) as usize) {
+                } else if let Some(slot) = holders.get_mut(below(draw, count(seen)) as usize) {
                     // Past the cap each worker is as likely to stand as
                     // another.
                     *slot = holder;
@@ -2050,13 +2187,72 @@ impl Table {
             });
         }
         holders.sort_unstable_by_key(|holder| holder.row);
-        self.name_warming(facts, places, warming, picked, live);
+        seen
+    }
+
+    /// Holds a tree's match that named more rows than the cap to the test
+    /// the pass itself asks of a row (`kept`), as [`Self::name_kept`] holds
+    /// the index's lookup: past the cap the holders are a draw, and a draw
+    /// full of holders the pass refuses would hide one it takes.
+    ///
+    /// The drawn holders are asked up to the first the pass keeps, and
+    /// where one passes the naming stands as made. Where none does, one
+    /// more draw is made among the match's other rows, [`MORE_CAPS`] caps
+    /// of them at most, with no second walk of the tree: `sent` is the
+    /// addresses of the match's tenants, in hand. A match holds one depth,
+    /// so its rows are asked in an order of the draw's own, and those that
+    /// pass stand, a cap of them at most ([`stand_kept`]). Where none does,
+    /// the first naming stands as it was made. Where the test answers none
+    /// the naming stands as made too.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the naming takes, and the pass's test"
+    )]
+    fn sent_kept<'a>(
+        &self,
+        sent: impl IntoIterator<Item = &'a str>,
+        blocks: u32,
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        buffers: &mut Buffers,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+    ) {
+        let Buffers {
+            holders,
+            first,
+            refused,
+            ..
+        } = buffers;
+        if kept(facts, holders, false) != Some(None) {
+            return;
+        }
+        first.clear();
+        first.extend_from_slice(holders);
+        // No holder of the first draw passes: none is drawn again. They
+        // stand by row, as the search below reads them.
+        refused.clear();
+        refused.extend(holders.iter().map(|holder| holder.row));
+        let seed = facts.seed ^ SECOND_READ_STREAM;
+        let mut draw = Draw::new(seed);
+        let gone = |row: u32| refused.binary_search(&row).is_ok();
+        let more = self.cap.saturating_mul(MORE_CAPS);
+        self.draw_sent(
+            sent, blocks, workers, places, gone, more, &mut draw, holders,
+        );
+        holders.sort_unstable_by_key(|holder| drawn(seed, holder.row));
+        stand_kept(holders, first, self.cap, facts, kept);
     }
 
     /// The mask the index's lookup is kept within for a request: the
     /// table's, and for a request held to `places` the table's bits of the
     /// rows among them, written into `own`. A request that states no places
     /// is handed the table's by one test and no write.
+    // In line in the naming, as with its one caller: a naming's second read
+    // is its second, out of line.
+    #[inline(always)]
     fn mask<'m>(&'m self, places: Option<&[u32]>, own: &'m mut Vec<u64>) -> &'m [u64] {
         let Some(places) = places else {
             return &self.within;
@@ -2278,6 +2474,104 @@ impl Table {
         }
         self.name_warming(facts, places, warming, picked, live);
         read
+    }
+
+    /// Holds a naming that filled its cap to the test the pass itself asks
+    /// of a row (`kept`, [`Engine::keeps_for`]), ahead of the decision: a
+    /// cap full of holders the pass refuses would hide a holder it takes.
+    ///
+    /// The holders are asked in the list's order up to the first the pass
+    /// keeps, and where one passes the naming stands as made. Where none
+    /// does, the index is read once more: [`MORE_CAPS`] caps of holders at
+    /// most, within the request's mask less the holders refused, by a draw
+    /// of its own. They are asked in the lookup's own order, the deepest
+    /// first and one depth's in an order of the draw's, and those that pass
+    /// stand, a cap of them at most ([`stand_kept`]). Where none does, the
+    /// first naming stands as it was made: the pass drops its rows itself,
+    /// or reads them where a soft filter of it steps aside. Where the test
+    /// answers none the naming stands as made too.
+    ///
+    /// The second read is the index's alone. Where the naming asks the
+    /// index nothing, it stands as made and the test is not asked: a
+    /// request hashed by its text, and a table that looks no index up
+    /// ([`Self::looks_up`]). Such a naming holds the record's holders alone
+    /// ([`Self::named_by_record`]), and the record is not read again.
+    ///
+    /// The holders named first are still a draw of the cap, tested behind
+    /// the draw. And a holder the pass takes is not named where five caps
+    /// of refused holders stand ahead of it.
+    ///
+    /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+    #[cold]
+    #[inline(never)]
+    fn name_kept(
+        &self,
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        buffers: &mut Buffers,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+    ) {
+        // The second read is the index's: where the naming asks it nothing,
+        // the naming stands as made, and the test is not asked.
+        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+        let Some(index) = self.index.as_deref().filter(|_| tokens && self.lookup) else {
+            return;
+        };
+        let Buffers {
+            holders,
+            kept: read,
+            within,
+            first,
+            passing,
+            ..
+        } = buffers;
+        if kept(facts, holders, false) != Some(None) {
+            return;
+        }
+        first.clear();
+        first.extend_from_slice(holders);
+        // No holder of the first naming passes: each leaves the mask the
+        // second read is kept within.
+        passing.clear();
+        passing.extend_from_slice(self.mask(places, within));
+        for holder in holders.iter() {
+            let number = self.numbers.get(holder.row as usize);
+            let number = number.copied().unwrap_or(NONE);
+            if number != NONE {
+                unset(passing, number as usize);
+            }
+        }
+        let seed = facts.seed ^ SECOND_READ_STREAM;
+        let mut draw = Draw::new(seed);
+        index.deepest_into(
+            facts.block_hashes,
+            facts.block_size,
+            passing,
+            self.cap.saturating_mul(MORE_CAPS),
+            &mut |under| below(&mut draw, under),
+            read,
+        );
+        // As in the naming: a number handed on names nobody.
+        if !self.numbered() {
+            read.clear();
+        }
+        // The lookup's own order: the deepest first, and one depth's
+        // holders in an order of the draw's own.
+        read.sort_unstable_by_key(|&(number, depth)| {
+            (std::cmp::Reverse(depth), drawn(seed, number))
+        });
+        holders.clear();
+        for &(number, blocks) in read.iter() {
+            let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
+            if row != NONE {
+                holders.push(AffinityHolder {
+                    row,
+                    overlap_blocks: blocks,
+                    predicted_blocks: 0,
+                });
+            }
+        }
+        stand_kept(holders, first, self.cap, facts, kept);
     }
 
     /// The depths, in blocks of the request, that a hash index keys it at:
@@ -2762,10 +3056,48 @@ fn is_set(mask: &[u64], at: usize) -> bool {
         .is_some_and(|word| word & (1 << (at % 64)) != 0)
 }
 
+/// Clears the bit of `at`. A place past the mask's end has none.
+fn unset(mask: &mut [u64], at: usize) {
+    if let Some(word) = mask.get_mut(at / 64) {
+        *word &= !(1 << (at % 64));
+    }
+}
+
 /// Whether `row` is among the places a request is held to, which ascend:
 /// every row is, for a request that states none.
 fn among(places: Option<&[u32]>, row: u32) -> bool {
     places.is_none_or(|places| places.binary_search(&row).is_ok())
+}
+
+/// What stands of a naming's second read ([`Table::name_kept`],
+/// [`Table::sent_kept`]): the holders of that read the pass keeps, taken
+/// in the order `holders` hands them, `cap` of them at most, and put in
+/// the list's order. Where the pass keeps none, the holders `first` named
+/// stand, as the naming made them. `kept` is asked from behind each holder
+/// it kept, so no holder is asked twice, and not past the cap's last.
+fn stand_kept(
+    holders: &mut Vec<AffinityHolder>,
+    first: &[AffinityHolder],
+    cap: usize,
+    facts: &RequestFacts<'_>,
+    kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+) {
+    let (mut stand, mut from) = (0, 0);
+    while stand < cap {
+        let rest = holders.get(from..).filter(|rest| !rest.is_empty());
+        let Some(at) = rest.and_then(|rest| kept(facts, rest, false).flatten()) else {
+            break;
+        };
+        holders.swap(stand, from + at);
+        stand += 1;
+        from += at + 1;
+    }
+    holders.truncate(stand);
+    if holders.is_empty() {
+        holders.extend_from_slice(first);
+    } else {
+        holders.sort_unstable_by_key(|holder| holder.row);
+    }
 }
 
 /// One list's column as a thread keeps it from one decision to the next:
@@ -2902,6 +3234,14 @@ struct Buffers {
     live: Vec<(u32, u64)>,
     /// The mask of a request held to places, for the index's lookup.
     within: Vec<u64>,
+    /// The holders a naming first named, kept while it reads once more.
+    first: Vec<AffinityHolder>,
+    /// The mask a naming's second read is kept within: the request's own,
+    /// less the holders its pass refused.
+    passing: Vec<u64>,
+    /// The rows of a tree's first draw, which its pass refused: the second
+    /// draw passes them over.
+    refused: Vec<u32>,
     /// The column a single decision is handed where its profile is named
     /// no row.
     column: Column,
@@ -2919,6 +3259,9 @@ impl Buffers {
             picked: Vec::new(),
             live: Vec::new(),
             within: Vec::new(),
+            first: Vec::new(),
+            passing: Vec::new(),
+            refused: Vec::new(),
             column: Column::new(),
             waiting: Waiting::new(),
         }
@@ -3288,7 +3631,7 @@ struct Asked<'a> {
 ///
 /// A request decided inside a tree's match states the match's own two
 /// numbers for a worker named among its holders: the match's size and the
-/// request's, in the tree's unit, tokens or chars
+/// request's, in the tree's unit, tokens or UTF-8 bytes
 /// ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)). Any
 /// other worker is a miss of the request's blocks. A gateway's classic
 /// cache-aware policy observes the same two numbers of such a request,
@@ -3360,7 +3703,7 @@ pub fn decide<'p>(
     }
     let hashed = || None;
     // No test of the pass's is handed here: a naming stands as made.
-    let kept = |_: &RequestFacts<'_>, _: &[AffinityHolder]| None;
+    let kept = |_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None;
     // This call is handed no instant: a request that reaches a boundary of
     // a lent placement map reads the process clock, once.
     decide_hashed(
@@ -3392,21 +3735,28 @@ pub fn decide<'p>(
 /// (`Table::names_by_hashes`).
 ///
 /// `kept` is the test the decision's own pass asks of a row, for the holders
-/// a lent placement map names ([`Table::decide_in_map`]): asked of the
-/// holders named, it answers whether the pass keeps one of them. It
-/// answers `None` where the pass alone can say which rows stay, and the
-/// naming then stands as made: for a profile whose filters are asked of
-/// no row ahead of the pass ([`Engine::keeps_for`]), and for holders that
-/// soft filters alone refuse where no other worker the request may take
-/// passes every filter, since a soft filter then steps aside in the pass.
-/// No other road asks it.
+/// a naming names: asked of them in the list's order, it answers the place
+/// among them of the first the pass keeps, and `None` in that place where
+/// it keeps none. It answers `None` whole where the pass alone can say
+/// which rows stay, and the naming then stands as made: for a profile
+/// whose filters are asked of no row ahead of the pass
+/// ([`Engine::keeps_for`]). Two roads ask it. A lent placement map asks it
+/// of each head's holders ([`Table::decide_in_map`]), with the word `true`:
+/// it then answers `None` whole too for holders that soft filters alone
+/// refuse where no other worker the request may take passes every filter,
+/// since a soft filter then steps aside in the pass. A naming of a tree's
+/// or of the index's that fills its cap asks it with the word `false`
+/// ([`Table::sent_kept`], [`Table::name_kept`]): a full cap passes its
+/// holders over only for holders this test keeps, and no soft filter
+/// steps aside where a worker passes every filter. A naming under its cap
+/// never asks it.
 ///
 /// `now` answers the decision's own instant. It is asked once, by a request
 /// that reaches a boundary of a placement map its host lends
 /// ([`Table::decide_in_map`]), and by no other: the map's holders live and
 /// are written by that instant.
 ///
-/// [`Made::hashed_whole`]: super::place::Made::hashed_whole
+/// [`Made::hashed_whole`]: super::made::Made::hashed_whole
 /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
 #[expect(
     clippy::too_many_arguments,
@@ -3424,7 +3774,7 @@ pub(super) fn decide_hashed<'p, 'h>(
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
-    kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+    kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
     now: impl FnOnce() -> Instant,
     mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
 ) -> Decision {
@@ -3508,10 +3858,47 @@ pub(super) fn decide_behind<'p, 'h>(
         |target| affinity.leaves() == leaves && sends_to(target),
         hashed,
         // The answer is made: no holder is tested for it.
-        &|_, _| None,
+        &|_, _, _| None,
         now,
         |_| made,
     )
+}
+
+/// The deepest prefix of a request that a worker of its list holds by the
+/// model's index of cache events, in blocks of the request: a single
+/// request's list, or a pair's prefill list. It is what the estimate of a
+/// request's uncached tokens takes off its prompt's size
+/// ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]). `0`
+/// where the index names no worker of the list for the request, and where
+/// the list's table holds no index: its host hands none for the model, or
+/// the table took a placement map.
+///
+/// The list's own table is asked, whichever profile's rows a decision of
+/// the request is named from: the index is the model's, one for every
+/// profile of it. The parameters are [`decide`]'s, and `facts` hold the
+/// request's block hashes and its instant. Nothing is allocated once the
+/// calling thread's buffers have grown, but where a table is read.
+pub(super) fn deepest_held(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &RequestFacts<'_>,
+) -> u16 {
+    debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
+    let asked = Asked {
+        affinity,
+        spec,
+        workers,
+        ids,
+        model: facts.model,
+        phase: facts.phase,
+        now: facts.now_micros,
+    };
+    with_buffers(|buffers| {
+        pool.with_table(&asked, |table| table.deepest_held(facts, &mut buffers.kept))
+    })
 }
 
 /// One list's column for a decision that reads a column in the rows' place:
@@ -3565,7 +3952,10 @@ fn column(
     };
     // The table of a place whose stages read no affinity holds an empty
     // column: the fill is asked for an entry a worker of the list, and
-    // every worker reads as holding nothing, just admitted.
+    // every worker reads as holding nothing, just admitted. A prefill
+    // list's table that was read for a request's estimate holds the
+    // index's entries all the same, and no stage of such a place reads
+    // them.
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
             table.fill(facts, table.side_reader, buffers, column, workers.len())
@@ -3705,23 +4095,24 @@ fn in_table<T>(
 /// filled, and its record written, by a copy of the facts that holds the
 /// list. A request hashed at its making asks nothing ([`no_list`]).
 ///
-/// [`Made::hashed_whole`]: super::place::Made::hashed_whole
+/// [`Made::hashed_whole`]: super::made::Made::hashed_whole
 #[expect(
     clippy::too_many_arguments,
     reason = "what `decide_by_columns` takes, the request's entry in a tree, and its hashes where its making left them out"
 )]
-pub(super) fn decide_in_trees<'a, 'p, 'h>(
+pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    mut turn: impl FnMut(&mut Decision, &[AffinityFacts]),
+    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let [prefill_column, decode_column] = columns;
@@ -3783,9 +4174,14 @@ pub(super) fn decide_in_trees<'a, 'p, 'h>(
             let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
             Some(decode_workers.get(at)?.url())
         };
+        // The decision's scratch goes to the decision and then to what its
+        // caller turns behind it, as on the other road. The decision is
+        // made in a room of this walk, as on the columns' road it is made
+        // in the caller's ([`decide_by_columns`]).
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
-            let mut decision = decide(prefills, decodes);
-            turn(&mut decision, prefills);
+            let mut decision = undecided();
+            decide(scratch, prefills, decodes, &mut decision);
+            turn(scratch, &mut decision, prefills, decodes);
             decision
         };
         let mut decided = None;
@@ -3879,14 +4275,23 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
 /// reads none pays one test and is shown an empty column ([`Column::rest`]).
-/// `decide` is the decision over the two columns.
+/// `decide` is the decision over the two columns. It writes the decision
+/// into `room`, which the caller lends: the decision is read here, and by
+/// its caller, where it was written. Answered as a value, it was copied
+/// out of `decide`, out of this function and out of each one that handed
+/// it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
-/// the prefills' column and ahead of each side's word and write: a pair
+/// the two columns and ahead of each side's word and write: a pair
 /// states what its prefill holds and names a held decode again. It is
 /// handed beside the decision so that the decision is built where it is
 /// read here: turned inside the closure that made it, a pair's decision
 /// was copied once more on its way out.
+///
+/// `scratch` is the decision's own, handed to `decide` and then to
+/// `turn`: what a caller does right behind its decision, on the scratch
+/// as that decision left it, it does in `turn`. A pair asks its sides'
+/// shadows there, where the decision stands and is read by reference.
 ///
 /// Behind its pick each side's record keeps where the prompt went
 /// ([`record_by_column`]), where that side's profile is told of the side
@@ -3910,19 +4315,21 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what is kept, the request's facts, the two lists and their columns, the target its caller takes, the decision and what its caller turns in it"
+    reason = "what is kept, the request's facts, the two lists and their columns, the decision's scratch, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
-pub(super) fn decide_by_columns<'a>(
+pub(super) fn decide_by_columns<'a, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
-) -> Decision {
+    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
+    turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
+    room: &mut Decision,
+) {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
@@ -3942,16 +4349,17 @@ pub(super) fn decide_by_columns<'a>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    let mut decision = decide(prefill_column, decode_column);
-    turn(&mut decision, prefill_column);
-    let told = |side| lease_events::stages_hear(&decision, side);
+    decide(scratch, prefill_column, decode_column, room);
+    turn(scratch, room, prefill_column, decode_column);
+    let decision = &*room;
+    let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
     let decode_read = decode_read.filter(|_| told(Side::Decode));
     if prefill_read.is_none() && decode_read.is_none() {
-        return decision;
+        return;
     }
-    let Some(sent) = sent_to(&decision, sends_to) else {
-        return decision;
+    let Some(sent) = sent_to(decision, sends_to) else {
+        return;
     };
     if let (Some(read), Some(list)) = (prefill_read, &prefill) {
         let (pool, id) = (list().pool, sent.id);
@@ -3961,7 +4369,6 @@ pub(super) fn decide_by_columns<'a>(
         let (pool, id) = (decode().pool, pair.decode_id);
         record_by_column(pool, Phase::Decode, facts, read, decode_column, id);
     }
-    decision
 }
 
 /// States in a decision's pick what its first target holds of the request
@@ -4010,6 +4417,45 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
     }
+}
+
+/// What the deepest holder of a request holds of it, among the workers the
+/// request can go to, ahead of its pick: the most that a pick of this
+/// decision could state of its first target ([`state`], [`state_head`]),
+/// read off the same `feed` by the same rule. `places` are the request's
+/// own, and `request_blocks` its size in blocks. Rows that a tree's match
+/// or a map's head named hold that match, each alike. Any other row holds
+/// its entry's larger reading. Nothing where nobody is named among the
+/// places.
+///
+/// An admission's load limit that reads the tokens left to prefill sizes a held
+/// request by it ([`super::hold`]): the pick may be another worker, and
+/// its send then counts more than the request booked.
+pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {
+    let depth = |entry: &AffinityFacts| entry.overlap_blocks.max(entry.predicted_blocks);
+    let entry = match feed {
+        Feed::Named(named) => {
+            let mut held = named
+                .holders
+                .iter()
+                .filter(|holder| among(places, holder.row));
+            if let Some(tree) = named.tree {
+                return match held.next() {
+                    Some(_) => Overlap::in_tree(tree.matched, tree.of, false),
+                    None => Overlap::NONE,
+                };
+            }
+            held.map(|holder| holder.facts()).max_by_key(depth)
+        }
+        Feed::Column(column) => match places {
+            Some(places) => {
+                let at = |&place: &u32| column.get(place as usize).copied();
+                places.iter().filter_map(at).max_by_key(depth)
+            }
+            None => column.iter().copied().max_by_key(depth),
+        },
+    };
+    entry.map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
 }
 
 /// States in a pick made inside a lent placement map the head its first
@@ -4331,10 +4777,10 @@ type Over<'a, 'w> = dyn FnMut(&[TenantId], TreeMatch, u32) -> Option<&'w str> + 
 /// The bytes of the leading `matched` chars of `text` that lie behind its
 /// first `marker` chars: what a string tree's match holds of a prompt whose
 /// key begins with a partition's marker. A string tree counts chars, and a
-/// request of text is sized in bytes. One pass over the matched chars,
-/// which its caller makes only for a key of several bytes a char. A
-/// holder's entry alone reads it, for the request's whole windows: the
-/// decision divides the match's chars by the request's.
+/// request of text is sized in UTF-8 bytes
+/// ([`TEXT_BYTES_PER_TOKEN`](crate::engine::TEXT_BYTES_PER_TOKEN)). One
+/// pass over the matched chars, which its caller makes only for a partial
+/// match on a key of several bytes a char.
 fn bytes_behind(text: &str, marker: usize, matched: usize) -> usize {
     let matched = text.chars().take(matched);
     matched.skip(marker).map(char::len_utf8).sum()
@@ -4351,8 +4797,10 @@ impl Table {
     /// inside that map ([`Self::decide_in_map`]), at the instant `now`
     /// answers: the decision's own, asked on that road alone, once, where
     /// the request reaches a boundary.
-    /// That road alone holds the holders it names to the pass's own test,
-    /// `kept`.
+    /// That road holds the holders of each head to the pass's own test,
+    /// `kept`. A tree's draw and the index's naming that fill their cap are
+    /// held to the same test ahead of the decision ([`Self::sent_kept`],
+    /// [`Self::name_kept`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
@@ -4369,7 +4817,7 @@ impl Table {
         ),
         sends_to: impl Fn(&Target) -> bool,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
-        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
         now: impl FnOnce() -> Instant,
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
@@ -4402,11 +4850,12 @@ impl Table {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
                     let (matched, of) = tokens_behind(sent, &key, found);
-                    let tree = TreeMatch::new(count(matched), count(of));
+                    let tree = stated_by(&key, facts.hash_kind, matched, of);
                     over(&found.matched_tenants, tree, self.blocks_of(matched, facts))
                 });
             };
-            return self.decide_in_tree(walk, sends_to, workers, facts, places, buffers, decide);
+            let tree = (walk, sends_to, kept);
+            return self.decide_in_tree(tree, workers, facts, places, buffers, decide);
         }
         // A request hashed by its text is asked for its entry where the
         // host lends the place a string tree, once.
@@ -4417,17 +4866,29 @@ impl Table {
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.text, |found| {
                     // The match and the key count the marker's chars too.
+                    // Size both counts in UTF-8 bytes so multi-byte scripts
+                    // (e.g. CJK) match `TEXT_BYTES_PER_TOKEN` and the classic
+                    // gateway's `select_worker_with_text`.
+                    let ascii = found.input_char_count == key.text.len();
+                    let marker_bytes = if key.marker == 0 {
+                        0
+                    } else if ascii {
+                        key.marker
+                    } else {
+                        key.text.chars().take(key.marker).map(char::len_utf8).sum()
+                    };
+                    let of_bytes = key.text.len().saturating_sub(marker_bytes);
                     let chars = found.matched_char_count.saturating_sub(key.marker);
-                    let of = found.input_char_count.saturating_sub(key.marker);
-                    let tree = TreeMatch::new(count(chars), count(of));
-                    // A key of as many bytes as chars holds one byte a
-                    // char: its chars are its bytes, and no pass is made
-                    // over it.
-                    let bytes = if found.input_char_count == key.text.len() {
+                    let bytes = if chars == 0 {
+                        0
+                    } else if found.matched_char_count == found.input_char_count {
+                        of_bytes
+                    } else if ascii {
                         chars
                     } else {
                         bytes_behind(&key.text, key.marker, found.matched_char_count)
                     };
+                    let tree = TreeMatch::new(count(bytes), count(of_bytes));
                     over(
                         &found.matched_tenants,
                         tree,
@@ -4435,7 +4896,8 @@ impl Table {
                     )
                 });
             };
-            return self.decide_in_tree(walk, sends_to, workers, facts, places, buffers, decide);
+            let tree = (walk, sends_to, kept);
+            return self.decide_in_tree(tree, workers, facts, places, buffers, decide);
         }
         // The naming reads the prompt's hashes for the record and for the
         // index's lookup: the list is asked for by the table's answer for
@@ -4444,6 +4906,10 @@ impl Table {
         let whole = whole.map(|hashes| hashes.over(facts));
         let facts = whole.as_ref().unwrap_or(facts);
         let read = self.name(facts, places, buffers);
+        // A naming that fills its cap may hide a holder the pass takes.
+        if buffers.holders.len() >= self.cap {
+            self.name_kept(facts, places, buffers, kept);
+        }
         let named = self.named_rows(buffers);
         let mut decision = decide(&mut RequestFacts {
             named: Some(named),
@@ -4488,6 +4954,18 @@ impl Table {
             thin: self.ruled.thin,
             mean_in_flight: None,
             tree: None,
+        }
+    }
+
+    /// [`Self::named_rows`] with a match's two numbers beside them
+    /// ([`AffinityRows::tree`]): the rows of a decision made inside a lent
+    /// tree's match ([`Self::decide_in_tree`]) or a lent map
+    /// ([`Self::decide_in_map`]), as the decision is handed them and as
+    /// its pick is stated by them.
+    fn named_with<'b>(&self, buffers: &'b Buffers, tree: Option<TreeMatch>) -> AffinityRows<'b> {
+        AffinityRows {
+            tree,
+            ..self.named_rows(buffers)
         }
     }
 
@@ -4551,50 +5029,58 @@ impl Table {
     /// tree's match, with no count rounded to a block. The pick states them
     /// for a holder named ([`state`]), where the request's own profile
     /// reads affinity, and a miss for any other worker.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tree's walk, the target the caller takes, the list, the request's facts and its places, the buffers, and the decision"
-    )]
+    ///
+    /// A match that names more rows than the cap is a draw of them, and the
+    /// draw is held to the pass's own test, `kept` ([`Self::sent_kept`]).
     fn decide_in_tree<'w>(
         &self,
-        walk: impl FnOnce(&mut Over<'_, 'w>),
-        sends_to: impl Fn(&Target) -> bool,
+        (walk, sends_to, kept): (
+            impl FnOnce(&mut Over<'_, 'w>),
+            impl Fn(&Target) -> bool,
+            &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        ),
         workers: &'w [Arc<dyn Worker>],
         facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
         buffers: &mut Buffers,
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
-        let mut decide_over = |holders: &[TenantId], tree: Option<TreeMatch>, blocks: u32| {
-            // A match of anything behind the marker names its workers, as
-            // the classic policy makes every tenant of a match a candidate.
-            // A match of nothing names nobody.
-            let found = tree.is_some_and(|tree| tree.matched > 0);
-            let holders = if found { holders } else { &[] };
-            let sent = holders.iter().map(|tenant| &**tenant);
-            self.name_sent(sent, blocks, workers, facts, places, buffers);
-            let named = AffinityRows {
-                tree,
-                ..self.named_rows(buffers)
+        // The decision is handed back as its maker returns it, and stated
+        // where its caller keeps it. Stated here, in a place of this
+        // closure's own, it was copied once more on its way to that room:
+        // 30 instructions, counted with Callgrind.
+        let mut decide_over =
+            |buffers: &mut Buffers, holders: &[TenantId], tree: Option<TreeMatch>, blocks: u32| {
+                // A match of anything behind the marker names its workers,
+                // as the classic policy makes every tenant of a match a
+                // candidate. A match of nothing names nobody.
+                let found = tree.is_some_and(|tree| tree.matched > 0);
+                let holders = if found { holders } else { &[] };
+                let sent = holders.iter().map(|tenant| &**tenant);
+                let seen = self.name_sent(sent.clone(), blocks, workers, facts, places, buffers);
+                if seen > self.cap {
+                    self.sent_kept(sent, blocks, workers, facts, places, buffers, kept);
+                }
+                decide(&mut RequestFacts {
+                    named: Some(self.named_with(buffers, tree)),
+                    ..*facts
+                })
             };
-            let mut decision = decide(&mut RequestFacts {
-                named: Some(named),
-                ..*facts
-            });
-            self.state_named(&mut decision, named, facts);
-            decision
-        };
         let mut decided = None;
         walk(&mut |holders, tree, blocks| {
-            let decision = decide_over(holders, Some(tree), blocks);
-            let to = sent_address(workers, &decision, &sends_to);
-            decided = Some(decision);
-            to
+            let tree = Some(tree);
+            let decision = decided.insert(decide_over(buffers, holders, tree, blocks));
+            self.state_named(decision, self.named_with(buffers, tree), facts);
+            sent_address(workers, decision, &sends_to)
         });
         // The tree asks for the worker once, so the decision was made
         // there. Were it not asked, the request is decided here, with no
         // holder named and nothing written: its pick states a miss.
-        decided.unwrap_or_else(|| decide_over(&[], None, 0))
+        decided.unwrap_or_else(|| {
+            let mut decision = decide_over(buffers, &[], None, 0);
+            self.state_named(&mut decision, self.named_with(buffers, None), facts);
+            decision
+        })
     }
 
     /// One decision of a request inside the placement map its host lends
@@ -4667,7 +5153,7 @@ impl Table {
     fn decide_in_map(
         &self,
         lent: Option<(&Placed, TokenKey<'_>)>,
-        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
         now: impl FnOnce() -> Instant,
         sends_to: impl Fn(&Target) -> bool,
         workers: &[Arc<dyn Worker>],
@@ -4711,7 +5197,7 @@ impl Table {
                 });
                 // The test is asked once the key's guard is let go: it
                 // reads the workers' records, and nothing of the map.
-                if named == Some(true) && kept(facts, &buffers.holders) != Some(false) {
+                if named == Some(true) && kept(facts, &buffers.holders, true) != Some(None) {
                     head = Some(end);
                     break;
                 }
@@ -4722,10 +5208,7 @@ impl Table {
         }
         let tree = reached
             .map(|((_, _, ids, _), _)| TreeMatch::head(count(head.unwrap_or(0)), count(ids.len())));
-        let named = AffinityRows {
-            tree,
-            ..self.named_rows(buffers)
-        };
+        let named = self.named_with(buffers, tree);
         let mut decision = decide(&mut RequestFacts {
             named: Some(named),
             ..*facts

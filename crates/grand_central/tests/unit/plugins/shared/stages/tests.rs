@@ -497,6 +497,7 @@ fn tell(stage: &dyn Lifecycle) {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
     );
     stage.on_released(&lease, ReleaseReason::ClientGone);
@@ -791,6 +792,22 @@ impl Loaded for Loads {
         let plugin = Arc::clone(&self.0);
         Box::new(move || Arc::clone(&plugin))
     }
+}
+
+/// A catalog keeps each plugin its host hands it for an operator's read
+/// of it, and the stock catalog holds none. The read tries this crate's
+/// kinds: a plugin of another kind, as the double of these cases is, is
+/// shown by its name with nothing read, and the controller's snapshot
+/// tells it by that name alone.
+#[cfg(feature = "controller")]
+#[test]
+fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
+    let mut catalog = StageRegistry::builtin();
+    assert_eq!(catalog.plugins_shown().count(), 0, "the stock catalog");
+    let loaded = Arc::new(Loads(Told::listing(EventSet::NONE)));
+    catalog.plugin(&loaded).expect("a free name");
+    let shown: Vec<_> = catalog.plugins_shown().collect();
+    assert_eq!(shown, [("told", None)]);
 }
 
 /// A plugin that a document names in its `plugins` block meets the checks

@@ -16,7 +16,7 @@
 //!   prefix-cache reset is built on it by the adapter.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
@@ -639,6 +639,10 @@ struct ClientInner<P: EngineProtocol> {
     /// written) and their payload bytes, for the bound.
     waiting_adds: AtomicUsize,
     waiting_add_bytes: AtomicUsize,
+    /// When each waiting add-request was queued, oldest first: one entry per
+    /// frame `waiting_adds` counts, pushed in the order the frames enter the
+    /// input queue and popped as the writer takes them.
+    waiting_since: Mutex<VecDeque<Instant>>,
     /// Logical payload bytes held by queued frames and the active write.
     retained_input_bytes: Arc<AtomicUsize>,
     /// Data allowance: [`ENGINE_INPUT_RETAINED_BYTES`] unless
@@ -934,7 +938,10 @@ impl<P: EngineProtocol> ClientInner<P> {
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
     /// zeromq accepts frames locally; once admission has stalled for a whole
-    /// send window (the transport-owned payload budget is full), a request that would take the waiting
+    /// send window (the transport-owned payload budget is full), or the oldest
+    /// waiting add-request has waited a whole window behind writes that each
+    /// finished inside one (an input that accepts, but slower than the adds
+    /// come), a request that would take the waiting
     /// add-requests past the queue bound is refused at once with
     /// [`Error::EngineInputFull`]: it is better served elsewhere than parked
     /// here for the death window, and the frames already waiting keep their
@@ -943,16 +950,26 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// what may be parked, and a request refused at once is retried elsewhere
     /// a whole window sooner than one that waits; the error names the
     /// request's size. The check is not synchronized with the
-    /// queue, so a burst can overshoot the bound by a few frames; a burst to
-    /// an engine that reads is never refused by this check. Independently,
+    /// queue, so a burst can overshoot the bound by a few frames; a burst the
+    /// engine drains within a send window is never refused by this check.
+    /// Independently,
     /// enqueueing enforces [`Client::set_input_byte_limit`] even on healthy
     /// engines and can return [`Error::EngineInputBytesFull`].
     fn admit_add(&self, bytes: usize) -> Result<()> {
+        if self.input_tx.is_closed() {
+            // The writer is gone and left what it never took counted: the
+            // enqueue reports the client closed.
+            return Ok(());
+        }
         let send_timeout = *self.send_timeout.lock();
-        let blocked = self
-            .writing_since
-            .lock()
-            .is_some_and(|since| since.elapsed() >= send_timeout);
+        // The write in progress pending a whole window, or the oldest add
+        // waiting behind the writes for one.
+        let writing_since = *self.writing_since.lock();
+        let oldest_waiting = self.waiting_since.lock().front().copied();
+        let blocked = [writing_since, oldest_waiting]
+            .into_iter()
+            .flatten()
+            .any(|since| since.elapsed() >= send_timeout);
         if !blocked {
             return Ok(());
         }
@@ -968,8 +985,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 bytes = waiting,
                 limit_frames = limit.frames,
                 limit_bytes = limit.bytes,
-                "engine input blocked and its queue at the bound; refusing new requests \
-                 until the engine reads again"
+                "engine input blocked (a write or the oldest waiting add pending a send \
+                 window) and its queue at the bound; refusing new requests until it drains"
             );
         }
         Err(Error::EngineInputFull {
@@ -1080,9 +1097,13 @@ impl<P: EngineProtocol> ClientInner<P> {
                 usize::MAX
             },
         )?;
-        if let Some(bytes) = counted {
+        // Held across the send, so the queue times are in the order the frames
+        // enter the input queue, which is the order the writer pops them.
+        let mut waiting_since = counted.map(|_| self.waiting_since.lock());
+        if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
             self.waiting_adds.fetch_add(1, Ordering::AcqRel);
             self.waiting_add_bytes.fetch_add(bytes, Ordering::AcqRel);
+            waiting_since.push_back(Instant::now());
         }
         self.input_tx
             .send(InputFrame {
@@ -1097,9 +1118,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             .map_err(|_writer_gone| {
                 // A failed enqueue was never popped by the writer. Return its
                 // waiting charge here; RetainedInput returns payload bytes.
-                if let Some(bytes) = counted {
+                if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
                     self.waiting_adds.fetch_sub(1, Ordering::AcqRel);
                     self.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    waiting_since.pop_back();
                 }
                 Error::ClientClosed {
                     message: "the engine input writer ended".to_string(),
@@ -1387,6 +1409,7 @@ impl<P: EngineProtocol> Client<P> {
             input_budget: Arc::new(InputBudget::default()),
             waiting_adds: AtomicUsize::new(0),
             waiting_add_bytes: AtomicUsize::new(0),
+            waiting_since: Mutex::new(VecDeque::new()),
             retained_input_bytes: Arc::new(AtomicUsize::new(0)),
             input_byte_limit: AtomicUsize::new(ENGINE_INPUT_RETAINED_BYTES),
             writing_since: Mutex::new(None),
@@ -1921,9 +1944,11 @@ impl<P: EngineProtocol> Client<P> {
     /// wire carries). Nothing answers it, no stream is opened, no registration
     /// or in-flight slot is taken; the frame is admitted against the input
     /// queue bound and counted while it waits, as an add frame is (see
-    /// `ClientInner::admit_add`): once the engine has stopped reading for
-    /// a whole send window, a frame that would take the waiting payload past
-    /// the bound is refused at once rather than parked and delivered later.
+    /// `ClientInner::admit_add`): once a write has been pending a whole send
+    /// window, or the oldest waiting frame has waited one (an engine that
+    /// stopped reading, or reads slower than the frames come), a frame that
+    /// would take the waiting payload past the bound is refused at once
+    /// rather than parked and delivered later.
     /// The unconditional [`Self::set_input_byte_limit`] also applies, returning
     /// [`Error::EngineInputBytesFull`] even if input is not blocked.
     pub async fn send_typed(
@@ -2251,16 +2276,29 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
         if batch.load.is_some() || kv_transfer.is_some() {
-            let mut routing = inner.routing.lock();
-            if let Some(load) = batch.load {
-                routing.load.insert(batch.engine_index, load);
-            }
-            if let Some(transfers) = kv_transfer {
-                routing
-                    .kv_transfer
-                    .entry(batch.engine_index)
-                    .or_default()
-                    .merge(*transfers);
+            // A report is kept under the index of an engine this client
+            // holds, so the maps keep one entry a connected rank.
+            let held = inner
+                .engines
+                .iter()
+                .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+            if held {
+                let mut routing = inner.routing.lock();
+                if let Some(load) = batch.load {
+                    routing.load.insert(batch.engine_index, load);
+                }
+                if let Some(transfers) = kv_transfer {
+                    routing
+                        .kv_transfer
+                        .entry(batch.engine_index)
+                        .or_default()
+                        .merge(*transfers);
+                }
+            } else {
+                trace!(
+                    engine_index = batch.engine_index,
+                    "report for an index no engine holds; dropping"
+                );
             }
         }
         if let Some(event) = batch.wave {
@@ -2310,7 +2348,15 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 consecutive_decode_errors = self.consecutive_decode_errors,
                 "engine output undecodable repeatedly; failing all in-flight requests"
             );
-            self.fail_all(error);
+            // The requests in flight get a fixed text: the decode error names
+            // what the last message held, which belongs to the log alone.
+            self.fail_all(Error::Decode {
+                target_type: "engine output",
+                message: format!(
+                    "{} consecutive output messages undecodable",
+                    self.consecutive_decode_errors
+                ),
+            });
             return ControlFlow::Break(());
         }
         warn!(%error, "ignoring undecodable engine output");
@@ -2453,6 +2499,7 @@ async fn run_input_writer<P: EngineProtocol>(
         if let Some(bytes) = frame.counted {
             inner.waiting_adds.fetch_sub(1, Ordering::AcqRel);
             inner.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            inner.waiting_since.lock().pop_front();
         }
         let death_timeout = *inner.input_death_timeout.lock();
         *inner.writing_since.lock() = Some(Instant::now());
@@ -2490,8 +2537,16 @@ async fn run_input_writer<P: EngineProtocol>(
                 return;
             }
         };
-        if result.is_ok() {
-            // Local queue admission resumed: an episode of refusals is over.
+        // Local queue admission resumed: an episode of refusals is over, once
+        // no add waits behind the writes for a whole window either (an
+        // input that accepts, but slower than the adds come, stays blocked).
+        let send_timeout = *inner.send_timeout.lock();
+        let still_behind = inner
+            .waiting_since
+            .lock()
+            .front()
+            .is_some_and(|since| since.elapsed() >= send_timeout);
+        if result.is_ok() && !still_behind {
             let refused = inner.refused.swap(0, Ordering::AcqRel);
             if refused > 0 {
                 warn!(

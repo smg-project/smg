@@ -6,7 +6,7 @@ use std::{
 
 use super::{dialable, Config, ConfigError, Listener, OverloadThresholds, Scope, Tls};
 use crate::service::{
-    controller::election::{ElectionConfig, LeasePlace},
+    controller::replication::election::{ElectionConfig, LeasePlace},
     elector::ElectionSettings,
 };
 

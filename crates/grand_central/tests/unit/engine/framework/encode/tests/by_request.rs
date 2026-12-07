@@ -131,7 +131,7 @@ fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
 /// A hard filter of a host's own. It refuses the first decode of a bed,
 /// and it says that it reads the request's text.
 #[derive(Debug)]
-struct RefusesFirstDecode;
+pub(super) struct RefusesFirstDecode;
 
 impl framework::Filter for RefusesFirstDecode {
     fn name(&self) -> &'static str {

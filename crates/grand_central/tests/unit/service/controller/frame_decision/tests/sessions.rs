@@ -3,7 +3,7 @@
 //! claims a decision makes for a key, and where each claim leaves. They also
 //! hold two counts the leases on file keep on each side's worker: the keys
 //! it carries, and a key's requests under a rule's cap. One case holds that
-//! a controller refuses a rule that issues a session id.
+//! a controller takes a rule that issues a session id.
 
 use super::*;
 use crate::{document::spec::SpecError, service::controller::Controller};
@@ -1109,13 +1109,15 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
     }
 }
 
-/// A controller issues no session id: a decision takes the key its
-/// client's frame states, and no frame asks an id. So it takes the word
-/// off whatever catalog it is handed. It refuses a rule that says
-/// `issue_session_id` by its path, in the words of a host that issues
-/// none.
+/// A controller issues no session id, and says the word by its clients'
+/// word: a decision takes the key its client's frame states, and a client
+/// that issues ids states the issued id there. So it takes a rule that
+/// says `issue_session_id` over whatever catalog it is handed. A host that
+/// does not say the word refuses the same spec by the field's path, in
+/// the words of a host that issues none: so it refuses its controller's
+/// push of it.
 #[test]
-fn a_controller_refuses_a_rule_that_issues_a_session_id_over_any_catalog() {
+fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
     let spec: PolicySpec = serde_json::from_str(
         r#"{
           "apiVersion": "smg.policy/v1",
@@ -1129,14 +1131,14 @@ fn a_controller_refuses_a_rule_that_issues_a_session_id_over_any_catalog() {
     )
     .expect("a policy document");
     let says = StageRegistry::builtin().issuing_session_ids();
-    assert!(spec.validate_in(&says, &[]).is_ok());
     for handed in [StageRegistry::builtin(), says] {
         let served = Controller::served_catalog(handed);
-        let refused = match spec.validate_in(&served, &[]) {
-            Err(SpecError::NotInBuild { path, what }) => (path, what),
-            other => panic!("not refused as lacking: {:?}", other.err()),
-        };
-        let at = "bindings[0].sessions.issue_session_id".to_owned();
-        assert_eq!(refused, (at, "issuing a session id"));
+        assert!(spec.validate_in(&served, &[]).is_ok());
     }
+    let refused = match spec.validate_in(&StageRegistry::builtin(), &[]) {
+        Err(SpecError::NotInBuild { path, what }) => (path, what),
+        other => panic!("not refused as lacking: {:?}", other.err()),
+    };
+    let at = "bindings[0].sessions.issue_session_id".to_owned();
+    assert_eq!(refused, (at, "issuing a session id"));
 }

@@ -3,8 +3,8 @@
 //! binding of which matches by a fact of the request: which documents ask
 //! that pick, that a plain request is picked under the binding it finds
 //! with no request made, that the places are the ones its decisions answer,
-//! in their order, and which requests are asked their decision as under any
-//! document.
+//! in their order, and which requests are asked their decision as under
+//! any document.
 
 use super::{
     super::bare::{of_tokens, stated},
@@ -67,7 +67,7 @@ fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
 /// asked first, and whether its pick is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.picked_by_request)
+    (in_force.single_first, in_force.first_ask.picked_by_request)
 }
 
 /// What a request is answered where no worker of its list is ready.

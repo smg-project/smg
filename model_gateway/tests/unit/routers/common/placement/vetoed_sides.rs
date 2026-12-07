@@ -127,7 +127,7 @@ fn answered(
         side,
     };
     let failure = pair_unplaced(
-        registry, &policies, MODEL, &pairs, wire, &inputs, &refusal, None, None,
+        registry, &policies, MODEL, &pairs, wire, &inputs, &refusal, None, None, None,
     );
     (failure.role, kind(&failure.verdict))
 }
@@ -215,6 +215,7 @@ fn a_side_vetoed_whole_reads_open_where_the_gateways_own_selection_still_pairs()
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
     let everyone = |_: &dyn Worker| true;
     let ruled = PlacementInputs {
@@ -485,7 +486,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
             side,
         };
         let failure = pair_unplaced(
-            &registry, &policies, MODEL, &kept, None, &inputs, &refusal, None, None,
+            &registry, &policies, MODEL, &kept, None, &inputs, &refusal, None, None, None,
         );
         let read = (failure.role, kind(&failure.verdict));
         assert_eq!(read, decodes, "{side:?}");

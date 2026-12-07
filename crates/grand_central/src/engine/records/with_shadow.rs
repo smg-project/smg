@@ -187,7 +187,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if engine.turns_a_set() {
-            scratch.whole(pool.whole_rows(rows));
+            pool.say_whole(rows, scratch);
         }
         let written;
         let cx = if !APART || cx.stalled.is_empty() {
@@ -243,7 +243,14 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             ShadowRows::Sides => return (decided, Shadow::NotDue),
         };
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            let lent = engine.shadow_ring_profile(binding, facts, rows);
+            // The engine's word first: under a document none of whose
+            // single bindings names a shadow on a ring, the shadow looks
+            // up no binding to learn that it is stated no place.
+            let lent = if engine.names_a_shadow_on_a_ring() {
+                engine.shadow_ring_profile(binding, facts, rows)
+            } else {
+                None
+            };
             let stated;
             let facts = match lent.and_then(lends) {
                 Some((ring, places)) => {

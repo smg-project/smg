@@ -116,7 +116,8 @@ use crate::{
         },
         http::{
             request_body::{
-                serialize_request_body, serialize_request_body_preserving_fields, RequestBodyError,
+                ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
+                RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{cause, head_success_recorded, RelaySource},
@@ -152,6 +153,10 @@ struct StreamRelayMode {
     /// read its request: a whole `/generate` answer is counted by it for
     /// its request's end ([`usage::read_whole`]).
     samples: Option<u32>,
+    /// Whether the route asked the stream's worker for its usage frame
+    /// ([`ask_usage_frame`]): the relay then keeps that frame from the
+    /// client, which did not ask for it.
+    keeps_frame: bool,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -503,7 +508,7 @@ impl Router {
         loop {
             let placing = self.place_realtime_session(model_id, headers, &caller, &hold);
             let placed = placing.await;
-            let Some(turn) = placement::turn(hold) else {
+            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                 if let Some(placed) = placed {
                     return placed;
                 }
@@ -557,8 +562,11 @@ impl Router {
     /// of whose targets advertises it is given up: the controller hears
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
-    /// came behind the wait too. A controller's shed or its queue is the
-    /// set-up's answer: the gateway's own engine is not asked.
+    /// came behind the wait too. One that waits on a ticket is not decided
+    /// so: it keeps its ticket, or takes one of the gateway's own (the
+    /// placement's `CONTROLLER_WAIT`). A controller's shed is the set-up's
+    /// answer: the gateway's own engine is not asked. Its queue holds the
+    /// set-up: the route waits on the ticket and asks again.
     ///
     /// The placement writes no row of the selection metric, whoever
     /// decides it, as the set-up writes none with no engine
@@ -834,9 +842,9 @@ impl Router {
 
     /// The routing inputs of a request, derived once (for a typed request,
     /// before the lease takes it): the token ids when the request or a valid
-    /// hint carries them
-    /// (the text rendering only when neither does), the request-id key and
-    /// the cache namespace.
+    /// hint carries them (the text rendering only when neither does, and
+    /// only where a policy reads it or the request names a cache
+    /// partition), the request-id key and the cache namespace.
     fn routing_derivatives<T: GenerationRequest>(
         &self,
         headers: Option<&HeaderMap>,
@@ -854,14 +862,14 @@ impl Router {
                     .map(|ids| ids.iter().map(|&id| id as u32).collect())
             });
         let cache_namespace = CacheNamespace::derive(&typed_req.cache_partition());
-        // A classic policy is handed the text as before. Grand Central
-        // is handed it where a stage of its document reads it, or where the
-        // request names a cache partition, whose seed the engine states with
-        // a prompt. The hint was read above and a document's answer follows
-        // no routing key, so the registry is asked without the headers.
+        // The text is rendered where a policy reads it (a classic policy
+        // that routes on text, or a stage of a Grand Central document), or
+        // where the request names a cache partition, whose seed the engine
+        // states with a prompt. The hint was read above and a document's
+        // answer follows no routing key, so the registry is asked without
+        // the headers.
         let text = (tokens.is_none()
-            && (self.policy_registry.engine().is_none()
-                || cache_namespace.is_some()
+            && (cache_namespace.is_some()
                 || self.policy_registry.any_policy_needs_request_text(None)))
         .then(|| typed_req.routing_text());
         let rid_key = self
@@ -1056,7 +1064,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 // Nothing of the ask waits with the request.
@@ -1158,9 +1166,10 @@ impl Router {
     /// again where the answer is placed. The ask and the placing of its
     /// answer go under `model_id`, the model the placement is asked under
     /// ([`Self::select_worker_for_attempt`]). Both halves are lent `hold`,
-    /// the route's hold: where the gateway's own engine decides the
-    /// request, for want of the controller's answer, its ticket is kept
-    /// there.
+    /// the route's hold. It keeps the ticket of whoever holds the request:
+    /// the controller's queue, the gateway's own engine where it decides
+    /// for want of the controller's answer, and the ticket a request keeps
+    /// or takes where no answer comes (the placement's `CONTROLLER_WAIT`).
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
@@ -1345,12 +1354,14 @@ impl Router {
         let headers_with_trace = with_trace_context_http(headers);
         let headers = Some(&*headers_with_trace);
 
-        let mode = Self::relay_mode_for_attempt(attempt);
+        let mut mode = Self::relay_mode_for_attempt(attempt);
         match Self::serialize_attempt_body(
             attempt,
             decision_adapter.as_ref(),
             worker.as_ref(),
             raw_body_len,
+            self.policy_registry.callers(),
+            &mut mode.keeps_frame,
         ) {
             Ok(body) => {
                 // Past this point dispatch needs only the serialized bytes;
@@ -1396,6 +1407,7 @@ impl Router {
             rechunk,
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
+            keeps_frame: false,
         }
     }
 
@@ -1403,18 +1415,25 @@ impl Router {
     /// worker takes one, the typed request with its backend fields kept on the
     /// routes whose extensions have no shared defaults, the typed request
     /// otherwise; a serialization or preparation failure is the 400 it was.
+    ///
+    /// Under a spec that limits tokens, a chat or completions stream's body
+    /// asks its worker for the usage frame ([`usage::asks_frame`]): its end
+    /// states the stream's tokens by it. `keeps_frame` is set where the
+    /// route wrote the ask, for a request that did not ask itself.
     fn serialize_attempt_body<T: serde::Serialize>(
         attempt: &TypedAttempt<'_, T>,
         decision_adapter: Option<&SglangDecisionAdapter>,
         worker: &dyn Worker,
         raw_body_len: Option<usize>,
+        callers: &Callers,
+        keeps_frame: &mut bool,
     ) -> Result<Bytes, Response> {
         let route = attempt.route;
         let canonical_model = attempt.canonical_model;
         attempt
             .lease
             .serialize_with(|view| {
-                if let Some(adapter) = decision_adapter {
+                let mut body = if let Some(adapter) = decision_adapter {
                     serialize_request_body(adapter.request(), canonical_model, worker, raw_body_len)
                 } else if matches!(route, "/v1/decisions" | "/v1/systemone") {
                     serialize_request_body_preserving_fields(
@@ -1425,7 +1444,12 @@ impl Router {
                     )
                 } else {
                     serialize_request_body(view.request, canonical_model, worker, raw_body_len)
+                }?;
+                if attempt.is_stream && usage::asks_frame(route, callers) {
+                    *keeps_frame =
+                        ask_usage_frame(&mut body).map_err(RequestBodyError::Serialize)?;
                 }
+                Ok(body)
             })
             .map_err(|failure| match failure {
                 RequestBodyError::Serialize(e) => error::bad_request(
@@ -1458,6 +1482,8 @@ impl Router {
         let model_id = attempt.model_id;
         let ledger = attempt.ledger;
         let status = response.status();
+        // The session id the request was issued, where the spec issues one.
+        placement::insert_issued_session(response.headers_mut(), placed);
         if !head_success_recorded || !status.is_success() {
             ledger.record_outcome(worker.as_ref(), status.as_u16());
             placed.ended(status.as_u16(), || worker_answered(&response));
@@ -1750,7 +1776,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 drop(selected);
@@ -1879,6 +1905,7 @@ impl Router {
         {
             mark_non_retryable(&mut response);
         }
+        placement::insert_issued_session(response.headers_mut(), &placed);
         response
     }
 
@@ -2290,6 +2317,7 @@ impl Router {
             rechunk,
             usage,
             samples,
+            keeps_frame,
         } = mode;
         let status = res.status();
 
@@ -2325,11 +2353,25 @@ impl Router {
             // tenant's metrics, and the request's end under a spec that
             // limits tokens. The route makes the two readers' tests first,
             // on the handle it just made: a stream nobody reads builds no
-            // observer.
+            // observer. A stream whose usage frame the route asked for is
+            // scanned whoever reads: its observer keeps that frame from the
+            // client.
             let callers = self.policy_registry.callers();
-            let read = status.is_success() && (usage.is_some() || usage::end_takes(&end, callers));
+            let read = status.is_success()
+                && (keeps_frame || usage.is_some() || usage::end_takes(&end, callers));
+            let cached = usage::CachedPart::Stated;
+            let route = source.route();
             let usage = read
-                .then(|| StreamUsageObserver::for_readers(usage, source.route(), &end, callers))
+                .then(|| {
+                    StreamUsageObserver::for_stream(
+                        usage,
+                        route,
+                        &end,
+                        callers,
+                        cached,
+                        keeps_frame,
+                    )
+                })
                 .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
@@ -2372,8 +2414,9 @@ impl Router {
                         let callers = self.policy_registry.callers();
                         if usage.is_some() || callers.limits_tokens() {
                             let end = placement::RequestEnd::of(&load_guard);
-                            let route = source.route();
-                            usage::read_whole(route, &body, usage.as_ref(), &end, callers, samples);
+                            let (route, cached) = (source.route(), usage::CachedPart::Stated);
+                            let usage = usage.as_ref();
+                            usage::read_whole(route, &body, usage, &end, callers, samples, cached);
                         }
                     }
                     let mut response = Response::new(Body::from(body));
@@ -2501,8 +2544,10 @@ impl Router {
                 is_stream,
                 rechunk: None,
                 usage,
-                // The request went unread: nobody knows its samples.
+                // The request went unread: nobody knows its samples, and
+                // nobody asked its worker for a usage frame.
                 samples: None,
+                keeps_frame: false,
             },
             source,
             load_guard,
@@ -2681,28 +2726,85 @@ pub(super) enum BodyReadError {
     Transport(reqwest::Error),
 }
 
+/// The most chunks of a worker body a capped read holds as they came. Each
+/// costs a handle beside its payload and holds the transport buffer it was
+/// read into, so past this count the body is joined as each chunk comes.
+const HELD_CHUNKS_MAX: usize = 16;
+
 /// Buffer a worker response body, capped at `limit` bytes: the body, or why
 /// the read ended. Each caller answers the two ends in its own words.
 pub(super) async fn read_body_capped<S>(mut stream: S, limit: usize) -> Result<Bytes, BodyReadError>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
-    let (mut first, mut buf) = (Bytes::new(), BytesMut::new());
-    while let Some(chunk) = stream.next().await {
+    let mut first = Bytes::new();
+    let second = loop {
+        let Some(chunk) = stream.next().await else {
+            // A body of one chunk is handed back as it came, without a copy.
+            return Ok(first);
+        };
         let chunk = chunk.map_err(BodyReadError::Transport)?;
-        if (first.len() + buf.len()).saturating_add(chunk.len()) > limit {
+        if first.len().saturating_add(chunk.len()) > limit {
             return Err(BodyReadError::TooLarge);
         }
-        if first.is_empty() && buf.is_empty() {
-            // A body of one chunk is handed back as it came, without a copy.
+        if first.is_empty() {
             first = chunk;
         } else if !chunk.is_empty() {
-            buf.reserve(first.len() + chunk.len());
-            buf.extend_from_slice(&std::mem::take(&mut first));
+            break chunk;
+        }
+    };
+    // From the second chunk on, the chunks are held as they came and copied
+    // once, at the end, into one buffer of the body's length: no buffer grows
+    // on the way, and none ends with room left over. Past `HELD_CHUNKS_MAX`
+    // chunks the body is joined as each chunk comes instead.
+    let mut len = first.len() + second.len();
+    let mut chunks = vec![first, second];
+    let mut joined: Option<BytesMut> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BodyReadError::Transport)?;
+        len = len.saturating_add(chunk.len());
+        if len > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(joined) = joined.as_mut() {
+            joined.extend_from_slice(&chunk);
+        } else if chunks.len() < HELD_CHUNKS_MAX {
+            chunks.push(chunk);
+        } else {
+            // The buffer a join from the first chunk on holds by now, made
+            // at once by the growth rule of the standard buffer, which the
+            // standard library does not promise: the length of the first two
+            // (at least 8 bytes), then at each later chunk that did not fit
+            // the larger of the filled length and twice the room. So the held
+            // chunks are copied once and each later chunk grows it as it
+            // would have grown.
+            let mut room = (chunks[0].len() + chunks[1].len()).max(8);
+            let mut filled = 0;
+            for piece in chunks.iter().chain([&chunk]) {
+                filled += piece.len();
+                if filled > room {
+                    room = filled.max(room.saturating_mul(2));
+                }
+            }
+            let mut buf = BytesMut::with_capacity(room);
+            for held in std::mem::take(&mut chunks) {
+                buf.extend_from_slice(&held);
+            }
             buf.extend_from_slice(&chunk);
+            joined = Some(buf);
         }
     }
-    Ok(if buf.is_empty() { first } else { buf.freeze() })
+    if let Some(joined) = joined {
+        return Ok(joined.freeze());
+    }
+    let mut body = Vec::with_capacity(len);
+    for chunk in &chunks {
+        body.extend_from_slice(chunk);
+    }
+    Ok(body.into())
 }
 
 /// The 502 for a body of `worker` above `limit` bytes, under its own code.
@@ -3458,6 +3560,7 @@ impl Router {
             // with its ticket: no borrow of the body stands across a wait.
             let mut hold = placement::RequestHold::default();
             let mut stated = stated;
+            let mut waited = false;
             loop {
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
@@ -3479,14 +3582,26 @@ impl Router {
                         self.select_asked_worker_for_model(asking, asked, served, inputs, stated)
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
-                    break selected;
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
+                    if !waited {
+                        break selected;
+                    }
+                    // A request that waited is judged here where it misses,
+                    // as the typed route judges one. The refusal names the
+                    // model it was placed under: no body is read. The buffered
+                    // path would ask under a new hold, for a second whole wait.
+                    let site = "Router::route_streaming_request";
+                    match self.selected_or_refusal(site, served, served, selected) {
+                        Ok(placed) => break Ok(placed),
+                        Err(refusal) => return Ok(refusal),
+                    }
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
                     Err(refusal) => return Ok(refusal),
                 };
+                waited = true;
                 // The next ask states the caller again, under the spec in
                 // force behind the wait. A limit of tokens that came in
                 // force during the wait is not read here: the request
@@ -3494,8 +3609,8 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
-        // A miss is answered on the buffered path, which asks the placement
-        // again and judges what it says of it.
+        // A miss of a request that did not wait is answered on the buffered
+        // path, which asks the placement again and judges what it says of it.
         let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);
@@ -3559,6 +3674,7 @@ impl Router {
             )
             .await;
         InterruptedUsage::record_final(&mut response);
+        placement::insert_issued_session(response.headers_mut(), &placed);
 
         events::RequestReceivedEvent {}.emit();
         let status = response.status();
@@ -4167,12 +4283,20 @@ pub(super) mod body_sizes;
 mod callers;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/holds.rs"]
+mod holds;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
 mod realtime_sessions;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
 mod realtime_under_controller;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
+pub(super) mod usage_frame;
 
 #[cfg(test)]
 mod tests {
@@ -6155,6 +6279,78 @@ mod tests {
             "call_upstream_timeout"
         );
         assert!(!is_retryable_response(&response));
+    }
+
+    /// A body that comes in several chunks ends in one buffer of its own
+    /// length, with no room left over from the reads that built it.
+    #[tokio::test]
+    async fn a_body_of_several_chunks_is_held_in_a_buffer_of_its_length() {
+        let chunks = [16 << 10, 16 << 10, 1].map(|n| Ok(Bytes::from(vec![7u8; n])));
+        let Ok(body) = read_body_capped(stream::iter(chunks), 1 << 20).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), (32 << 10) + 1);
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert_eq!(held.capacity(), (32 << 10) + 1);
+    }
+
+    /// A body of many small chunks holds a bounded count of them however many
+    /// come: each chunk below counts itself while it lives, and the most that
+    /// live at once is the bound of held chunks and the chunk in hand. Past
+    /// the bound the body ends in no more room than a join of each chunk as
+    /// it comes builds.
+    #[tokio::test]
+    async fn a_body_of_many_small_chunks_holds_a_bounded_count_of_them() {
+        struct Counted(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                b"c"
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AtomicOrdering::Relaxed);
+            }
+        }
+        let alive = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let chunks = stream::iter(0..100_000).map({
+            let (alive, most) = (Arc::clone(&alive), Arc::clone(&most));
+            move |_| {
+                let now = alive.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                most.fetch_max(now, AtomicOrdering::Relaxed);
+                Ok(Bytes::from_owner(Counted(Arc::clone(&alive))))
+            }
+        });
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), 100_000);
+        assert!(body.iter().all(|&byte| byte == b'c'));
+        assert!(most.load(AtomicOrdering::Relaxed) <= HELD_CHUNKS_MAX + 1);
+        let mut grown = BytesMut::with_capacity(2);
+        for _ in 0..100_000 {
+            grown.extend_from_slice(b"c");
+        }
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert!(held.capacity() <= grown.capacity());
+    }
+
+    /// A body past the held chunks, of a distinct byte a chunk and uneven
+    /// lengths, is read whole in the order its chunks came.
+    #[tokio::test]
+    async fn a_body_past_the_held_chunks_reads_in_the_order_it_came() {
+        let piece = |at: u8| vec![at; usize::from(at % 3) + 1];
+        let chunks = stream::iter((0..40_u8).map(move |at| Ok(Bytes::from(piece(at)))));
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        let want: Vec<u8> = (0..40_u8).flat_map(piece).collect();
+        assert_eq!(body.as_ref(), want.as_slice());
     }
 
     fn least_load_policy() -> PolicyConfig {
@@ -8260,6 +8456,7 @@ mod tests {
                     rechunk: None,
                     usage: None,
                     samples: None,
+                    keeps_frame: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -9557,29 +9754,45 @@ mod tests {
         }
     }
 
-    /// A typed request's routing text is rendered for a classic policy, and
-    /// under Grand Central only where a stage of its document reads the
-    /// text: the document here reads none. A request that names a cache
-    /// partition is rendered there too, for its partition's seed.
+    /// A typed request's routing text is rendered only where a policy reads
+    /// it: a classic policy that routes on text is handed it, while round
+    /// robin and the Grand Central document here read none and are handed
+    /// none. A request that names a cache partition is rendered under
+    /// either, for its partition's seed.
     #[tokio::test]
-    async fn a_typed_request_renders_no_text_for_a_document_that_reads_none() {
+    async fn a_typed_request_renders_no_text_for_a_policy_that_reads_none() {
         let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
         }))
         .unwrap();
-        assert!(router.routing_derivatives(None, &request).text.is_some());
-
-        let _heard = hearing_engine_on(&router.policy_registry);
-        assert!(router.routing_derivatives(None, &request).text.is_none());
-
         let salted: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
             "cache_salt": "tenant-a",
         }))
         .unwrap();
+        assert!(router.routing_derivatives(None, &request).text.is_none());
+        assert!(router.routing_derivatives(None, &salted).text.is_some());
+
+        let reads_text = streaming_router(
+            PolicyConfig::PrefixHash {
+                prefix_token_count: 256,
+                load_factor: 1.25,
+                balance_abs_threshold: 10,
+                cache_boundaries: vec![],
+            },
+            1024 * 1024,
+            vec![],
+        );
+        assert!(reads_text
+            .routing_derivatives(None, &request)
+            .text
+            .is_some());
+
+        let _heard = hearing_engine_on(&router.policy_registry);
+        assert!(router.routing_derivatives(None, &request).text.is_none());
         assert!(router.routing_derivatives(None, &salted).text.is_some());
     }
 
@@ -9618,13 +9831,14 @@ mod tests {
     /// Under a spec that limits tokens, a typed request's answer states its
     /// tokens on the end the engine hears, where it carries a `usage` this
     /// router reads: read off a whole body, and off a stream's frames ahead
-    /// of the stream's end. Under a spec with no such limit the answer is
-    /// not read for its end, which states none.
+    /// of the stream's end. The cached part its `usage` states goes beside
+    /// the two. Under a spec with no such limit the answer is not read for
+    /// its end, which states none.
     #[tokio::test]
     async fn the_engine_hears_the_tokens_of_an_answer_this_router_reads() {
-        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}}"#;
         const STREAMED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
-                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n\
+                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n\
                                 data: [DONE]\n\n";
         for (body, content_type, streamed, limited) in [
             (WHOLE, "application/json", false, false),
@@ -9661,7 +9875,7 @@ mod tests {
             drop(http_body_util::BodyExt::collect(response.into_body()).await);
 
             let completed = if limited {
-                "completed Ok 200 in 7 out 9"
+                "completed Ok 200 in 7 out 9 cached 4"
             } else {
                 "completed Ok 200"
             };

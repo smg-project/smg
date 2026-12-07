@@ -3,7 +3,7 @@
 A profile of a policy spec names its stages: some filters, some scorers and one picker.
 This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
 
-The [README](../README.md#built-in-stages) has the short tables.
+[The reference tables](reference-tables.md) have the short tables.
 The [policy spec's page](policy-spec.md) shows where a profile names its stages.
 
 ## Filters
@@ -136,6 +136,23 @@ A fraction's range includes its ends unless its line says otherwise.
 
 `least-requests`, `fewest-sessions` and `session-affinity` take a weight and nothing else.
 
+### A request that states a route's rule
+
+A host can state a rule with a request: which workers the request may be sent to.
+Five scorers compare a worker with the others they are handed.
+`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate.
+`least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
+`least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+
+Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
+So the mean, and the least cost, count no worker the request cannot be sent to.
+The `cache_aware`, `least_load` and `power_of_two` presets are such profiles.
+The engine asks the rule of every worker of the list first.
+It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
+
+Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
+Neither is a request under `bucket`, which places a prefill, nor one under a `consistent-hash` stage that sets `bounded_load`.
+
 ### `least-load`
 
 - The wait is estimated from queued and running token work, the drain rate and active KV pressure.
@@ -164,7 +181,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 - A predicted hit must exceed `threshold`.
 
-- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
+- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
@@ -250,7 +267,8 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 
 - A decode's send, a send that states no size and a send whose decision states no holding count whole.
 
-- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost` and of `has-room`, and a stage that a host [registers](extending.md#register-a-rust-stage).
+  `resident-work` keeps a tally of its own, which counts each send whole.
 
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.
 
@@ -524,6 +542,7 @@ Under an index of the kind `tree`, `prefix-affinity` reads these hashes through 
 So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
 
 Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree.
+A host that holds no text names it in its token tree by the hashes of its windows, as the stock controller does: that match is stated in bytes.
 With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 
@@ -580,7 +599,7 @@ Under the kind `hash` no tree is asked for.
   One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
   Under this picker that veto stands for the key.
 
-- Where one pick decides a single request's place ([design, section 5.6](design.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
+- Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
   This picker does not: at zero it still draws by the request's seed and names its alternates.
 
 - Where every score lies within the profile's tie band, the workers weigh alike.
@@ -615,6 +634,10 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   Where neither list is longer than the sample, both join the draw.
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
+
+- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+  A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
+  Those that pass are named, a sample at most.
 
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 

@@ -40,11 +40,14 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
     store::{GatewayId, LeaseState, LookOutcome, MemoryStore},
-    tracking::lease::{Dispatch, LeaseId, Side},
+    tracking::lease::{Dispatch, Lease, LeaseId, Side},
     worker_host::{Members, Objects},
 };
 
+mod admitted;
 mod canary;
+mod labelled;
+mod named;
 mod sessions;
 
 /// [`member_of`] for [`ENCODED`].
@@ -113,6 +116,20 @@ pub(super) fn served_encode(
 pub(super) fn encoders_of(placed: Option<&proto::EncodePlaced>) -> Vec<WorkerId> {
     let encoders = placed.into_iter().flat_map(|placed| &placed.encoders);
     encoders.map(|encoder| WorkerId(encoder.id)).collect()
+}
+
+/// [`sessions::leased_encode`] for a frame that is picked: the encoders
+/// its answer names, the prefill side's lease, and the decode side's where
+/// it is issued with it.
+fn filed_encode(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+) -> (Vec<WorkerId>, Lease, Option<Lease>) {
+    let (_, encoders, filed) = sessions::leased_encode(store, objects, frame, now);
+    let (prefill, decode) = filed.expect("a pick");
+    (encoders, prefill, decode)
 }
 
 /// An encode request's frame is decided for its pair and for each of its
@@ -217,7 +234,7 @@ fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
             },
             constraints: Constraints::default(),
         };
-        let (frame, _) = encode_request(&asked, items);
+        let (frame, _) = encode_request(&asked, items, None);
         let (answer, told) = served_encode(&store, &objects, frame, GATEWAY, now);
         assert_eq!(pairs_of(&answer), [(p, d)], "frame {n}: {answer:?}");
         placed(told.as_ref(), &answer, &items, &mut room).expect("an answer the client reads");
@@ -389,23 +406,9 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let leased = |n: u8, later: bool| {
         let mut frame = encode_frame(n, 1);
         frame.decode_later = later;
-        let request = Checked::new(frame).expect("a frame the record holds");
-        let (mut frames, own) = (FrameBuffers::default(), Part::default());
-        let loads = Arc::new(LoadSnapshot::default());
-        let (decision, filed) = {
-            let taken = taken_at(&request, GATEWAY, (now, now), None);
-            store.deciding(|world| {
-                let decided =
-                    decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
-                let (decision, booked) = decided.expect("the engine decides");
-                let filed = issue_pair(&store, world, &taken, 1, &decision, booked);
-                (decision, filed.expect("the store's own term"))
-            })
-        };
-        let (id, placed) = frames.answered(request, &decision);
-        let answer = wire::decided(id, 1, &decision, None, placed);
-        assert_eq!(encoders_of(answer.encode.as_ref()), [e], "frame {n}");
-        filed.expect("a pick")
+        let (encoders, prefill, decode) = filed_encode(&store, &objects, frame, now);
+        assert_eq!(encoders, [e], "frame {n}");
+        (prefill, decode)
     };
     // What the leases on file book on each worker, as its object counts it.
     let booked = || {
@@ -683,7 +686,9 @@ fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding
 /// A frame with items is never decided without them. Under a plan with no
 /// encode side the engine declines it by its binding: a pair's plan does
 /// not decide it as a plain pair, and a single profile does not decide it
-/// alone. No item is placed.
+/// alone. No item is placed. A frame that names its worker and that the
+/// encode pass is not laid for is its pair's there, where a side of its
+/// binding reads the number: `encode/named.rs` holds it.
 #[test]
 fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_binding() {
     let now = Instant::now();
@@ -947,42 +952,6 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
     assert_eq!(counted(3, 1), (vec![other_wire], 2));
 }
 
-/// An encode request's frame is read for no number its request names its
-/// worker by. Under an encode plan whose pair's two sides are plain hash
-/// rings, so that its binding names a target source, a frame that states a
-/// number is answered the pair the same frame is answered with none,
-/// whatever the number: the widest one sheds nothing.
-#[test]
-fn an_encode_requests_frame_is_read_for_no_number() {
-    let ring = "consistent_hashing";
-    let document = PolicySpec::epd_presets("random", ring, ring);
-    let mut document = document.expect("presets of this build");
-    document.generation = 1;
-    let store = Arc::new(MemoryStore::new());
-    let objects = holder(&store);
-    store
-        .apply(staged(&document, &StageRegistry::builtin()))
-        .expect("above the unbound start");
-    for name in ["p0", "p1", "p2"] {
-        member(&store, &objects, name, Role::Prefill, PUSHING);
-    }
-    for name in ["d0", "d1", "d2"] {
-        member(&store, &objects, name, Role::Decode, PUSHING);
-    }
-    member(&store, &objects, "e0", Role::Encode, PUSHING);
-    let now = Instant::now();
-    let asked = |number: Option<u32>| {
-        let mut frame = encode_frame(1, 1);
-        frame.named_worker = number;
-        pairs_of(&served_encode(&store, &objects, frame, GATEWAY, now).0)
-    };
-    let unnamed = asked(None);
-    assert!(!unnamed.is_empty(), "a pick");
-    for number in [0, 1, 2, u32::MAX] {
-        assert_eq!(asked(Some(number)), unnamed, "{number}");
-    }
-}
-
 /// This frame states no demand, so what the workers of an encode request
 /// state for one changes no decision either. Its
 /// prefill, its decode and its encoder each state a runtime, a pipeline for
@@ -1042,7 +1011,7 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
 /// `an_encode_request_that_states_a_demand_is_held_to_it_a_list_at_a_time`
 /// and
 /// `a_list_the_demand_leaves_nobody_sheds_an_encode_request_under_that_demands_stage`
-/// of `engine/in_process/encode/tests/mod.rs`.
+/// of `engine/in_process/encode/tests/demands.rs`.
 #[test]
 fn an_encode_requests_frame_that_states_a_demand_is_held_to_it_a_list_at_a_time() {
     use super::{demanding, together};

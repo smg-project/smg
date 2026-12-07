@@ -16,7 +16,8 @@ use std::{
 };
 
 use super::{
-    place::{Ticket, Turn, Unplaced},
+    request::Ticket,
+    unplaced::{Turn, Unplaced},
     InProcess,
 };
 use crate::tracking::lease::ReleaseReason;
@@ -74,7 +75,10 @@ struct Parts {
 /// ask unwound or a client left behind the turn. The ticket would else
 /// head its band, or keep the room its turn booked, until the engine's
 /// upkeep ended it. A ticket that the next ask handed back is on file no
-/// more, and gives nothing up.
+/// more, and gives nothing up. One ticket the next ask does not hand
+/// back: a controller's, where the ask had no answer or was answered that
+/// ticket again. The answer then bears the ticket's own number, and the
+/// hold lets the turned one go with no word ([`RequestHold::turn`]).
 struct Kept(&'static InProcess, Ticket);
 
 impl Drop for Kept {
@@ -110,7 +114,7 @@ impl RequestHold {
     /// ticket's wait to that number. `None` for a request whose turn has
     /// not come: its ask states no ticket.
     ///
-    /// [`PlaceRequest::ticket`]: super::place::PlaceRequest::ticket
+    /// [`PlaceRequest::ticket`]: super::request::PlaceRequest::ticket
     #[inline]
     #[must_use]
     pub fn stated(&self) -> Option<Ticket> {
@@ -173,6 +177,12 @@ impl RequestHold {
     /// the engine's wait stands from this call. A hold dropped while it
     /// keeps a ticket gives the ticket up too: the ticket of its ask, and
     /// the ticket whose turn came where no ask handed it back.
+    ///
+    /// A hold gives up no ticket whose number it keeps. Under a controller
+    /// an ask that states its ticket may be answered that ticket again,
+    /// under its own number: where the ask had no answer, and where the
+    /// controller queued it again. The turned ticket is then the ask's
+    /// own, and the wait stands on it with nothing said.
     #[inline]
     #[must_use]
     pub fn turn(self) -> Option<impl Future<Output = Result<Self, Turn>> + Send> {
@@ -185,7 +195,15 @@ impl RequestHold {
         // hold's own word for the ticket ends here.
         let kept = ManuallyDrop::new(answer.into_inner()?);
         let (engine, ticket) = (kept.0, kept.1);
-        let first = turned.map(|turned| turned.1);
+        let first = turned.map(|(turned, ends)| {
+            // The ask's answer bears the turned ticket's own number: the
+            // hold keeps that ticket, and says no word of it. Any other
+            // turned ticket is given up where it drops, below.
+            if turned.1.id == ticket.id {
+                let _kept = ManuallyDrop::new(turned);
+            }
+            ends
+        });
         let wait = engine.turn(ticket);
         Some(async move {
             let asked = Instant::now();

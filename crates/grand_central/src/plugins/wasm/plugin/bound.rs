@@ -30,6 +30,9 @@ use super::{
     bump, thread_cpu_micros, Call, Exports, Fault, Frame, Instance, LoadError, OwnTime, Plugin,
     DESTRUCTOR_BOUND_MICROS, DESTRUCTOR_FRAME_MICROS, INIT_FRAME_MICROS,
 };
+// What the controller's snapshot reads of the plugin.
+#[cfg(feature = "controller")]
+use crate::plugins::shared::Shown;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -230,6 +233,29 @@ impl Loaded for Plugin {
     fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
         let binder = self.binder();
         Box::new(move || binder.bind())
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Plugin {
+    /// What the plugin shows an operator ([`Shown`]), by atomic reads
+    /// alone. Its digest is of the component's bytes as the host handed
+    /// them. Its instances are the ones that stand now: the apply's own
+    /// until a decider takes it, and each one a decider keeps. Its budget
+    /// hits are the two its breaker counts: a decision whose frame budget
+    /// was gone on arrival, and a call that ran past the plugin's own
+    /// frame. A budget the decision's other stages spent is no hit
+    /// ([`Stats::budget_spent`](super::Stats::budget_spent)).
+    pub(crate) fn shown(&self) -> Shown {
+        let stats = self.stats();
+        Shown {
+            digest: Some(self.digest),
+            instances: u32::try_from(self.standing.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
+            traps: stats.traps,
+            budget_hits: stats.budget_gone.saturating_add(stats.fuel_exhausted),
+            declines: stats.declined,
+            breaker_open: self.breaker.is_open(self.runtime.now_micros()),
+        }
     }
 }
 

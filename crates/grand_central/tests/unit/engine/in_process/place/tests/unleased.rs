@@ -461,7 +461,7 @@ fn a_send_behind_a_removal_or_a_list_that_moved_is_counted_as_a_leases_dispatch(
 /// A send said behind a new document is counted in the document in force
 /// at the word, as a lease's dispatch is ([`InProcess::say`]): the
 /// placement keeps its engine's door and no document. The later document's
-/// profile has another text, so its count of sends is another object. It
+/// profile writes a report delay, so its count of sends is another object. It
 /// holds for a request decided over its bare facts and for one the call
 /// made.
 #[test]
@@ -477,7 +477,7 @@ fn a_send_said_behind_a_new_document_is_counted_in_the_document_in_force() {
         let mut next = PolicySpec::preset("power_of_two").expect("a built-in preset");
         next.generation = 2;
         let profile = next.profiles.get_mut("power_of_two");
-        profile.expect("the preset's profile").filter.reverse();
+        profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
         let next = AppliedSpec::validate(&next).expect("the document validates");
         let applied = engine.apply(next);
         applied.expect("a number above the standing one");
@@ -746,10 +746,15 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
             due.is_none_or(|due| due <= Instant::now()),
             "past its deadline"
         );
-        // As the call's ask walks its decision.
+        // As the call's ask walks its decision: the request made hands the
+        // count of a decision that is issued no lease, and none of one
+        // whose lease carries it.
+        let of_decision = made.dated.micros_at(ago);
+        let kept = (!leased).then(|| engine.clock.micros(ago));
+        assert_eq!(of_decision, kept, "the count");
         let owes = |rank| {
             if loaded.document.owes_sends_alone {
-                owing(loaded, &again, ago, rank)
+                owing(loaded, &again, ago, of_decision, rank)
             } else {
                 Encoders::default()
             }
@@ -783,6 +788,43 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
         guard.dispatched(Instant::now());
         guard.completed(&ok(), Instant::now());
         assert_eq!(counted_over(engine, &list).0[0], 2, "its late dispatch");
+    }
+}
+
+/// A request its call states keeps the instant of a decision that is
+/// issued no lease, with that instant's count on the engine's clock, and
+/// hands the count for that instant alone: over its bare facts, and over
+/// the request made. So the send its placement owes states the number a
+/// lease of the decision would carry, and a send owed at any other instant
+/// counts its own: ahead of a decision, and at an instant the decision did
+/// not read. A decision that keeps its lease keeps no count beside the
+/// request: the lease carries it.
+#[test]
+fn a_request_keeps_the_count_of_a_decision_that_is_issued_no_lease() {
+    for (engine, leased) in [(heard().0, true), (stock(), false)] {
+        for attempt in ATTEMPTS {
+            let list = pool(8);
+            let members = PublishedList::new(Arc::clone(&list));
+            let asked = attempted(&members, Prompt::NONE, attempt);
+            let ago = Instant::now().checked_sub(Duration::from_secs(6));
+            let ago = ago.expect("a clock six seconds old");
+            let loaded = engine.loaded();
+            let call = Call::default();
+            let made = Made::asked(loaded, &asked, &call);
+            assert_eq!(made.dated.micros_at(ago), None, "no decision yet");
+            let mut whole = None;
+            let alone = loaded.decide_into(&made, Some(&made), || made.plain(), || ago, &mut whole);
+            assert!(matches!(alone, Ok(None)), "a whole decision");
+            let (decided, _) = whole.expect("the decision");
+            assert_eq!(decided.lease.is_some(), leased, "attempt {attempt}");
+            let kept = (!leased).then(|| engine.clock.micros(ago));
+            assert_eq!(made.dated.micros_at(ago), kept, "attempt {attempt}");
+            assert_eq!(
+                made.dated.micros_at(Instant::now()),
+                None,
+                "another instant"
+            );
+        }
     }
 }
 
@@ -981,9 +1023,10 @@ fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) ->
 /// `hashed`, the documents stand under a hash index and the host lends its
 /// placement map ([`cache_aware_hashed`]): the pick states the holder's
 /// head where the first document writes the credit, and nothing under any
-/// other. Where `other`, the request's rule refuses the holder, and the
-/// walk takes another target of the same decision. The host writes the
-/// placement's statement off ahead of the send: a send states its own.
+/// other. Where `other`, the request's rule refuses the holder at its
+/// pick, and the walk takes another target of the same decision. The
+/// host writes the placement's statement off ahead of the send: a send
+/// states its own.
 fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: bool) -> u64 {
     use super::prompt_entry::{stating, Entry};
     use crate::engine::{
@@ -1008,7 +1051,14 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
     first.sent(Side::Single);
     let holder = first.id();
 
-    let admits = |worker: &dyn Worker| worker_id(worker) != holder;
+    // The profile's stages order by their rows, so the rule is asked of
+    // the list's eight workers ahead of the decision: it takes each of
+    // them there, and refuses the holder at its pick.
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8 || worker_id(worker) != holder
+    };
     let rule: Option<WorkerRule<'_>> = if other { Some(&admits) } else { None };
     let entry = Entry::of(&tokens);
     let second = engine.place(&stating(&members, &entry, rule));

@@ -212,6 +212,8 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
                     &[],
                     media.placeholders(),
                     media.media_order,
+                    &utils::CallTurns::default,
+                    &|| false,
                 )
                 .await
                 .unwrap(),

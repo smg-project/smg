@@ -231,11 +231,8 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
 /// force then. A request with no name is placed too.
 #[test]
 fn a_pair_whose_name_has_no_number_is_declined() {
-    use crate::names::tests::SPENT;
-
-    SPENT.with(|spent| spent.set(true));
-    let engine = engine(FIRST_ALLOWED);
-    SPENT.with(|spent| spent.set(false));
+    let engine = InProcess::new(validated(&spec(FIRST_ALLOWED)));
+    let engine = hosted(engine.with_no_number());
     let lists = Lists::of(4, 4);
     let classes = lists.every();
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));

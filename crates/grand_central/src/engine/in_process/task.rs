@@ -221,7 +221,7 @@ impl InProcess {
     /// requests. Each was held, and the task went on. A run of the upkeep
     /// at the tick of a host that spawns no task of the engine is held
     /// and counted with them, and so is that host's read of a load
-    /// snapshot for an admission's lines. While the upkeep's
+    /// snapshot for an admission's load limits. While the upkeep's
     /// panics raise the count it does not run whole: session keys past
     /// their end can stay on file, though every request is still answered.
     /// While the follow's raise it, a join whose answer of the host
@@ -257,12 +257,7 @@ impl InProcess {
     /// runs the upkeep at a tick of its own. A panic in it is held and
     /// counted ([`Self::upkeep_faults`]): the host's tick goes on.
     pub(crate) fn upkeep(&self, now: Instant) {
-        let _swept = self.held(|| {
-            // A case's fault: the upkeep panics here as its sweep would.
-            #[cfg(test)]
-            tests::raise_the_armed_fault();
-            self.sweep(now);
-        });
+        let _swept = self.held(|| self.sweep(now));
     }
 
     /// A load snapshot at `now` under the task's catch ([`Self::held`]):
@@ -272,12 +267,7 @@ impl InProcess {
     /// it is held and counted ([`Self::upkeep_faults`]): the host's read
     /// goes on.
     pub(crate) fn reported(&self, loads: &LoadSnapshot, now: Instant) {
-        let _restated = self.held(|| {
-            // A case's fault: the read panics here as a report's would.
-            #[cfg(test)]
-            tests::raise_the_armed_fault();
-            self.admitted_loads(loads, now);
-        });
+        let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
     /// The task's loop. `upkeep` is the step it runs once a second under

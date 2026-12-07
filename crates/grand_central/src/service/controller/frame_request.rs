@@ -23,9 +23,12 @@
 //! its key's requests are counted on each worker, and the maker says under
 //! what name ([`RequestMaker::session_counted_under`]): the session's
 //! number, by the decisions the controller holds on file. A frame that
-//! states its request's place on its gateway's hash ring is lent the
+//! states its request's places on its gateway's hash ring is lent the
 //! replica's own lay of that ring, under a document that places the
-//! request by it ([`FrameRequest::lending`]).
+//! request by them ([`FrameRequest::lending`]). Under a document a binding
+//! of which matches by a request's estimated uncached tokens, a single
+//! request's frame states the estimate its decider took
+//! ([`EntryRequest::estimated`]): no frame carries one.
 //!
 //! **What the maker does not state.**
 //!
@@ -142,15 +145,25 @@ impl<'a> FrameRequest<'a> {
     /// one, its decision is stated the places the frame states on its
     /// gateway's ring ([`Checked::ring_places`]), and a ring stage places
     /// the request where the lent ring's walk reaches from the first: the
-    /// worker the gateway's own ring gives the request.
+    /// worker the gateway's own ring gives the request. Under a
+    /// bounded-load rule the stage tries the places in their order.
     ///
     /// The maker's caller lends it where the frame states a place and the
-    /// deciding document's word for the request is a value's own place
-    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)).
-    /// The contract's recipe names that text alone: under any other word
-    /// the frame's places are not read, and the stage's own ring places
-    /// the request. A request made with no key states no place
-    /// ([`Self::unkeyed`]).
+    /// deciding document's word for the request is one list of places: a
+    /// value's own place
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+    /// or the places of the request's heads
+    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)).
+    /// A frame that names its profile states its heads' places where its
+    /// own binding in its gateway's document places no value by its own
+    /// text. Under any other word the frame's places are not read, and the
+    /// stage's own ring places the request.
+    ///
+    /// A request made with no key states no place, a head's either
+    /// ([`Self::unkeyed`]). Under the prefix form a frame's list is its
+    /// key's place as a head, or its prompt's heads', and the frame does
+    /// not say which. So the stage's own ring places such a request, where
+    /// a host's own engine places it by its prompt's heads.
     #[must_use]
     pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
         Self { ring, ..self }
@@ -234,6 +247,7 @@ impl<'a> FrameRequest<'a> {
             request: self,
             depth,
             block,
+            held_blocks: 0,
         }
     }
 
@@ -311,8 +325,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
         };
         // The frame's places go beside the ring its replica lends: the
         // two together, or neither. A request made with no key states no
-        // place a key stands at. A request lent no ring pays 25 to 28
-        // instructions here for the two, counted with Callgrind.
+        // place: a frame's list may be its key's, and nothing says so. A
+        // request lent no ring pays 25 to 28 instructions here for the
+        // two, counted with Callgrind.
         let (ring, ring_positions) = match self.ring {
             Some(ring) if !UNKEYED => (Some(ring), frame.ring_places()),
             _ => (None, facts.ring_positions),
@@ -367,7 +382,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> LendsLists
 /// frame's cache partition, stated as the key's marker: a frame's hashes
 /// leave a partition's extra key out, and the page parts two partitions
 /// that carry the same hashes. Each page behind it is one block, and the
-/// key states the block's size as the tokens a page stands for.
+/// key states the block's size as the tokens a page stands for. A frame
+/// of text is named so too, a page a window: its key states the tokens
+/// one window stands for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntryRequest<'a> {
     request: FrameRequest<'a>,
@@ -377,6 +394,11 @@ pub(crate) struct EntryRequest<'a> {
     /// The deciding document's block size, in tokens: the size of a block
     /// of a frame that states none.
     block: u32,
+    /// The estimate its decider took ([`Self::estimated`]): the leading
+    /// blocks of the frame's prompt that a worker of its list holds by the
+    /// index of cache events. 0 where none was taken, and where no worker
+    /// holds a block.
+    held_blocks: u16,
 }
 
 impl RequestMaker for EntryRequest<'_> {
@@ -385,8 +407,19 @@ impl RequestMaker for EntryRequest<'_> {
     }
 
     // The depth is the deciding document's: the decider read it there.
+    //
+    // An estimate counts blocks of the size the frame states. A frame that
+    // states none reads the document's, as the wire says of the field, and
+    // the request states that size: the estimate's tokens are the blocks by
+    // it. A request with no estimate pays one test of the count here.
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
-        self.request.made(self.depth)
+        let mut made = self.request.made(self.depth);
+        if self.held_blocks != 0 {
+            let facts = &mut made.facts;
+            facts.block_size = facts.block_size_or(self.block);
+            facts.held_blocks = self.held_blocks;
+        }
+        made
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
@@ -401,6 +434,10 @@ impl RequestMaker for EntryRequest<'_> {
     // hashes whatever the page asked. Its first page is the partition's,
     // which the engine takes off a match's length. Each page behind it is
     // one block, whose size the key states as its unit.
+    //
+    // In line where a decision asks it: as a function of its own it cost a
+    // token frame's decision 32 instructions, counted with Callgrind.
+    #[inline(always)]
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         let (ids, block) = self.request.frame.entry_ids(self.depth, self.block)?;
         let mut key = TokenKey::of(Cow::Owned(ids), super::wire::ENTRY_MARKER_IDS);
@@ -413,6 +450,23 @@ impl RequestMaker for EntryRequest<'_> {
 impl LendsLists for EntryRequest<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.request.workers
+    }
+}
+
+impl EntryRequest<'_> {
+    /// The request that states the estimate its decider took, under a
+    /// document a binding of which matches by a request's estimated
+    /// uncached tokens (`match.uncached_tokens`). No frame carries an
+    /// estimate. The decider takes it of the frame's block hashes, over
+    /// its own list and its own index of cache events, and the request
+    /// states it ([`RequestFacts::held_blocks`]): so the engine finds the
+    /// request's binding by it, and a ticket the request takes keeps it.
+    #[must_use]
+    pub(crate) fn estimated(self, held_blocks: u16) -> Self {
+        Self {
+            held_blocks,
+            ..self
+        }
     }
 }
 

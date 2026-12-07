@@ -12,14 +12,15 @@ use std::{
 };
 
 use smg_grand_central::{
+    engine::WorkerId,
     service::proto::{
         completed::Class, controller_frame, decide_answer::Answer, decision::Outcome,
         gateway_frame::Frame, grand_central_client::GrandCentralClient, Completed, ControllerFrame,
-        DecideRequest, Decision, Dispatched, GatewayFrame, Hello, Phase as WirePhase,
+        DecideRequest, Decision, Dispatched, GatewayFrame, HashKind, Hello, Phase as WirePhase,
         RequestFacts as WireFacts, Side,
     },
     store::{GatewayId, Hand, MemoryStore},
-    tracking::{Dispatch, LeaseId, ReleaseReason, Said, Side as LeaseSide},
+    tracking::{self, Dispatch, LeaseId, ReleaseReason, Said, Side as LeaseSide, TransportClass},
 };
 use tokio::{runtime, sync::mpsc};
 use tonic::{
@@ -48,6 +49,14 @@ const BUDGET_MICROS: u32 = 5_000_000;
 const PROMPTS: u64 = 64;
 const BLOCKS: u64 = 256;
 const BLOCK_TOKENS: u64 = 16;
+/// The tokens a request of a row under a limit states of its body, then
+/// the counts its good end states: what its worker read, and what it gave.
+/// The worker read what the body stated, so a true-up by the two counts
+/// takes the answer's tokens in the limit's counter: each end moves that
+/// counter, as the end of any request with an answer does.
+const BODY: u32 = 64;
+const TOKENS_IN: u32 = 64;
+const TOKENS_OUT: u32 = 16;
 /// A stream's window of credit, as the `Welcome` states it.
 const WINDOW: u64 = 128;
 /// An offered request handed over this long after it was due is counted
@@ -85,17 +94,17 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
         .await
         .expect("the stream opens")
         .into_inner();
-    let hello = Hello {
-        gateway_id: GATEWAY.to_owned(),
-        protocol_min: 2,
-        protocol_max: 2,
-        ..Hello::default()
-    };
+    let mut hello = Hello::default();
+    GATEWAY.clone_into(&mut hello.gateway_id);
+    hello.protocol_min = 2;
+    hello.protocol_max = 2;
     frames
-        .send(GatewayFrame {
-            seq: 0,
-            term_floor: 0,
-            frame: Some(Frame::Hello(hello)),
+        .send({
+            let mut gateway_frame = GatewayFrame::default();
+            gateway_frame.seq = 0;
+            gateway_frame.term_floor = 0;
+            gateway_frame.frame = Some(Frame::Hello(hello));
+            gateway_frame
         })
         .await
         .expect("the stream takes the Hello");
@@ -177,6 +186,9 @@ struct Answered {
     lease: Option<u64>,
     /// The pick's first target: the member a gateway dispatches to.
     served: u64,
+    /// The decode that target names beside itself, where the pick is a
+    /// pair's.
+    decode: Option<u64>,
 }
 
 /// A request that is over, as its stream tells the gateway's session: the
@@ -219,12 +231,33 @@ impl Ends {
     /// carried one, ends at the store's door, or the gateway's session is
     /// told. A row holds as many leases as it has decisions in flight and
     /// frames on their way.
-    async fn over(&mut self, gateway: GatewayId, pick: &Answered) {
+    ///
+    /// At the door a lease ends by a release, as a client that went away
+    /// ends one. On a `road` under a limit of tokens it ends by a good end
+    /// with its worker's counts ([`counts`]), the word a limit reads. A
+    /// pair's lease ends a side at a time there: its prefill's good end,
+    /// which gives no token, then its decode's with the request's counts.
+    async fn over(&mut self, gateway: GatewayId, pick: &Answered, road: Road) {
         match self {
             Self::Door(store, hand) => {
                 if let Some(lease) = pick.lease {
                     let hand = hand.get_or_insert_with(|| Hand::new(gateway));
-                    let ended = Said::Released(None, ReleaseReason::ClientGone);
+                    let ended = if road.limited() {
+                        let (side, served) = match pick.decode {
+                            Some(decode) => {
+                                let prefill = counts(LeaseSide::Prefill, pick.served, 0);
+                                store.hand(hand, LeaseId(lease), Said::Completed(prefill));
+                                (LeaseSide::Decode, decode)
+                            }
+                            None => {
+                                assert!(!road.pair(), "a pair's pick names its decode");
+                                (LeaseSide::Single, pick.served)
+                            }
+                        };
+                        Said::Completed(counts(side, served, TOKENS_OUT))
+                    } else {
+                        Said::Released(None, ReleaseReason::ClientGone)
+                    };
                     store.hand(hand, LeaseId(lease), ended);
                 }
             }
@@ -272,11 +305,24 @@ impl Ends {
     }
 }
 
+/// The good end of `side` of a request under a limit of tokens, as a
+/// session's `Completed` frame states one: served by the member the pick
+/// named for that side, with the tokens that worker read and the tokens it
+/// gave, `tokens_out`. A pair's prefill gives none.
+fn counts(side: LeaseSide, served: u64, tokens_out: u32) -> tracking::Outcome {
+    let mut ended =
+        tracking::Outcome::reported(200, TransportClass::Ok).with_served(side, WorkerId(served));
+    ended.tokens_in = TOKENS_IN;
+    ended.tokens_out = tokens_out;
+    ended
+}
+
 /// Every decision of a row is a pick over its fleet. Another outcome means
 /// the setup drifted, and the row would print another path's numbers.
 /// Reads the decision's place in a stream's tally of ties, by its trace's
 /// three best rows (two score alike where their scores are one value, bit
-/// for bit), the lease its answer carried and its first target.
+/// for bit), the lease its answer carried, its first target and the decode
+/// that a pair's first target names.
 fn answered(decision: &Decision) -> Answered {
     let first = match &decision.outcome {
         Some(Outcome::Pick(pick)) => pick.targets.first(),
@@ -296,6 +342,9 @@ fn answered(decision: &Decision) -> Answered {
         short: top.len() < 3,
         lease: decision.leases.first().map(|lease| lease.id),
         served: first.map_or(0, |target| target.id),
+        decode: first
+            .and_then(|target| target.pair.as_ref())
+            .map(|pair| pair.decode_id),
     }
 }
 
@@ -315,7 +364,9 @@ fn blocks(prompt: u64) -> Vec<u64> {
 /// Request `id` of a row, for one of its models, as the row's road asks
 /// it: a pair's enters at its prefill, and says so where its decode is sent
 /// later. A hashed row's request carries one of its prompts, in turn, as
-/// blocks of tokens.
+/// blocks of tokens, or as windows of text on that row's road. A request
+/// under a limit of tokens states the size of its body ([`BODY`]), which
+/// the limit charges it.
 ///
 /// With `call`, the lease the request's first answer carried, the frame is
 /// the request's decode call: the request's own frame under that lease. Its
@@ -331,32 +382,44 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         WirePhase::default()
     };
     let key = id.to_be_bytes();
-    let (block_hashes, prompt_tokens) = if road == Road::Hashed {
+    let (block_hashes, prompt_tokens) = if road.hashed() {
         let tokens = u32::try_from(BLOCKS * BLOCK_TOKENS).expect("a prompt's tokens");
         (blocks(id % PROMPTS), tokens)
     } else {
         (Vec::new(), 0)
     };
-    DecideRequest {
-        request_id: match call {
-            None => key.to_vec(),
-            Some(_) => [key.as_slice(), [1].as_slice()].concat(),
-        },
-        facts: Some(WireFacts {
-            model: name.clone(),
-            seed: id,
-            budget_micros: BUDGET_MICROS,
-            phase: phase.into(),
-            block_hashes,
-            prompt_tokens,
-            ..WireFacts::default()
-        }),
-        constraints: None,
-        again: false,
-        decode_later: road.later(),
-        decode_of: call,
-        ..Default::default()
-    }
+    // A row of text states its kind and its window: a block's tokens at
+    // four bytes a token.
+    let (hash_kind, block_size) = match road {
+        Road::HashedText => {
+            let window = u32::try_from(4 * BLOCK_TOKENS).expect("a window's bytes");
+            (HashKind::Text.into(), window)
+        }
+        _ => Default::default(),
+    };
+    let mut decide_request = DecideRequest::default();
+    decide_request.request_id = match call {
+        None => key.to_vec(),
+        Some(_) => [key.as_slice(), [1].as_slice()].concat(),
+    };
+    decide_request.facts = Some({
+        let mut wire_facts = WireFacts::default();
+        wire_facts.model.clone_from(name);
+        wire_facts.seed = id;
+        wire_facts.budget_micros = BUDGET_MICROS;
+        wire_facts.phase = phase.into();
+        wire_facts.block_hashes = block_hashes;
+        wire_facts.prompt_tokens = prompt_tokens;
+        wire_facts.hash_kind = hash_kind;
+        wire_facts.block_size = block_size;
+        wire_facts
+    });
+    decide_request.constraints = None;
+    decide_request.again = false;
+    decide_request.decode_later = road.later();
+    decide_request.decode_of = call;
+    decide_request.body_tokens = if road.limited() { BODY } else { 0 };
+    decide_request
 }
 
 /// The number of the request an answer's id names: the eight bytes its
@@ -441,7 +504,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
                 tally.busy += 1;
                 None
             }
-            Some(Answer::Credit(_)) | None => continue,
+            _ => continue,
         };
         // A pair's first pick on the road of a decode call, by its id of
         // eight bytes: the row's decision is the answer to its call. An
@@ -459,7 +522,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             continue;
         }
         if let Some(pick) = &pick {
-            ends.over(gateway, pick).await;
+            ends.over(gateway, pick, shape.road).await;
         }
         if done == shape.warm {
             tally.opened = received;
@@ -583,10 +646,10 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
                 credit += u64::from(grant.window);
                 continue;
             }
-            None => continue,
+            _ => continue,
         };
         if let Some(pick) = &pick {
-            ends.over(gateway, pick).await;
+            ends.over(gateway, pick, shape.road).await;
         }
         let id: [u8; 8] = answer
             .request_id
@@ -640,27 +703,26 @@ pub(super) fn session(
                 let mut seq = 0;
                 while let Some(together) = over.recv().await {
                     for Over { lease, served } in together {
-                        let dispatched = Dispatched {
-                            lease_id: lease,
-                            target_index: 0,
-                            side: Side::Single.into(),
-                            since_decision_micros: 0,
-                        };
-                        let completed = Completed {
-                            lease_id: lease,
-                            side: Side::Single.into(),
-                            served,
-                            status: 200,
-                            class: Class::Ok.into(),
-                            ..Completed::default()
-                        };
+                        let mut dispatched = Dispatched::default();
+                        dispatched.lease_id = lease;
+                        dispatched.target_index = 0;
+                        dispatched.side = Side::Single.into();
+                        dispatched.since_decision_micros = 0;
+                        let mut completed = Completed::default();
+                        completed.lease_id = lease;
+                        completed.side = Side::Single.into();
+                        completed.served = served;
+                        completed.status = 200;
+                        completed.class = Class::Ok.into();
                         for frame in [Frame::Dispatched(dispatched), Frame::Completed(completed)] {
                             seq += 1;
                             let taken = frames
-                                .send(GatewayFrame {
-                                    seq,
-                                    term_floor: 0,
-                                    frame: Some(frame),
+                                .send({
+                                    let mut gateway_frame = GatewayFrame::default();
+                                    gateway_frame.seq = seq;
+                                    gateway_frame.term_floor = 0;
+                                    gateway_frame.frame = Some(frame);
+                                    gateway_frame
                                 })
                                 .await;
                             // A session the controller ended takes no

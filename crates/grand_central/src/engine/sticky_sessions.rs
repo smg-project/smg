@@ -1,4 +1,4 @@
-//! Sticky sessions (design 4.3, 4.4 and 4.6): a binding's `sessions` rule and
+//! Sticky sessions (design 3.1 and 6): a binding's `sessions` rule and
 //! the session table it reads. A keyed request stays on the worker its key
 //! was placed on; the table is plugin state the lifecycle feeds (the pin is
 //! written at the commit, `on_dispatched`), keyed by the session's value
@@ -453,6 +453,44 @@ impl Entry {
         self.recovery = rule.recovery;
     }
 
+    /// Takes a gateway's stated pin on `worker` by the rule of
+    /// [`SessionTable::restored`], and answers whether the key holds
+    /// `worker` behind it. `read` is the instant of the request the pin
+    /// was stated for, and `ends` the end that call counted for it.
+    #[cfg(feature = "controller")]
+    fn restored(&mut self, worker: WorkerId, read: u64, ends: u64, now_micros: u64) -> bool {
+        let stands = self.expires_at_micros > now_micros;
+        // An end of 0 is an entry a dispatch made, and no end that passed:
+        // a claim written there holds it until a read starts the key over.
+        let claimed = self.claim != WorkerId(0) && (stands || self.expires_at_micros == 0);
+        // A pin stated or read at least as late as this one. Two requests
+        // older than the clock both read at its start: the later end tells
+        // the later one.
+        let touched = self.touched_at_micros;
+        let later =
+            touched > read || (touched == read && (read != 0 || self.expires_at_micros >= ends));
+        // A life a decision began stands too.
+        let kept = stands && (self.oldest_reader_micros != 0 || later);
+        if claimed || kept {
+            return stands && self.holds(worker);
+        }
+        if stands && self.holds(worker) {
+            // The same pin, stated for a later request: its dates move.
+            self.touched_at_micros = read;
+            self.expires_at_micros = self.expires_at_micros.max(ends);
+            return true;
+        }
+        *self = Self {
+            pins: [worker, WorkerId(0)],
+            expires_at_micros: ends,
+            touched_at_micros: read,
+            // Its readers leave no date: the entry gives no room back.
+            shared: true,
+            ..Self::default()
+        };
+        true
+    }
+
     /// Whether `id` is one of the key's two slots as written. The empty id
     /// is one where a slot is free: a write that names no worker asks so
     /// ([`SessionTable::move_claim`]).
@@ -633,6 +671,15 @@ impl Entry {
         } else {
             id
         }
+    }
+
+    /// Whether the key holds a pin, no claim stands on it and none is tied
+    /// to another ([`Over::None`]). A dispatch on a pin of such a key
+    /// writes nothing ([`SessionTable::dispatched`]): it finds no claim to
+    /// confirm or withdraw, and the worker it names is held.
+    #[cfg(feature = "in-process")]
+    fn settled(&self) -> bool {
+        self.claim == WorkerId(0) && self.over == Over::None && self.pins != [WorkerId(0); 2]
     }
 
     /// A dispatch to `worker` confirms the claim on it: the mark goes and
@@ -1012,7 +1059,7 @@ struct Held {
 
 /// How long a worker that left keeps its pins where no rule says a TTL:
 /// four hours, the TTL a rule takes where its document names none.
-pub const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
+pub(crate) const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
 
 /// The most workers a table holds as absent ([`SessionTable::left`]): past
 /// it the one that left first is forgotten at once, so the list is bounded
@@ -2220,36 +2267,7 @@ impl SessionTable {
         // page's id ahead of this lock, and the worker may have been
         // registered again since.
         let worker = self.stands(entry, worker);
-        let stands = entry.expires_at_micros > now_micros;
-        // An end of 0 is an entry a dispatch made, and no end that passed:
-        // a claim written there holds it until a read starts the key over.
-        let claimed = entry.claim != WorkerId(0) && (stands || entry.expires_at_micros == 0);
-        // A pin stated or read at least as late as this one. Two requests
-        // older than the clock both read at its start: the later end tells
-        // the later one.
-        let touched = entry.touched_at_micros;
-        let later =
-            touched > read || (touched == read && (read != 0 || entry.expires_at_micros >= ends));
-        // A life a decision began stands too.
-        let kept = stands && (entry.oldest_reader_micros != 0 || later);
-        if claimed || kept {
-            return stands && entry.holds(worker);
-        }
-        if stands && entry.holds(worker) {
-            // The same pin, stated for a later request: its dates move.
-            entry.touched_at_micros = read;
-            entry.expires_at_micros = entry.expires_at_micros.max(ends);
-            return true;
-        }
-        *entry = Entry {
-            pins: [worker, WorkerId(0)],
-            expires_at_micros: ends,
-            touched_at_micros: read,
-            // Its readers leave no date: the entry gives no room back.
-            shared: true,
-            ..Entry::default()
-        };
-        true
+        entry.restored(worker, read, ends, now_micros)
     }
 
     /// The pins of `key` for a decision at `now_micros` that follows one of
@@ -2274,6 +2292,64 @@ impl SessionTable {
             }
             _ => [WorkerId(0); 2],
         }
+    }
+
+    /// The pins of `key` where the key stands settled ([`Entry::settled`]),
+    /// with nothing written, as at [`Self::pins_at`]. A key that is not
+    /// settled reads as no pins. No instant is asked: a key that holds no
+    /// entry costs its reader no clock read, and one past its end is
+    /// refused by the renewal behind this read ([`Self::renew_followed`]).
+    /// A decision that follows one of these pins is issued no lease under
+    /// a document whose session table alone takes a word of one: its
+    /// dispatch is told all the same ([`Self::followed_sent`]), and writes
+    /// nothing while the key stands as this read found it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pins_settled(&self, key: Session) -> SessionPins {
+        let key = key.get();
+        match self.shard(key).lock().get(&key) {
+            Some(entry) if entry.settled() => entry.pins,
+            _ => [WorkerId(0); 2],
+        }
+    }
+
+    /// Renews `key` for a decision at `now_micros` that follows one of the
+    /// pins `seen`, which it read settled ([`Self::pins_settled`]): the
+    /// key is touched as [`Self::pins_renewed`] touches it. `false`, with
+    /// nothing written, where the key no longer stands settled with those
+    /// pins or is past its end: its life ended, or another call wrote it
+    /// between the two reads, and the decision is the whole pass's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn renew_followed(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        seen: SessionPins,
+    ) -> bool {
+        let key = key.get();
+        match self.shard(key).lock().get_mut(&key) {
+            Some(entry)
+                if entry.expires_at_micros > now_micros
+                    && entry.settled()
+                    && entry.pins == seen =>
+            {
+                entry.touch(now_micros, rule);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The dispatch of a request that followed a pin of `key` under no
+    /// lease ([`Self::renew_followed`]): [`Self::dispatched`] as that
+    /// request's lease would say it, under the verdict of a pin taken, on
+    /// the pin's `worker` and dated `at`, the follow's instant. It writes
+    /// nothing while the key stands as the follow read it. Where a claim
+    /// took the pin's place since, the worker joins the key's pins again
+    /// by the key's recovery: the key was served there.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn followed_sent(&self, key: Session, worker: WorkerId, at: u64) {
+        self.dispatched(key, SessionVerdict::Pinned, worker, at);
     }
 
     /// The sweep a renewing read owes where no pass of the table's host

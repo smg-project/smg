@@ -64,7 +64,9 @@ A host's registration and removal steps write rows at a membership door, `worker
 
 - It reads whether the worker takes images of the object's `supports_vision` label: none where the label says `false`, images under any other value and under no such label.
 
-- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`), and a new row that states none takes no images.
+- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`).
+  A new row whose registration states none is read as a found worker is, by the registration's own `supports_vision` label.
+  A registration that states none over a standing row keeps the row's bit, whatever its labels say.
 
 - A patch of a row's labels moves no word of it.
   The row keeps its bit under a label that says another, until the worker's next registration states the label's word.
@@ -91,7 +93,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   The row keeps its own word of every fact that object holds narrower.
 
 - The pair rule and the encode classes read a row's runtime name as that object does.
-  So do the controller's count of members outside the `engines` list and its registration's check of a scrape family.
+  So do the controller's count of members outside the `runtimes` list and its registration's check of a scrape family.
 
 - A name that is not empty and that the worker crate does not know is the exception.
   The object holds no runtime for it, and the four readers compare it as written.
@@ -135,7 +137,7 @@ The controller probes its workers while it leads.
 - Its binary is built with the `controller` feature, which holds the prober.
   A build without that feature holds no prober.
 
-- A row's health policy sets the check interval, the timeout and the two thresholds.
+- A row's health policy sets the probe interval, timeout and two thresholds; a zero means the default: every 60 s, 5 s timeout, 3 failures, 2 passes.
 
 - The controller counts the interval and the timeout in whole seconds, one at least.
   It counts each threshold as one at least too.
@@ -166,6 +168,12 @@ The controller probes its workers while it leads.
 - A new leader counts a row's failed probes from nothing.
   So a row some failed probes into its threshold is given the whole threshold again: two probes more at most under the default policy.
 
+- A new leader reads again the KV transfer engine id of each KV worker: a prefill or a decode worker on gRPC that names a KV connector.
+  A standby reads no engine, so an id the old leader still had to read would stay unread.
+
+- A ready worker's next passed probe makes that read, and its row is written again where the id moved.
+  A read that fails is made again at the next passed probe.
+
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
@@ -176,6 +184,21 @@ The controller probes its workers while it leads.
 | `failure_threshold` failed in a row | A ready row is taken out. |
 | Three times as many more failed in a row | That row fails. |
 | Ten times `failure_threshold`, for a pending row that never became ready | The row fails. |
+
+- A row that this replica's discovery made and that comes back into service is registered again at its source's next pass.
+  Its engine may be another process at the same address: the row's context window, image bit and labels follow what the engine reports then.
+
+- That registration is an `Upsert` job.
+  The same worker is changed in place and keeps its id, its status and its running requests.
+  One with another role, wire or models is the URL's next life.
+  Where the engine reports what the row states, nothing is written.
+
+- That registration reads its engine twice, the second time strictly.
+  Where a call of the strict read fails or the two reads differ, no row is written.
+  The row stands as it was, and the worker's next return into service asks again.
+
+- A row registered over the membership door is not read again: its maker states its facts.
+  A leader that changes before that pass reads nothing, and the worker's next return into service asks again.
 
 - A replica that does not lead moves no row by a probe: its rows keep the status its leader's log tells.
 

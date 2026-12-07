@@ -682,17 +682,77 @@ fn test_tool_result_images_join_user_content_in_block_order() {
     )
     .unwrap();
 
-    // The user content carries the tool result's image ahead of the text
-    // that followed it; the tool message keeps the result's text.
-    assert_eq!(result.len(), 2);
-    assert_eq!(result[0]["role"], "user");
-    let parts = result[0]["content"].as_array().unwrap();
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0], json!({"type": "image"}));
-    assert_eq!(parts[1]["text"], "what do you see");
-    assert_eq!(result[1]["role"], "tool");
-    assert_eq!(result[1]["tool_call_id"], "tu_1");
-    assert_eq!(result[1]["content"], "screenshot taken");
+    // The image the result carries joins the user content of its run, ahead
+    // of its tool message, which keeps the result's text; the text that
+    // follows the result is a user message behind it.
+    assert_eq!(
+        result,
+        [
+            json!({"role": "user", "content": [{"type": "image"}]}),
+            json!({"role": "tool", "tool_call_id": "tu_1", "content": "screenshot taken"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "what do you see"}]}),
+        ]
+    );
+}
+
+/// A text block behind the tool results of a user turn renders behind
+/// their tool messages, in the order the request gives.
+#[test]
+fn text_behind_tool_results_renders_behind_them() {
+    let messages: Vec<InputMessage> = serde_json::from_value(json!([{
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "18 celsius"},
+            {"type": "tool_result", "tool_use_id": "tu_2", "content": "21 celsius"},
+            {"type": "text", "text": "Which city is warmer?"}
+        ]
+    }]))
+    .unwrap();
+    let result = process_message_content_format(
+        &messages,
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        [
+            json!({"role": "tool", "tool_call_id": "tu_1", "content": "18 celsius"}),
+            json!({"role": "tool", "tool_call_id": "tu_2", "content": "21 celsius"}),
+            json!({"role": "user", "content": "Which city is warmer?"}),
+        ]
+    );
+}
+
+/// A text block ahead of the tool results stays the user message ahead of
+/// their tool messages.
+#[test]
+fn text_ahead_of_tool_results_stays_ahead_of_them() {
+    let messages: Vec<InputMessage> = serde_json::from_value(json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here are the readings."},
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "18 celsius"},
+            {"type": "tool_result", "tool_use_id": "tu_2", "content": "21 celsius"}
+        ]
+    }]))
+    .unwrap();
+    let result = process_message_content_format(
+        &messages,
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        [
+            json!({"role": "user", "content": "Here are the readings."}),
+            json!({"role": "tool", "tool_call_id": "tu_1", "content": "18 celsius"}),
+            json!({"role": "tool", "tool_call_id": "tu_2", "content": "21 celsius"}),
+        ]
+    );
 }
 
 #[test]
@@ -992,6 +1052,8 @@ async fn count_input_tokens_reports_the_rendered_prompt_length() {
         &tools,
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1220,6 +1282,8 @@ async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
         &[],
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1229,6 +1293,8 @@ async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
         &[],
         Some(&placeholders),
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1294,6 +1360,8 @@ async fn count_input_tokens_tells_an_encode_failure_from_a_render_failure() {
         &[],
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap_err();
@@ -1543,6 +1611,39 @@ fn the_deepseek_v4_renderer_gets_the_coding_agents_notes_as_user_turns() {
         ),
         "{text:?}"
     );
+}
+
+/// The DeepSeek V3.2 encoder takes a tool message only behind the assistant
+/// turn of its call: a user turn of a tool result and then a text renders,
+/// the result ahead of the text.
+#[test]
+fn the_deepseek_v32_renderer_takes_text_behind_a_tool_result() {
+    let dir = deepseek_v4_stand_in_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV32ForCausalLM"]}"#,
+    )
+    .expect("config.json");
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().expect("utf-8 path"))
+        .expect("tokenizer");
+    let request: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "m", "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "get_weather", "input": {"city": "Paris"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": "18 celsius"},
+                {"type": "text", "text": "And in Lyon?"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let text = render(&request, tok.as_ref());
+    let result = text.find("18 celsius").expect("the tool result");
+    let question = text.find("And in Lyon?").expect("the text");
+    assert!(result < question, "{text:?}");
 }
 
 /// An assistant turn as Qwen3 renders one: reasoning before the text,

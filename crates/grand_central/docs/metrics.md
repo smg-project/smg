@@ -22,6 +22,10 @@ One keeps every pick or shed that is counted.
 - With sampling on, a decision takes its decider's ring lock only when it keeps a record.
   That write can wait for an `Explain` read of the ring.
 
+- With sampling on, every decision costs its decider about 229 instructions more, and each kept decision about 468 beyond that.
+  Both are counts of one bench cell: a single request under a controller, over 64 workers.
+  What a sample costs in a host's own process is not counted.
+
 - At R counted decisions a second on that decider, a full ring covers about `1024 × N / R` seconds.
 
 - A new generation restarts counting.
@@ -108,7 +112,7 @@ A spec source adds the two spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
-| `smg_grand_central_members_outside_list` | Members that name an engine family or a zone that a configured list does not hold, by `list` (`engines` or `zones`). A member that names none is not counted. |
+| `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
@@ -134,7 +138,8 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 
 - Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
 
-- It answers each request `Busy` with no reason, and the request's gateway decides it.
+- It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+  A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
@@ -181,10 +186,10 @@ This is the family an embedded gateway publishes, with its labels and their valu
 
 - The fleet's count is the sum over the replicas' endpoints.
 
-**The admission's families.**
-The page ends with the families of a spec's admissions.
+**The engine's own families.**
+The page ends with the families of a spec's admissions and, last under any spec, the refusals by reason and name.
 The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
-[Admissions](#admissions) has them.
+[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them.
 
 ## Plugin stats
 
@@ -211,6 +216,8 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 
 - The standalone controller already publishes `smg_policy_spec_generation` and `smg_policy_spec_apply_total{result}` when it has a spec source.
 
+- The engine in a gateway writes the same two names for the spec it runs: [The spec's generation](#the-specs-generation) has the rules.
+
 - The shipped dashboard uses the classic names.
 
 - The standalone controller keeps the `smg_grand_central_` prefix for its process metrics, including role, replication and load polling.
@@ -231,8 +238,10 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
-| — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
+| — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
+| — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
@@ -258,6 +267,8 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Neither name is counted there.
 
 - Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
+
+- A request that a controller placed is counted under `controller`, and so is each side of a pair it placed, under any policy document.
 
 - An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
 
@@ -288,7 +299,7 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - Under a hash index a single request decided inside the placement map the gateway lends states no share.
   So the gateway observes nothing for it, as a classic hash decision observes none.
 
-- Under `spill.uncached_credit` such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
+- Under `spill.uncached_credit`, or an admission's load limit of `sent.uncached_tokens`, such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
   The gateway observes nothing from that source.
 
 - A pair under a hash index is lent no map.
@@ -310,7 +321,7 @@ These still differ there, among others:
 
 - A scorer that weighs every holder is named each one, so its pick is never a holder left out.
 
-- Past 65,535 tokens or characters both counts are halved together, as often as it takes the request's to fit 16 bits.
+- Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
 
 ### The tree sizes
@@ -386,35 +397,79 @@ It is read from the engine at each scrape.
 
 - The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
 
+### The spec's generation
+
+Two series show the spec a gateway's own engine runs, under the names the standalone controller writes for its own spec.
+The engine writes them as text at each scrape, with the admissions' families (`InProcess::render_series`).
+
+- `smg_policy_spec_generation` is the number of the spec in force.
+  A gateway alone runs its spec file under the number the file states, and a spec built from a worker's `policy` label under the next number.
+
+- A spec file that states no `generation` runs under 0, so the gauge reads 0 for a running spec.
+
+- `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
+  `applied` counts each spec it put in force, the spec of its start among them.
+  `rejected` counts each refusal of a spec, where the spec before stays in force.
+
+- A gateway under a controller numbers each pushed spec itself.
+  The spec runs under the gateway's next number, whatever number the controller pushed it under.
+  So a gateway's gauge is not its controller's number, and the two are not compared.
+
+- Whether a gateway took a pushed spec reads from its counter: `applied` rises where it took one, and `rejected` where it refused one.
+  A push of the spec the gateway runs already counts as neither.
+
+- A refused spec counts again at each push of it: a controller pushes its spec at each reconnect, so `rejected` can rise with no new spec.
+
+- The standalone controller's page shows the two names for the spec its source keeps, as [its table of series](#the-services-metrics) says.
+
+- A classic gateway publishes neither family.
+
 ### Admissions
 
-Eight families show what a spec's admissions count.
+Nine families show what a spec's admissions count.
 The engine writes them as text at each scrape (`InProcess::render_series`), and its host appends that text to its page.
 An SMG gateway does, and so does the standalone controller on its own metrics page.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
-  Under `log-only`, `result` is `passed` or `would-hold`.
-  Under an admission that holds requests it is `passed`, `held`, `full` or `closed`.
+  Under `count-only`, `result` is `passed` or `would-hold`.
+  Under an admission that holds requests it is `passed`, `held`, `full` or `closed`, and `band-full` where it lists `bands`.
 
-- `smg_policy_admission_line_use_ratio{admission,model,line}` is a line's use over its limit in one model's pool.
-  At 1 the line is crossed.
-  A line that counts no worker reads 1.
+- `band-full` is a request shed at its band's entry's cap while the hold had room.
+  `full` counts the admission's cap, a request that found both caps reached, and one of a host that holds no request.
+  An admission that lists no entry of `bands` writes no `band-full` row.
 
-- `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts.
-  Zero says its reports are stale.
+- `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` is a load limit's use over its ceiling in one model's pool.
+  At 1 the load limit is crossed.
+  A load limit that counts no worker reads 1.
+  An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
+
+- The ratio can read over 1.
+  Under `count-only` every request is placed, and under `enforce` the bands that the admission does not hold are counted and not judged.
+  A report's figure also counts work that ended since.
+
+- `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
+  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
-  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
+  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages.
 
 - `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
   `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
+
+- A controller counts `client` too for each ticket of a gateway that it lets go, and of one whose `Hello` says that it holds nothing.
+
+- An admission whose entries of `bands` state a `starvation_threshold_ms` writes a sixth end, `aged`.
+  It is a taken-up turn that came to its ticket starved, whether or not another ticket waited ahead of it.
+  It counts in the place of `turn`.
+
+- An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
 
 - A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
 
-- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds.
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
@@ -422,46 +477,187 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - Its buckets end at 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600 seconds, and at `+Inf`.
 
-- Under `log-only` no ticket is issued, so the three families count nothing more there.
+- Under `count-only` no ticket is issued, so the three families count nothing more there.
   They read zero where the admission never held a request.
 
-- `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
-  `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
-  A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
+- A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
+  The request counts as `held` when the ticket is issued, and as `full`, `band-full` or `closed` where it is shed there.
 
-- `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
+- That ticket makes no load limit: the gateway shows a model's two load limit gauges only once its own engine decides a request of the model.
+  The load limits that hold the fleet's requests stand on the controller's page.
+
+- Such a ticket has one end, by its wait: from its issue, or from its request's first frame where the ticket keeps that ask.
+  The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
+
+- It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
+  Else it is `waited`, `closed` or `client` as above, and never `abandoned` or `aged`.
+
+- Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
+  A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
+
+- A request with no such ticket counts nothing either behind a pick that the gateway gives up, under either mode: its controller judged it.
+
+- A spec that turns the admission to `count-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
+  It counts a request on the engine's own ticket so.
+
+- A controller's ticket that takes the own ticket's place keeps the request counted.
+  Under `enforce` the gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
+
+- A controller's ticket that takes the place of a ticket that the gateway's own engine issued keeps nothing.
+  The engine counts that request again where it later decides it.
+
+- `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
+  `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
+
+- The controller counts that request once a frame: the ticket keeps an ask still out, and a new frame leaves where none left or that ask ends with nothing decided.
+  So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
+
+- `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` counts the requests at their first decision by a limit's answer.
+  `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
+  A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `count-only` counts `would-refuse`.
+  An end that trues a request up counts no answer.
+
+- A limit with room counts no result for a request that another limit refuses.
+  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+
+- `amount` names the first amount that had no room, under `refused` and `would-refuse`.
+  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+
+- Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
+  Any other result's row bears no label.
+  A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
+
+- Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
+  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
+
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
   A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again, a minute behind its last charge at the most.
+  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or an end left it in debt.
+
+- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
+  `kind` is `uncached`, `cached` or `output`.
+  A limit that states a kind of token has the three rows, and any other limit has none.
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
-  `line` is the line's place in the admission's list, from 0, and `limit` is the limit's place in its list.
+  `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
   No label names a tenant.
 
 - A band has its rows while the admission's range holds it.
   Its ticket rows stay behind that where one of its tickets ended.
 
 - Each admission that is on has its series from the first scrape.
-  A line has its two from the first request of its model, and a limit has its two from the first scrape.
+  A load limit has its two from the first request of its model, and a rate limit has its own from the first scrape.
 
 - A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
   A name that leaves the spec leaves the page, and one that comes back starts at zero.
+
+- A limit that gains its first kind of token, or loses its last, starts at zero too.
 
 - A classic gateway publishes no such family.
   Neither does an engine whose spec turns no admission on.
 
 - On a controller the counts are a replica's own.
   A standby judges no request, so the fleet's count is the sum over the replicas' pages.
+  A gateway's page adds what that gateway decided alone or held on a ticket of its own, so one request can show on both pages.
 
-The engine also writes a log line where a line turns, and none at a request: each names the admission, the model and the line.
-It warns where a line counts no worker, and says where it counts one again.
-Such a line stands crossed from the warning until its clearing is said.
-It says where a line crosses and where it clears, with the use and the limit.
-It warns where a limit by tenant passes requests uncounted, once a spec for each cause: a request that states no tenant, and a new tenant past the limit's 65,536.
+The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model and the load limit.
+It warns where a load limit counts no worker, and says where it counts one again.
+Such a load limit stands crossed from the warning until its clearing is said.
+It says where a load limit crosses and where it clears, with the use and the ceiling.
 
-A request that finds a line at its limit leaves the telling to the next restate, within a second.
-A crossing that is gone at that restate leaves no line.
-A new spec's engine starts each line anew: it says again a line it finds crossed, and says no clearing of one the spec before left crossed.
+It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
+
+An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
+
+A request that finds a load limit at its ceiling leaves the telling to the next restate, within a second.
+A crossing that is gone at that restate leaves no log line.
+A new spec's engine starts each load limit anew: it says again a load limit it finds crossed, and says no clearing of one the spec before left crossed.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec that turns an admission on, and wherever the close ended a ticket.
+
+### A tenant's highest band
+
+One counter shows how many requests a spec's [`tenants`](policy-spec.md#tenants) cut.
+The engine writes it with the admissions' families, under a spec that writes the section, with an admission or with none.
+
+- `smg_policy_tenant_priority_cut_total` counts the requests whose stated band stood above the highest band of their tenant.
+  It bears no label, so no row names a tenant.
+
+- In a host's own process a request is counted once, at its first decision.
+  A retry counts nothing, and neither does a request that states a ticket, an ask made again or a pair's decode decided again.
+
+- The count shows from the first scrape, at zero.
+  It is the engine's own for the life of its process, so it goes on across the specs put in force.
+  A spec that writes no `tenants` shows no such family.
+
+- A controller counts a frame that states no retry, hands back no ticket and asks no later decode.
+  So a request that its gateway asks again can count twice on its controller.
+  A frame that it decides over no worker counts with a ticket too: no step reads one there.
+
+- A gateway under a controller counts the requests that it decides alone, or holds on a ticket of its own.
+  So one request may show on two pages, as an admission's request does.
+  A request behind a pick that it gives up counts nothing there: its controller judged it.
+
+- On a controller the count is a replica's own.
+
+### Refusals by reason and name
+
+One counter shows why Grand Central refused requests.
+The engine writes it with the admissions' families, under any spec.
+
+- `smg_policy_sheds_total{reason,name}` counts each refusal that Grand Central answers a request with.
+  `name` is the stage or the check that stopped the decision: [Refusal names](reference-tables.md#refusal-names) lists Grand Central's own.
+  No label names a model, a binding or a tenant.
+
+- `reason` has five values:
+
+  | `reason` | When |
+  |---|---|
+  | `saturated` | Every worker that could serve the request is over its overload thresholds, and the spec sheds such a request. |
+  | `flow-limit` | A hold is full, a band is at its entry's cap, or a rate limit has no room for the request. |
+  | `no-endpoints` | The filters and the checks left no worker for the request. |
+  | `policy-declined` | Grand Central declined the request by name, or the profile's picker took none of the workers left. |
+  | `deadline` | The request's time budget ran out before a decision. |
+
+- A row shows from its first refusal, so no row reads zero.
+  A gateway that has refused no request shows no such family.
+
+- The engine keeps 64 names for the life of its process, in the order of their first refusal.
+  A refusal under a later name counts under `name="other"`.
+
+- The count is the engine's own for the life of its process, so it goes on across the specs put in force.
+
+- In a host's own process a request counts once, where the gateway's call gets its answer.
+  Grand Central may decide more than once within one call: a refusal that the call does not answer counts nothing.
+  A refusal that the call answers under another name counts under that name.
+
+- A request that waits in a hold counts nothing while it waits.
+  One that finds its hold full, or its band at its entry's cap, counts under `admission`, and one over a rate limit counts under `admission-limit`.
+  A new request behind a hold's close counts under `admission-closed`, as `policy-declined`.
+
+- A held request that its host ends counts nothing here either: its wait ran out, or its hold closed while it waited.
+  Grand Central answers no refusal there.
+  `smg_policy_admission_tickets_total` counts the ticket's end, as `waited` or as `closed`.
+
+- A shadow profile's decision counts nothing: no request is refused by it.
+
+- A pair's decode decided again counts nothing, in a gateway's own process and on a controller.
+  Where it finds no decode, the pair keeps the decode first decided, and the gateway sends to that one.
+
+- A controller counts each refusal that it answers.
+  A request that it answers `Busy` counts nothing here: `smg_grand_central_decide_busy_total` counts it.
+
+- A gateway under a controller counts the requests that its own engine refuses.
+  That is a request that it decides alone, and one whose ticket of its own it refuses.
+  A refusal that its controller decided counts on the controller's page alone.
+
+- One request can count on both pages.
+  A gateway that gives up its controller's answer decides the request itself, and each engine counts its own refusal.
+
+- On a controller the count is a replica's own.
+
+- The gateway's own error series keep their names and labels, with a spec or without.
+  A classic gateway publishes no such family.

@@ -9,16 +9,16 @@ use crate::engine::decision::ShedReason;
 /// `members` lends: its judge asks the list its word, and no draw does.
 fn judged(engine: &'static InProcess, members: &PublishedList) -> bool {
     let own = engine.loaded().members_of(members.lent());
-    own.lines[0].get().is_some()
+    own.load_limits[0].get().is_some()
 }
 
 /// A place that its picker's draw decides but for a limit says so. The
-/// engine names its profile for the call that draws a request's place,
-/// and the document asks that draw first, as under no admission. One pick
+/// engine names its profile for the call that draws a request's place, and
+/// the document asks that draw first, as under no admission. One pick
 /// decides no request of it, charged or not, and a caller that asks for
 /// picks alone is named the stage it is named under no admission. An
-/// admission that states a line beside its limits judges a request, and
-/// no draw decides its place.
+/// admission that states a load limit beside its rate limits judges a
+/// request, and no draw decides its place.
 #[test]
 fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
@@ -32,7 +32,10 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     };
     let free = hosted(&stock("power_of_two"));
     assert_eq!(free.in_force().single_first, SingleFirst::Drawn);
-    assert!(!free.in_force().draws_charged, "no place is charged");
+    assert!(
+        !free.in_force().first_ask.draws_charged,
+        "no place is charged"
+    );
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits.clone()));
     assert_eq!(way(engine), way(free), "the stage, as under no admission");
     assert_ne!(way(engine), InTheWay::Admission);
@@ -42,20 +45,21 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert!(asked.drawn_charged_for(MODEL, Phase::Single).is_some());
     assert!(asked.draws_charged() && asked.singles_drawn());
     assert!(!asked.picks_charged() && !asked.singles_alone());
-    assert!(document.draws_charged && !document.picks_charged);
+    assert!(document.first_ask.draws_charged && !document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Drawn);
-    // A line beside the limit: the admission judges, and no draw decides.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let mut both = admitting(stock("power_of_two"), 1, lines);
+    // A load limit beside the rate limit: the admission judges, and no draw
+    // decides.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut both = admitting(stock("power_of_two"), 1, load_limits);
     for admission in both.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&both);
     let document = engine.in_force();
     let asked = document.spec.engine();
     assert!(asked.drawn_charged_for(MODEL, Phase::Single).is_none());
     assert!(!asked.draws_charged() && !asked.singles_drawn());
-    assert!(!document.draws_charged);
+    assert!(!document.first_ask.draws_charged);
     assert_eq!(document.single_first, SingleFirst::Decision);
 }
 
@@ -67,11 +71,15 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
 /// A request that its host says it asks again is drawn too, and charged
 /// nothing. A retry is a request made, as before: its whole decision
 /// charges nothing.
+///
+/// The limits state requests alone. Under a limit of tokens the place's
+/// request takes its whole decision and a lease, whose end trues it up
+/// (`limits/trued.rs`).
 #[test]
 fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "tokens_per_minute": 600 },
+        { "by": "tenant", "requests_per_minute": 600 },
     ]);
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Drawn);
@@ -143,7 +151,10 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
     let engine = hosted(&document);
     let in_force = engine.in_force();
     assert_eq!(in_force.single_first, SingleFirst::Drawn);
-    assert!(in_force.draws_charged, "one place of the two is charged");
+    assert!(
+        in_force.first_ask.draws_charged,
+        "one place of the two is charged"
+    );
     let asked = in_force.spec.engine();
     assert!(asked.alone_for("free", Phase::Single).is_some());
     assert!(asked.drawn_charged_for("free", Phase::Single).is_none());
@@ -175,7 +186,7 @@ fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
     let engine = hosted(&document);
     let in_force = engine.in_force();
     assert_eq!(in_force.single_first, SingleFirst::Decision);
-    assert!(!in_force.draws_charged, "no draw is asked first");
+    assert!(!in_force.first_ask.draws_charged, "no draw is asked first");
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());

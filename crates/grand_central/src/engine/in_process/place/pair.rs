@@ -49,14 +49,13 @@
 //! pair across them, and this walk tests no pair again.
 
 use std::{
-    fmt,
     sync::{Arc, OnceLock},
     time::Instant,
 };
 
 use super::{
-    decide, hold_to_rule, raise, ready, ready_by, sendable, taken_ahead, walk_naming_side, Call,
-    Made, PlaceRequest, Sent, Sides, Unplaced,
+    decide, hold_to_rule, raise, ready, sendable, taken_ahead, walk_naming_side, Call, Made,
+    PlaceRequest, Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
@@ -65,7 +64,9 @@ use crate::{
         framework::{ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
+            made::ready_by,
             pair::{shed_over, Turnless},
+            request::{RuleCell, Taken},
             Loaded,
         },
         prefills_full,
@@ -93,10 +94,14 @@ use crate::{
 /// request stands out of line, so a pair's call holds the one lookup of
 /// its model and nothing else of the label.
 #[inline(always)]
-fn decode_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
+fn decode_label<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> &'static str {
     let own = engine.document.spec.engine();
     let position = own.decode_profile_of(request.model);
-    let position = position.or_else(|| decode_asked(engine, request));
+    let position = position.or_else(|| decode_asked(engine, request, call));
     position.map_or("", |position| engine.label_at(position))
 }
 
@@ -107,13 +112,24 @@ fn decode_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static 
 /// a binding's match reads ([`Made::matched`]). No request is made for
 /// it.
 ///
+/// The facts are stated as `call`'s own ([`Made::asked`]): under a
+/// document a binding of which matches by a request's estimated uncached
+/// tokens they state the call's one count, the one its decision was made
+/// by, and take no estimate of their own. So the label names the binding
+/// that decided the pair, whatever the index learned since that decision
+/// and whether or not the count was a ticket's, which the decision took.
+///
 /// Cold and out of line: a pair whose model's first binding answers
 /// never comes here, and its label stays one lookup of its model.
 #[cold]
 #[inline(never)]
-fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u16> {
+fn decode_asked<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> Option<u16> {
     let spec = &engine.document.spec;
-    let asked = Made::new(engine.object, request, &[]);
+    let asked = Made::asked(engine, request, call);
     spec.engine().decode_profile_by(&asked.matched(spec))
 }
 
@@ -132,17 +148,18 @@ fn decode_asked(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Option<u1
 /// stands out of line: a canary's pair whose model's first binding answers
 /// holds that one lookup and nothing else of the label.
 #[inline(always)]
-pub(super) fn decode_label_under(
-    engine: Loaded<'_, '_>,
-    request: &PlaceRequest<'_>,
+pub(super) fn decode_label_under<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
     canary: bool,
 ) -> &'static str {
     let spec = engine.document.spec.engine();
     let named = canary.then(|| spec.canary_decode(request.model)).flatten();
     match named {
         Some(at) => engine.label_at(at),
-        None if canary => canary_label(engine, request),
-        None => decode_label(engine, request),
+        None if canary => canary_label(engine, request, call),
+        None => decode_label(engine, request, call),
     }
 }
 
@@ -151,18 +168,26 @@ pub(super) fn decode_label_under(
 /// binding answers none
 /// ([`Engine::canary_decode`](crate::engine::framework::Engine::canary_decode)):
 /// the canary's decode profile of the binding `request` takes, found as
-/// [`decode_asked`] finds that binding. No request is made for it. Where
-/// no pair binding takes the request, the label is [`decode_label`]'s.
+/// [`decode_asked`] finds that binding, by the facts of `call`'s own. No
+/// request is made for it. Where no pair binding takes the request, the
+/// label is [`decode_label`]'s.
 ///
 /// Cold and out of line, as [`decode_asked`] is: a pair whose model's
 /// first binding answers never comes here.
 #[cold]
 #[inline(never)]
-fn canary_label(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> &'static str {
+fn canary_label<'r, 'a>(
+    engine: Loaded<'a, '_>,
+    request: &'r PlaceRequest<'a>,
+    call: &'r Call,
+) -> &'static str {
     let spec = &engine.document.spec;
-    let asked = Made::new(engine.object, request, &[]);
+    let asked = Made::asked(engine, request, call);
     let at = spec.engine().canary_decode_by(&asked.matched(spec));
-    at.map_or_else(|| decode_label(engine, request), |at| engine.label_at(at))
+    at.map_or_else(
+        || decode_label(engine, request, call),
+        |at| engine.label_at(at),
+    )
 }
 
 /// Whether the binding's canary decided the pairs of the decision `first`:
@@ -260,7 +285,7 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// new out.
 ///
 /// `RULE` says whether the request may state a rule, as a single
-/// request's ask is told ([`super::ask`]): the instance that asks none
+/// request's ask is told ([`super::single::ask`]): the instance that asks none
 /// reads each side of a target by its state alone ([`sides`]).
 ///
 /// `TURNLESS` says whether the ask's picks take no turn of a list: the
@@ -329,7 +354,14 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let placement = walk_naming_side(engine, decided, *later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request, canary));
+        placement.decode_profile = Some(decode_label_under(engine, request, call, canary));
+        // Under a spec a binding of which matches by a request's estimated
+        // uncached tokens, the call's one count goes with the pair's lease:
+        // its decode decided again states that count and takes none. A
+        // pair under any other spec pays this one test of the spec's byte.
+        if engine.document.spec.engine().matches_by_estimate() {
+            placement.keep_held_blocks(call.held_taken());
+        }
         placement
     }))
 }
@@ -893,86 +925,6 @@ fn read_kept<'w>(
         }),
         takes_of_both: true,
         nobody: false,
-    }
-}
-
-/// The places of a list a rule takes, as [`taken_ahead`] answers them:
-/// `None` where it refuses no worker of the list.
-type Taken = Option<Box<[u32]>>;
-
-/// The cell beside a route's rule ([`PlaceRequest::admits_kept`]): empty
-/// where its host makes it, and from the rule's first ask over a pair's
-/// lists on, the places of each list the rule takes.
-///
-/// A host keeps one for each rule it states so, in its value of a
-/// membership generation, beside the two lists the rule is asked of, as
-/// it keeps a list's cell ([`ListCell`](crate::engine::ListCell)). What
-/// the cell holds falls with that value: a membership change publishes
-/// the next lists beside an empty cell.
-///
-/// The cell is read for a pair and for an encode request that names no
-/// worker, under a pair binding either of whose pickers takes turns,
-/// where the caller states no place of either list
-/// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
-/// the rule is asked of both lists ahead of the call's first decision
-/// ([`PlaceRequest::admits`]). The first request that lends the cell
-/// asks the rule of each list, as every such request does with no cell,
-/// and the cell keeps the places it takes. A later request asks the rule
-/// of neither list ahead: it is held to the kept places, and a list of
-/// which the rule refused no worker costs it nothing. The rule is asked
-/// of each pick's two workers all the same, and of the kept places again
-/// behind a first decision none of whose picks can be sent to. A first
-/// decision that sheds such a request or says its wait answers the call,
-/// as it does with no cell ([`PlaceRequest::admits`]). Where the kept
-/// places leave no prefill that pairs with a decode, or no decode, the
-/// request's first decision takes no turn of a list, as with no cell.
-///
-/// # The host's promise
-///
-/// Every request that lends one cell states one rule, over the two lists
-/// of one generation, and that rule answers of a worker's construction
-/// alone: of nothing of the request, of the hour or of the worker's
-/// state. The engine cannot hold a host to it. A rule that turns under
-/// its cell is still asked of each pick's two workers, so no request is
-/// sent to a worker it refuses then. Where it still takes a kept place,
-/// the host loses the evenness of its turns. Where it takes none, the
-/// request is shed with no endpoint, though the rule takes a worker the
-/// cell does not keep. A build with debug assertions asks the rule of
-/// the two lists again at every request, and panics where it takes other
-/// places than the cell keeps.
-///
-/// Two requests that fill a cell at once both ask the rule, and one
-/// answer stays: no request waits for another's asks.
-#[derive(Default)]
-pub struct RuleCell {
-    /// The places of the prefills the rule takes, once it was asked.
-    prefills: OnceLock<Taken>,
-    /// The places of the decodes the rule takes, once it was asked.
-    decodes: OnceLock<Taken>,
-}
-
-impl RuleCell {
-    /// An empty cell.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            prefills: OnceLock::new(),
-            decodes: OnceLock::new(),
-        }
-    }
-}
-
-impl fmt::Debug for RuleCell {
-    /// How many places the cell keeps of each list: `None` for a list
-    /// the rule was not asked of yet, and `Some(None)` for one of which
-    /// it refused no worker.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kept =
-            |side: &OnceLock<Taken>| side.get().map(|taken| taken.as_deref().map(<[u32]>::len));
-        f.debug_struct("RuleCell")
-            .field("prefills", &kept(&self.prefills))
-            .field("decodes", &kept(&self.decodes))
-            .finish()
     }
 }
 

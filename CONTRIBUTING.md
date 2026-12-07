@@ -18,9 +18,15 @@ document is the front door. The detailed guides live in the
 
 ## Quick start
 
+If you have write access, clone `git@github.com:smg-project/smg.git` and open PRs
+from a branch in that repository so Claude and Codex can review them. If you
+open a PR from a fork, the bot posts a warning and closes the PR seven days
+later if you still have write access. Other contributors can open PRs from forks.
+
 ```bash
-# 1. Fork on GitHub, then clone your fork
-git clone git@github.com:<your-user>/smg.git
+# 1. Clone the upstream repository if you have write access.
+# If you are contributing from a fork, replace smg-project with your fork owner.
+git clone git@github.com:smg-project/smg.git
 cd smg
 
 # 2. Install toolchain
@@ -161,7 +167,8 @@ edits, so upstream syncs stay conflict-free.
 | Variable | Upstream fallback | Used for |
 | --- | --- | --- |
 | `SMG_RUNNER_CPU` | `k8s-runner-cpu` | lint, build, unit tests, summaries |
-| `SMG_RUNNER_DOCKER` | `cpu-e5` | docker / engine image build and push |
+| `SMG_RUNNER_DOCKER` | `ubuntu-24.04` | optional builder for CI infrastructure images |
+| `SMG_RUNNER_DOCKER_ENGINE` | `ubuntu-latest` | optional larger GitHub-hosted runner for engine images and TensorRT-LLM source builds |
 | `SMG_RUNNER_GPU` | `k8s-runner-gpu` | GPU jobs with no fixed GPU count |
 | `SMG_RUNNER_GPU_1` | `1-gpu-h100` | 1-GPU e2e jobs |
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
@@ -174,6 +181,10 @@ edits, so upstream syncs stay conflict-free.
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
 fork already has those.
+
+Nightly and release gateway images use GitHub-hosted `ubuntu-latest` runners.
+Engine builds default to the same runner. Set `SMG_RUNNER_DOCKER_ENGINE` to
+a larger hosted runner label when a source build needs more disk, memory or CPU.
 
 ### Container-mode GPU runners
 

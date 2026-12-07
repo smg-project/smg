@@ -27,7 +27,7 @@ use super::{
     super::target::{missed_on, Counted, MISSED, TARGET},
     *,
 };
-use crate::engine::References;
+use crate::{document::spec::Bounds, engine::References};
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
@@ -815,6 +815,57 @@ fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
     };
     assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
     assert_eq!(of_prefill.get(), 3, "the count's ask and two decisions'");
+}
+
+/// An ask is given up for an encoder alone only where its pair could be
+/// sent to. Here the first encoder cannot be sent to, and the route's rule
+/// refuses the named prefill where the same decision would send to it:
+/// that ask is given up for the side. The pair is held on both sides, so
+/// the call makes no second decision, though the rule would take the
+/// prefill again and the other encoder stands ready. The request is shed
+/// under `target-worker`, behind one decision: the stages hear one pair
+/// issued and let go.
+///
+/// The classic router asks its filter of the workers it gathers as
+/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
+#[test]
+fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    keeps_its_encoders(&mut document);
+    let (engine, heard) = hearing(document);
+    let three = Three::of([3, 3, 2], |_, _| false);
+    // The first encoder holds fewer requests, and its breaker is open.
+    three.workers[2][1].increment_load();
+    trip(&three.workers[2][0]);
+    let of_prefill = Cell::new(0_u32);
+    // The rule takes the named prefill at the count, and refuses it where
+    // the first decision would send to it.
+    let rule = |worker: &dyn Worker| {
+        if worker_id(worker) != three.id(0, 1) {
+            return true;
+        }
+        of_prefill.set(of_prefill.get() + 1);
+        of_prefill.get() != 2
+    };
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "1")];
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers)
+    };
+    assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
+    assert_eq!(of_prefill.get(), 2, "the count's ask and one decision's");
+    // No second decision stands behind the side that could not be sent to.
+    let (prefill, decode) = (three.id(0, 1), three.id(1, 1));
+    let released = |worker| ("released CommitFailed".to_owned(), worker);
+    let one = [
+        issued(prefill),
+        issued(decode),
+        released(prefill),
+        released(decode),
+    ];
+    assert_eq!(*heard.lock(), one, "one decision");
 }
 
 /// A rule that refuses the place of the prefill a request names, behind
@@ -1770,5 +1821,64 @@ fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
         let (prefill, decode, encoders) = three.places(&placement);
         assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
         assert_eq!(encoders, [1], "{key}: the encoder that carries the label");
+    }
+}
+
+/// The stock encode document over a pair of two hash rings, stated by two
+/// bindings, in the engine of a host that keys a request by its own
+/// binding. A prompt of eight token ids or more goes under the first,
+/// which names the ring's target source, and every other request under
+/// the second, whose key names no target source.
+fn rings_by_size() -> &'static InProcess {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    let mut rest = document.bindings[0].clone();
+    let key = rest.routing_key.as_mut().expect("the ring's key");
+    key.sources.retain(|source| !source.target);
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.push(rest);
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// An encode request's number is read off the binding its request takes,
+/// under a document whose bindings ask a fact of the request. A long
+/// prompt's binding names the target source: its request goes to the
+/// worker at its number on each side of its pair, under each routing
+/// value, with its item on an encoder beside them and one read of the
+/// header. A short prompt's binding names none: the header is not read for
+/// it, and it goes to its routing value's owners with a number as without
+/// one.
+#[test]
+fn an_encode_requests_number_is_read_off_the_binding_its_request_takes() {
+    let engine = rings_by_size();
+    assert!(engine.spec().names_target());
+    let three = Three::of([3, 3, 2], |_, _| false);
+    let asked = |tokens: &'static [u32], carried: &[(&str, &str)]| {
+        let headers = Counted::of(carried);
+        let mut request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);
+        request.prompt.tokens = Some(tokens);
+        let pair = placed(engine, &three, &request, 1).expect("a placement");
+        (headers.reads.get(), pair)
+    };
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let keyed = (MANUAL_SESSION_HEADER, key);
+        for place in 0..3 {
+            let number = place.to_string();
+            let named = asked(&[7; 8], &[keyed, (TARGET, number.as_str())]);
+            assert_eq!(named, (1, (place, place)), "{key}, names {place}");
+        }
+        let owned = asked(&[7; 7], &[keyed]);
+        assert_eq!(owned.0, 0, "{key}: no read of the header");
+        for number in ["0", "1", "2"] {
+            let numbered = asked(&[7; 7], &[keyed, (TARGET, number)]);
+            assert_eq!(numbered, owned, "{key}: a short prompt, {number}");
+        }
     }
 }

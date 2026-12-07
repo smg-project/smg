@@ -381,7 +381,8 @@ pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemorySt
     let stated = stated.into_iter();
     rows.extend(stated.filter(|row| !kept.contains(&row.id)));
     let _turn = objects.turn.lock();
-    objects.reconcile(&rows, objects.dropped_by(&rows));
+    let ends = super::super::OldLife::Ends;
+    objects.reconcile(&rows, objects.dropped_by(&rows), ends);
 }
 
 /// Have `store` keep each row its holder wrote, as a store written with

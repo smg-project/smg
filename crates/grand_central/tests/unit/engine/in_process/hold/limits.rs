@@ -21,14 +21,16 @@ use crate::{
 };
 
 mod enforced;
+mod estimated;
+mod trued;
 
 /// `document` as [`holding`] makes it, whose admission states one limit
 /// by admission too, of an amount no case reaches.
-fn limited(document: PolicySpec, number: u64, lines: Value, queue_size: u16) -> PolicySpec {
-    let mut document = holding(document, number, lines, queue_size);
+fn limited(document: PolicySpec, number: u64, load_limits: Value, queue_size: u16) -> PolicySpec {
+    let mut document = holding(document, number, load_limits, queue_size);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1_000_000 }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     document
 }
@@ -41,7 +43,7 @@ fn charged(engine: &InProcess) -> u64 {
     let mut passed = 0;
     admitted
         .expect("an admission is on")
-        .limit_counts(|_, _, counts, _| passed += counts[0]);
+        .limit_counts(|_, _, counts| passed += counts.results[0]);
     passed
 }
 
@@ -54,9 +56,9 @@ fn charged(engine: &InProcess) -> u64 {
 /// the ticket.
 #[tokio::test]
 async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
-    // Two workers of one send each: the line's limit is two.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&limited(stock("round_robin"), 1, lines, 1));
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&limited(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32, attempt: u8, ticket: Option<Ticket>| {
@@ -76,7 +78,7 @@ async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_an
 
     let waits = place(-100, 0, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     assert_eq!(charged(engine), 3, "charged where it takes its ticket");
 
@@ -107,15 +109,15 @@ async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_an
 }
 
 /// An ask that its host states as made again at one attempt passes the
-/// hold's step: where the line is full it takes no ticket, books nothing,
+/// hold's step: where the load limit is full it takes no ticket, books nothing,
 /// and is neither charged nor counted. The word counts where the request
 /// states no ticket: a request that hands its turned ticket back beside
 /// the word is placed by its ticket, on the part its turn booked.
 #[tokio::test]
 async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets() {
-    // Two workers of one send each: the line's limit is two.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&limited(stock("round_robin"), 1, lines, 1));
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&limited(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |again: bool, ticket: Option<Ticket>| {
@@ -128,7 +130,7 @@ async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets
     let fitted: Vec<_> = (0..2).map(|_| place(false, None).expect("room")).collect();
     let waits = place(false, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     assert_eq!((held(engine), charged(engine)), ((vec![2.0], 2), 3));
 
@@ -161,13 +163,13 @@ async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets
 #[tokio::test]
 async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
     // Two prefills of one send each, and two decodes of four: the
-    // prefills' line holds two pairs.
-    let lines = json!([
+    // prefills' load limit holds two pairs.
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&limited(presets, 1, lines, 1));
+    let engine = hosted(&limited(presets, 1, load_limits, 1));
     let sides = Sides::two();
     let place = |priority: i32, attempt: u8, ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -185,7 +187,7 @@ async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
 
     let waits = place(-100, 0, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the prefills' line is full: {waits:?}");
+        panic!("the prefills' load limit is full: {waits:?}");
     };
     assert_eq!(charged(engine), 3, "charged where it takes its ticket");
 
@@ -220,8 +222,8 @@ async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
 /// decision names four workers, and the call makes three.
 #[test]
 fn a_call_that_decides_again_under_a_hold_charges_its_request_once() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let engine = in_order(limited(stock("random"), 1, lines, 8));
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = in_order(limited(stock("random"), 1, load_limits, 8));
     let list = pool(14);
     for worker in &list[..8] {
         worker.set_status(WorkerStatus::NotReady);
@@ -243,12 +245,12 @@ fn a_call_that_decides_again_under_a_hold_charges_its_request_once() {
 /// and for one of a band it does not.
 #[test]
 fn a_pairs_decode_asked_again_is_charged_nothing() {
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = limited(presets, 1, lines, 8);
+    let mut document = limited(presets, 1, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = hosted(&document);
     let sides = Sides::two();
@@ -269,19 +271,19 @@ fn a_pairs_decode_asked_again_is_charged_nothing() {
 /// A pair is charged once by every call that decides it, whatever the
 /// document holds: by the lists' own call ([`PairLists::decide`]) and by
 /// the call that takes no lease, which pass no hold, as by the placing
-/// call. Here the pair's binding names an admission of one limit and no
-/// line, and a binding of another model names an admission that holds
+/// call. Here the pair's binding names an admission of one rate limit and no
+/// load limit, and a binding of another model names an admission that holds
 /// every band under zero. So the document holds the pair's band, and no
 /// admission holds the pair. Each of the three calls charges it once, in
 /// the one call that it makes ahead of its decision.
 #[test]
 fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
-    let lines = json!([
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = holding(presets, 1, lines, 8);
+    let mut document = holding(presets, 1, load_limits, 8);
     // The admission that holds requests goes with a binding of another
     // model, and the pair's own binding names one of a limit alone.
     let mut elsewhere = document.bindings[0].clone();
@@ -289,11 +291,11 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     document.bindings.insert(0, elsewhere);
     let limits = json!({
         "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 1_000_000 }],
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 1_000_000 }],
     });
     let limits: Admission = serde_json::from_value(limits).expect("a well-formed admission");
-    document.admissions.insert("limits".to_owned(), limits);
-    document.bindings[1].admission = Some(BindingAdmission::Named("limits".to_owned()));
+    document.admissions.insert("rate_limits".to_owned(), limits);
+    document.bindings[1].admission = Some(BindingAdmission::Named("rate_limits".to_owned()));
     let engine = hosted(&document);
     let sides = Sides::two();
     let lists = PairLists {
@@ -359,6 +361,7 @@ fn asked_again_by_a_controller(
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
         gateway: GatewayId(7),
+        body_tokens: 0,
     };
     let lists = PairLists {
         prefill: sides.published[0].lent(),
@@ -397,12 +400,24 @@ fn single_asked_by_a_controller(
     seed: u64,
     ticket: Option<u64>,
 ) -> Decision {
+    single_asked_by(GatewayId(7), engine, members, seed, ticket)
+}
+
+/// [`single_asked_by_a_controller`] for a request of the gateway `gateway`.
+fn single_asked_by(
+    gateway: GatewayId,
+    engine: &InProcess,
+    members: &PublishedList,
+    seed: u64,
+    ticket: Option<u64>,
+) -> Decision {
     let asker = Asker {
         ticket,
         wait_left: None,
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
-        gateway: GatewayId(7),
+        gateway,
+        body_tokens: 0,
     };
     let mut request = stated();
     request.facts.priority = -100;
@@ -425,13 +440,13 @@ fn single_asked_by_a_controller(
 #[test]
 fn a_pair_a_controller_asks_for_is_charged_ahead_of_its_hold() {
     // Two prefills of one send each, and two decodes of four: the
-    // prefills' line holds two pairs.
-    let lines = json!([
+    // prefills' load limit holds two pairs.
+    let load_limits = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&limited(presets, 1, lines, 1));
+    let engine = hosted(&limited(presets, 1, load_limits, 1));
     let sides = Sides::two();
     let ask = |seed: u64| asked_by_a_controller(engine, &sides, seed);
     let fitted: Vec<_> = (0..2)

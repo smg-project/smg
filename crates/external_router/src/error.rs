@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use axum::{
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -30,9 +30,20 @@ pub const HEADER_X_SMG_ERROR_CODE: &str = "X-SMG-Error-Code";
 /// Gateway-minted error code, carried as a process-local response extension.
 ///
 /// Keep metrics independent of client-visible headers: only [`create_error`]
-/// adds this extension.
+/// and [`attach_gateway_error_code`] add this extension.
 #[derive(Clone)]
 struct GatewayErrorCode(String);
+
+/// Attach SMG's gateway-minted error metadata (`X-SMG-Error-Code` header and
+/// the process-local `GatewayErrorCode` extension) to a gateway-generated
+/// response without imposing an OpenAI JSON envelope.
+pub fn attach_gateway_error_code<B>(response: &mut Response<B>, code: impl Into<String>) {
+    let code_str = code.into();
+    if let Ok(val) = HeaderValue::from_str(&code_str) {
+        response.headers_mut().insert(HEADER_X_SMG_ERROR_CODE, val);
+    }
+    response.extensions_mut().insert(GatewayErrorCode(code_str));
+}
 
 pub fn internal_error(code: impl Into<String>, message: impl Into<String>) -> Response {
     create_error(StatusCode::INTERNAL_SERVER_ERROR, code, message)
@@ -101,14 +112,8 @@ pub fn create_error(
     let code_str = code.into();
     let message_str = message.into();
 
-    let mut headers = HeaderMap::with_capacity(1);
-    if let Ok(val) = HeaderValue::from_str(&code_str) {
-        headers.insert(HEADER_X_SMG_ERROR_CODE, val);
-    }
-
     let mut response = (
         status,
-        headers,
         Json(ErrorResponse {
             error: ErrorDetail {
                 error_type: error_type_for_status(status),
@@ -119,7 +124,7 @@ pub fn create_error(
         }),
     )
         .into_response();
-    response.extensions_mut().insert(GatewayErrorCode(code_str));
+    attach_gateway_error_code(&mut response, code_str);
     response
 }
 
@@ -150,8 +155,9 @@ pub fn model_not_found(model: &str) -> Response {
 
 /// Error-code metric label for a response.
 ///
-/// Reads only the `GatewayErrorCode` extension set by [`create_error`],
-/// never the client-visible `X-SMG-Error-Code` header.
+/// Reads only the `GatewayErrorCode` extension set by [`create_error`] or
+/// [`attach_gateway_error_code`], never the client-visible `X-SMG-Error-Code`
+/// header.
 pub fn extract_error_code_from_response<B>(response: &Response<B>) -> &str {
     response
         .extensions()

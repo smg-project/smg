@@ -12,6 +12,7 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
+//! - `limits`: a frame under the limits of an admission that is on;
 //! - `named`: a frame whose request names its worker;
 //! - `profiles`: a frame whose request names its profile;
 //! - `ring`: a frame that states its request's place on its gateway's
@@ -36,8 +37,8 @@ use parking_lot::Mutex;
 use smg_worker::load::state::{one_rank_load, LoadSnapshot};
 
 use super::{
-    decide, decide_alone, decide_decode, decide_pair, hands_reports, issue, issue_decode,
-    issue_pair, Booked, FrameBuffers,
+    decide, decide_alone, decide_decode, decide_pair, generation_of, hands_reports, issue,
+    issue_decode, issue_pair, row_word, Booked, FrameBuffers,
 };
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, SessionsSpec},
@@ -86,19 +87,26 @@ use crate::{
 
 mod canary;
 mod decode_call;
+#[path = "candidates/demands.rs"]
 mod demands;
 mod encode;
+mod estimated;
 mod found;
 mod held;
+#[path = "candidates/labelled.rs"]
 mod labelled;
+#[path = "candidates/leaving.rs"]
 mod leaving;
+mod limits;
 mod named;
 mod pair;
 mod profiles;
 mod ring;
 mod sessions;
 mod single;
+#[path = "candidates/vetoes.rs"]
 mod vetoes;
+#[path = "candidates/wildcard.rs"]
 mod wildcard;
 
 /// A gateway that is not the cases' own.
@@ -660,7 +668,9 @@ fn at_call(n: u8, lease: LeaseId, wires: WireModes, hint: Option<u32>) -> proto:
 /// case lends one.
 ///
 /// The case states the pair, no date of its lease and no word of its
-/// canary.
+/// canary. Its word of the prefill's row is the one a first decision of
+/// this instant files: the call is held to the row as it stands. It is no
+/// word for a prefill the model's prefill list does not lend.
 fn served_call(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -672,7 +682,17 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0, false, false);
+    let lent = generation_of(objects, request.model());
+    let word = lent.and_then(|lent| row_word(objects, &lent, held.0, |_| None));
+    let held = (
+        held.0,
+        held.1,
+        Default::default(),
+        0,
+        false,
+        false,
+        word.unwrap_or(0),
+    );
     let decided = store.deciding(|world| {
         decide_decode(
             store,

@@ -116,7 +116,7 @@ fn a_request_that_states_what_a_pair_is_not_narrowed_by_is_shed_under_that_stage
     let classes = every(1, 1);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
     let shed_under = |cx: &Constraints<'_>| {
-        let decision = decide_records(
+        let decision = decide_stated(
             spec.engine(),
             &facts(),
             (cx, [unvetoed(None); 2]),
@@ -306,7 +306,7 @@ fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         decodes[0].health.healthy = first_ready;
         let facts = RequestFacts { seed, ..facts() };
-        decide_records(
+        decide_stated(
             spec.engine(),
             &facts,
             (&free, places.map(unvetoed)),
@@ -920,7 +920,7 @@ fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     let free = Constraints::default();
     for seed in 0..24 {
         let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_records(
+        let decision = decide_stated(
             spec.engine(),
             &facts,
             (&free, [unvetoed(None), unvetoed(Some(&[5]))]),
@@ -952,7 +952,7 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
         decode.health.overloaded = true;
     }
     let free = Constraints::default();
-    let decision = decide_records(
+    let decision = decide_stated(
         spec.engine(),
         &facts(),
         (&free, [unvetoed(Some(&[0])), unvetoed(None)]),
@@ -977,8 +977,8 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
 /// and a free one does not keep the pool from the rule. Under a binding
 /// that sheds both are refused as saturated. Where the one place holds
 /// a decode that is not ready, a decode outside it that is over its
-/// thresholds or doubted takes nothing: the rule looks at every row of
-/// the side and the pair is refused at the place's own stage, under
+/// thresholds or doubted takes nothing: the rule reads the side's
+/// places and the pair is refused at the place's own stage, under
 /// either word. The gateway's classic router counts only the decodes
 /// its request's rule admits when it lifts a decode pool, and pairs
 /// among those
@@ -1008,7 +1008,7 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
         let (mut prefills, mut decodes) = lists(2, 2);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         health(&mut decodes);
-        decide_records(
+        decide_stated(
             spec.engine(),
             &facts(),
             (&free, [unvetoed(None), unvetoed(Some(&[1]))]),
@@ -1086,7 +1086,7 @@ fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     let free = Constraints::default();
     for seed in 0..24 {
         let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_records(
+        let decision = decide_stated(
             steers.engine(),
             &facts,
             (&free, [unvetoed(None), unvetoed(Some(&[5]))]),

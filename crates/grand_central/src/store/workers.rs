@@ -1,6 +1,6 @@
 //! The membership store: the worker row the handshake produces, the writes
-//! that change it and the watch the gateways' pools derive from (design 5.1,
-//! the workers row; 5.2, `WatchWorkers`).
+//! that change it and the watch the gateways' pools derive from (design 10.1,
+//! the worker records row and `WatchWorkers`).
 
 #![expect(
     clippy::exhaustive_enums,
@@ -163,7 +163,9 @@ pub struct WorkerFacts {
     /// What the worker offers a prefill-decode partner, when the handshake
     /// learned any of it. A worker host derives its pair classes from it,
     /// with the engine kind as the runtime ([`pairing`](super::pairing)): a
-    /// registration hands no class in, and the store derives none. The
+    /// registration hands no class in, and the store derives none. A host
+    /// that keeps worker objects reads one fact of the worker object in
+    /// its place: the prepared-input contract. The
     /// door drops a blank value and reads a name past its blanks. Behind a
     /// shared pointer: a worker that reports none holds one word for it,
     /// and every copy of a row shares the one its worker reported.
@@ -252,6 +254,54 @@ impl WorkerFacts {
         }
         self.models == other.models || named(&self.models) == named(&other.models)
     }
+}
+
+/// What a registration's facts make of the row that stands under their key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerFactsChange {
+    /// The facts are equal.
+    Unmoved,
+    /// The facts change within the same life.
+    InPlace,
+    /// The facts start another life.
+    Another,
+}
+
+impl WorkerFacts {
+    /// How these facts change a standing registration under the same key.
+    ///
+    /// The facts carry the standing row's incarnation, as a registration
+    /// laid over the row does: the one write that asks this copies it first.
+    /// The facts are compared whole, so facts that state another number are
+    /// never `Unmoved`.
+    ///
+    /// Another life starts where the facts register another worker
+    /// (`same_worker`): its role, its wires or its models moved.
+    /// The store pays a publication at the write of another life, so a
+    /// decision that starts once the write is answered reads none of the old
+    /// life's facts. A decision that loaded its publication before the write
+    /// still decides over the old life.
+    ///
+    /// Every other fact changes in place, and so do the two that say which
+    /// requests the same worker takes: whether it takes images, and what it
+    /// states beside that for a request's hard demands. It is the same
+    /// reachable worker. It keeps its id, and with the id what is kept by
+    /// it: the work that runs on the worker, its health and a gateway's veto.
+    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
+        if self == standing {
+            WorkerFactsChange::Unmoved
+        } else if same_worker(standing, self) {
+            WorkerFactsChange::InPlace
+        } else {
+            WorkerFactsChange::Another
+        }
+    }
+}
+
+/// Whether `new` registers the worker `old` was: its role, its models and
+/// its wires. A registration that differs in one is another worker.
+pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
+    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
 }
 
 /// Who made a row: the caller whose registration put it there. A row has

@@ -193,6 +193,7 @@ async fn run_tool_loop(
     let mut total_input_tokens: u32 = 0;
     let mut total_output_tokens: u32 = 0;
     let mut is_first_iteration = true;
+    let mut calls_run = 0;
     // Reusable SSE encoder shared across every event emitted for this stream.
     let mut encoder = SseEncoder::new();
 
@@ -226,7 +227,14 @@ async fn run_tool_loop(
         }
 
         // Check if we should continue the tool loop
-        match mcp::process_iteration(&consumed.iteration, &session, &req_ctx.model_id).await {
+        match mcp::process_iteration(
+            &consumed.iteration,
+            &session,
+            &req_ctx.model_id,
+            &mut calls_run,
+        )
+        .await
+        {
             mcp::ToolLoopAction::Done => {
                 sse::emit_final(
                     &tx,

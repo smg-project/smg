@@ -49,6 +49,7 @@ const PLAIN: &[&str] = &[
     "header_read_timeout_secs",
     "idle_connection_timeout_secs",
     "max_connections",
+    "enable_responses_websocket",
     "admin_max_connections",
     "request_timeout_secs",
     "grpc_request_timeout_secs",
@@ -154,6 +155,7 @@ const PLAIN: &[&str] = &[
     "policy_spec_path",
     "grand_central_address",
     "grand_central_ca_cert_path",
+    "gateway_api",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

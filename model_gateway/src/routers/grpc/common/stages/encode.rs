@@ -423,8 +423,7 @@ fn build_plan(
     let encode_assignments = workers
         .encode_assignments()
         .filter(|assignments| !assignments.is_empty())
-        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?
-        .to_vec();
+        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?;
 
     if encode_assignments.len() != items.len() {
         return Err(anyhow!(
@@ -644,9 +643,9 @@ pub(crate) fn plan_prepared_input(
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
     // The prepared-input wire carries a reference's URL and detail alone:
-    // an item's per-item hints have no field there, so a hinted request is
-    // refused, never served unsized.
-    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+    // an item's sizing/sampling hints have no field there, so a hinted request
+    // is refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
         return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
     }
     let mut total_bytes: usize = 0;
@@ -702,8 +701,8 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 
 impl PreparedInputPlan {
     /// Per-item routing hashes in prompt occurrence order.
-    pub(crate) fn hashes(&self) -> Vec<Vec<u8>> {
-        self.digests.clone()
+    pub(crate) fn hashes(&self) -> &[Vec<u8>] {
+        &self.digests
     }
 
     /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
@@ -734,7 +733,7 @@ impl PreparedInputPlan {
         let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
         let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            if !seen_urls.insert(assignment.worker.url().to_owned()) {
+            if !seen_urls.insert(assignment.worker.url()) {
                 continue;
             }
             let e = assignment

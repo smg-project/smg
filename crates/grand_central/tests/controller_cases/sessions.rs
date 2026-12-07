@@ -58,17 +58,17 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -174,15 +174,18 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                     .await?
                     .into_inner();
                 frames
-                    .send(GatewayFrame {
-                        seq: 0,
-                        term_floor: FLOOR,
-                        frame: Some(gateway_frame::Frame::Hello(Hello {
-                            gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 2,
-                            protocol_max: 2,
-                            ..Hello::default()
-                        })),
+                    .send({
+                        let mut built = GatewayFrame::default();
+                        built.seq = 0;
+                        built.term_floor = FLOOR;
+                        built.frame = Some(gateway_frame::Frame::Hello({
+                            let mut hello = Hello::default();
+                            hello.gateway_id = GATEWAY.to_owned();
+                            hello.protocol_min = 2;
+                            hello.protocol_max = 2;
+                            hello
+                        }));
+                        built
                     })
                     .await
                     .expect("the stream takes the Hello");
@@ -256,15 +259,18 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
             .expect("a stream")
             .into_inner();
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(Hello {
-                    gateway_id: GATEWAY.to_owned(),
-                    protocol_min: 2,
-                    protocol_max: 2,
-                    ..Hello::default()
-                })),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello({
+                    let mut hello = Hello::default();
+                    hello.gateway_id = GATEWAY.to_owned();
+                    hello.protocol_min = 2;
+                    hello.protocol_max = 2;
+                    hello
+                }));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -377,12 +383,11 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
         let mut control = GrandCentralClient::connect(at(Scope::Control))
             .await
             .expect("the listener accepts");
-        let refused = GatewayAckRow {
-            gateway_id: GATEWAY.to_owned(),
-            generation: 2,
-            accepted: false,
-            error: "refused by the case".to_owned(),
-        };
+        let mut refused = GatewayAckRow::default();
+        refused.gateway_id = GATEWAY.to_owned();
+        refused.generation = 2;
+        refused.accepted = false;
+        refused.error = "refused by the case".to_owned();
         let listed = async {
             loop {
                 let read = stating(Some("operator-a"), GetPolicySpecRequest::default());
@@ -600,11 +605,13 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
                 listed.into_inner().acks == [answer]
             }
         };
-        let taken = |generation| GatewayAckRow {
-            gateway_id: HOST.to_owned(),
-            generation,
-            accepted: true,
-            error: String::new(),
+        let taken = |generation| {
+            let mut gateway_ack_row = GatewayAckRow::default();
+            gateway_ack_row.gateway_id = HOST.to_owned();
+            gateway_ack_row.generation = generation;
+            gateway_ack_row.accepted = true;
+            gateway_ack_row.error = String::new();
+            gateway_ack_row
         };
 
         let steps = async {
@@ -621,12 +628,11 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
 
             // A spec the controller takes and this host refuses.
             std::fs::write(file.path(), &reads_denied).expect("the third document is written");
-            let refused = GatewayAckRow {
-                gateway_id: HOST.to_owned(),
-                generation: 3,
-                accepted: false,
-                error: REFUSAL.to_owned(),
-            };
+            let mut refused = GatewayAckRow::default();
+            refused.gateway_id = HOST.to_owned();
+            refused.generation = 3;
+            refused.accepted = false;
+            refused.error = REFUSAL.to_owned();
             until("the refusal", || answered(refused.clone())).await;
             assert_eq!(runs(), pushed, "the spec before stands");
         };

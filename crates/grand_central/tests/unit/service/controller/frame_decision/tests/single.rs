@@ -7,7 +7,8 @@
 //! [`decide_alone`] for a prefill and for a decode frame that stands alone.
 //! One holds that a controller refuses a second profile that reads who
 //! holds a prompt by rows of its own. One holds that it says no word of a
-//! lent ring.
+//! lent ring, and one that it refuses a canary that reads a ring by a place
+//! of its own.
 
 use smg_worker::kv_events::port::BatchOutcome;
 
@@ -18,7 +19,7 @@ use crate::{
         decision::{Overlap, OverlapSource},
         in_process::LendsLists,
     },
-    service::controller::{worker_objects::WorkerObjects, Controller},
+    service::controller::{workers::worker_objects::WorkerObjects, Controller},
     store::Signals,
     worker_host::tests::stored_chain,
 };
@@ -972,13 +973,250 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
     }
 }
 
+/// A controller takes a request's estimated uncached tokens itself, where
+/// it decides a single request's frame: no frame carries an estimate. So
+/// it says the word over whatever catalog it is handed. It takes a match
+/// by the estimate on a binding of the plan `single`, alone and beside an
+/// admission that holds requests. Under a plan of several sides it refuses
+/// the field by the field's own path, in the words of a host that takes no
+/// estimate: no pair's frame and no encode request's is estimated. Beside
+/// `override: allowed` it refuses that word by its own path: a frame's
+/// name was read where no estimate chose its binding.
+#[test]
+fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
+    // A document whose first binding matches by the estimate and states
+    // `rest` beside its match, with the admission `batch` where `held`.
+    let shaped = |held: bool, rest: &str| {
+        let admissions = r#""admissions": { "batch": { "enabled": true, "mode": "enforce",
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "queue_timeout_ms": 1000, "queue_size": 8,
+            "retry_after_s": { "min": 1, "max": 2 } } },"#;
+        let admissions = if held { admissions } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "profiles": {{ "cold": {{ "pick": "random" }}, "warm": {{ "pick": "random" }} }},
+              {admissions}
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
+                {{ "profile": "warm" }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let says = || StageRegistry::builtin().estimating_uncached_tokens();
+    let alone = r#""profile": "cold""#;
+    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let taken = [
+        (false, alone),
+        (true, r#""profile": "cold", "admission": "batch""#),
+    ];
+    let field = "bindings[0].match.uncached_tokens";
+    let refused = [
+        (
+            r#""profile": "cold", "override": "allowed""#,
+            "bindings[0].override",
+            "a profile that a request names where its estimated uncached tokens choose its binding",
+        ),
+        (
+            r#""plan": "pd-pair", "profiles": { "prefill": "cold", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
+        ),
+        (
+            r#""plan": "epd",
+               "profiles": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
+        ),
+    ];
+    for handed in [StageRegistry::builtin(), says()] {
+        let served = Controller::served_catalog(handed);
+        for (held, rest) in taken {
+            let checked = shaped(held, rest).validate_in(&served, &[]);
+            assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
+        }
+        for (rest, at, lacks) in refused {
+            let told = match shaped(false, rest).validate_in(&served, &[]) {
+                Err(SpecError::NotInBuild { path, what }) => (path, what),
+                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
+            };
+            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
+        }
+    }
+}
+
+/// A frame is made where no estimate is taken: its key and its places on
+/// its gateway's ring were read off the binding that its whole prompt
+/// finds. So a controller holds each two bindings that the estimate tells
+/// apart to one key and to one reading of a hash ring. Two that differ are
+/// refused by the later binding's field, with the place of the earlier
+/// one. Two bindings that a fact of the frame tells apart keep a key each,
+/// in the same document: the frame states that fact at both ends.
+#[test]
+fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_states() {
+    // A document whose two profiles read the ring as `rings` say, and whose
+    // first two bindings take one model's requests: the first by the
+    // estimate with `first` beside it, the second with `second`. Its two
+    // last bindings take another model's, the first of them by the
+    // prompt's size, with a key each. Its view lists the header that a
+    // case's sessions rule names.
+    let shaped = |rings: [&str; 2], first: &str, second: &str| {
+        let profile =
+            |score: &str| format!(r#"{{ "filter": ["healthy"], {score} "pick": "best" }}"#);
+        let [cold, warm] = rings.map(profile);
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-session"] }},
+              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
+                {{ "match": {{ "model": "m" }}, {second} }},
+                {{ "match": {{ "model": "n", "prompt_tokens": {{ "min": 4096 }} }},
+                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-long" }}] }} }},
+                {{ "match": {{ "model": "n" }},
+                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-short" }}] }} }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |rings, first: &str, second: &str| {
+        let checked = shaped(rings, first, second).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotAlikeInBuild { path, what, other } => (path, what, other),
+            other => panic!("not refused as unlike: {other:?}"),
+        })
+    };
+    let plain = ["", ""];
+    let (cold, warm) = (r#""profile": "cold""#, r#""profile": "warm""#);
+    assert_eq!(checked(plain, cold, warm), Ok(()));
+
+    // One key: the same sources on both, or none on either.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    let keyed =
+        |header: &str| format!(r#""routing_key": {{ "sources": [{{ "header": "{header}" }}] }}"#);
+    let with = |profile: &str, rest: &str| format!("{profile}, {rest}");
+    let (one, other) = (keyed("x-session"), keyed("x-user"));
+    assert_eq!(checked(plain, &with(cold, &one), &with(warm, &one)), Ok(()));
+    let told = |field: &str| Err((format!("bindings[1].{field}"), key, 0));
+    let apart = checked(plain, &with(cold, &one), &with(warm, &other));
+    assert_eq!(apart, told("routing_key"));
+    assert_eq!(checked(plain, &with(cold, &one), warm), told("routing_key"));
+    let sticky = r#""sessions": { "sticky_header": "x-session" }"#;
+    assert_eq!(checked(plain, cold, &with(warm, sticky)), told("sessions"));
+    let both = checked(plain, &with(cold, sticky), &with(warm, sticky));
+    assert_eq!(both, Ok(()));
+
+    // One reading of the ring: the same rule on both, one profile on both,
+    // or no ring on either.
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    let hashed = |tokens: u32| {
+        format!(r#""score": [{{ "consistent-hash": {{ "prefix_tokens": {tokens} }} }}],"#)
+    };
+    let (near, wide) = (hashed(256), hashed(512));
+    let (near, wide) = (near.as_str(), wide.as_str());
+    let unlike = || Err(("bindings[1].profile".to_owned(), ring, 0));
+    assert_eq!(checked([near, near], cold, warm), Ok(()));
+    assert_eq!(checked([near, wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, warm), unlike());
+    assert_eq!(checked(["", wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, cold), Ok(()));
+}
+
+/// A request's whole prompt may find no binding where its frame is made: a
+/// binding states an upper end of the estimate, and no binding takes what
+/// it leaves. That frame states no key and no place on a ring, and the
+/// estimate may still give the request to the binding. So a controller
+/// refuses a key on such a binding, and a profile that reads a hash ring,
+/// each by the binding's own field. A lower end alone leaves no such
+/// request, and neither does a binding behind it that takes every request.
+///
+/// A request names its profile on neither of two bindings that share a
+/// request: the later one is refused by the word's path too.
+#[test]
+fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
+    // A document of two profiles, the first of which reads the ring as
+    // `ring` says. Its first binding takes a model's requests by the
+    // estimate's `range`, with `rest` beside its profile. `behind` is the
+    // binding behind it, or nothing. Its view lists the header of a key.
+    let shaped = |ring: &str, range: &str, rest: &str, behind: &str| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-session"] }},
+              "profiles": {{
+                "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
+                "warm": {{ "filter": ["healthy"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
+                  "profile": "cold"{rest} }}
+                {behind}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |ring, range, rest: &str, behind: &str| {
+        let checked = shaped(ring, range, rest, behind).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotInBuild { path, what } => (path, what),
+            other => panic!("not refused as lacking: {other:?}"),
+        })
+    };
+    let (most, least) = (r#"{ "max": 2048 }"#, r#"{ "min": 2048 }"#);
+    let keyed = r#", "routing_key": { "sources": [{ "header": "x-session" }] }"#;
+    let sticky = r#", "sessions": { "sticky_header": "x-session" }"#;
+    let told = |at: &str, what: &'static str| Err((at.to_owned(), what));
+
+    // An upper end, and nothing behind it: a longer prompt's frame states
+    // no key.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked("", most, keyed, ""),
+        told("bindings[0].routing_key", key)
+    );
+    assert_eq!(
+        checked("", most, sticky, ""),
+        told("bindings[0].sessions", key)
+    );
+    assert_eq!(checked("", most, "", ""), Ok(()));
+    // And no place on a ring.
+    let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked(hashed, most, "", ""),
+        told("bindings[0].profile", ring)
+    );
+    // A lower end alone: the whole prompt finds the binding wherever the
+    // estimate does.
+    assert_eq!(checked("", least, keyed, ""), Ok(()));
+    assert_eq!(checked(hashed, least, "", ""), Ok(()));
+    // A binding behind it takes every request, under the same key: a
+    // frame states that key at either end.
+    let same = format!(r#", {{ "profile": "warm"{keyed} }}"#);
+    assert_eq!(checked("", most, keyed, &same), Ok(()));
+
+    // No request names its profile on the later of two that share one.
+    let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
+    let name =
+        "a profile that a request names where its estimated uncached tokens choose its binding";
+    assert_eq!(
+        checked("", least, "", named),
+        told("bindings[1].override", name)
+    );
+}
+
 /// A controller lends its ring to a request whose frame states its place,
 /// and a frame may state none. So it says no word that it lends its ring
 /// to every request, and takes that word off whatever catalog it is
 /// handed. It holds a prefix depth to the view's blocks, by the depth's
-/// path and in the stock check's sentence. It takes a canary whose profile
-/// reads a ring by a place of its own, which a lender with a maker of its
-/// own refuses.
+/// path and in the stock check's sentence.
 #[test]
 fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
     let depth: PolicySpec = serde_json::from_str(
@@ -991,24 +1229,87 @@ fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
         }"#,
     )
     .expect("a policy document");
-    let mut canary = PolicySpec::preset("least_load").expect("a built-in preset");
-    let ring = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    canary.view = ring.view.clone();
-    canary.index = ring.index.clone();
-    let profile = ring.profiles.into_values().next().expect("its profile");
-    canary.profiles.insert("zz-next".to_owned(), profile);
-    let share = serde_json::json!({ "profile": "zz-next", "percent": 5 });
-    canary.bindings[0].canary = serde_json::from_value(share).ok();
-    canary.generation = 1;
     let lender = StageRegistry::builtin().lending_rings();
     assert_eq!(depth.validate_in(&lender, &[]).err(), None);
-    let apart = canary.validate_in(&lender, &[]).err();
-    assert!(matches!(apart, Some(SpecError::NotInBuild { .. })));
     for handed in [StageRegistry::builtin(), lender] {
         let served = Controller::served_catalog(handed);
         let held = depth.validate_in(&served, &[]).err();
         let sentence = "profiles.p.score[0].consistent-hash.prefix_tokens = 256 is not at least one block of view.block_size";
         assert_eq!(held.map(|held| held.to_string()), Some(sentence.to_owned()));
-        assert_eq!(canary.validate_in(&served, &[]).err(), None);
+    }
+}
+
+/// A controller's frame states one list of ring places, by the word of the
+/// binding's own profile, and the controller lends its ring to a request
+/// whose frame states one. A request that a canary takes would be decided
+/// over that list, where a host's own process places it by the canary
+/// profile's own word. So a controller refuses a canary whose profile
+/// reads a ring by a place of its own, by the canary's path and over
+/// whatever catalog it is handed: behind an own profile that reads no
+/// ring, behind one that reads the ring by the other form, either way,
+/// and behind one of the prefix form that cuts a request at another
+/// depth. A catalog that lends no ring takes each. Beside each the
+/// controller takes a canary that reads no more of a ring than its
+/// binding's own profile is stated.
+#[test]
+fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
+    let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
+        let mut document = PolicySpec::preset(live).expect("a built-in preset");
+        let other = PolicySpec::preset(canary).expect("a built-in preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        let (_, mut profile) = other.profiles.into_iter().next().expect("its profile");
+        if let Some(depth) = depth {
+            let stage = serde_json::json!({ "consistent-hash": { "prefix_tokens": depth } });
+            profile.score[0] = serde_json::from_value(stage).expect("a ring stage");
+        }
+        let share = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+        document.profiles.insert("zz-next".to_owned(), profile);
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        document.generation = 1;
+        match document.validate_in(catalog, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    let apart = Some((
+        "bindings[0].canary.profile".to_owned(),
+        "a canary profile that reads a hash ring by a place of its own",
+    ));
+    // Each shape, and beside it a canary of the same binding that is taken.
+    let shapes = [
+        (("least_load", "consistent_hashing", None), "power_of_two"),
+        (("least_load", "prefix_hash", None), "power_of_two"),
+        (
+            ("consistent_hashing", "prefix_hash", None),
+            "consistent_hashing",
+        ),
+        (("prefix_hash", "consistent_hashing", None), "prefix_hash"),
+        (("prefix_hash", "prefix_hash", Some(16)), "prefix_hash"),
+    ];
+    let stock = StageRegistry::builtin();
+    for ((live, canary, depth), _) in shapes {
+        assert_eq!(
+            refused_in(&stock, live, canary, depth),
+            None,
+            "{canary} behind {live}"
+        );
+    }
+    let lender = StageRegistry::builtin().lending_rings();
+    let by_calls = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls();
+    for handed in [stock, lender, by_calls] {
+        let served = Controller::served_catalog(handed);
+        for ((live, canary, depth), beside) in shapes {
+            let shape = format!("{canary} behind {live}, {depth:?}");
+            assert_eq!(refused_in(&served, live, canary, depth), apart, "{shape}");
+            assert_eq!(
+                refused_in(&served, live, beside, None),
+                None,
+                "beside {shape}"
+            );
+        }
     }
 }

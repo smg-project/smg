@@ -84,38 +84,53 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// The mask an encode request of `model` is held to, a list at a time:
-    /// that of the first binding the model's requests can take
-    /// ([`Self::pair_first_taker`]). The `epd` bindings a model's requests
-    /// can take list their labels alike, by the spec's check: so the first
-    /// answers for the one a request's facts choose. A pair's own decision
-    /// asks its request's binding ([`Self::pair_labels_of`]).
-    /// Zero where that binding lists no label, and where no pair binding
-    /// takes the model. Cold and out of line: asked for an encode request
-    /// whose model a labelled binding can take.
-    #[cfg(feature = "in-process")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn pair_labels(&self, model: &str) -> u64 {
-        let entry = self.pair_first_taker(model);
-        entry.map_or(0, |entry| entry.labels)
-    }
-
     /// The mask a pair's decision for the request of `facts` is held to, a
     /// side at a time: that of the binding the request takes
     /// ([`Self::pair_entry_of`]), the one each of a pair's decisions runs
-    /// under. So two pair bindings of one model may list other labels, and
-    /// a fact of the request chooses them. A request none of the model's
-    /// pair bindings takes is held to the first's
-    /// ([`Self::pair_first_taker`]): a decode decided after its prefill
-    /// runs under that binding. Zero where the binding lists no label, and
-    /// where no pair binding names the model. Cold and out of line: asked
-    /// for a pair whose model a labelled binding can take.
+    /// under. An encode request's pass holds its three lists to the same
+    /// mask. So two bindings of one model under a plan of several sides
+    /// may list other labels, and a fact of the request chooses them. A
+    /// request none of the model's pair bindings takes is held to the
+    /// first's ([`Self::pair_first_taker`]): a decode decided after its
+    /// prefill runs under that binding. Zero where the binding lists no
+    /// label, and where no pair binding names the model.
+    ///
+    /// The binding the lookup found is stated here for the decisions the
+    /// pass makes next ([`Self::lend_prefill`]), where the engine holds a
+    /// table of its bindings ([`Self::lend_of`]): they then look nothing
+    /// up ([`Self::prefill_entry_of`]). The word spares those decisions'
+    /// lookups and no other's. The pass's test of whether its rows rest
+    /// runs ahead of this call, and finds the binding itself where a
+    /// document's bindings differ in that word
+    /// ([`Self::rows_stand_under`], [`Self::pair_rows_stand`]). A pair's
+    /// side shadows look nothing up: they read the place the decision
+    /// kept ([`Self::shadow_found`]). `lending` is the pass's room for the
+    /// word's span, empty as it comes: the word stands until the pass lets
+    /// what is written there end. A request whose binding lists no label
+    /// is lent its binding all the same, and takes no road: this lookup is
+    /// the one its decision would run.
+    ///
+    /// Cold and out of line: asked for a pair or an encode request whose
+    /// model a labelled binding can take. The word is stated here and not
+    /// in the pass, which so holds one call for it and the test of its
+    /// answer.
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
-    pub(crate) fn pair_labels_of(&self, facts: &RequestFacts<'_>) -> u64 {
-        let entry = self.pair_entry_of(facts);
+    pub(crate) fn pair_labels_lent(
+        &self,
+        facts: &RequestFacts<'_>,
+        lending: &mut Option<Lending>,
+    ) -> u64 {
+        debug_assert!(lending.is_none(), "a pass states one word");
+        let (entry, at) = self.lend_of(facts, Phase::Prefill);
+        // A pair's word names a binding. Where none takes the request the
+        // lookup lends the place that names none, and the pass states no
+        // word of it: its decisions look the binding up.
+        if let Some(at) = at.filter(|_| entry.is_some()) {
+            *lending = Some(self.lend_prefill(facts, at));
+        }
+        let entry = entry.and_then(super::paired);
         let entry = entry.or_else(|| self.pair_first_taker(facts.model));
         entry.map_or(0, |entry| entry.labels)
     }
@@ -129,29 +144,57 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// [`Self::labels_of`] at the request's own phase, with the place of
-    /// the binding found where the engine holds a table of its bindings
+    /// [`Self::labels_of`] at the request's own phase, with the place to
+    /// lend where the engine holds a table of its bindings
     /// ([`Self::lend_of`]): the labels' road asks it, and states that
-    /// place for the decision it makes next ([`Self::lend_binding`]).
+    /// place for the decision it makes next ([`Self::lend_binding`]). A
+    /// request no binding takes is lent the place that names none.
+    // In line in the labels' road, which is built once for each word of a
+    // step: as a call it cost a decision of that road 33 instructions,
+    // counted with Callgrind.
     #[cfg(feature = "in-process")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {
-        let (entry, at) = self.lend_of(facts);
+        let (entry, at) = self.lend_of(facts, facts.phase);
         (entry.map_or(0, |entry| entry.labels), at)
     }
 
     /// States the binding at `at` as the one the request of `facts`
-    /// resolves to under this engine: the calling thread's word
-    /// ([`LentBinding`]), for the decisions the thread makes over these
-    /// very facts until what this answers ends ([`Lending`]). The labels'
-    /// road states the place its own lookup found ([`Self::labels_lent`]).
+    /// resolves to under this engine at its own phase: the calling
+    /// thread's word ([`LentBinding`]), for the decisions the thread makes
+    /// over these very facts until what this answers ends ([`Lending`]).
+    /// The labels' road states the place its own lookup found
+    /// ([`Self::labels_lent`]), and so does the decision behind a call's
+    /// ask ahead of its request. `at` is a place [`Self::lend_of`]
+    /// answered: a binding's, or the one past the last binding, which
+    /// says that none takes the facts.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_binding(&self, facts: &RequestFacts<'_>, at: usize) -> Lending {
+        self.lend_at(facts, facts.phase, at)
+    }
+
+    /// [`Self::lend_binding`] for the lookup a pair's decision and an
+    /// encode request's pass run, which is the prefill's whatever phase
+    /// the facts state ([`Self::prefill_entry_of`]). The pass of a pair or
+    /// of an encode request has the place it found stated ahead of the
+    /// labels' road ([`Self::pair_labels_lent`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn lend_prefill(&self, facts: &RequestFacts<'_>, at: usize) -> Lending {
+        self.lend_at(facts, Phase::Prefill, at)
+    }
+
+    /// States the word of the binding at `at`, found for `facts` by a
+    /// lookup at `phase`.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn lend_at(&self, facts: &RequestFacts<'_>, phase: Phase, at: usize) -> Lending {
         let word = LentBinding {
             facts: std::ptr::from_ref(facts).addr(),
             engine: std::ptr::from_ref(self).addr(),
             at,
+            phase,
         };
         Lending {
             was: LENT.replace(word),
@@ -174,9 +217,41 @@ impl Engine {
         Some(self.lend_binding(to, at))
     }
 
+    /// [`Self::lend_on`] for the prefill's lookup
+    /// ([`Self::lend_prefill`]): a pair's decode decided again runs over a
+    /// copy of its request's facts at the decode phase, and its lookup is
+    /// the prefill's all the same. `None` where no such word names `from`.
+    /// Its caller asks it where one does ([`Self::pair_lent`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lend_prefill_on(
+        &self,
+        from: &RequestFacts<'_>,
+        to: &RequestFacts<'_>,
+    ) -> Option<Lending> {
+        let at = self.lent_prefill(from)?;
+        Some(self.lend_prefill(to, at))
+    }
+
+    /// Whether the calling thread's word names the binding a pair's pass
+    /// found for the request of `facts` ([`Self::pair_labels_lent`]). A
+    /// decode asked again asks it before the word is stated for its own
+    /// copy of the facts ([`Self::lend_prefill_on`]). False under every
+    /// document that lists no label, by one test of the document's flag:
+    /// no pass states a word there, and the thread's word is not read.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_lent(&self, facts: &RequestFacts<'_>) -> bool {
+        self.holds_labels() && self.lent_prefill(facts).is_some()
+    }
+
     /// The place the calling thread's word lends the request of `facts`
     /// under this engine (`Engine::lend_binding`): the word's, where it
-    /// names these very facts and this engine, and else none.
+    /// names these very facts and this engine and was found at the facts'
+    /// own phase, and else none. The phase is asked behind the two names:
+    /// a request no word names pays nothing for it. The place may be the
+    /// one past the last binding: its one reader takes a binding by `get`
+    /// (`Engine::resolve_lent`).
     ///
     /// A copy of the facts stands elsewhere, so it is lent nothing. A
     /// stage that copies the facts it is shown, changes its copy and asks
@@ -187,16 +262,22 @@ impl Engine {
     pub(super) fn lent_place(&self, facts: &RequestFacts<'_>) -> Option<usize> {
         let word = LENT.get();
         let named = word.facts == std::ptr::from_ref(facts).addr()
-            && word.engine == std::ptr::from_ref(self).addr();
+            && word.engine == std::ptr::from_ref(self).addr()
+            && word.phase == facts.phase;
         named.then_some(word.at)
     }
 
-    /// How this thread's decisions found their bindings under a table of
-    /// bindings since a case last asked ([`RESOLVED`]): how many by the
-    /// word lent, and how many by the table's lookup.
-    #[cfg(all(test, feature = "in-process"))]
-    pub(crate) fn resolved_how() -> (u32, u32) {
-        RESOLVED.replace((0, 0))
+    /// [`Self::lent_place`] for the prefill's lookup, whatever phase the
+    /// facts state (`Engine::lend_prefill`): what a pair's decision and an
+    /// encode request's pass read ([`Self::prefill_entry_of`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn lent_prefill(&self, facts: &RequestFacts<'_>) -> Option<usize> {
+        let word = LENT.get();
+        let named = word.facts == std::ptr::from_ref(facts).addr()
+            && word.engine == std::ptr::from_ref(self).addr()
+            && word.phase == Phase::Prefill;
+        named.then_some(word.at)
     }
 
     /// The mask every request of `model` is held to at `phase`: that of
@@ -270,7 +351,8 @@ impl Engine {
 
 /// The binding the labels' road found for the request it decides now: the
 /// calling thread's own word. It names the facts by their address, the
-/// engine by its own, and the binding by its place among that engine's.
+/// engine by its own, the binding by its place among that engine's, and
+/// the phase its lookup asked at.
 ///
 /// No request's facts carry it. The facts are a host's to copy, a stage is
 /// shown them, and a stage may ask an engine again from inside a decision.
@@ -286,8 +368,15 @@ struct LentBinding {
     facts: usize,
     /// The address of the engine that stated it.
     engine: usize,
-    /// The binding's place among that engine's bindings.
+    /// The binding's place among that engine's bindings, or the one past
+    /// the last where no binding takes the facts
+    /// (`Engine::place_of_no_binding`).
     at: usize,
+    /// The phase the lookup that found the binding asked at: the facts'
+    /// own, or the prefill's for a pair's and an encode request's lookup
+    /// (`Engine::lend_prefill`). A reader takes the word of its own
+    /// lookup's phase alone.
+    phase: Phase,
 }
 
 #[cfg(feature = "in-process")]
@@ -297,6 +386,7 @@ impl LentBinding {
         facts: 0,
         engine: 0,
         at: 0,
+        phase: Phase::Single,
     };
 }
 
@@ -323,22 +413,6 @@ impl Drop for Lending {
     fn drop(&mut self) {
         LENT.set(self.was);
     }
-}
-
-#[cfg(all(test, feature = "in-process"))]
-thread_local! {
-    /// How the decisions of this thread found their bindings under a
-    /// table of bindings ([`Engine::resolve_lent`]): how many by the word
-    /// lent, and how many by the table's lookup. A case reads it to tell
-    /// a binding found once from a lookup that ran again.
-    static RESOLVED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// Notes one lookup of a decision for the cases ([`RESOLVED`]).
-#[cfg(all(test, feature = "in-process"))]
-pub(super) fn resolved(by_word: bool) {
-    let (lent, found) = RESOLVED.get();
-    RESOLVED.set((lent + u32::from(by_word), found + u32::from(!by_word)));
 }
 
 /// A debug build refuses a decision under a binding that holds its workers

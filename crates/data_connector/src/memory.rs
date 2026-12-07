@@ -1065,13 +1065,18 @@ impl ResponseStorage for MemoryResponseStorage {
         response: StoredResponse,
     ) -> ResponseResult<ConditionalStore> {
         // The check and the write under the one lock: nothing closes the
-        // record in between.
+        // record in between. A closed record is copied behind the lock.
         let mut store = self.store.write();
         match store.responses.get(&response.id) {
             None => Ok(ConditionalStore::Missing),
-            Some(current) if current.is_closed() => Ok(ConditionalStore::Closed(Box::new(
-                StoredResponse::clone(current),
-            ))),
+            Some(current) if current.is_closed() => {
+                let current = Arc::clone(current);
+                drop(store);
+                #[cfg(test)]
+                LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.store.try_write().is_some())));
+                let closed = Arc::unwrap_or_clone(current);
+                Ok(ConditionalStore::Closed(Box::new(closed)))
+            }
             Some(_) => {
                 let now = Utc::now();
                 store.insert(Arc::new(response), now);
@@ -1087,13 +1092,19 @@ impl ResponseStorage for MemoryResponseStorage {
         raw_response: serde_json::Value,
     ) -> ResponseResult<ConditionalStore> {
         // The check and the write under the one lock; the rest of the record
-        // (its identifier, model, input) stays as it was stored.
+        // (its identifier, model, input) stays as it was stored. A closed
+        // record is copied behind the lock.
         let mut store = self.store.write();
         match store.responses.get_mut(id) {
             None => Ok(ConditionalStore::Missing),
-            Some(current) if current.is_closed() => Ok(ConditionalStore::Closed(Box::new(
-                StoredResponse::clone(current),
-            ))),
+            Some(current) if current.is_closed() => {
+                let current = Arc::clone(current);
+                drop(store);
+                #[cfg(test)]
+                LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.store.try_write().is_some())));
+                let closed = Arc::unwrap_or_clone(current);
+                Ok(ConditionalStore::Closed(Box::new(closed)))
+            }
             Some(current) => {
                 // In place unless a chain handed out earlier still reads the
                 // record, or a lookup is copying it behind the lock: the record

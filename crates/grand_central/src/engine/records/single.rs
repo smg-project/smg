@@ -163,10 +163,10 @@ impl PoolRecords {
     /// profile that draws and whose filters the engine folds into its one
     /// test of a row, as its caller has asked ([`Engine::folds`]). The
     /// records at the places alone are written ([`Self::write_held`]). The
-    /// pass opens its set with the places, and what its looks at every row
-    /// of the list read of a row at no place moves no answer under such a
-    /// profile. The engine's whole decision then runs over the rows as it
-    /// does behind the whole write ([`Self::pass`]).
+    /// pass opens its set with the places, and its looks at the list read
+    /// the rows at the places alone: under such a profile neither reads a
+    /// row at no place. The engine's whole decision then runs over the
+    /// rows as it does behind the whole write ([`Self::pass`]).
     ///
     /// Out of line, and handed the thread's buffers whole as [`decide`]
     /// was: a decision held to no places holds none of this, computes
@@ -202,7 +202,7 @@ impl PoolRecords {
     /// canary of the binding it finds ([`Engine::decide_by_request`]).
     ///
     /// The word of the rows written whole is read where a pass kept every
-    /// row ([`Self::whole_rows`]). A request held to places keeps them all
+    /// row ([`Self::say_whole`]). A request held to places keeps them all
     /// only where its places are the whole list, and every row was written
     /// then. A standing veto stated beside the records is written into
     /// them first ([`vetoes::written`]).
@@ -219,7 +219,7 @@ impl PoolRecords {
         scratch: &mut Scratch,
     ) -> Decision {
         if engine.turns_a_set() {
-            scratch.whole(self.whole_rows(rows));
+            self.say_whole(rows, scratch);
         }
         let written;
         let cx = if cx.stalled.is_empty() {
@@ -359,11 +359,10 @@ impl PoolRecords {
 /// places are a third of the list or fewer, the records at the places
 /// alone are written, over the rows the thread's last whole write of the
 /// list left: a row at no place keeps what a worker object said then.
-/// The decision still looks at every row in two places. Its rule for a
-/// list a hard filter leaves nobody of asks whether any row is over its
-/// thresholds or doubted, and a caller that reads the first target alone
-/// is answered by rank where every row's report is current. An older row
-/// moves neither answer under such a profile. Every other request held
+/// The decision's two looks at the list read no such row. Its rule for a
+/// list a hard filter leaves nobody of asks whether a row at a place is
+/// over its thresholds or doubted, and the decision is taken by rank
+/// where every report at a place is current. Every other request held
 /// to places is handed every record at once.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
@@ -549,8 +548,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             // written when they are asked about. The pass opens its set
             // with the places, so their records alone are written where
             // the engine folds the profile's filters, out of line
-            // ([`PoolRecords::held`]): the pass's looks at every row of
-            // the list then move no answer. The call takes the buffers
+            // ([`PoolRecords::held`]): the pass's looks at the list read
+            // the rows at the places alone. The call takes the buffers
             // whole and reads the places itself: the draw above computes
             // nothing for it. Under any other profile the request is
             // written whole below, as one held to no places is.
@@ -645,7 +644,7 @@ fn by_canary_as<const VETOED: bool>(
         let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if engine.turns_a_set() {
-            buffers.scratch.whole(pool.whole_rows(rows));
+            pool.say_whole(rows, &mut buffers.scratch);
         }
         let written;
         let cx = if VETOED {

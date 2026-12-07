@@ -70,6 +70,7 @@ mod inflight;
 mod item_limits;
 mod pixel_cache;
 mod plan;
+mod prefill_prefix;
 mod process;
 mod refs;
 mod resolve;
@@ -106,16 +107,18 @@ pub(crate) use plan::{
     anchor_rendered_markers, prepare_placeholder_tokens, resolve_media_part_order,
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
+pub(crate) use prefill_prefix::prefill_image_prefix;
 pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
-    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
-    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
-    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
-    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
+    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
+    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
+    worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
+    GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
-pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
+pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};

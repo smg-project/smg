@@ -170,6 +170,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.front_wise()
     }
 
+    fn orders_by_its_rows(&self) -> bool {
+        self.stage.orders_by_its_rows()
+    }
+
     fn owns(&self) -> bool {
         self.stage.owns()
     }
@@ -623,6 +627,12 @@ impl Scorer for ResidentWork {
         true
     }
 
+    /// Yes: such a row costs the best row that counts its resident
+    /// tokens, and its own requests in flight on top.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -867,6 +877,14 @@ impl Scorer for LeastCost {
         true
     }
 
+    /// Yes where the stage prices a row left open over the least kept sum,
+    /// or ties the rows within a margin of the least cost: either sets a
+    /// row against the least cost of the rows handed. With no margin and
+    /// no such price each row's sum is its own, spread between the ends.
+    fn orders_by_its_rows(&self) -> bool {
+        self.request_cost.is_some() || self.margin.absolute > 0.0 || self.margin.relative > 0.0
+    }
+
     fn needs(&self) -> Needs {
         Needs {
             loads: self.loads,
@@ -929,6 +947,10 @@ impl Scorer for LeastCostWithDispatches {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
@@ -1028,6 +1050,10 @@ impl Scorer for LeastCostSignals {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
