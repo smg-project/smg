@@ -96,13 +96,18 @@ Three cases need more words:
 
 - **Two workers at one address.**
   A worker removed and another registered at its address come as a `Removed` and a `Registered`: a leave and then a join.
-  Where the registration is heard first, the worker is read as its id's next life: a leave and a join of the id, and the removal then tells nothing.
+  Where the registration is heard first, the worker is read as its id's next life: a leave and a join of the id, and the removal then tells no leave of the id.
+  A model the removed worker alone named is told left.
+  A worker of the two that its host gives another id leaves the first in the same way, and joins the other.
   That holds under the registry's own id of a worker too: a removal tells a leave only of the worker the task holds.
+  While the task holds two workers under one id, a replacement of one tells a model left only where the other named no such model when the task took it.
 
 - **A reader that falls behind.**
   The events are a broadcast that drops its oldest for a reader that falls behind.
   The task then reads the registry whole, tells what changed, and last tells the ids that stand.
   So a stage keeps nothing of a worker whose whole life the channel dropped.
+  Where the read finds a worker replaced under the id it held, with its state kept, it tells the models the id left, ahead of the ids that stand.
+  It judges them by the models the worker named where the task took it.
   The task does the same behind a channel that closed.
 
 - **A host that states ids.**
