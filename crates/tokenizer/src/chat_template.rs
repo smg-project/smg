@@ -4314,7 +4314,8 @@ impl RenderedLength {
 }
 
 /// The messages with every string `content` of a non-tool message replaced by
-/// a one-item text part list, or `None` when no message has one.
+/// a one-item text part list and every tool result of text parts alone
+/// joined into one text, or `None` when no message has either.
 pub(crate) fn string_content_as_text_parts(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
@@ -4326,19 +4327,29 @@ pub(crate) fn string_content_as_text_parts(
     Some(wrapped)
 }
 
-/// Whether the OpenAI-format render wraps `message`'s content: a string, on
-/// any message but a tool result (the engine joins a result's parts back
-/// into one string, so a string it stays).
+/// Whether the OpenAI-format render rewrites `message`'s content: a string on
+/// any message but a tool result, and a tool result of text parts alone (the
+/// engine joins a result's text parts back into one string, so a string it
+/// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    message
-        .get("content")
-        .is_some_and(serde_json::Value::is_string)
-        && message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
+    match message.get("content") {
+        Some(serde_json::Value::String(_)) => !tool,
+        Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
+        _ => false,
+    }
+}
+
+/// Whether a content part is a text part with its text.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+        && part.get("text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
 /// string `content` of a non-tool message becomes a one-item text part list
-/// where it stands, and no message is copied.
+/// and every tool result of text parts alone one text, its parts joined by a
+/// newline, where it stands; no message is copied.
 pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
     for message in messages.iter_mut() {
         if !needs_text_part_wrap(message) {
@@ -4347,8 +4358,16 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        let text = content.take();
-        *content = serde_json::json!([{ "type": "text", "text": text }]);
+        *content = match content.take() {
+            serde_json::Value::Array(parts) => serde_json::Value::String(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            text => serde_json::json!([{ "type": "text", "text": text }]),
+        };
     }
 }
 
@@ -4940,9 +4959,10 @@ impl ChatTemplateState {
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
-        // stays a string: the engine joins its text parts back into one.
+        // stays a string, and one of text parts alone becomes one: the engine
+        // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
-        // borrowed ones are copied first, and only when one has a string.
+        // borrowed ones are copied first, and only when one needs the rewrite.
         if self.content_format == ChatTemplateContentFormat::OpenAI
             && messages.iter().any(needs_text_part_wrap)
         {
