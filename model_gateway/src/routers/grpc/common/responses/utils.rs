@@ -609,6 +609,13 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
     request.store.unwrap_or(true) && !request.background.unwrap_or(false)
 }
 
+/// Whether a response to `request` writes a record: a stored response, or a
+/// background one, whose client polls its record. An unstored foreground
+/// response writes nothing.
+pub(crate) fn writes_record(request: &ResponsesRequest) -> bool {
+    request.store.unwrap_or(true) || request.background.unwrap_or(false)
+}
+
 /// Persist response to storage if store=true; an unstored background response
 /// keeps its result in the record its client polls, for the polling window
 /// only (see [`background::finish_unstored`]).
@@ -643,7 +650,7 @@ pub(crate) fn persist_response_if_needed<'a>(
     // nothing. An owned response gives its texts and its id rather than
     // copies: the texts are taken out ahead of the conversion and set back
     // in their places behind it.
-    let built = (store || background).then(|| match response {
+    let built = writes_record(original_request).then(|| match response {
         Cow::Borrowed(response) => (
             Cow::Borrowed(response.id.as_str()),
             stored_object(response, Vec::new()),
