@@ -1937,7 +1937,17 @@ bindings:
 - Where the decode's side alone reads the number, a request with an item, or one whose decode needs to take images, is shed under `target-worker`.
   Its decision counts no number yet.
 
-- A standalone controller reads no number for such a request yet.
+- A standalone controller counts such a request's number as it counts a pair's, under no route's rule.
+  Where the prefill's side reads the number, a number that reaches a worker on each side that reads it gets one decision, held to those workers.
+
+- Where the prefill's side reads the number and a prefill is counted, a controller sheds a request whose number reaches no worker on a side, with no decision.
+  Where that side reads it and no prefill is counted, the request is decided as one that names no worker.
+
+- A frame that tells the controller its decode is sent later has that decode chosen, not booked.
+  A later call that states the number is refused where the decode's side reads it, and the host sends the decode first named.
+  One that leaves the number out is decided again.
+
+- A frame that states a later decode and whose decode must take images is declined, with a number that reaches a pair as with none.
 
 **What a source may be.**
 

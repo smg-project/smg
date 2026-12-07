@@ -101,8 +101,14 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// holds one prefill, one decode and one encoder, in that order: as many
 /// requests as `capacity` fit a pool.
 fn holding(capacity: u32) -> (Bed, [WorkerId; 3]) {
+    holding_under(&holding_document(capacity))
+}
+
+/// [`holding`] under `document`, whose `epd` binding names an admission
+/// under `enforce`.
+fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     let served = Controller::served_catalog(StageRegistry::builtin());
-    let applied = AppliedSpec::validate_in(&holding_document(capacity), &served, &[]);
+    let applied = AppliedSpec::validate_in(document, &served, &[]);
     let store = Arc::new(MemoryStore::new());
     let applied = applied.expect("the service takes `enforce` on an `epd` binding");
     store.apply(applied).expect("above the unbound start");
@@ -303,4 +309,56 @@ fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
     assert_eq!(shed_of(&over), shed, "the third is shed");
     let (stands, _) = answered(&bed, held_frame(2, Some(tickets[0])));
     assert_eq!(ticket_of(&stands), tickets[0], "a ticket it holds stands");
+}
+
+/// [`holding`] of one request a pool, under the encode plan whose pair's
+/// two sides are the plain hash ring's preset. Its binding names a target
+/// source, so each side reads the number a frame names its worker by. The
+/// admission is the one of [`holding_document`].
+fn holding_under_rings() -> (Bed, [WorkerId; 3]) {
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("random", ring, ring);
+    let mut document = document.expect("presets of this build");
+    let held = holding_document(1);
+    document.generation = held.generation;
+    document.bindings[0]
+        .admission
+        .clone_from(&held.bindings[0].admission);
+    document.admissions = held.admissions;
+    holding_under(&document)
+}
+
+/// A frame that names its worker is asked of its admission as one that
+/// names none is, whichever entry decides it: each decision the frame is
+/// given states what its gateway says of the admission step. Under a
+/// binding no side of which reads the number, the frame is decided as one
+/// that names no worker. Under two hash rings a frame with a key is held
+/// to the pair its number reaches by the entry for three lists, and a
+/// frame with no key by its pair's entry. On each road one request fits a
+/// pool. The next takes a ticket and no encoder, and books no part.
+#[test]
+fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
+    for (rings, keys) in [(false, 1), (true, 1), (true, 0)] {
+        let (bed, [p, d, _]) = if rings {
+            holding_under_rings()
+        } else {
+            holding(1)
+        };
+        let named = |n: u8| {
+            let mut frame = encode_frame(n, keys);
+            frame.holds_requests = true;
+            frame.named_worker = Some(0);
+            frame
+        };
+        let (fits, _) = answered(&bed, named(1));
+        assert_eq!(pairs_of(&fits), [(p, d)], "{rings}, {keys}: {fits:?}");
+        let (held, placed) = answered(&bed, named(2));
+        assert!(
+            matches!(held, Decision::Queue(_)),
+            "{rings}, {keys}: {held:?}"
+        );
+        assert_eq!(encoders_of(placed.as_ref()), [], "{rings}, {keys}");
+        let booked = booked_on(&bed.0).1;
+        assert_eq!(booked, 1, "{rings}, {keys}: a held request books none");
+    }
 }

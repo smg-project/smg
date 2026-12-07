@@ -339,7 +339,7 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
         ..EncodeItems::default()
     };
     let asked = at_prefill(Identity::NONE);
-    let (sent, left_out) = encode_request(&asked, items);
+    let (sent, left_out) = encode_request(&asked, items, None);
     assert_eq!(left_out, 0);
     let stated = sent.facts.as_ref().map(|facts| facts.phase);
     assert_eq!(stated, Some(proto::Phase::Encode.into()));
@@ -358,13 +358,13 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
         one: Some(Identity::NONE),
         ..items
     };
-    let (sent, _) = encode_request(&asked, formless);
+    let (sent, _) = encode_request(&asked, formless, None);
     let one = sent.encode.as_ref().and_then(|stated| stated.one.as_ref());
     assert_eq!(one.map(|one| one.form.is_none()), Some(true));
     let checked = Checked::new(sent).expect("the controller reads the request");
     let read = checked.item_keys(Vec::new());
     assert!(checked.items(&read).one.is_some_and(|one| one.is_none()));
-    let (sent, _) = encode_request(&asked, EncodeItems { one: None, ..items });
+    let (sent, _) = encode_request(&asked, EncodeItems { one: None, ..items }, None);
     assert!(sent
         .encode
         .as_ref()
@@ -373,7 +373,7 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
     let read = checked.item_keys(Vec::new());
     assert!(checked.items(&read).one.is_none());
 
-    let (sent, _) = encode_request(&asked, EncodeItems::default());
+    let (sent, _) = encode_request(&asked, EncodeItems::default(), None);
     let checked = Checked::new(sent).expect("the controller reads the request");
     assert!(checked.carries_items() && checked.item_keys(Vec::new()).is_empty());
     let read = checked.items(&[]);
@@ -403,7 +403,7 @@ fn an_encode_frame_and_a_pairs_frame_of_one_key_name_one_session() {
                 (facts.session(), facts.session_key.hash)
             })
         };
-        let (encode, _) = encode_request(&asked, EncodeItems::default());
+        let (encode, _) = encode_request(&asked, EncodeItems::default(), None);
         let stated = encode.facts.as_ref().and_then(|facts| {
             let key = facts.session_key.as_ref();
             key.and_then(|key| key.form.clone())
@@ -498,6 +498,33 @@ fn a_frame_states_the_size_of_its_body_apart_from_its_facts_count() {
         ..bare
     };
     assert!(numbered.encode_to_vec().ends_with(&[12 << 3, 1]));
+}
+
+/// An encode request that names its worker states the number on its frame
+/// as a pair's request does, beside its items, and the controller reads
+/// both off the one frame. A text that is no number crosses as the widest
+/// number, and a request that names no worker states none.
+#[test]
+fn an_encode_request_that_names_its_worker_states_its_number_on_its_frame() {
+    let keys = [Identity::plain("image-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let asked = at_prefill(Identity::NONE);
+    let read = |named: Option<Option<u32>>| {
+        let (sent, _) = encode_request(&asked, items, named);
+        let stated = sent.named_worker;
+        let checked = Checked::new(sent).expect("the controller reads the request");
+        assert!(checked.carries_items(), "an encode request's frame");
+        assert_eq!(checked.item_keys(Vec::new()).len(), 1, "its one item");
+        (stated, checked.named_worker())
+    };
+    assert_eq!(read(Some(Some(0))), (Some(0), Some(0)));
+    assert_eq!(read(Some(Some(7))), (Some(7), Some(7)));
+    let widest = Some(u32::MAX);
+    assert_eq!(read(Some(None)), (widest, widest), "no number");
+    assert_eq!(read(None), (None, None), "names no worker");
 }
 
 /// A request that states a hard demand states each part on its frame

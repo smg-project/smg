@@ -126,7 +126,9 @@ The token count of a prefill-decode mode (section 3.3) is not decided this way: 
 An encode request states its items on a frame of the encode phase (`DecideRequest.encode`), with a key or with none, and 256 keys at most.
 A longer list is refused as out of range, and so is a frame of another phase that carries items: no frame with items is decided without them.
 Such a frame is its pair's one request.
-It is decided at the prefill phase, for both sides of the pair and for each item's encoder, by `InProcess::decide_encode_without_lease` over the registry's three lists of its model, with the holder's pair classes and its encode columns.
+A frame that names its worker can leave the three lists (below).
+It is shed ahead of any decision, or its pair's entry decides it where the encode pass is not laid for it.
+Any other is decided at the prefill phase, for both sides of the pair and for each item's encoder, by `InProcess::decide_encode_without_lease` over the registry's three lists of its model, with the holder's pair classes and its encode columns.
 Its pick is issued as a pair's is, with no lease for an encoder, and its answer names each item's encoder beside the decision (`DecideAnswer.encode`).
 The answers come in a pair's order, and a request with a key takes its encoders' list as a third list in it.
 
@@ -147,7 +149,8 @@ A frame states whether the request's own id handed its session key.
 Where it says so, a controller's prefix ring places that request by its prompt, as a gateway's own process does (section 8.1).
 The frame of a host older than that field says nothing, and under it the id's key places as any other.
 
-A frame may state the number its request names its worker by (`DecideRequest.named_worker`): a single request's frame, one that stands alone at a side's phase, and a pair's.
+A frame may state the number its request names its worker by (`DecideRequest.named_worker`).
+Four kinds of frame do: a single request's, one that stands alone at a side's phase, a pair's and an encode request's.
 Its host reads the number under the target source of its binding (section 8.2) and states it.
 A text that is no number crosses as the widest number, which reaches no worker.
 Under a document whose binding for the frame names that source, the controller counts as the one call does, by the same function.
@@ -160,8 +163,6 @@ Where the gateway can be sent to no worker of the list, the request is decided a
 It reads no place its frame states either: under `prefix_hash` the controller's own ring places its prompt.
 
 A frame that states no number is decided as it was, and the frame of a host older than the field states none.
-No encode request's frame is read for the number **[planned]**.
-The one call of a host's own process holds an encode request to the worker it names (section 8.2), so the two doors differ for such a request.
 
 A pair's frame states one number for its two sides, as one header gives a gateway's own process one (section 8.2).
 The controller counts it as the one call counts a pair's, by the same functions, over the two lists as the asking gateway may take them: each side's places by its reach and its wires, the places its standing vetoes hold back as that side's mask, and each worker object's own test.
@@ -172,6 +173,21 @@ A number that reaches no worker on a side sheds the pair with no endpoint, under
 Where no prefill is counted, or none opens the pair, the frame is decided as one that names none, and keeps its keys.
 Where every decode is over its thresholds and the binding steers such a pool, the decode goes by load and its number is not read.
 A pair's frame that states no number pays one test of it.
+
+An encode request's frame states the one number as its pair's frame does **[built]** (`DecisionGuard::asked_encode_naming`).
+The controller counts it as it counts a pair's, by the same functions, over the pair's two lists: no encoder takes a number.
+That holds where a side of the frame's binding reads the number: under any other binding the frame is decided as one that names no worker.
+A frame the encode pass is not laid for is decided as a pair's frame that states the number.
+For any other, the frame's one decision is the engine's over its three lists, held to the places the count reaches.
+
+What that decision answers for its encoders stands, and so does a gap it names over the lists whole, as in the one call (section 8.2).
+Any other shed of it with no endpoint, or for workers over their thresholds, is the pair's shed under `target-worker`.
+Where the decode's side alone reads the number, the frame is shed under that name for the decode's side, and the engine is asked nothing.
+Holding such a frame to the decode it names is **[planned]** (section 8.2).
+
+An encode request's frame that states no number pays one test of it.
+A controller older than this read decides the frame as one that names no worker.
+Both speak one protocol version, so a session tells its host no difference.
 
 A frame that states its later decode keeps that word (`DecideRequest.decode_later`).
 Its decode side is filed chosen, with the one decode the held decision named: it books nothing and waits under no dispatch deadline.

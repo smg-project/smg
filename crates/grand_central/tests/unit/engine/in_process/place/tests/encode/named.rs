@@ -817,6 +817,57 @@ fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
     assert_eq!(of_prefill.get(), 3, "the count's ask and two decisions'");
 }
 
+/// An ask is given up for an encoder alone only where its pair could be
+/// sent to. Here the first encoder cannot be sent to, and the route's rule
+/// refuses the named prefill where the same decision would send to it:
+/// that ask is given up for the side. The pair is held on both sides, so
+/// the call makes no second decision, though the rule would take the
+/// prefill again and the other encoder stands ready. The request is shed
+/// under `target-worker`, behind one decision: the stages hear one pair
+/// issued and let go.
+///
+/// The classic router asks its filter of the workers it gathers as
+/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
+#[test]
+fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    keeps_its_encoders(&mut document);
+    let (engine, heard) = hearing(document);
+    let three = Three::of([3, 3, 2], |_, _| false);
+    // The first encoder holds fewer requests, and its breaker is open.
+    three.workers[2][1].increment_load();
+    trip(&three.workers[2][0]);
+    let of_prefill = Cell::new(0_u32);
+    // The rule takes the named prefill at the count, and refuses it where
+    // the first decision would send to it.
+    let rule = |worker: &dyn Worker| {
+        if worker_id(worker) != three.id(0, 1) {
+            return true;
+        }
+        of_prefill.set(of_prefill.get() + 1);
+        of_prefill.get() != 2
+    };
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "1")];
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers)
+    };
+    assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
+    assert_eq!(of_prefill.get(), 2, "the count's ask and one decision's");
+    // No second decision stands behind the side that could not be sent to.
+    let (prefill, decode) = (three.id(0, 1), three.id(1, 1));
+    let released = |worker| ("released CommitFailed".to_owned(), worker);
+    let one = [
+        issued(prefill),
+        issued(decode),
+        released(prefill),
+        released(decode),
+    ];
+    assert_eq!(*heard.lock(), one, "one decision");
+}
+
 /// A rule that refuses the place of the prefill a request names, behind
 /// an ask given up for an encoder alone, misses the target. The pair is
 /// held on its prefill alone, and the first encoder cannot be sent to:

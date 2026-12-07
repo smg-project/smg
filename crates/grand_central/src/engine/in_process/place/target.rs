@@ -76,13 +76,13 @@
 //! **A controller's served decision** counts by the same functions, over
 //! the lists its worker objects lend: a single request's number by
 //! [`reached`], a pair's by [`reached_pair`], and the decodes a pair's
-//! decision counts its decode's number among by [`opened`]. Its tests are
-//! its own: a place the asking gateway may take, that none of its standing
-//! vetoes holds back, whose worker is available by its own test. Its frame
-//! states the number, which the asking host read by the same source. The
-//! route's rule is that gateway's own code, and is not asked there. It
-//! reads no number for an encode request's frame: the two doors differ
-//! for such a request.
+//! decision counts its decode's number among by [`opened`]. An encode
+//! request's frame is counted as its pair's, by [`reached_pair`]. Its
+//! tests are its own: a place the asking gateway may take, that none of
+//! its standing vetoes holds back, whose worker is available by its own
+//! test. Its frame states the number, which the asking host read by the
+//! same source. The route's rule is that gateway's own code, and is not
+//! asked there.
 //!
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
 //! [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
@@ -170,7 +170,27 @@ fn held_miss(unplaced: Unplaced, unsent: Option<PairSide>) -> Unplaced {
 /// - No worker for the call's asks, where its last ask was given up for
 ///   an encoder alone ([`Call::past_encoder`]): that ask's pair could be
 ///   sent to.
-/// - A shed as saturated that its decision made over the encoders, by
+/// - A shed its decision made for its encoders ([`encoders_shed`]).
+fn for_encoders(unplaced: &Unplaced, call: &Call) -> bool {
+    match *unplaced {
+        Unplaced::NoWorkers => call.past_encoder,
+        Unplaced::Shed {
+            reason,
+            emptied_by,
+            side,
+            ..
+        } => encoders_shed(reason, emptied_by, side),
+        _ => false,
+    }
+}
+
+/// Whether the shed of an encode decision held to its pair's places was
+/// made for its encoders or over its lists whole, and not for that pair.
+/// It is read behind that shed, ahead of anything else its thread asks.
+/// The one test of both doors: the one call's ([`for_encoders`]) and a
+/// controller's served decision's (`held_encode_answer`).
+///
+/// - A shed as saturated that the decision made over the encoders, by
 ///   that decision's own word ([`shed_over`]).
 /// - A shed with no endpoint that names no side of the pair, under any
 ///   name but the places' ([`PLACES`]) and the rule's ([`ADMITS`]). A
@@ -178,7 +198,7 @@ fn held_miss(unplaced: Unplaced, unsent: Option<PairSide>) -> Unplaced {
 ///   names none: it says its gaps of the encoders and of the pairs'
 ///   membership over the lists whole, whatever places the pair is held
 ///   to, and an item's own answer is its encoders'.
-/// - A shed under the places' name that its decision made for the
+/// - A shed under the places' name that the decision made for the
 ///   encoders, by the same word: places its host states for them hold
 ///   the request off them.
 ///
@@ -188,27 +208,35 @@ fn held_miss(unplaced: Unplaced, unsent: Option<PairSide>) -> Unplaced {
 /// engine's own, and no document's stage runs under one
 /// ([`KEPT`](crate::engine::decision::KEPT)): a stage that bears one all
 /// the same is read as the engine's.
-fn for_encoders(unplaced: &Unplaced, call: &Call) -> bool {
-    // The decision's own word of a shed it made over the encoders, read
-    // behind that shed and ahead of anything else the call asks.
+fn encoders_shed(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -> bool {
+    // The decision's own word of a shed it made over the encoders.
     let over_encoders = || shed_over() == Some(ShedOver::Encoders);
-    match *unplaced {
-        Unplaced::NoWorkers => call.past_encoder,
-        Unplaced::Shed {
-            reason: ShedReason::Saturated,
-            ..
-        } => over_encoders(),
-        Unplaced::Shed {
-            reason: ShedReason::NoEndpoints,
-            emptied_by,
-            side: None,
-            ..
-        } => match emptied_by {
+    match (reason, side) {
+        (ShedReason::Saturated, _) => over_encoders(),
+        (ShedReason::NoEndpoints, None) => match emptied_by {
             PLACES => over_encoders(),
             ADMITS => false,
             _ => true,
         },
         _ => false,
+    }
+}
+
+/// [`held_answer`] for an encode request's frame: what its one decision
+/// answered for its encoders, or over its lists whole, stands as it is
+/// ([`encoders_shed`]), as in a host's own process. Any other shed with no
+/// endpoint, or for workers over their thresholds, is the pair's, and
+/// takes the target's name.
+#[cfg(feature = "controller")]
+pub(crate) fn held_encode_answer(decision: Decision) -> Decision {
+    let stands = matches!(
+        &decision,
+        Decision::Shed(shed) if encoders_shed(shed.reason, shed.emptied_by, shed.side)
+    );
+    if stands {
+        decision
+    } else {
+        held_answer(decision)
     }
 }
 

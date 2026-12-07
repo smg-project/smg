@@ -274,9 +274,10 @@ impl Checked {
             session_key,
             rare,
             no_ticket: !holds,
-            // Kept as the frame states it, whatever the frame's phase: the
-            // decision of a frame over one list reads it, under a spec
-            // whose binding names a target source, and no other does.
+            // Kept as the frame states it, whatever the frame's phase: a
+            // frame's decision reads it under a spec whose binding names a
+            // target source, over one list, a pair's two or an encode
+            // request's three.
             named: request.named_worker,
             demands,
             // Kept as the frame states it, whatever the frame's phase: the
@@ -603,6 +604,23 @@ impl Checked {
         self.constraints.subset_hint
     }
 
+    /// The media the frame's request holds, in the engine's form: each
+    /// count at the record's width, and none for a frame that states no
+    /// media. A frame that names its worker reads it for the encode
+    /// pass's own test of its items, ahead of its decision.
+    #[inline]
+    pub(crate) fn media(&self) -> MediaCounts {
+        let stated = self.facts.media.as_ref();
+        stated
+            .map(|media| MediaCounts {
+                images: narrowed(media.images),
+                audio: narrowed(media.audio),
+                video: narrowed(media.video),
+                bytes: media.bytes,
+            })
+            .unwrap_or_default()
+    }
+
     /// The frame's facts in the engine's form: every fact the frame
     /// carries, its block hashes as deep as `depth` and its budget as
     /// `budget_micros`, what is left of it at the decision. The request
@@ -623,16 +641,7 @@ impl Checked {
         budget_micros: u32,
     ) -> RequestFacts<'a> {
         let facts = &self.facts;
-        let media = facts
-            .media
-            .as_ref()
-            .map(|media| MediaCounts {
-                images: narrowed(media.images),
-                audio: narrowed(media.audio),
-                video: narrowed(media.video),
-                bytes: media.bytes,
-            })
-            .unwrap_or_default();
+        let media = self.media();
         RequestFacts {
             model: &facts.model,
             namespace_seed: facts.namespace_seed,

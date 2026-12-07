@@ -812,13 +812,11 @@ A pair held on its prefill alone asks again as any pair's does.
 Behind its first ask given up, a rule the request states is asked of the place the prefill is held to.
 A rule that refuses the prefill there sheds the request under `target-worker`, whatever that ask was given up for.
 
-Two parts of it are **[planned]**:
+One part of it is **[planned]**: holding an encode request to a decode it names on that side alone.
+Where the decode's side alone is the plain hash ring, an encode request the pass is laid for that names a worker is shed under `target-worker`, for the decode's side.
+Until that part is built, an encode request's decision counts no number.
 
-- Where the decode's side alone is the plain hash ring, an encode request the pass is laid for that names a worker is shed under `target-worker`, for the decode's side.
-  An encode request's decision counts no number.
-
-- A controller's served decision reads no number for an encode request's frame.
-  The two doors differ for such a request (section 10.1).
+A controller's served decision holds an encode request's frame by the same count (section 10.1).
 
 One limit is a supplied policy spec's own.
 A pair's target source holds a side only where that side's profile is the plain hash ring: the spec has no word for a side.

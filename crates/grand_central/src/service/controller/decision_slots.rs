@@ -1470,7 +1470,9 @@ enum FiledBeside {
 /// ([`frame_decision::decide_encode`]) and issued as a pair is, with no
 /// lease for an encoder. It never stands alone, so no frame with items is
 /// decided without them: under a plan with no encode side the engine
-/// declines it.
+/// declines it. A frame that names its worker and that the encode pass is
+/// not laid for is its pair's there, where a side of its binding reads the
+/// number: the pair's entry decides it.
 ///
 /// Out of line: a single's decision carries no part of a pair's.
 #[inline(never)]
