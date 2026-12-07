@@ -1255,15 +1255,14 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 /// too, match by a tenant or by a priority band, or name a canary: the
 /// service states both of every request, a pair's too, and hands a decode
 /// decided again its pair's first decision. An `epd` binding stands there
-/// as a pair's does. A binding of one profile beside the pair may name a
-/// target source in its key: a frame's number is read off the binding its
-/// own facts find. What every host refuses under such a plan ends the
-/// start on the refusal's words, by its own path: an `epd` binding's
-/// canary. So does a target source in a document a binding of which
-/// matches by the estimated uncached tokens, by the source's path.
+/// as a pair's does, with a canary too. A binding of one profile beside
+/// the pair may name a target source in its key: a frame's number is read
+/// off the binding its own facts find. What every host refuses there ends
+/// the start on the refusal's words, by its own path: a target source in
+/// a document a binding of which matches by the estimated uncached
+/// tokens.
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
-    const BESIDE: &str = "in a document that matches by a fact of the request";
     let dir = tempfile::tempdir().expect("a directory");
     let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
     let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
@@ -1298,6 +1297,8 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         format!("{head}{long}    {pair}{canary}  - {pair}"),
         format!("{head}{long}    {epd}  - {epd}"),
         format!("{head}{long}{tenant}    {epd}  - {epd}"),
+        format!("{head}{long}    {epd}{canary}  - {epd}"),
+        format!("{head}{long}    {epd}  - {epd}{canary}"),
         format!("{head}  - {pair}"),
         format!("{head}{long}    profile: p\n  - profile: q\n"),
     ] {
@@ -1310,36 +1311,25 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     // by the estimated uncached tokens: the source stays refused there.
     let estimated =
         "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
-    let under_epd = format!("a canary on a binding of the epd plan {BESIDE}");
-    for (refused, path, what) in [
-        (
-            format!("{head}{long}    {epd}{canary}  - {epd}"),
-            "bindings[0].canary",
-            under_epd.as_str(),
+    let path = "bindings[0].routing_key.sources[1].target";
+    let what = "a target source in a document that matches by the estimated uncached tokens";
+    let refused = format!("{head}{named}{estimated}");
+    std::fs::write(&file, &refused).expect("the file");
+    match start(SpecSource::File(file.clone())).await {
+        Err(
+            ended @ Error::SpecFile {
+                source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
+                ..
+            },
+        ) => assert_eq!(
+            ended.to_string(),
+            format!(
+                "the spec file {}: {path}: {what} is not in this build",
+                file.display()
+            )
         ),
-        (
-            format!("{head}{named}{estimated}"),
-            "bindings[0].routing_key.sources[1].target",
-            "a target source in a document that matches by the estimated uncached tokens",
-        ),
-    ] {
-        std::fs::write(&file, &refused).expect("the file");
-        match start(SpecSource::File(file.clone())).await {
-            Err(
-                ended @ Error::SpecFile {
-                    source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
-                    ..
-                },
-            ) => assert_eq!(
-                ended.to_string(),
-                format!(
-                    "the spec file {}: {path}: {what} is not in this build",
-                    file.display()
-                )
-            ),
-            Err(other) => panic!("{path}: the file was refused as {other}"),
-            Ok(_) => panic!("{path}: the file's document does not run"),
-        }
+        Err(other) => panic!("{path}: the file was refused as {other}"),
+        Ok(_) => panic!("{path}: the file's document does not run"),
     }
 }
 

@@ -955,9 +955,10 @@ fn a_models_canaries_may_name_a_decode_profile_each() {
         other,
         r#","canary":{"profiles":{"prefill":"first","decode":"first"},"percent":50}"#,
     ));
-    // A binding of the `epd` plan names no canary in such a document, so
-    // each counts by its own decode profile: two that share a request and
-    // name one decode profile are taken, as before the rule.
+    // A binding of the `epd` plan that names no canary counts by its own
+    // decode profile: two that share a request and name one decode profile
+    // are taken, as before the rule. Their canaries are held in the plan's
+    // own cases.
     let epd = r#""plan":"epd","profiles":{"encode":"second","prefill":"second","decode":"third"}"#;
     taken(&format!(
         r#"{{{SIZED},{epd}}},{{"match":{{"model":"m"}},{epd}}}"#

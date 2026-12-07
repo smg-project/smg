@@ -204,8 +204,9 @@ Where none of them takes that request, the first decides: the prefill has run.
 A served controller finds a pair's binding by the request as well, and an encode request's: each frame states the request's facts.
 It keeps a pair's record and its decode call's each under the binding its own frame's facts resolve to.
 
-A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states.
+A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states, and so does an `epd` binding's.
 Each binding's canary takes its own pairs at their first decision.
+An encode request's pass asks the canary of the binding its request takes, for its pair and for the profile that places its items.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
 The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
@@ -224,11 +225,10 @@ A side's shadow that reads who holds a prompt is refused there, and so is one th
 
 Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
 A routing key stands there on a binding of either plan, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
-An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
-`override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
+`override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
