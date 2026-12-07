@@ -304,7 +304,12 @@ impl PriorityScheduler {
         self.release_notify.notify_one();
 
         let timeout = self.class_config[class as usize].queue_timeout;
+        // `biased`: a permit the dispatcher sent before this task ran again
+        // wins over a timeout that fell due meanwhile. Picked at random, the
+        // timeout arm would refuse the waiter about half the time and drop
+        // a slot already handed to it.
         let outcome = tokio::select! {
+            biased;
             result = rx => match result {
                 Ok(permit) => AdmitOutcome::Admitted(permit),
                 // The dispatcher dropped our sender without admitting us.
