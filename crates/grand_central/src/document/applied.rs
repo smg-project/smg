@@ -132,10 +132,6 @@ pub struct AppliedSpec {
     /// ([`AppliedSpec::names_key_source`]).
     #[cfg(feature = "in-process")]
     names_key_source: bool,
-    /// The bindings that name no key source under a hash ring keyed by the
-    /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
-    #[cfg(feature = "in-process")]
-    keyless_rings: Box<[u32]>,
     /// The number an engine in a host's own process holds the generation
     /// in force under ([`AppliedSpec::held_under`]): zero while none does.
     #[cfg(feature = "in-process")]
@@ -191,6 +187,8 @@ impl AppliedSpec {
     ) -> Result<Self, SpecError> {
         let built = document.built(catalog, denied_headers)?;
         let spec = Self::of(document, document.digest()?, built);
+        #[cfg(feature = "in-process")]
+        spec.warn_at_check(document);
         Ok(spec.naming(document, catalog, denied_headers))
     }
 
@@ -207,6 +205,8 @@ impl AppliedSpec {
     ) -> Result<Self, SpecError> {
         let built = document.built(catalog, denied_headers)?;
         let spec = Self::of(document, digest, built);
+        #[cfg(feature = "in-process")]
+        spec.warn_at_check(document);
         Ok(spec.naming(document, catalog, denied_headers))
     }
 
@@ -276,8 +276,6 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::of(&document.bindings),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
-            #[cfg(feature = "in-process")]
-            keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
@@ -398,8 +396,6 @@ impl AppliedSpec {
             key_sources: Box::default(),
             #[cfg(feature = "in-process")]
             names_key_source: false,
-            #[cfg(feature = "in-process")]
-            keyless_rings: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
             names_target: false,
@@ -834,16 +830,75 @@ impl AppliedSpec {
         self.names_key_source
     }
 
-    /// The places of the bindings that name no source of a routing key
-    /// while a profile they name scores by a `consistent-hash` stage with
-    /// no `prefix_tokens`, decided when the document was applied. No
-    /// request of such a binding carries a key, and that stage scores
-    /// every worker 0 for a request with none: the ring places nothing
-    /// for the binding. The engine says so where it takes the document,
-    /// a store's engine too.
+    /// The warnings of `document`, which passes its check: each is said
+    /// here, once ([`Self::warn_of_keyless_rings`],
+    /// [`Self::warn_of_estimate_depth`]). A host checks each document it
+    /// runs, so its start says each once, and a host that checks a
+    /// document and starts nothing says them too. An engine adds none
+    /// where it takes the checked document, and the documents held for
+    /// named profiles say none.
     #[cfg(feature = "in-process")]
-    pub(crate) fn keyless_rings(&self) -> &[u32] {
-        &self.keyless_rings
+    fn warn_at_check(&self, document: &PolicySpec) {
+        self.warn_of_keyless_rings(document);
+        self.warn_of_estimate_depth();
+    }
+
+    /// One warning for the bindings that name no source of a routing key
+    /// while a profile they name scores by a `consistent-hash` stage with
+    /// no `prefix_tokens` ([`keyless_rings`]). No request of such a
+    /// binding carries a key, and that stage scores every worker 0 for a
+    /// request with none: the ring places nothing for the binding, and
+    /// nothing else says so. The warning names each such binding by its
+    /// place in the document, counted from zero.
+    #[cfg(feature = "in-process")]
+    fn warn_of_keyless_rings(&self, document: &PolicySpec) {
+        let places = keyless_rings(document, &self.key_sources);
+        if places.is_empty() {
+            return;
+        }
+        let places: Vec<String> = places.iter().map(u32::to_string).collect();
+        tracing::warn!(
+            generation = self.generation(),
+            bindings = %places.join(", "),
+            "a binding names no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
+        );
+    }
+
+    /// One warning where the document reads a request's estimated uncached
+    /// tokens and its view reads 256 block hashes of a prompt or fewer
+    /// (`view.max_block_hashes`, written or left to the default). Two
+    /// readers take that estimate: a binding that matches by it, and an
+    /// admission's load limit that sizes a held request by the tokens left
+    /// to prefill (`sent.uncached_tokens`). The warning names which of the
+    /// two the document holds. No hashed source of the estimate matches
+    /// deeper, so what a worker holds of a longer prompt past that depth
+    /// counts as uncached there, and nothing else says so. The warning
+    /// says the depth in blocks: a block's size in tokens may be learned
+    /// only as the engine runs.
+    ///
+    /// The words name the hashed sources alone. A match reads no other.
+    /// A load limit's estimate may come off a tree that its host lends,
+    /// which reads by its own bound, or stand at the whole prompt under a
+    /// profile that reads no holders: the document does not say which
+    /// road its host has, so the warning is said for every such load
+    /// limit.
+    #[cfg(feature = "in-process")]
+    fn warn_of_estimate_depth(&self) {
+        let depth_blocks = self.max_block_hashes();
+        let by_match = self.engine.matches_by_estimate();
+        let by_line = self
+            .engine
+            .admitted()
+            .is_some_and(|admitted| admitted.sized());
+        if (by_match || by_line) && depth_blocks <= ESTIMATE_DEPTH_WARNED {
+            tracing::warn!(
+                generation = self.generation(),
+                depth_blocks,
+                by_match,
+                by_line,
+                "a binding's match or an admission's load limit reads a request's estimated uncached tokens, and a hashed source of that estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached there"
+            );
+        }
     }
 
     /// The number an engine in a host's own process holds this generation
@@ -986,6 +1041,13 @@ fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> boo
     admissions.any(|admission| admission.enabled && admission.rate_limits.iter().any(of_tokens))
 }
 
+/// The read depth, in block hashes, at or under which a document that
+/// reads a request's estimated uncached tokens is warned of at its check
+/// ([`AppliedSpec::warn_of_estimate_depth`]): the default of
+/// `view.max_block_hashes`.
+#[cfg(feature = "in-process")]
+const ESTIMATE_DEPTH_WARNED: usize = 256;
+
 /// The profiles `binding` names for the requests a routing key keys: its
 /// own, each side's, its shadow's and its canary's. The encode side of an
 /// `epd` plan is left out: a ring places an item there by the item's
@@ -1012,8 +1074,8 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
 
 /// The places of `document`'s bindings that name no source of a routing
 /// key, by `key_sources` place for place, while a profile they name scores
-/// by a `consistent-hash` stage with no `prefix_tokens`
-/// ([`AppliedSpec::keyless_rings`]). A stage named bare stands at its
+/// by a `consistent-hash` stage with no `prefix_tokens`: what the
+/// document's check warns of. A stage named bare stands at its
 /// defaults, which name no depth. A binding of one profile counts at
 /// every phase it covers, the encode phase among them: its request stands
 /// alone there, keyed by the binding's own sources.

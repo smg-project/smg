@@ -1126,8 +1126,11 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
         assert!(said.contains(stated), "{stated}: {said}");
     }
     let engine = engine.expect("the engine started");
-    let again = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
-    let said = logged(|| engine.apply(again).expect("a number above the standing"));
+    let again = holding(stock("round_robin"), 2, load_limits(), 8);
+    let said = logged(|| {
+        let applied = engine.apply(validated(&again));
+        applied.expect("a number above the standing");
+    });
     assert_eq!(warned(&said), 1, "a pushed spec: {said}");
 
     let mut deep = holding(stock("round_robin"), 1, load_limits(), 8);
