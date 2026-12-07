@@ -662,13 +662,16 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    The rule is asked of its pick all the same.
 
    A scorer holds a single request the same way where it orders by its rows (`Scorer::orders_by_its_rows`).
-   Such a scorer's order of two rows can turn on a third: it sets a row against a figure it takes over every row it is handed, their mean or their least.
+   Such a scorer's order of two rows can turn on a third: it sets a row against a figure over every row it is handed, their mean or their least.
    The rule is asked of every worker of the list ahead of the first decision, and every decision of the call is made among the workers the rule takes.
+
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
+
    The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
-   So the `cache_aware`, `least_load` and `power_of_two` presets hold such a request.
+   So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
+   So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
    Under a profile that holds no request so, the rule is asked of the worker picked.
    Where it refuses that worker, the call decides again among the workers the rule takes.

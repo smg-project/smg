@@ -24,6 +24,7 @@ mod request;
 mod request_match;
 mod ring_owner;
 mod ruled_figures;
+mod ruled_ring;
 mod target;
 mod unleased;
 
