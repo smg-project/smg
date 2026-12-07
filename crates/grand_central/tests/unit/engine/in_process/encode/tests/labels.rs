@@ -311,6 +311,7 @@ fn a_labelled_encode_requests_number_misses_beside_places_and_is_declined_beside
         }
         // The first decode is on another runtime, so the demand's cut states
         // the second decode's place alone.
+        host.demands = on_seven;
         host.says(1, |place| on(if place == 0 { 8 } else { 7 }));
         for number in [0, 1] {
             let answer = refused(&host, None, Some(number)).0;
