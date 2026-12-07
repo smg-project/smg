@@ -13,6 +13,7 @@ mod gateway;
 mod gateway_class;
 mod http_route;
 mod inference_pool;
+mod reference_grant;
 
 pub use common::{
     ParentReference, RouteGroupKind, RouteParentStatus, SecretObjectReference, CORE_GROUP,
@@ -36,6 +37,9 @@ pub use inference_pool::{
     EndpointPickerFailureMode, EndpointPickerRef, InferencePool, InferencePoolParentReference,
     InferencePoolParentStatus, InferencePoolSpec, InferencePoolStatus, Port, APP_PROTOCOL_H2C,
     APP_PROTOCOL_HTTP,
+};
+pub use reference_grant::{
+    ReferenceGrant, ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo,
 };
 
 #[cfg(test)]
