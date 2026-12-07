@@ -169,8 +169,9 @@ gateway's request schema.
       vocabulary format it loads (`tiktoken.model`, `*.tiktoken`, `tekken.json`), as the engine's
       processor and the conversion of the same checkpoint do.
    2. Strings that look like OpenAI model names (`gpt-` followed by a digit, `chatgpt-*`,
-      `o1`/`o3`/`o4`-style names, `davinci`, `curie`, `babbage`, `ada` and the `text-`/`code-` names
-      of those families) use `TiktokenTokenizer`.
+      `o1`/`o3`/`o4`-style names, `davinci`, `curie`, `babbage`, `ada`, their `text-` names,
+      `code-davinci` and `code-cushman`) try `TiktokenTokenizer` first; a name it has no
+      mapping for (`o4` is one) falls through to the Hugging Face Hub download below.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
 - Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
   beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
