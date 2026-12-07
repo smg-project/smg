@@ -961,6 +961,9 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
+- A request that carries a number under its binding's target entry takes no estimate.
+  Every decision of its call is matched by its whole prompt.
+
 - A request that an admission holds keeps the depth its estimate read with its ticket: the blocks of its prompt that a worker held.
   The call that places it at its ticket's turn estimates it from that depth, by the model's block size then, and looks no holder up.
 
@@ -1184,7 +1187,7 @@ In this build a spec that states one of the five is refused where it also holds 
 |---|---|
 | A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
 | A `routing_key` with a target entry, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key.sources[M].target`, behind the key's own refusal |
-| A `routing_key` with a target entry, where a binding matches by `match.uncached_tokens` and the host states the estimate. | `bindings[N].routing_key.sources[M].target` |
+| A target entry that a request's `match.uncached_tokens` estimate could choose where its whole prompt would not find it. The host states the estimate. | `bindings[N].routing_key.sources[M].target` |
 | Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
@@ -2043,9 +2046,21 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - Under a controller a later decode call is a request of its own.
   It is held to the number only where the binding that its own facts find names a target entry.
 
-- A target entry stays refused where a binding of the spec matches by `match.uncached_tokens`, under a host that states the estimate.
-  The refusal names its path, `bindings[N].routing_key.sources[M].target`.
-  A call keeps one estimate, and none is stated yet where the number is read.
+- Where a binding of the spec matches by `match.uncached_tokens`, the number is read off the key of the binding that the request's whole prompt finds.
+
+- A request that carries the number takes no estimate there: each of its decisions is matched by its whole prompt.
+  No limit reads that estimate: a load limit of `sent.uncached_tokens` sizes such a request by its own rule, as it sizes any other.
+
+- A request that carries no number is decided by its one estimate, as under any other spec.
+
+- A target entry stays refused there where a request's estimate could choose its binding and the request's whole prompt would not find it.
+  Such a request could carry a number that nobody reads.
+  The refusal names the entry's path, `bindings[N].routing_key.sources[M].target`.
+
+- Under `min`, each later binding of the same requests names the matching binding's target entry, or none.
+
+- Under `max`, the matching binding names the target entry of each later binding of the same requests, or none.
+  Where no binding takes what a `max` leaves, the matching binding names none.
 
 - A binding under `pd-pair` or `epd` can name the block there too.
   Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.

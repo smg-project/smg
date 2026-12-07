@@ -12,7 +12,10 @@ use kv_index::ChainIndex;
 use serde_json::json;
 
 use super::{
-    super::request_match::{Hands, StoresAtItsSecondRead},
+    super::{
+        request_match::{Hands, StoresAtItsSecondRead},
+        target::TARGET,
+    },
     admitted::load_limited,
     *,
 };
@@ -271,6 +274,56 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
         assert_eq!(shown(&placement), (Some(label), decode), "{label}, again");
     }
     loaded.decrement_load();
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// An encode request that names its worker takes no estimate: its pair is
+/// counted and decided under the binding that its whole prompt finds. Here
+/// the hash ring picks both sides of the pair, so both bindings name the
+/// ring's key with its target source. The first binding takes the requests
+/// of 512 estimated uncached tokens or more, and names the decode profile
+/// `cold-decode`, a copy of `decode`. A prefill holds the prompt whole. A
+/// request that names no worker is estimated at nothing, and the stock
+/// binding places it. The same request with a number goes to the pair its
+/// number counts, under the first binding, with an item and with none.
+#[test]
+fn an_encode_request_that_names_its_worker_takes_no_estimate() {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    let decode = document.profiles["decode"].clone();
+    document.profiles.insert("cold-decode".to_owned(), decode);
+    let mut cold = document.bindings[0].clone();
+    cold.matcher.uncached_tokens = Some(BOUND);
+    cold.profiles
+        .insert("decode".to_owned(), "cold-decode".to_owned());
+    document.bindings.insert(0, cold);
+    let (engine, index) = over_an_index(&document);
+    assert!(engine.spec().names_target());
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let held: Vec<u32> = (10_000..11_600).collect();
+    prompt_entry::stores(engine, &index, three.workers[0][0].as_ref(), &held);
+    let numbered = [(TARGET, "1")];
+    for encode in [Some(items), None] {
+        let placed_by = |headers: &dyn HeaderRead| {
+            let mut request = asked(three.lists(said), encode, &held);
+            request.headers = headers;
+            let placement = engine.place(&request).expect("a placement");
+            let (prefill, decode, _) = three.places(&placement);
+            ((prefill, decode), placement.decode_profile)
+        };
+        let carries = encode.is_some();
+        assert_eq!(placed_by(&()).1, Some("decode"), "an item: {carries}");
+        let named = ((1, 1), Some("cold-decode"));
+        assert_eq!(placed_by(&numbered), named, "an item: {carries}");
+    }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 

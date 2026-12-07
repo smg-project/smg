@@ -212,9 +212,11 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A request whose own binding names no target source is placed as one that names no worker, also where another binding of its model names one.
   Over any other catalog the validator refuses the key by its path, and the source by its own (`bindings[N].routing_key.sources[M].target`).
 
-- A target source in a document a binding of which matches by `match.uncached_tokens`, under a host that states the estimate for that binding's plan.
-  The validator refuses the source by its path, on every binding of the document, in words that name the estimate.
-  A call keeps one estimate for its decisions, and no call states it yet where the number is read, ahead of them.
+- A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
+  The engine takes a target source in such a document: the number is read off the key of the binding that the request's whole prompt finds.
+  A request that carries the number takes no estimate, and one that carries none is decided by its one estimate.
+  The validator refuses a source on a binding that the estimate can give a request whose whole prompt finds a binding that does not name the same one, or no binding.
+  It names the source's path, in words that name the estimate.
 
 - A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.

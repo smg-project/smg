@@ -560,10 +560,11 @@ thread_local! {
 /// whatever the index learned while it waited.
 ///
 /// A frame over no list takes no estimate, and neither does one that
-/// names its worker: each is matched by its whole prompt. No binding of
-/// such a document reads a worker's number: the validator refuses a target
-/// source in it, on every binding. So a frame names one only where its
-/// gateway read it under another document.
+/// names its worker: each is matched by its whole prompt. A worker's
+/// number is read off the key of the binding that the request's whole
+/// prompt finds, where the frame is made and here, and the frame is
+/// decided under that binding. The validator refuses a target source that
+/// the estimate could choose where the whole prompt finds another binding.
 ///
 /// What was taken waits with the calling thread for the sample of this
 /// decision ([`estimate_taken`]).
@@ -1740,8 +1741,8 @@ fn sides_named(
 /// binding ([`found_by`], which `find` asks), and its place is answered
 /// beside its sources. Under a spec no binding of which names a target
 /// source nothing is found: the frame pays one test there. No estimate is
-/// stated for that find: the validator refuses a target source in a
-/// document a binding of which matches by one.
+/// stated for that find: a worker's number is read off the key of the
+/// binding that the request's whole prompt finds.
 fn taker_sources<'s>(
     spec: &'s AppliedSpec,
     frame: &Checked,

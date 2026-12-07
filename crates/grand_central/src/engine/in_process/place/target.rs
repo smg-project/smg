@@ -441,15 +441,21 @@ pub(super) fn number(
 
 /// The place of the binding that takes `request` under the engine's
 /// document, by what a binding's match reads of the request
-/// (`InProcess::taker_by`): the lookup of a request whose model's first
+/// (`Made::taker_whole`): the lookup of a request whose model's first
 /// binding asks a fact of it. The facts are stated as the request's making
 /// states them, under the engine's catch, and no request is made: the
 /// binding found is the one the request's decision finds behind this
 /// lookup, and the one its key is read off.
 ///
-/// No estimate is taken here. The validator refuses a target source in a
-/// document a binding of which matches by a request's estimated uncached
-/// tokens, so no document that comes here asks one.
+/// No estimate is taken here. Under a document a binding of which matches
+/// by a request's estimated uncached tokens the number is read ahead of
+/// the call's one estimate, off the key of the binding that the request's
+/// whole prompt finds. A request that carries the number takes no estimate
+/// behind this lookup either (`Made::held_blocks`): each statement of its
+/// call states its whole prompt, so that binding decides it. A request
+/// that carries none is decided by its one estimate. The validator refuses
+/// a target source on a binding that the estimate can give a request whose
+/// whole prompt finds a binding that does not name the same one.
 ///
 /// Cold and out of line: a request whose model one binding takes whole
 /// never comes here.
@@ -460,7 +466,7 @@ fn taken(
     request: &PlaceRequest<'_>,
 ) -> Result<Option<u32>, DecisionRefused> {
     let maker = Made::new(engine.object, request, &[]);
-    engine.object.taker_by(engine.document, &maker)
+    engine.caught(|| Ok(maker.taker_whole(&engine.document.spec)))
 }
 
 /// What holds a pair to the workers its request names: the number

@@ -1257,10 +1257,11 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 /// decided again its pair's first decision. An `epd` binding stands there
 /// as a pair's does, with a canary too. A binding of one profile beside
 /// the pair may name a target source in its key: a frame's number is read
-/// off the binding its own facts find. What every host refuses there ends
-/// the start on the refusal's words, by its own path: a target source in
-/// a document a binding of which matches by the estimated uncached
-/// tokens.
+/// off the binding its own facts find. It stands beside a match by the
+/// estimated uncached tokens too, where no estimate chooses its binding.
+/// What every host refuses there ends the start on the refusal's words, by
+/// its own path: a target source that a request's estimate could choose
+/// where its whole prompt finds a binding that names none.
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1288,7 +1289,13 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
     // A binding of one profile, keyed with a target source.
     let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    // Two bindings of one profile, the first of which matches by the
+    // estimated uncached tokens.
+    let estimated =
+        "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
     for served in [
+        // No estimate chooses the keyed binding: it answers for its model.
+        format!("{head}{named}{estimated}"),
         paired,
         format!("{head}{long}    {pair}  - {pair}{named}"),
         format!("{head}{long}    {pair}{rule}  - {pair}"),
@@ -1307,13 +1314,13 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 
-    // That binding ahead of two of one profile, the first of which matches
-    // by the estimated uncached tokens: the source stays refused there.
-    let estimated =
-        "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
-    let path = "bindings[0].routing_key.sources[1].target";
-    let what = "a target source in a document that matches by the estimated uncached tokens";
-    let refused = format!("{head}{named}{estimated}");
+    // The second of those two, keyed with a target source: the estimate
+    // gives it requests whose whole prompts find the first, which names
+    // none. The source stays refused there.
+    let keyed = "    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    let path = "bindings[1].routing_key.sources[1].target";
+    let what = "a target source chosen by a request's estimated uncached tokens";
+    let refused = format!("{head}{estimated}{keyed}");
     std::fs::write(&file, &refused).expect("the file");
     match start(SpecSource::File(file.clone())).await {
         Err(
