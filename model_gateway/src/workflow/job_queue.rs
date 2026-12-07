@@ -637,20 +637,35 @@ impl JobHost for AppContext {
                     // its end is read as any other. The job writes the
                     // engine's words for the wait that ended.
                     Err(_) => {
-                        let waited_out = format!(
-                            "Workflow timeout after {}s for {label}",
-                            timeout_duration.as_secs()
-                        );
-                        engine.cancel_workflow(instance_id).await.map_err(|e| {
-                            format!("{waited_out}; its run could not be cancelled: {e:?}")
-                        })?;
-                        let state = engine
-                            .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                        // The wait reads its run up to two seconds apart, and
+                        // a cancel writes over any status: a run that
+                        // completed after the last read keeps its end.
+                        let completed = engine
+                            .get_status(instance_id)
                             .await
-                            .map_err(|e| {
-                                format!("{waited_out}; its cancelled run did not end: {e}")
+                            .is_ok_and(|state| state.status == WorkflowStatus::Completed);
+                        if completed {
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await?;
+                            let outcome = wfaas::completion_outcome(&state, &label);
+                            (state, outcome)
+                        } else {
+                            let waited_out = format!(
+                                "Workflow timeout after {}s for {label}",
+                                timeout_duration.as_secs()
+                            );
+                            engine.cancel_workflow(instance_id).await.map_err(|e| {
+                                format!("{waited_out}; its run could not be cancelled: {e:?}")
                             })?;
-                        (state, Err(format!("{waited_out}; its run was cancelled")))
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await
+                                .map_err(|e| {
+                                    format!("{waited_out}; its cancelled run did not end: {e}")
+                                })?;
+                            (state, Err(format!("{waited_out}; its run was cancelled")))
+                        }
                     }
                 };
                 // A POST's registration that put its worker in the registry
