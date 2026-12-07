@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 12] {
+fn endless_schemas() -> [(&'static str, Value); 14] {
     let link = endless_link();
     [
         (
@@ -1722,6 +1722,19 @@ fn endless_schemas() -> [(&'static str, Value); 12] {
             "a required self cycle an allOf branch gives",
             json!({"type": "object", "required": ["next"],
                    "allOf": [{"properties": {"next": {"$ref": "#"}}}]}),
+        ),
+        (
+            "a required type list of object and array, each kind needing a cycle",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"], "minItems": 1,
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "items": {"$ref": "#/$defs/Link"}}},
+                   "required": ["node"], "$defs": {"Link": link}}),
+        ),
+        (
+            "a self cycle split over the allOf branches of a schema with no type",
+            json!({"allOf": [{"type": "object", "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
         ),
     ]
 }
@@ -1817,6 +1830,14 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                        {"type": "object", "properties": {"link": {"$ref": "#/$defs/Link"}}},
                        {"type": "null"}]}},
                    "$defs": {"Link": link}}),
+        ),
+        (
+            "a required type list of object and array whose array may be empty",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"],
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "items": {"$ref": "#/$defs/Link"}}},
+                   "required": ["node"], "$defs": {"Link": link}}),
         ),
     ] {
         let codes = error_codes(&strict_tool_request("kimi-k3", true, &parameters));

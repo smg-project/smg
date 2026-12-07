@@ -329,7 +329,8 @@ struct SchemaNode {
     /// properties of an object, the items of an array of `minItems` 1 or more,
     /// each `allOf` branch and the `$ref` target.
     needs: Vec<usize>,
-    /// The branches of each `anyOf` and `oneOf`: a value holds one of them.
+    /// The branches of each `anyOf` and `oneOf`, and the two kinds of a `type`
+    /// list of object and array: a value holds one of them.
     alternatives: Vec<Vec<usize>>,
     /// Schemas judged in their own right wherever this one is: every property,
     /// required or not, and the items where the type names one kind, each
@@ -369,18 +370,20 @@ impl<'a> SchemaGraph<'a> {
 
     /// What `schema` names. A schema without a `type` takes the one its
     /// keywords name: `properties` or `required` an object, else `items` or
-    /// `minItems` an array. A `type` list of more than one kind leaves a value
-    /// another kind, as an `anyOf` of them would, so its properties and items
-    /// are neither needed nor judged in their own right. The required names
-    /// and the properties of an object and of its `allOf` branches are read
-    /// together; a name required or a property given deeper (an `allOf` inside
-    /// a branch, a branch behind a `$ref`) is not read with them.
+    /// `minItems` an array. A `type` list is read as an `anyOf` of its kinds:
+    /// a value takes one kind and holds what that kind needs, so a list that
+    /// names a kind other than object and array needs nothing, and its
+    /// properties and items are judged only through the kind that holds them.
+    /// The required names and the properties of an object, or of a schema
+    /// that names no kind beside its `allOf`, and of its `allOf` branches are
+    /// read together; a name required or a property given deeper (an `allOf`
+    /// inside a branch, a branch behind a `$ref`) is not read with them.
     fn node(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> SchemaNode {
         let mut node = SchemaNode::default();
         let Some(object) = schema.as_object() else {
             return node;
         };
-        let kinds: Vec<&str> = match object.get("type") {
+        let mut kinds: Vec<&str> = match object.get("type") {
             Some(Value::String(kind)) => vec![kind.as_str()],
             Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
             _ if object.contains_key("properties") || object.contains_key("required") => {
@@ -389,40 +392,38 @@ impl<'a> SchemaGraph<'a> {
             _ if object.contains_key("items") || object.contains_key("minItems") => vec!["array"],
             _ => Vec::new(),
         };
+        kinds.sort_unstable();
+        kinds.dedup();
         let all_of = object.get("allOf").and_then(Value::as_array);
-        if kinds == ["object"] {
+        let items = object.get("items").filter(|items| !items.is_array());
+        let min_items = object.get("minItems").and_then(Value::as_u64);
+        let items_needed = min_items.is_some_and(|min| min > 0);
+        if kinds == ["object"] || (kinds.is_empty() && all_of.is_some()) {
             let properties = object.get("properties").and_then(Value::as_object);
             for property in properties.into_iter().flat_map(Map::values) {
                 let id = self.id(property, pending);
                 node.declares.push(id);
             }
-            let schemas: Vec<&Map<String, Value>> = std::iter::once(object)
-                .chain(all_of.into_iter().flatten().filter_map(Value::as_object))
-                .collect();
-            let required = schemas
-                .iter()
-                .filter_map(|schema| schema.get("required").and_then(Value::as_array))
-                .flatten()
-                .filter_map(Value::as_str);
-            for name in required {
-                for &schema in &schemas {
-                    let properties = schema.get("properties").and_then(Value::as_object);
-                    if let Some(property) = properties.and_then(|properties| properties.get(name)) {
-                        let id = self.id(property, pending);
-                        node.needs.push(id);
-                    }
-                }
-            }
+            node.needs = self.required_properties(object, all_of, pending);
         }
         if kinds == ["array"] {
-            if let Some(items) = object.get("items").filter(|items| !items.is_array()) {
+            if let Some(items) = items {
                 let id = self.id(items, pending);
                 node.declares.push(id);
-                let min_items = object.get("minItems").and_then(Value::as_u64);
-                if min_items.is_some_and(|min| min > 0) {
+                if items_needed {
                     node.needs.push(id);
                 }
             }
+        }
+        if kinds == ["array", "object"] {
+            let object_needs = self.required_properties(object, all_of, pending);
+            let items = items.filter(|_| items_needed);
+            let array_needs = items
+                .map(|items| self.id(items, pending))
+                .into_iter()
+                .collect();
+            node.alternatives
+                .push(vec![self.kind(object_needs), self.kind(array_needs)]);
         }
         for branch in all_of.into_iter().flatten() {
             let id = self.id(branch, pending);
@@ -450,6 +451,42 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         node
+    }
+
+    /// The properties a value of `object` holds: those of `object` and of its
+    /// `allOf` branches whose name one of them requires. The required names
+    /// are gathered once and each map of properties is read once against
+    /// them, so there are no more needs than properties given.
+    fn required_properties(
+        &mut self,
+        object: &'a Map<String, Value>,
+        all_of: Option<&'a Vec<Value>>,
+        pending: &mut Vec<(usize, &'a Value)>,
+    ) -> Vec<usize> {
+        let parts = move || {
+            std::iter::once(object).chain(all_of.into_iter().flatten().filter_map(Value::as_object))
+        };
+        let required: HashSet<&str> = parts()
+            .filter_map(|part| part.get("required").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        parts()
+            .filter_map(|part| part.get("properties").and_then(Value::as_object))
+            .flatten()
+            .filter(|(name, _)| required.contains(name.as_str()))
+            .map(|(_, property)| self.id(property, pending))
+            .collect()
+    }
+
+    /// A schema no place of the parameters holds: one kind of a `type` list,
+    /// holding `needs`.
+    fn kind(&mut self, needs: Vec<usize>) -> usize {
+        self.nodes.push(SchemaNode {
+            needs,
+            ..SchemaNode::default()
+        });
+        self.nodes.len() - 1
     }
 
     /// Whether every schema the parameters declare has a finite value. The
@@ -518,4 +555,29 @@ fn pinned(code: &'static str, field: &str, allowed: &str) -> validator::Validati
         code,
         format!("invalid {field}: only {allowed} is allowed for this model"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_all_of_merge_needs_no_more_than_its_branches_give() {
+        let branch = json!({"required": ["x", "x"], "properties": {"x": {}}});
+        let branches = vec![branch; 3];
+        let given = branches.len()
+            + branches
+                .iter()
+                .filter_map(|branch| branch["properties"].as_object())
+                .map(Map::len)
+                .sum::<usize>();
+        let schema = json!({"type": "object", "required": ["x", "x"], "allOf": branches});
+        let needs = SchemaGraph::read(&schema).nodes[0].needs.len();
+        assert!(
+            needs <= given,
+            "{needs} needs for {given} branches and properties"
+        );
+    }
 }
