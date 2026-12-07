@@ -201,6 +201,27 @@ enum Group {
     Whole(Part),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The names this thread read to find the definitions references name: the count a unit
+    /// test reads, with the harness running each test on a thread of its own.
+    static NAMES_READ: Cell<usize> = const { Cell::new(0) };
+    /// The values whose schema a [`Length`] measured on this thread.
+    static VALUES_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The names this thread read so far to find a definition.
+#[cfg(test)]
+pub(super) fn names_read() -> usize {
+    NAMES_READ.with(Cell::get)
+}
+
+/// The values whose schema this thread measured so far.
+#[cfg(test)]
+pub(super) fn values_measured() -> usize {
+    VALUES_MEASURED.with(Cell::get)
+}
+
 impl Definitions {
     fn of(root: &Value) -> Self {
         let groups = DEFINITIONS
@@ -249,7 +270,11 @@ impl Definitions {
                 if group_at != at {
                     continue;
                 }
-                let found = by_name.binary_search_by(|&index| named[index].0.cmp(name));
+                let found = by_name.binary_search_by(|&index| {
+                    #[cfg(test)]
+                    NAMES_READ.with(|read| read.set(read.get() + 1));
+                    named[index].0.cmp(name)
+                });
                 if let Ok(found) = found {
                     let index = by_name[found];
                     if !seen[index] {
@@ -554,6 +579,8 @@ impl Build for Length {
             Entry::Occupied(known) => *known.get(),
             Entry::Vacant(_) if self.measured.get() > self.stop => usize::MAX,
             Entry::Vacant(place) => {
+                #[cfg(test)]
+                VALUES_MEASURED.with(|measured| measured.set(measured.get() + 1));
                 let own = self.parts.own(json);
                 let definitions = self.parts.definitions(root);
                 let len = Document::of(&own, &definitions).len();
