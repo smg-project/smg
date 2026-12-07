@@ -912,12 +912,11 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
 }
 
 /// Behind a draw the rows handed stand in the draw's order, and both
-/// stages read the rows a host named by a search: no pass looks behind
-/// a cursor, where the walk of a whole read asked in that order does,
-/// and the two read the same scores.
+/// stages read the rows a host named as the walk of a whole read asked
+/// in that order reads them: the two read the same scores. That a read
+/// behind a draw keeps no cursor is the feed's own case.
 #[test]
-fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
-    use crate::engine::affinity_feed::LOOKS_BEHIND;
+fn behind_a_draw_the_stages_read_the_rows_named_as_a_whole_read_does() {
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
     // A draw's order. The holders are shallow, so the slice takes the
@@ -933,18 +932,15 @@ fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
     let (prefix, slice) = (affinity(None), warmup(1.0, 0));
     for stage in [&prefix as &dyn Scorer, &slice] {
         let [by_walk, by_search] = [whole, drawn].map(|named| {
-            LOOKS_BEHIND.with(|looks| looks.set(0));
             let facts = RequestFacts {
                 named: Some(named),
                 ..facts(16)
             };
             let mut out = vec![0.0; order.len()];
             stage.score(&facts, &pool, &order, &mut out);
-            (out, LOOKS_BEHIND.with(std::cell::Cell::get))
+            out
         });
-        assert_eq!(by_search.0, by_walk.0, "{}", stage.name());
-        assert!(by_walk.1 > 0, "{}: a walk looks behind", stage.name());
-        assert_eq!(by_search.1, 0, "{}: a search keeps no cursor", stage.name());
+        assert_eq!(by_search, by_walk, "{}", stage.name());
     }
 }
 
