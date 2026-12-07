@@ -710,7 +710,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request that states none is picked there.
    One that states a key follows its key's settled pin there, where the rule's assignment decides its place's request with no key and the rule holds no cap (the short path, above).
    Any other one that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
-   Where the counts of sends, with an admission's load limits, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   Where the counts of sends, with an admission's load limits, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too.
+   The placement owes its send where a load limit can read it (section 6).
    It does so where one pick decides a single place for every request and the request of every other single place is built.
    So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
    A request of another place has no pick by its list's word, and is asked its decision behind that word.

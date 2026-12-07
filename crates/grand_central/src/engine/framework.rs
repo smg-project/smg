@@ -10370,6 +10370,9 @@ impl Engine {
     /// no lease either, by the same send: the binding of such a place names
     /// no admission. A request that call made keeps its lease beside an
     /// admission, as a request whose admission states a load limit does.
+    /// Where the counts serve the load limits alone, the place one pick
+    /// decides owes its send only over a list that shares a worker with a
+    /// pool of a load limit ([`Self::sends_serve_load_limits`]).
     ///
     /// The word stands under a limit of tokens too ([`Self::trues_up`]):
     /// no limit charges a request whose binding names no admission, so no
@@ -10387,6 +10390,42 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn trues_up(&self) -> bool {
         self.admitted.as_ref().is_some_and(|on| on.trues_up())
+    }
+
+    /// Whether the document's counts of sends serve an admission's load
+    /// limits alone: [`Self::owes_sends_unadmitted`] holds, an admission is
+    /// on, and no stage of any profile reads a count (`sent_of` names none
+    /// beside a profile: the live profiles, a canary's, a shadow's and one
+    /// that a request names are each a profile). A count then stands for a
+    /// load limit's `sent.` term and for nothing else, and a load limit
+    /// reads it over its pools' workers alone. So a send over a list that
+    /// shares no worker with a pool of a load limit is read by nothing, and
+    /// the place one pick decides owes none over such a list
+    /// ([`admission::Admitted::lists_one`]). A decision made with no
+    /// request built owes its send over every list, as it did: of the
+    /// crate's own stages only one that reads a count decides so.
+    ///
+    /// No limit reads a count of sends, so the answer is the same under a
+    /// limit of tokens ([`Self::trues_up`]).
+    ///
+    /// A stage that scores by a count reads it over every worker of its
+    /// own lists, at every decision: under a document that writes one,
+    /// every place owes its send, as the word above says. An engine made
+    /// in code holds no admission, and answers no.
+    ///
+    /// A send that was counted nowhere is read by no later reader. A
+    /// worker that enters a pool of a load limit is read without the sends such
+    /// places put on it, and so is every worker by a stage that a pushed
+    /// document brings ([`Self::succeed`] takes over what the standing
+    /// counts hold). Each is short by those sends until a report of the
+    /// worker sampled behind them states them. No profile of such a
+    /// document writes a time limit of a send: the validation refuses one
+    /// where no stage of the profile reads the count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sends_serve_load_limits(&self) -> bool {
+        self.owes_sends_unadmitted()
+            && self.seat_flags & ADMISSIONS != 0
+            && self.sent_of.iter().all(Option::is_none)
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand

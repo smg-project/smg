@@ -527,6 +527,13 @@ pub(crate) struct PoolMembers {
     /// request of another model than the list's first says the third
     /// ([`Self::alone_other`]).
     unlabelled: AtomicU8,
+    /// Whether a pool that a load limit counts ever took one of this list's
+    /// workers ([`Self::listed`]), in the lowest bit: a yes stands for as
+    /// long as the list does. The bits above it hold the number of the
+    /// admissions' set that a no was read under. Until the list is first
+    /// asked the word is a no under a number that no set reaches
+    /// ([`Self::LISTED_UNASKED`]).
+    listed: AtomicU64,
 }
 
 /// A list's word of the labelled pick that says nothing: a single request
@@ -1608,6 +1615,7 @@ impl InProcess {
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
+            listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
         }
     }
 }

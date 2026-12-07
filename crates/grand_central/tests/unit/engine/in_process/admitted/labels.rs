@@ -242,6 +242,62 @@ fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next
     );
 }
 
+/// The bound of a place that owes no send, at a worker's new labels. A
+/// worker of the admission's list that does not carry the labels stands in
+/// no pool, so a plain place over a list of that worker alone owes no
+/// send: no pool named a worker of the list. Once the worker registers
+/// again with the labels, its host's next list of the admission's model
+/// enters it in the pool, and the load limit that takes it is short by its
+/// sends, until its report states them.
+#[tokio::test(start_paused = true)]
+async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
+    let load_limits = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = beside_a_plain_model(gold(admitting(stock("round_robin"), 1, load_limits)));
+    document.view.max_report_age_ms = Some(15_000);
+    // The plain model's binding lists no label: it decides over its list.
+    document.bindings[0].matcher.labels.clear();
+    let engine = holding(&document);
+    assert!(engine.loaded().document.first_ask.sends_serve_load_limits);
+    let (feed, channel) = monitor(&queued(&[0, 0]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let (carries, bare) = (tiered(0, true), tiered(1, false));
+    let pooled = PublishedList::new([Arc::clone(&carries), Arc::clone(&bare)].into());
+    let plain = PublishedList::new([bare].into());
+    judged_over(engine, &pooled);
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 10.0, 1)],
+        "the one that carries it"
+    );
+    let early = [plain_sent(engine, &plain), plain_sent(engine, &plain)];
+    assert_eq!(early, [false; 2], "no pool named the list's worker");
+    // The second address registers again with the label: the next list of
+    // the admission's model holds the new object, and its cut takes it.
+    let again = PublishedList::new([carries, tiered(1, true)].into());
+    judged_over(engine, &again);
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 20.0, 2)],
+        "short by the two sends"
+    );
+    sleep(Duration::from_secs(2)).await;
+    feed.publish(&queued(&[0, 2]));
+    settle().await;
+    assert_eq!(
+        load_limits_of(engine),
+        [(2.0, 20.0, 2)],
+        "its report states them"
+    );
+    assert!(plain_sent(engine, &plain), "a pool names the list's worker");
+    task.abort();
+}
+
 /// A list none of whose workers carries the labels is a pool with no
 /// worker, as a list that stands empty is, and not a pool whose workers
 /// are not counted. Its load limit has no room, and a request of a held band

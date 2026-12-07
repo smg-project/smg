@@ -95,14 +95,17 @@
 //! `unheld`'s at a binding of another model, ahead of the cell's own, which
 //! names none: a single request's cell or an encode request's. `--admission
 //! elsewhere-encoders` is that run with a load limit of the other model's
-//! encoders. `--line tokens` has each load limit of that admission read the
-//! tokens of its side's sends in the place of their number, and `--line
-//! uncached` the tokens left to prefill: a held request is then sized by
-//! its estimate, inside its decision's naming (a single request's cell).
-//! `--limit admission` has the cell's binding name an admission that is on
-//! and states one limit by admission, of amounts no counted run reaches:
-//! each request is charged in its one counter and placed, and trued up at
-//! its end by the tokens that end states. `--limit-tokens 0` has each limit
+//! encoders. `--admission elsewhere-asked` is that document with the other
+//! model's own list of the run's workers asked once ahead of the run: the
+//! workers stand in the admission's pool, as where two models share them.
+//! `--line tokens` has each load limit of that admission read the tokens of
+//! its side's sends in the place of their number, and `--line uncached` the
+//! tokens left to prefill: a held request is then sized by its estimate,
+//! inside its decision's naming (a single request's cell). `--limit
+//! admission` has the cell's binding name an admission that is on and
+//! states one limit by admission, of amounts no counted run reaches: each
+//! request is charged in its one counter and placed, and trued up at its
+//! end by the tokens that end states. `--limit-tokens 0` has each limit
 //! state its requests alone: no request is trued up. `--limit-kinds 1` has
 //! each limit state a budget for each kind of token too, of an amount no
 //! counted run reaches: a request is charged in a counter of five numbers,
@@ -2053,6 +2056,10 @@ struct Run {
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
+    /// Whether that other model's own list of the run's workers is asked
+    /// once ahead of the run, so the workers stand in the admission's pool
+    /// (`--admission elsewhere-asked`).
+    pooled: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -2164,6 +2171,7 @@ fn run() -> Run {
         first_fit: false,
         order: None,
         reserve: 0,
+        pooled: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -2214,11 +2222,12 @@ fn run() -> Run {
                 run.shared = value.starts_with("shared");
                 run.elsewhere = value.starts_with("elsewhere");
                 run.elsewhere_encoders = value == "elsewhere-encoders";
+                run.pooled = value == "elsewhere-asked";
                 run.admission = match value.as_str() {
                     "held" | "enforced" | "shared" => Some(true),
                     _ if run.ticketed != admitted::Ticketed::No => Some(true),
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
-                    "elsewhere" | "elsewhere-encoders" => Some(false),
+                    "elsewhere" | "elsewhere-encoders" | "elsewhere-asked" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }
@@ -2686,6 +2695,10 @@ fn main() {
         request,
         plain: request(0).plain(),
     };
+    // Under `--admission elsewhere-asked` the other model's own list of the
+    // run's workers stands to the run's end: its one ask entered the
+    // workers in the admission's pool.
+    let _pooled = admitted::pooled(&run, engine, || published(&workers));
     let (publish, converted) = (|| feed.publish(&loads), || host.conversions());
     // The one call a host makes for a request, where the run asks it.
     if place::asked(&run, &host) {

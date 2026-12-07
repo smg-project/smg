@@ -107,6 +107,18 @@ pub(super) fn owing(
 /// and at this call's own where the pass read none: a place dates nothing.
 /// `key` is the routing value the placement names.
 ///
+/// Where the document's counts of sends serve its admissions' load limits
+/// alone
+/// ([`FirstAsk::sends_serve_load_limits`](super::super::first_ask::FirstAsk::sends_serve_load_limits)),
+/// a load limit reads a send over the workers its pools ever took, and over
+/// no other. A list that names none of them moves no load limit
+/// ([`PoolMembers::listed`](super::super::PoolMembers::listed)): its placement
+/// owes no send, and names its worker and its key alone. `ASK` says that
+/// this call asks the list that word, on the value it finds for the
+/// worker's id: so the pick inside a decision's pass is asked. The pick
+/// ahead of a request's maker asked it on the value its pick read
+/// ([`owing_pick`]), and comes here for a placement that owes its send.
+///
 /// A worker its route's rule refuses joins the ones the call missed, the
 /// rule is asked of the list, and the call's next ask answers, as that
 /// ask's own arm has it for a pick whose record stands: the rule is asked
@@ -121,7 +133,7 @@ pub(super) fn owing(
 /// [`Unplaced::NoWorkers`] where the list holds no worker at the place,
 /// and what the call's next ask answers behind a worker the rule refuses.
 #[inline(never)]
-fn placed_owing<'a, const RULE: bool>(
+fn placed_owing<'a, const RULE: bool, const ASK: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: Option<LentList<'_>>,
@@ -131,15 +143,23 @@ fn placed_owing<'a, const RULE: bool>(
     dated: Option<Instant>,
 ) -> Result<Placement<'a>, Unplaced> {
     let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
-    let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
+    // A worker was picked, so a list is lent. Its value holds the records
+    // that name the worker ([`named`]) and the list's word of its sends.
+    let members = engine.members_of(list.ok_or(Unplaced::NoWorkers)?);
+    let records = members.records(&engine.document.spec, &engine.clock);
+    let id = records.ids().get(pick.place as usize).copied();
+    let id = id.ok_or(Unplaced::NoWorkers)?;
     if RULE && !admitted(request, worker.as_ref()) {
         call.missed.push(id);
         hold_to_rule(request, list, None, &mut call.admitted)?;
         return call.again(|call| ask::<RULE, false>(engine, request, list, call));
     }
-    let now = dated.unwrap_or_else(Instant::now);
     let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
     placement.routing_key = key;
+    if ASK && engine.document.first_ask.sends_serve_load_limits && !members.listed(engine) {
+        return Ok(placement);
+    }
+    let now = dated.unwrap_or_else(Instant::now);
     // A place dated no records: its instant is counted here.
     let rank = (id, worker_rank(worker.as_ref()));
     placement.encoders = owing(engine, request, now, None, rank);
@@ -322,6 +342,15 @@ fn behind_word<'a>(
 /// none, as the pick of a decision's pass names none for a request that
 /// is not made.
 ///
+/// Where the document's counts of sends serve its admissions' load limits
+/// alone
+/// ([`FirstAsk::sends_serve_load_limits`](super::super::first_ask::FirstAsk::sends_serve_load_limits)),
+/// the value of the list the pick read says whether a load limit reads a
+/// send over the list ([`super::super::PoolMembers::listed`]). A list that shares
+/// no worker with a pool a load limit counts moves no load limit: its place
+/// owes no send, and is answered as [`place_ahead`] answers a place, with
+/// nothing of the send stated and no clock read for it.
+///
 /// The list's word is read first, ahead of whether the request is plain:
 /// a request of a place no pick decides is told so with nothing of it
 /// read, and its first decision is asked behind that word
@@ -370,23 +399,37 @@ fn owing_pick<'a>(
         })
     };
     let kept = kept.and_then(|members| Some((members, members.alone_kept(request.model)?)));
+    // Each pick is answered beside the list's value it read: the value
+    // keeps the list's word of its sends.
     let pick = match kept {
         Some((members, word)) => match picks(word) {
-            Some(profile) => engine.caught(|| Ok(picked(profile, members))),
+            Some(profile) => {
+                engine.caught(|| Ok(picked(profile, members).map(|pick| (pick, members))))
+            }
             None => Ok(None),
         },
         None => engine.caught(|| {
             let members = engine.members_of(list);
             let word = members.alone(&engine.document.spec, request.model);
-            Ok(picks(word).and_then(|profile| picked(profile, members)))
+            let pick = picks(word).and_then(|profile| picked(profile, members));
+            Ok(pick.map(|pick| (pick, members)))
         }),
     };
-    let Some(pick) = pick.map_err(Unplaced::Refused)? else {
+    let Some((pick, members)) = pick.map_err(Unplaced::Refused)? else {
         // No binding was looked up ahead: the decision finds its own.
         return behind_pick(engine, request, list, began, None);
     };
+    // Under a document whose counts of sends serve load limits alone, a send
+    // over a list that shares no worker with a pool of a load limit moves no
+    // load limit: the place is answered as under a document with no admission,
+    // and owes no send. The answer behind asks that word no second time.
+    if engine.document.first_ask.sends_serve_load_limits && !members.listed(engine) {
+        let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
+        let label = engine.label_at(pick.profile);
+        return Ok(Placement::alone(Arc::clone(worker), label));
+    }
     let call = &mut Call::default();
-    placed_owing::<false>(engine, request, Some(list), call, pick, None, began)
+    placed_owing::<false, false>(engine, request, Some(list), call, pick, None, began)
 }
 
 /// The pick of a plain single request over `list` whose list's word
@@ -1043,10 +1086,11 @@ where
             // lease does: its whole answer stands out of line
             // ([`placed_owing`]). One test of the document's word for a
             // place of any other document: nothing of it takes that
-            // dispatch.
+            // dispatch. That answer asks the list whether a load limit reads
+            // the send, where the counts serve load limits alone.
             if engine.document.first_ask.owes_sends_unadmitted {
                 let key = made.key();
-                return placed_owing::<RULE>(engine, request, list, call, pick, key, dated);
+                return placed_owing::<RULE, true>(engine, request, list, call, pick, key, dated);
             }
             let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {

@@ -307,7 +307,7 @@ use std::{
     sync::{
         atomic::{
             AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, Weak,
     },
@@ -1601,6 +1601,29 @@ pub(crate) struct Admitted {
     /// Whether a load limit of an admission reads the tokens left to prefill
     /// ([`LoadLimitRule::left`]): said once, where the admission is turned on.
     sized: bool,
+    /// The workers that a pool ever took of a list ([`Self::staffed`]), by
+    /// their ids: a list's workers, or its cut where the admission's
+    /// bindings hold their workers to labels. They are the ones a load limit
+    /// reads a count of sends over, now or when its pool's next list is
+    /// asked. A member whose list fell stays here: between two lists of
+    /// its host a pool is that pool still. An id leaves at its removal, at
+    /// its replacement and at a snapshot that names it no more
+    /// ([`Self::membership`]), and the set goes on across a pushed document
+    /// ([`Self::succeed`]).
+    ///
+    /// Under a document whose counts of sends serve load limits alone, a place
+    /// whose list names none of them owes no send
+    /// ([`Self::lists_one`]): no load limit reads it. A worker that enters a
+    /// pool for the first time is read without the sends such places put
+    /// on it, until a report of it states them.
+    listed: ArcSwap<FxHashSet<WorkerId>>,
+    /// The number of the last time [`Self::listed`] took a worker. Such a
+    /// change stores the set first and adds one here behind it, both ahead
+    /// of the restate that reads its members' counts of sends: a call that
+    /// reads the new number reads the new set, and one that read the
+    /// number before placed its request ahead of the entry. A worker that
+    /// leaves the set moves no number.
+    listed_born: AtomicU64,
 }
 
 impl Admitted {
@@ -1620,6 +1643,8 @@ impl Admitted {
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
+            listed: ArcSwap::default(),
+            listed_born: AtomicU64::new(0),
         }
     }
 
@@ -1630,6 +1655,45 @@ impl Admitted {
     /// test for this word where a count of its profile credits a remainder.
     pub(crate) const fn sized(&self) -> bool {
         self.sized
+    }
+
+    /// The number of the last worker a pool took among those it ever took
+    /// ([`Self::lists_one`]): a list's kept no holds while the number it
+    /// was read under stands, and a kept yes asks no number. Sequentially
+    /// consistent, as the add behind a change is.
+    #[inline]
+    pub(crate) fn listed_born(&self) -> u64 {
+        self.listed_born.load(SeqCst)
+    }
+
+    /// Whether a pool ever took one of `ids`, the workers of a list that
+    /// asks. A list that names none of them shares no worker with a pool a
+    /// load limit counts, and its sends move no load limit.
+    pub(crate) fn lists_one(&self, ids: &[WorkerId]) -> bool {
+        let listed = self.listed.load();
+        ids.iter().any(|id| listed.contains(id))
+    }
+
+    /// Takes `ids` among the workers a pool took: the members a list's
+    /// first ask enters. The set is stored first and its number moved
+    /// behind it, under the restates' lock, which its callers hold: a list
+    /// that enters no new worker writes neither.
+    fn list(&self, ids: impl Iterator<Item = WorkerId>) {
+        let listed = self.listed.load_full();
+        let new: Vec<WorkerId> = ids.filter(|id| !listed.contains(id)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let mut next = FxHashSet::clone(&listed);
+        next.extend(new);
+        self.relist(next);
+    }
+
+    /// Stores the workers a pool took, with a worker more, and moves their
+    /// number: the one write of the two, in that order.
+    fn relist(&self, next: FxHashSet<WorkerId>) {
+        self.listed.store(Arc::new(next));
+        self.listed_born.fetch_add(1, SeqCst);
     }
 
     /// Turns on the limits of the admission `name`, in its list's order,
@@ -2025,6 +2089,10 @@ impl Admitted {
             }
             held.join(load_limits, pool);
         }
+        // The pool's members are listed ahead of the pass that reads their
+        // counts of sends: a place over a list that names one of them
+        // owes its send from the next number on ([`Self::lists_one`]).
+        self.list(keys.iter().map(|(_, (id, _))| *id));
         known.lists[pool].push((Arc::downgrade(workers), keys));
         self.restated(&mut kept, loads, clock, now, true);
     }
@@ -2288,6 +2356,30 @@ impl Admitted {
         for (_, count) in &self.untold {
             count.membership(change);
         }
+        self.unlisted(change);
+    }
+
+    /// The workers a pool took hear a change of membership: an id that is
+    /// removed or replaced leaves them, and a snapshot keeps its own ids
+    /// alone, as a count of sends forgets such a worker's ranks. A worker
+    /// that registers under an id that left is listed again where a pool
+    /// takes it of its next list. Under the restates' lock, as every write
+    /// of the set is. The set's number stands: a worker that leaves turns
+    /// no list's kept no into a yes.
+    fn unlisted(&self, change: &crate::tracking::Membership<'_>) {
+        use crate::tracking::Membership;
+        let stays = |id: &WorkerId| match change {
+            Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => id != gone,
+            Membership::Snapshot(ids) => ids.contains(id),
+            _ => true,
+        };
+        let _kept = self.kept.lock();
+        let listed = self.listed.load_full();
+        if listed.iter().all(stays) {
+            return;
+        }
+        let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
+        self.listed.store(Arc::new(left));
     }
 
     /// Goes on from the counts of `standing`, the engine this one takes
@@ -2321,6 +2413,17 @@ impl Admitted {
             for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
                 own.succeed(stood);
             }
+        }
+        // The workers the standing pools took go on too, as the counts of
+        // sends do: a pushed document that names the same pools enters
+        // nobody anew, and a place owes its sends for them from this
+        // engine's first decision. A worker that a standing pool takes
+        // behind this read is entered by its pool's first request under
+        // this engine, as a worker that registers is.
+        let stood = standing.listed.load_full();
+        if !stood.is_empty() {
+            let _kept = self.kept.lock();
+            self.relist(FxHashSet::clone(&stood));
         }
     }
 

@@ -35,8 +35,28 @@ pub(super) struct FirstAsk {
     /// decides with none made ([`super::single::issued_bare`]): no binding
     /// that names an admission has such a place. The send is counted to the
     /// load limits by its worker, as a lease's dispatch is. A request that
-    /// call made keeps its lease beside an admission.
+    /// call made keeps its lease beside an admission. Where those counts
+    /// serve the load limits alone, the place one pick decides owes no send
+    /// over a list that shares no worker with a pool of a load limit
+    /// ([`Self::sends_serve_load_limits`]).
     pub(super) owes_sends_unadmitted: bool,
+    /// Whether the document's counts of sends serve an admission's load
+    /// limits alone
+    /// ([`Engine::sends_serve_load_limits`](crate::engine::Engine::sends_serve_load_limits)),
+    /// read once, here: no stage of a profile reads a count. The place one
+    /// pick decides then owes its send only where its list names a worker
+    /// that a pool of a load limit ever took
+    /// ([`PoolMembers::listed`](super::PoolMembers::listed)): no load limit
+    /// reads a send over any other list. Under every other document each
+    /// such place owes its send, and so does a decision made with no
+    /// request built under any document.
+    ///
+    /// A worker that enters a pool later is read without the sends such
+    /// places put on it, until a report of it states them: at the first
+    /// request of the pool's model that this engine decides, at a worker's
+    /// new labels and at a registration. So is a stage that a later
+    /// document brings and that reads a count.
+    pub(super) sends_serve_load_limits: bool,
     /// Whether the draw that call asks first ([`SingleFirst::Drawn`]) is
     /// asked by the binding a request's own facts find: a binding of the
     /// document states a fact of the request in its `match`, and every
@@ -211,6 +231,7 @@ impl FirstAsk {
         );
         let made = Self {
             owes_sends_unadmitted,
+            sends_serve_load_limits: engine.sends_serve_load_limits(),
             drawn_by_request,
             picked_by_request,
             picks_charged: !leases_or_samples && engine.picks_charged(),
