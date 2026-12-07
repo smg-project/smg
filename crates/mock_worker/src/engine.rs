@@ -7040,14 +7040,13 @@ mod tests {
 
     #[tokio::test]
     async fn admission_hooks_hold_and_pace_requests_before_the_engine_sees_them() {
+        use futures::FutureExt;
+
         let engine = live();
-        // Neither hook set: a request is admitted at once.
-        let t0 = Instant::now();
-        engine.admit().await;
+        // Neither hook set: a request is admitted at once, on its first poll.
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait"
         );
         // The hold: every admission waits the delay.
         engine.fault_admit_delay_ms(150);
@@ -7074,12 +7073,9 @@ mod tests {
         assert_eq!((status.admit_delay_ms, status.admit_per_sec), (0, 10));
         // Cleared: at once again.
         engine.fault_admit_per_sec(0);
-        let t0 = Instant::now();
-        engine.admit().await;
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait once cleared"
         );
     }
 
