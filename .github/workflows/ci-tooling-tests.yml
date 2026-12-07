@@ -11,6 +11,9 @@ on:
       - .github/workflows/e2e-gpu-job.yml
       - .github/workflows/nightly-benchmark-amd.yml
       - .github/workflows/nightly-bfcl.yml
+      - .github/workflows/nightly-pd.yml
+      - .github/workflows/rust-cache-warmer.yml
+      - .github/actions/setup-rust/action.yml
       - .github/workflows/pr-naming-check.yml
       - .pre-commit-config.yaml
       - scripts/**
