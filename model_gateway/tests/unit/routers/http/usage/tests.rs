@@ -1250,6 +1250,86 @@ fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
             }
             assert_eq!(tracker.reported(), reported, "chunks of {piece} bytes");
         }
+        // Cut in two inside the `data: ` of the frame past the bound: a part
+        // of it waits in the line buffer when the line crosses the bound.
+        let at = stream[..stream.find("xx").expect("the long text")]
+            .rfind("data: ")
+            .expect("its line")
+            + 3;
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(&stream.as_bytes()[..at]);
+        tracker.feed(&stream.as_bytes()[at..]);
+        assert_eq!(tracker.reported(), reported, "cut at byte {at}");
+    }
+}
+
+/// The scan of a frame past the bound reads what the parse of a frame under
+/// it reads, fed whole or a byte at a time: the keys it reads, the values it
+/// passes over and each shape that states nothing. A frame that writes a key
+/// of its own or of its `meta_info` with an escape states nothing to the
+/// scan alone.
+#[test]
+fn a_generate_frame_scan_reads_as_the_frame_parse() {
+    fn readers(frame: &str) -> [Option<ReportedUsage>; 3] {
+        let ended = |scan: FrameScan| {
+            let mut latest = None;
+            if let Some((placed, prompt, completion)) = scan.end() {
+                SseUsageTracker::sample_ended(&mut latest, placed, prompt, completion);
+            }
+            latest
+        };
+        let mut parsed = None;
+        SseUsageTracker::generate_frame(&mut parsed, frame.as_bytes());
+        let mut bytewise = FrameScan::default();
+        for byte in frame.as_bytes() {
+            bytewise.feed(std::slice::from_ref(byte));
+        }
+        [
+            parsed,
+            ended(FrameScan::new(b"", frame.as_bytes())),
+            ended(bytewise),
+        ]
+    }
+    let same = [
+        GENERATE_RUNNING,
+        GENERATE_LAST,
+        GENERATE_FIRST,
+        GENERATE_SECOND,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#" { "meta_info" : { "finish_reason" : "null" , "prompt_tokens" : 0 , "completion_tokens" : 9 } } "#,
+        r#"{"index":null,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"index":false,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}"#,
+        r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"spec":{"\u0061":1},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"text":"{[\"]}\\A","prompt_tokens":1,"logprobs":[[1,{"index":2}]],"meta_info":{"spec":{"a":[]},"finish_reason":{"type":"stop"},"prompt_tokens":7,"completion_tokens":18446744073709551615}}"#,
+        r#"[{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}]"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}} {}"#,
+        r#"{"index":0,"index":1,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"prompt_tokens":8,"completion_tokens":9}}"#,
+        r#"{"meta_info":[7,9]}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7.0,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":-7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":07,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7e0,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":"7","completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":18446744073709551616}}"#,
+    ];
+    for frame in same {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert_eq!(whole, parsed, "{frame}");
+        assert_eq!(bytewise, parsed, "{frame} a byte at a time");
+    }
+    let escaped = [
+        r#"{"te\u0078t":"a","meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"\u0069d":"x","finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt\u005ftokens":7,"completion_tokens":9}}"#,
+    ];
+    for frame in escaped {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert!(parsed.is_some(), "{frame}");
+        assert_eq!([whole, bytewise], [None, None], "{frame}");
     }
 }
 

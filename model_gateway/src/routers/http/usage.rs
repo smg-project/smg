@@ -1355,8 +1355,9 @@ const COMPLETION_TOKENS: u8 = 1 << 4;
 /// Every other value is passed over by its strings and its brackets. It
 /// checks no JSON grammar, so it reads as that parse does for a well-formed
 /// frame alone: a malformed frame may state counts where that parse states
-/// none. A frame that is not an object, that repeats a key it reads or
-/// escapes one, or whose count is no whole number states nothing.
+/// none. A frame that is not an object, that repeats a key it reads, that
+/// writes any key of its own or of its `meta_info` with an escape (which
+/// that parse decodes), or whose count is no whole number states nothing.
 #[derive(Default)]
 struct FrameScan {
     /// Open brackets: the frame's own is 1, a value of one of its keys 2.
