@@ -88,16 +88,18 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
 /// The count of an entry's own cap is told where the admission lists an
 /// entry, a count of zero too, in each band the admission's range holds. A
 /// document that lists none tells no row of it: its counts read as they
-/// did.
+/// did. Neither does the same admission once its mode is `count-only`: it
+/// refuses no request at a cap.
 #[test]
 fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
-    let told = |entries: Vec<Value>| {
+    let told = |mode: &str, entries: Vec<Value>| {
         let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
         let bands = entries.into_iter().map(serde_json::from_value);
         let bands: Result<Vec<_>, _> = bands.collect();
-        let batch = document.admissions.get_mut("batch");
-        batch.expect("the admission").bands = bands.expect("the entries");
+        let batch = document.admissions.get_mut("batch").expect("the admission");
+        batch.mode = serde_json::from_value(json!(mode)).expect("a mode");
+        batch.bands = bands.expect("the entries");
         let mut rows = Vec::new();
         hosted(&document).admission_counts(|row| {
             if row.result == AdmissionResult::BandFull {
@@ -106,13 +108,15 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
         });
         rows
     };
-    assert!(told(Vec::new()).is_empty(), "no entry, no row");
+    assert!(told("enforce", Vec::new()).is_empty(), "no entry, no row");
     let entry = json!({
         "priority": { "min": -100, "max": -100 },
         "queue_size": 1,
         "queue_timeout_ms": 250,
     });
-    let listed = told(vec![entry]);
+    let counting = told("count-only", vec![entry.clone()]);
+    assert!(counting.is_empty(), "no row under count-only: {counting:?}");
+    let listed = told("enforce", vec![entry]);
     assert!(listed.contains(&(Some(-100), 0)), "{listed:?}");
     assert!(listed.iter().all(|(_, count)| *count == 0), "{listed:?}");
 }
