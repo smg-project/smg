@@ -171,13 +171,15 @@ pub(crate) enum RowLent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OldLife {
     /// It ends first, and the row's object is registered under a new id,
-    /// on a running state of its own. A controller's word of a key's next
-    /// life is laid so, and a standby's restore.
+    /// on a running state of its own. A standby's restore is laid so, and
+    /// every write that is no next life of its row's key.
     Ends,
     /// It stands until the registry's write lays the row's object in its
-    /// place, with its running state. A watcher's snapshot is laid so: its
-    /// host counts a request on its worker's address by a guard, whatever
-    /// id its controller gives the row.
+    /// place, with its running state. A key's next life is laid so, at a
+    /// leader's write and at a follower's event: the requests that still
+    /// run on the address count on, and its breaker stands. So is a
+    /// watcher's snapshot: its host counts a request on its worker's
+    /// address by a guard, whatever id its controller gives the row.
     HandsOn,
 }
 
@@ -1673,9 +1675,16 @@ impl<G: Generation> Objects<G> {
     /// Put `object` in the registry as `row`'s: registered under a new id
     /// where the row's URL holds no object, else in the place of the one
     /// that stands there, under its id and with its running state. An
-    /// object another row holds under the URL is dropped first: a row takes
-    /// the place of its own object alone. Where the registry holds nothing
-    /// under the URL by then, the object is registered under a new id.
+    /// object another row holds under the URL goes by `old` ([`OldLife`]).
+    /// A key's next life takes its place too: the row's id is new, and the
+    /// object stands under the id the registry gave the address. Under
+    /// every other write it is dropped first: a row takes the place of its
+    /// own object alone. Where the registry holds nothing under the URL by
+    /// then, the object is registered under a new id.
+    ///
+    /// The object a next life is laid in the place of hands it its status
+    /// with the running state. The writer lays the status the row tells
+    /// behind this put ([`Self::copy_status`]).
     ///
     /// A row holds one object. Where the row's own object stands under
     /// another URL, that one is dropped first too. A cut that names an id
@@ -1699,8 +1708,8 @@ impl<G: Generation> Objects<G> {
     /// registry says it did not hand the running state on (its warning
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
-    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
-        self.put_beside(row, object, RowRemainder::of(row), OldLife::Ends);
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        self.put_beside(row, object, RowRemainder::of(row), old);
     }
 
     /// [`Self::put`] with what the entry keeps beside the object handed

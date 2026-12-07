@@ -7,7 +7,7 @@ use std::{
 use smg_worker::{
     health::port::{HealthSink, ProbeAnswer},
     identity::builder::BasicWorkerBuilder,
-    registry::WorkerRegistry,
+    registry::{event::WorkerEvent, WorkerRegistry},
 };
 
 use super::{
@@ -339,6 +339,34 @@ fn a_keys_next_life_starts_in_the_status_its_object_stood_in() {
     };
     assert_eq!(change, Some(replaced));
     assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+}
+
+/// A next life of the same worker keeps the status its object stood in,
+/// with no step between. Its object takes the standing one's place and
+/// running state, the status with it, and the rule hands that same status
+/// on. So the registry tells one replacement and no status: the worker is
+/// never pending between its two lives.
+#[test]
+fn a_next_life_of_the_same_worker_keeps_its_status_and_no_status_is_told() {
+    let leader = Leader::new();
+    assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
+    let mut events = leader.objects.registry().subscribe_events();
+    let next = stated(2, "gold", 1, 1);
+    let change = leader
+        .objects
+        .upsert(&leader.store, next, Registrant::Control);
+    assert!(matches!(change, Some(MembershipChange::Replaced { .. })));
+    assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => "registered",
+            WorkerEvent::Replaced { .. } => "replaced",
+            WorkerEvent::Removed { .. } => "removed",
+            WorkerEvent::StatusChanged { .. } => "status",
+        });
+    }
+    assert_eq!(told, ["replaced"]);
 }
 
 /// Since when the status of [`Leader`]'s object has stood, as a

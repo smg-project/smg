@@ -56,6 +56,7 @@ request ──> route (HTTP or gRPC, any family)
   With the engine on, no classic policy object is built.
   So the start makes the trees the engine is lent **[built]**, a token tree and a string tree for each model, where the document reads the prefixes sent to each worker.
   The policy registry keeps them, classic's size pass runs over them on its timer, and a worker that left is taken out of them.
+  A worker replaced at its address keeps its entries there, at a told next life too: a removal alone takes them out.
   The trees take the document's numbers: its block size is a token tree's page, and a model's `index` entry states the size its trees are held to and how often.
   The longest cadence, a `sweep_s` of 4294967295, starts no pass: the trees under it are held to no size.
   Under a hash index a model has a placement map in its trees' place **[built]**: each sweep takes out the placements older than the entry's `ttl_s`, and a worker that left is taken out of the map.
