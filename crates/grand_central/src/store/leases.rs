@@ -149,7 +149,8 @@ impl PickRecord {
     /// ([`Pick::overlap`]). A controller hands it where a count of sends
     /// of the document it decided under credits a send's remainder: the
     /// count reads how much of the prompt the worker holds from it, at the
-    /// dispatch the file tells. Under any other document the record keeps
+    /// dispatch the file tells and at a single's end behind that dispatch
+    /// (`Sides::stating`). Under any other document the record keeps
     /// none, and so does a pair's decode side: a pick states nothing of a
     /// decode.
     #[cfg(feature = "controller")]
@@ -570,15 +571,16 @@ impl Sides {
     ///   books.
     /// - **The pick** is one of no target: no word of a single carries its
     ///   pick to a stage. It says what the record says of who is told
-    ///   ([`LeaseRecord::untold`]), and with a dispatch what the record
-    ///   keeps of the pick's statement (`Sides::stating`): the two words
-    ///   of a pick a single's telling reads.
+    ///   ([`LeaseRecord::untold`]), and what the record keeps of the pick's
+    ///   statement (`Sides::stating`): the two words of a pick a single's
+    ///   telling reads. The statement is lent with a dispatch and with an
+    ///   end behind one, so that end gives back what the dispatch counted.
     /// - **The decode side** is a single's, as a guard lends it: no
     ///   session, the lease's own three sizes, never chosen.
     ///
     /// The view is made in this call's frame and lent there: no part of it
-    /// is moved. One pick is built, for the dispatch of a record that
-    /// keeps a statement of blocks held.
+    /// is moved. One pick is built, for such a word of a record that keeps
+    /// a statement of blocks held.
     #[inline]
     pub fn with_held_single<R>(
         &self,
@@ -834,22 +836,32 @@ impl Sides {
         }
     }
 
-    /// The pick lent with `said` where it is the dispatch of a single, or
-    /// of a pair's prefill, whose record keeps what its decision's pick
-    /// stated of the first target (`PickRecord::stating`): no target,
-    /// under no trace, and that statement. The rule of a lease's words
-    /// reads it there (`lease_events::holding`), for a count of sends that
-    /// credits a send's remainder, and credits a dispatch on the pick's
-    /// first target alone. `None` for any other word, which reads no
-    /// statement, for a record that keeps none or keeps a miss, which
+    /// The pick lent with `said` where the word reads what the record
+    /// keeps of its decision's pick (`PickRecord::stating`): no target,
+    /// under no trace, and that statement, which is of the pick's first
+    /// target. A count of sends that credits a send's remainder reads it
+    /// at two words. The dispatch of a single, or of a pair's prefill,
+    /// counts the send less what its worker holds
+    /// (`lease_events::holding`), on the pick's first target alone. The
+    /// end of a single's send gives back what that dispatch put in: its
+    /// completion, and a release that finds the lease dispatched, which no
+    /// completion follows (`lease_events::released_send_ended`). An end
+    /// that read no statement took the whole prompt out of the count.
+    ///
+    /// `None` for an end that no dispatch came ahead of, which ends no
+    /// send, for a record that keeps no statement or keeps a miss, which
     /// credits nothing, and for a side kept from its profile
     /// ([`LeaseRecord::untold`]), whose dispatch no count takes: each is
-    /// lent the pick it was.
+    /// lent the pick it was. A pair's words ask at the prefill's dispatch
+    /// alone ([`Self::with_held_pair`]).
     #[inline]
     fn stating(&self, said: Said) -> Option<Decision> {
         let stated = self.record.picked.stated;
         let holds = stated.blocks != 0 && !self.record.untold;
-        let reads = holds && matches!(said, Said::Dispatched(..));
+        // A record that keeps no statement tests no more than it did.
+        let reads = holds
+            && (matches!(said, Said::Dispatched(..))
+                || matches!(self.record.state, LeaseState::Dispatched { .. }));
         reads.then(|| {
             let mut targets = Targets::new();
             targets.state(stated);
