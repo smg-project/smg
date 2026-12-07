@@ -53,6 +53,8 @@ use crate::{config::TraceConfig, observability::metrics::Metrics};
 /// Update this list when adding a new workspace crate.
 const WORKSPACE_CRATES: &[&str] = &[
     "data_connector",
+    "engine_zmq_adapter",
+    "engine_zmq_client",
     "kv_index",
     "llm_multimodal",
     "llm_tokenizer",
