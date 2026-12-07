@@ -6208,6 +6208,19 @@ fn profile_index(binding: &Binding, phase: Phase) -> Option<u16> {
     }
 }
 
+/// The profile a binding's place is asked its holders by at a phase
+/// ([`Engine::holders`]). Under the single plan it is the word the build
+/// wrote of the binding ([`Entry::holders_by`]): the binding's own profile,
+/// or its canary's where that one alone reads who holds a prompt. Under a
+/// pair's plan it is the side's own ([`profile_index`]): no pair's canary
+/// reads holders alone.
+fn holders_index(entry: &Entry, phase: Phase) -> Option<u16> {
+    match entry.binding.plan {
+        Plan::Single => Some(entry.holders_by),
+        Plan::PdPair | Plan::Epd { .. } => profile_index(&entry.binding, phase),
+    }
+}
+
 /// The live profiles of a pair binding's two sides, by position, the
 /// prefill's first. A binding that names no decode profile runs its one
 /// profile on both sides.
@@ -8147,6 +8160,13 @@ fn rest_under(
 #[derive(Debug)]
 struct Entry {
     binding: Binding,
+    /// The profile a binding of the single plan is asked its place's
+    /// holders by ([`Engine::holders`]), by position: the binding's own, or
+    /// its canary's where that profile alone reads who holds a prompt
+    /// ([`Canary::holds_alone`]). Written when the engine is built, so the
+    /// question reads one word of the binding and asks nothing of a canary.
+    /// No pair's side is asked by it.
+    holders_by: u16,
     /// The binding's place in this generation, where it names a shadow
     /// for a side of its pair ([`ShadowRows::Sides`]), and none for every
     /// other binding. Written once when the engine is built. A pair's
@@ -9054,6 +9074,7 @@ impl Engine {
                 // binding that names a side's shadow is kept its place.
                 let shadowed = shadow_rows.get(place) == Some(&ShadowRows::Sides);
                 Entry {
+                    holders_by: binding.profile,
                     sides: u32::try_from(place).ok().filter(|_| shadowed),
                     glob: binding.pattern().glob(),
                     placing: placed_by(declared, by_assignment),
@@ -11294,6 +11315,11 @@ impl Engine {
     /// host reads holders by the profile it does not: a later profile may
     /// rule by another, in a table of its own, and this answer is the
     /// first profile's.
+    ///
+    /// Under a binding of one profile whose canary profile alone reads who
+    /// holds a prompt, the ruling is the canary profile's: the pool's one
+    /// table is read by that profile's words
+    /// ([`Self::affinity_rows_cap`]).
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
@@ -11304,7 +11330,9 @@ impl Engine {
     /// ([`Self::warm_up_rule_for`]) and, where that profile rules by none and
     /// its binding's shadow is named rows of its own, the shadow
     /// profile's. A live profile that rules by none reads no warming row,
-    /// so the rows it is handed do not move.
+    /// so the rows it is handed do not move. Under a binding whose canary
+    /// profile alone reads who holds a prompt it is that profile's ruling,
+    /// by the first word: the binding of such a canary names no shadow.
     pub fn pool_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         self.warm_up_rule_for(model, phase).or_else(|| {
             let (at, rows) = self.shadow_for(model, phase)?;
@@ -11576,6 +11604,14 @@ impl Engine {
     /// words. Over a catalog that says its host reads holders by the
     /// profile it does not: a later profile may read rows of its own, and
     /// this answer is the first profile's.
+    ///
+    /// Under a binding of one profile whose canary profile alone reads who
+    /// holds a prompt, the cap is the canary profile's, as every word a
+    /// host reads the list's table of holders by is. The binding's own
+    /// profile reads no row there, so the one table is the canary
+    /// profile's, and a request is named rows where the canary decides
+    /// it. [`Self::decide`] asks no canary: a host that decides by it
+    /// names no row at such a place.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
@@ -11586,7 +11622,10 @@ impl Engine {
     /// less the binding's shadow profile, its sessions rule and, for a
     /// decode decision, the model's pair binding. `false` where no binding
     /// matches. A pick's overlap is stated by this word: rows a host names
-    /// for a shadow alone say nothing of the live pick.
+    /// for a shadow alone say nothing of the live pick. Under a binding
+    /// whose canary alone reads who holds a prompt it is the canary
+    /// profile's word, as every word of the place's holders is
+    /// ([`Self::holders`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
         self.holders(model, phase)
@@ -11877,10 +11916,22 @@ impl Engine {
     /// ([`Self::rows_apart`]). A request of such a model is named
     /// its holders where its own profile reads them
     /// ([`Self::names_holders`]).
+    ///
+    /// A third place: under a binding whose canary alone reads who holds a
+    /// prompt ([`Canary::holds_alone`]), the answer is the canary's
+    /// profile, by the word the build wrote of the binding
+    /// ([`holders_index`]). The binding's own profile reads no holder
+    /// there, so the list's one table is read by the canary profile's cap,
+    /// record and ruling, and a request the canary leaves is named none.
     #[inline]
     fn holders(&self, model: &str, phase: Phase) -> Option<(&Entry, u16, &Profile)> {
-        self.resolve(model, phase)
-            .or_else(|| self.asked_holders(model, phase))
+        let of_its_binding = || {
+            let entry = self.entry(model, phase)?;
+            let index = holders_index(entry, phase)?;
+            let profile: &Profile = self.profiles.get(usize::from(index))?;
+            Some((entry, index, profile))
+        };
+        of_its_binding().or_else(|| self.asked_holders(model, phase))
     }
 
     /// One profile over `candidates`: the `single` plan, or one encode item
@@ -12525,6 +12576,7 @@ impl Engine {
         binding_labels::debug_assert_held(entry.labels, candidates, cx);
         let Entry {
             binding,
+            holders_by: _,
             sides: _,
             glob: _,
             placing,

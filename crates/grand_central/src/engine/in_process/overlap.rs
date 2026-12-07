@@ -3669,6 +3669,16 @@ struct Asked<'a> {
 /// engine's own single decision asks that ahead of the lookup, and enters
 /// past this test.
 ///
+/// Under a binding whose canary profile alone reads who holds a prompt,
+/// the list's table is read by that profile's words, and a request is
+/// named its holders where the canary decides it. A caller of this entry
+/// brings its whole decision, which asks no canary
+/// ([`Engine::decide`](crate::engine::Engine::decide)): the binding's own
+/// profile decides every request, and it reads no holder. So each request
+/// of such a place is decided here with no holder named, and nothing is
+/// kept of where its prompt went. The engine's own single decision asks
+/// its canary ahead of the lookup, and enters past this test too.
+///
 /// [`Engine::needs_for_phase`]: crate::engine::Engine::needs_for_phase
 /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
 #[expect(
@@ -3700,6 +3710,11 @@ pub fn decide<'p>(
             return decide(facts);
         }
         pool = pool.of_rows(rows, spec);
+    } else if engine.canary_holds_alone_for(facts.model, facts.phase) {
+        // The place's holders are its canary's alone, and the decision
+        // brought here asks no canary: the binding's own profile decides,
+        // which reads none, and takes the whole pass here.
+        return decide(facts);
     }
     let hashed = || None;
     // No test of the pass's is handed here: a naming stands as made.

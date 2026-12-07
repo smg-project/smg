@@ -2451,12 +2451,33 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
 - A request the canary leaves is decided as its binding's own profile decides it.
 
 **What a canary profile reads.**
-It decides over what the binding's own profile is handed:
+It decides over what the binding's own profile is handed, with two exceptions on a `single` binding:
 
 - It reads the cached-block rows named for the binding's profile, or none.
-  So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
+  So `least_load` can be a canary behind `cache_aware`.
 
-- On a `single` binding it can read a hash ring by a place of its own.
+- Where both profiles read cached blocks and the canary's would be named other rows, the validator refuses it at `canary.profile`.
+  The refusal says that the profile reads affinity rows another way than its binding's profile.
+
+- The first exception: on a `single` binding it can read cached-block rows of its own behind a profile that reads none.
+  So `cache_aware` can be a canary behind `least_load`, `round_robin` or `random`.
+
+- A request such a canary takes is named the workers that hold its prompt, and its send is recorded for the next request.
+  A request it leaves is decided by the binding's profile: it is named no holder, and nothing is recorded of where its prompt went.
+
+- So under the record of sent prefixes the canary profile learns only of the sends it decided.
+  It learns of every other prompt from the workers' cache events alone.
+
+- A canary by `percent` so reads a colder table than the same profile reads as the binding's own.
+  Read its cache figures as a canary's, not as the figures the profile would have with every request.
+
+- Such a canary stands beside no `shadow`.
+  The validator refuses it at `canary.profile` where its binding names one, and where another binding of the same model keeps the sent-prefix record for its shadow alone.
+
+- Where an SMG gateway lends the place its trees or its placement map, the canary profile's stages say how those are read.
+  A request the canary takes is looked up and stored there, and a request it leaves is neither.
+
+- The second exception: on a `single` binding it can read a hash ring by a place of its own.
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
@@ -2478,7 +2499,7 @@ It decides over what the binding's own profile is handed:
 - A profile with a plugin stage is named no rows.
   Where a stage of it reads cached blocks, it is handed the column whole.
 
-- So beside a profile that is named rows it reads rows of its own, and the validator refuses it.
+- So beside a profile that is named rows it would read them another way, and the validator refuses it.
   A copy of `cache_aware`'s stages with one plugin stage cannot be a canary behind `cache_aware`.
 
 - A canary profile with a plugin stage and no stage that reads cached blocks is taken there.
@@ -2611,7 +2632,10 @@ The validator refuses each of these by its own path:
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
-| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows of its own. |
+| `canary.profile` | A profile that reads cached-block rows another way than the binding's profile, as "What a canary profile reads" tells above. |
+| `canary.profiles.<side>` | A profile with cached-block rows of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
+| `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profiles.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
 | `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
@@ -2627,6 +2651,9 @@ The validator refuses each of these by its own path:
 
 - The engine over worker lists draws and decides a canary.
   `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.
+
+- Where a canary profile alone reads cached blocks, a host that decides by `Engine::decide` names no rows.
+  `Engine::affinity_rows_cap` answers the canary profile's cap there, and the lookup `overlap::decide` names no holder.
 
 - No series has a label for a canary: an SMG gateway counts a canary profile's selections as any other profile's, by [The selection's policy label](metrics.md#the-selections-policy-label).
 

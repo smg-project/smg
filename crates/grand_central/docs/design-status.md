@@ -100,7 +100,9 @@ The record writer and its tests are 3,354 more.
   where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
-  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
+  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that reads affinity rows another way than its binding's profile;
+  the canary profile of a binding of one profile may read affinity rows of its own behind an own profile that reads none: the place's holders are then the canary profile's (`Canary::holds_alone`), a request the canary takes is named its holders and its send is kept, and a request it leaves is named none and writes no record;
+  such rows stay refused by the canary's path on a pair's side, in a document that matches by a fact of the request and beside a shadow;
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
   such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, under a lender whose requests a maker of its own makes, and under a controller
 

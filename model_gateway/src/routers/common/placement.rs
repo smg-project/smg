@@ -4519,6 +4519,10 @@ mod vetoed_sides;
 pub(crate) mod tests;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/canary_holders.rs"]
+mod canary_holders;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/decode_profile.rs"]
 mod decode_profile;
 

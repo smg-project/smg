@@ -303,9 +303,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The canary may name a profile for the encode side too (`canary.profiles.encode`): it places each item of a request the canary takes, and the binding's own encode profile places every other request's items.
   A canary stands beside a `shadow` on its binding.
   A canary stands in a document that matches on a fact of the request, on a binding of each plan: a request is asked the canary of the binding it takes.
+  A `single` binding's canary takes a profile that reads cached blocks behind a profile that reads none, as `cache_aware` behind `least_load`.
+  A request the canary takes is then named the workers that hold its prompt, and every other request is named none.
 
-- A canary profile that would read cached-block rows of its own.
+- A canary profile that reads cached-block rows another way than its binding's profile.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
+
+- A canary profile with cached-block rows of its own, on a side of a `pd-pair` or an `epd` binding.
+  So is one in a document that matches on a fact of the request, and one beside a `shadow`.
+  The validator refuses each by the canary's path.
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.

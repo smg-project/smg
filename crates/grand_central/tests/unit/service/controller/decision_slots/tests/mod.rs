@@ -84,6 +84,7 @@ impl DecisionSlots {
 pub(crate) mod admitted;
 #[path = "deciders/busy.rs"]
 mod busy;
+mod canary_holders;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;
