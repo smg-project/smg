@@ -30,13 +30,13 @@
 //! bound holds seven such pairs; at eight runtime threads the steady state
 //! is the in-flight count's worth of them.
 //!
-//! Four producers take their short buffers from the pool too: a decoded JPEG
-//! or PNG frame and a pooled resize's output (`take_kept`) and a processor's
-//! batch of two or more images' bytes (`take_kept_plain`) under [`SMALLEST`]
-//! are served from the lowest class, where a zeroed allocation handed the
-//! 192 KiB frame of a 256x256 image 48 fresh pages in every request. Such a
-//! buffer holds the class's 256 KiB of capacity while its request runs; the
-//! pages past its length stay untouched.
+//! Five producers take their short buffers from the pool too: a decoded JPEG,
+//! PNG or WebP frame and a pooled resize's output (`take_kept`) and a
+//! processor's batch of two or more images' bytes (`take_kept_plain`) under
+//! [`SMALLEST`] are served from the lowest class, where a zeroed allocation
+//! handed the 192 KiB frame of a 256x256 image 48 fresh pages in every
+//! request. Such a buffer holds the class's 256 KiB of capacity while its
+//! request runs; the pages past its length stay untouched.
 //! The lowest class counts its idle buffers on their own, 256 of them at
 //! most, so the short buffers of a burst take no room in the bound from the
 //! longer buffers.
@@ -74,7 +74,7 @@ use image::DynamicImage;
 use crate::vision::scratch;
 
 /// The shortest buffer the pool serves. A shorter one is allocated as before,
-/// except a decoded JPEG or PNG frame, a pooled resize's output and a
+/// except a decoded JPEG, PNG or WebP frame, a pooled resize's output and a
 /// processor's batch of two or more images' bytes, which this lowest class
 /// serves and keeps.
 /// The smallest image wire a processor emits per request, a single 336x336
@@ -158,8 +158,8 @@ fn class_capacity(len: usize) -> Option<usize> {
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain. A decoded JPEG or PNG
-/// frame, a pooled resize's output or a processor's batch of two or more
+/// The capacity a buffer of `len` bytes will retain. A decoded JPEG, PNG or
+/// WebP frame, a pooled resize's output or a processor's batch of two or more
 /// images' bytes under [`SMALLEST`] is the exception: it retains
 /// [`SMALLEST`].
 pub fn allocation_capacity(len: usize) -> usize {
