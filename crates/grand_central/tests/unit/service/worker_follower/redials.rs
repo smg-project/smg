@@ -49,7 +49,7 @@ use crate::{
     service::{
         client::Link,
         proto,
-        protocol::PRINCIPAL_ENTRY,
+        protocol::{PRINCIPAL_ENTRY, WATCH_LEAD_LOST},
         worker_follower::{
             part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY,
             MAX_RETRY, QUICK_FOR, QUICK_RETRY,
@@ -266,6 +266,43 @@ fn names_nobody() -> proto::ControllerFrame {
     }
 }
 
+/// What a replica played by hand answers a watch, by the watch's turn.
+type Watch = fn(usize) -> axum::response::Response;
+
+/// A replica's watches where a case says nothing of them. The first brings
+/// the watcher to a place: the wait starts again at its first length
+/// there. Each later one tells nothing and stays open.
+fn first_places(watch: usize) -> axum::response::Response {
+    match watch {
+        0 => grpc([snapshot(7, true)], ""),
+        _ => quiet(),
+    }
+}
+
+/// A watch that its replica takes and ends by its word that it no longer
+/// leads under the watch's term: no event, then the controller's `ABORTED`
+/// in the controller's own words. A leader whose fence closed ends each
+/// watch so, and its sessions stand.
+fn leads_no_longer() -> axum::response::Response {
+    use std::convert::Infallible;
+
+    use http_body::Frame;
+
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("grpc-status", http::HeaderValue::from_static("10"));
+    let words = http::HeaderValue::from_static(WATCH_LEAD_LOST);
+    trailers.insert("grpc-message", words);
+    let frames = [
+        Ok::<_, Infallible>(Frame::data(framed::<proto::WorkerEvent>([]))),
+        Ok(Frame::trailers(trailers)),
+    ];
+    let body = http_body_util::StreamBody::new(tokio_stream::iter(frames));
+    axum::response::Response::builder()
+        .header("content-type", "application/grpc")
+        .body(axum::body::Body::new(body))
+        .unwrap()
+}
+
 /// A replica played by hand that stamps each dial: it accepts every
 /// connection itself and does with it what its script says of that turn.
 ///
@@ -282,6 +319,8 @@ struct Replica {
     names: mpsc::UnboundedReceiver<(String, Instant)>,
     /// Each session's frames, as it opens.
     sessions: mpsc::UnboundedReceiver<Frames>,
+    /// The instant of each watch the replica was asked, in order.
+    watches: mpsc::UnboundedReceiver<Instant>,
     _served: Served,
 }
 
@@ -289,7 +328,12 @@ impl Replica {
     /// Serves until it is dropped. `dial` says what each dial meets, by
     /// its turn.
     async fn start(dial: fn(usize) -> Dial) -> Self {
-        Self::taking(dial, None).await
+        Self::taking(dial, first_places, None).await
+    }
+
+    /// As [`Self::start`], and `watch` says what each watch is answered.
+    async fn watched(dial: fn(usize) -> Dial, watch: Watch) -> Self {
+        Self::taking(dial, watch, None).await
     }
 
     /// As [`Self::start`], but handed its connections late: it takes one
@@ -305,17 +349,22 @@ impl Replica {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        Self::taking(dial, Some(word)).await
+        Self::taking(dial, first_places, Some(word)).await
     }
 
     /// A replica that takes each connection as it comes, or one at each
-    /// `word` where it has one.
-    async fn taking(dial: fn(usize) -> Dial, mut word: Option<mpsc::Receiver<()>>) -> Self {
+    /// `word` where it has one. `watch` answers each watch, by its turn.
+    async fn taking(
+        dial: fn(usize) -> Dial,
+        watch: Watch,
+        mut word: Option<mpsc::Receiver<()>>,
+    ) -> Self {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let (stamped, dials) = mpsc::unbounded_channel();
         let (named, names) = mpsc::unbounded_channel();
         let (opened, sessions) = mpsc::unbounded_channel();
+        let (asked, asks) = mpsc::unbounded_channel();
         let (accepted, incoming) = mpsc::unbounded_channel();
         // What the hello of each connection the server holds is answered,
         // in the order of the accepts: a keeper dials one at a time.
@@ -363,7 +412,7 @@ impl Replica {
         });
         let watches = Arc::new(AtomicUsize::new(0));
         let routes = Router::new().fallback(move |request: HttpRequest| {
-            let (named, opened) = (named.clone(), opened.clone());
+            let (named, opened, asked) = (named.clone(), opened.clone(), asked.clone());
             let (answers, watches) = (Arc::clone(&answers), Arc::clone(&watches));
             async move {
                 let path = request.uri().path();
@@ -390,12 +439,8 @@ impl Replica {
                     return grpc::<proto::DecideAnswer>([], "");
                 }
                 assert!(path.ends_with("/WatchWorkers"));
-                // The first watch brings the watcher to a place: the wait
-                // starts again at its first length there.
-                match watches.fetch_add(1, Relaxed) {
-                    0 => grpc([snapshot(7, true)], ""),
-                    _ => quiet(),
-                }
+                let _ = asked.send(Instant::now());
+                watch(watches.fetch_add(1, Relaxed))
             }
         });
         served.spawn(
@@ -408,6 +453,7 @@ impl Replica {
             dials,
             names,
             sessions,
+            watches: asks,
             _served: served,
         }
     }
@@ -433,6 +479,14 @@ impl Replica {
         time::timeout(LONG, self.sessions.recv())
             .await
             .expect("a session opens in time")
+            .expect("the replica serves")
+    }
+
+    /// The instant of the next watch the replica was asked.
+    async fn watch(&mut self) -> Instant {
+        time::timeout(LONG, self.watches.recv())
+            .await
+            .expect("a watch comes in time")
             .expect("the replica serves")
     }
 }
@@ -681,4 +735,112 @@ fn a_session_that_ends_at_once_starts_no_quick_time() {
     let behind = at(115) + QUICK_FOR;
     let doubling = [0, 2, 6].map(|later| waits.next(behind + Duration::from_secs(later)));
     assert_eq!(doubling, [2, 4, 5].map(Duration::from_secs));
+}
+
+/// The dials that reach no replica ahead of the welcome, in the cases of a
+/// watch that its controller ends: by then the quick time of the keeper's
+/// start is long over, and its wait stands at five seconds.
+const AWAY: usize = 40;
+
+/// A keeper of the cases' gateway at `replica`, which stays away for
+/// [`AWAY`] dials and then welcomes it: the keeper, as its session opens.
+/// The wait ahead of the welcome is the doubling's longest.
+async fn welcomed_behind_an_absence(hearing: &Hearing, replica: &mut Replica) -> LinkKeeper {
+    let keeper = hearing.keeping(settings(replica.address));
+    let mut dials = Vec::new();
+    for _ in 0..=AWAY {
+        dials.push(replica.dial().await);
+    }
+    let last = dials[AWAY] - dials[AWAY - 1];
+    assert_eq!(last, MAX_RETRY, "the wait ahead of the welcome");
+    keeper
+}
+
+/// A controller that starts again and then leads nobody for a moment. It
+/// welcomes the keeper behind a long absence, takes its watch, and ends
+/// that watch by its word that it no longer leads. The session stands, and
+/// the keeper's wait stood at five seconds. The keeper asks again a second
+/// and the gateway's part behind that word all the same, on the same
+/// session, and reads the list there.
+#[tokio::test(start_paused = true)]
+async fn a_watch_ended_by_a_controller_that_no_longer_leads_is_asked_again_a_second_behind() {
+    let hearing = Hearing::start();
+    let mut replica = Replica::watched(
+        |turn| {
+            if turn < AWAY {
+                Dial::Dead
+            } else {
+                Dial::Welcomes
+            }
+        },
+        |watch| match watch {
+            0 => leads_no_longer(),
+            1 => grpc([snapshot(7, true)], ""),
+            _ => quiet(),
+        },
+    )
+    .await;
+    let keeper = welcomed_behind_an_absence(&hearing, &mut replica).await;
+    let word = replica.watch().await;
+    let read = replica.watch().await.duration_since(word);
+    assert_eq!(
+        read,
+        QUICK_RETRY + part_of("test-gateway"),
+        "a second and the gateway's part behind the word"
+    );
+    settled(&keeper).await;
+    let _welcomed = replica.session().await;
+    assert!(replica.sessions.try_recv().is_err(), "one session alone");
+    keeper.stop().await;
+}
+
+/// How often a keeper asks while nobody leads. Its controller ends the
+/// watch by its word that it no longer leads, and refuses each watch
+/// behind it. The first ask comes a second and the gateway's part behind
+/// the word. For 30 seconds from the word each later ask comes a second
+/// behind the one before, and the waits that begin behind them are two,
+/// four, five and five seconds: no ask comes sooner than a second behind
+/// the one before it, and the session stands throughout.
+#[tokio::test(start_paused = true)]
+async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
+    let hearing = Hearing::start();
+    let mut replica = Replica::watched(
+        |turn| {
+            if turn < AWAY {
+                Dial::Dead
+            } else {
+                Dial::Welcomes
+            }
+        },
+        |watch| match watch {
+            0 => leads_no_longer(),
+            // A watch refused while nobody leads.
+            _ => grpc::<proto::WorkerEvent>([], "14"),
+        },
+    )
+    .await;
+    let keeper = welcomed_behind_an_absence(&hearing, &mut replica).await;
+    let word = replica.watch().await;
+    let mut asks = vec![Duration::ZERO];
+    // Every ask inside the 30 seconds, the first one behind them, and the
+    // four behind that one.
+    let mut later = 0;
+    while later < 5 {
+        let ask = replica.watch().await.duration_since(word);
+        later += usize::from(ask >= QUICK_FOR);
+        asks.push(ask);
+    }
+    let waits: Vec<_> = asks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let quick = waits.len() - 4;
+    assert_eq!(waits[0], QUICK_RETRY + part_of("test-gateway"));
+    assert!(quick > 28, "{quick} waits began inside the 30 seconds");
+    assert!(
+        waits[1..quick].iter().all(|wait| *wait == QUICK_RETRY),
+        "{waits:?}"
+    );
+    let seconds = [2, 4, 5, 5].map(Duration::from_secs);
+    assert_eq!(waits[quick..], seconds, "behind the 30 seconds");
+    let _welcomed = replica.session().await;
+    assert!(replica.sessions.try_recv().is_err(), "one session alone");
+    keeper.stop().await;
 }

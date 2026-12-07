@@ -121,6 +121,7 @@ use crate::{
     service::{
         elector::Fence,
         proto,
+        protocol::WATCH_LEAD_LOST,
         replication::{Entry, Event, Log, LogPositionLost, ReadStamp},
     },
     store::{GatewayId, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -1034,7 +1035,7 @@ impl Watching {
             // the serve is over.
             if self.left() || !self.source.stands() {
                 let why = match self.source.term {
-                    Some(_) => "this replica no longer leads under the watch's term",
+                    Some(_) => WATCH_LEAD_LOST,
                     None => "this replica is stopping",
                 };
                 return self.last(Err(Status::aborted(why)));
