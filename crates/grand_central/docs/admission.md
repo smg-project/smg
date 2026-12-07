@@ -1440,7 +1440,7 @@ Log lines come at an edge, and none at a request:
 
 - **What a held band's request pays**, counted.
   Under `count-only` at the whole `share`: 110.7 to 111.8 instructions more than a request outside the held bands, and a pair 158.1 to 173.0.
-  With its booking kept under `enforce`: 677.3 to 681.3 more than that, and a pair 1043.9 to 1053.4.
+  With its booking kept under `enforce`: 677.3 to 681.3 more than that, and a pair 1058.5 to 1061.0.
 
 - **At a `share` under 1 a booking reads the host's own sends in what the workers hold**: about seven instructions a booking.
   Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
