@@ -9,7 +9,7 @@ use serde_path_to_error::Segment;
 use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
 
 /// The largest document a source hands over, in bytes: 128 KiB. What sets
-/// the bound is what an apply may hold beside the document, 64 MiB: the
+/// the bound is what an apply may hold beside the document, 70 MiB: the
 /// budget of one apply in a controller whose container is a few hundred
 /// mebibytes. By run a YAML document of this size holds under 56 MiB.
 /// An apply runs one at a time, and a dry run one at a time
