@@ -31,7 +31,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 
 Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
 Built too: that term on a `pd-pair` binding's two load limits, in a host's own process.
-Built too: a queue's word `order`, with its orders `fifo` and `first-fit`.
+Built too: a queue's word `order`, with its orders `fifo`, `first-fit` and `best-fit`.
 Built too: the block `scheduler`, which states the hold's words beside `rate_limits` and `load_limits`.
 No build has the rest, and this page removes, renames and changes no flag.
 
@@ -324,7 +324,7 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 | 3 | The place of a binding's naming of holders: ahead of the load limits, for a held band's request on such a load limit. | Yes: decision 48. |
 | 4 | A fact of the request that the engine takes itself: its estimated uncached tokens. No rule of a profile reads it. | Yes: decision 50. |
 | 5 | A field of a match, `match.uncached_tokens`: a range from `min` to `max`. | Yes, and built first: decision 51. |
-| 6 | One criterion of fit for every order, and a meaning for `best-fit`. | Yes: decisions 52 and 53. The criterion is built with `first-fit`, and `best-fit` is defined and not built. |
+| 6 | One criterion of fit for every order, and a meaning for `best-fit`. | Yes: decisions 52 and 53. The criterion is built with `first-fit`, and `best-fit` is built on it. |
 | 7 | Two words of a spec in the place of two: [A word for lines](#a-word-for-lines). | Yes, in one piece: decisions 54 and 55. |
 | 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes or fewer, written or left to the default. | Yes: decision 56. |
 | 9 | No flag, no series, no field of the wire and no protocol number. The size and the match change no spec that main takes. | |
@@ -620,7 +620,7 @@ This section is a host's own process.
 
 - **Order.**
   Among a model's tickets the higher band goes first, then the earlier arrival.
-  No ticket passes the one ahead of it, but for a starved ticket and under an entry that says `first-fit`.
+  No ticket passes the one ahead of it, but for a starved ticket and under an order other than `fifo`.
   [A scheduler by band](#a-scheduler-by-band) has the ageing, and [The order inside a band](#the-order-inside-a-band) the orders.
 
 - **Room.**
@@ -867,8 +867,8 @@ The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and 
 ## The order inside a band
 
 **One word, a queue's `order`, says which ticket of a band goes next.**
-Built: the word in a queue of `scheduler.queues`, with `fifo` and `first-fit`, as far as [Build order](#build-order) says.
-Proposed and not built: `best-fit`, `smallest-first` and `tenant-fair`, which the validator refuses by name.
+Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit` and `best-fit`, as far as [Build order](#build-order) says.
+Proposed and not built: `smallest-first` and `tenant-fair`, which the validator refuses by name.
 
 Bands stay strict among themselves, but for a starved ticket.
 The word stands in a queue of `scheduler.queues`, beside the threshold that it needs, and its default is `fifo`.
@@ -878,7 +878,7 @@ Decisions 35, 36, 52 and 53 are this section's.
 |---|---|---|---|---|---|
 | `fifo` | The earliest. No ticket passes it. | The order of arrival. | One look a turn. | A large first ticket holds back small ones that would fit. | Built: it is the hold's order, and the default. |
 | `first-fit` | The earliest candidate. | Each ticket's part, which a ticket keeps. | The band's first 32 tickets, one look each: where an order is woken and its first ticket does not fit, and behind a filing that would fit. | Small tickets pass a large one until it has waited its entry's threshold. | Built. |
-| `best-fit` | The candidate that leaves the least room on the measure load limit. | The same parts, and each load limit's room. | The same 32 tickets, each read whole: about 200 steps a turn at the worst. | Large tickets go first: the wait at the head that `first-fit` ends. | Defined below. List alone. |
+| `best-fit` | The candidate that leaves the least room on the measure load limit. Behind its pass, the band's earliest ticket where it fits. | The same parts, and each load limit's room. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
 | `smallest-first` | The one with the fewest prompt tokens. | A ticket's tokens. | An ordered queue: one insert a ticket. | Large prompts starve. A prompt's size is not its work: nobody knows the output's. | List alone. |
 | `tenant-fair` | Tenants by turns, each tenant's earliest. | Each ticket's tenant, which its host must state. | A ring of the tenants that wait: one step a turn. | One tenant can still fill the queue, so it needs a size by tenant too. | List alone. |
 
@@ -886,6 +886,9 @@ Decisions 35, 36, 52 and 53 are this section's.
 A ticket is a *candidate* where its part fits every load limit of its admission now, each load limit by its own size, under its band's ceiling.
 The reach is the band's first 32 tickets, and no ticket passes a starved one.
 `fifo` asks it of the first ticket alone, and `first-fit` takes the earliest candidate.
+
+Under `best-fit` the order's pass goes first at every turn.
+Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
 
 **`first-fit`, as built.**
 
@@ -905,26 +908,34 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
 - **A ticket that passes ends as `turn`.**
   No series and no field of the wire tells a pass.
 
-**`best-fit`, defined.**
+**`best-fit`, as built.**
 
-- It takes the candidate whose part leaves the least room on the *measure load limit*.
+- It takes the candidate whose part leaves the least room on the *measure load limit*, at every turn of its band.
   A tie goes to the earliest.
+
+- Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
 
 - The measure load limit is the tightest load limit at that turn: the one whose room is the smallest share of its band's ceiling.
   Only a load limit that sizes a request can be the measure, and a tie goes to the first listed.
+  It is read once a turn.
 
 - On that load limit it computes the room less the ticket's part.
   The smallest result wins, and the fit test keeps it at zero or more.
+  A part over the whole ceiling leaves zero.
 
-- Its cost, where room opens: four compares at most to find the measure, then each of the 32 tickets read whole.
-  A ticket takes four compares to fit, one subtraction and one compare: about 200 steps a turn at the worst.
+- A pass chooses again at each turn, among the band's first 32 tickets as they then stand.
+  A ticket whose booking lost its room is passed for the rest of the pass.
+  The pass ends at the first choice with no candidate, or once 32 bookings were lost.
+
+- Its cost, where room opens: one read of the measure, then each of the 32 tickets' parts set against it.
+  Only a ticket that can fit on the measure and would leave less than the choice so far gets a look: 32 looks a turn at the most.
 
 - Two other measures were weighed.
   The first load limit listed packs by a load limit that may not be the tight one.
   A word on the entry that names the load limit is a new word for a rare need.
 
 - On a prefill pool it sends the largest work first, which is the wait at the head that `first-fit` ends.
-  Room left unused at a turn while tickets wait would call for it, and its build is the same walk with another choice.
+  It is `first-fit`'s walk with another choice, at every turn of its band: the first ticket is one candidate among the reach's.
 
 - **Every order but `fifo` needs ageing.**
   The validator refuses one in a band with no `starvation_threshold_ms`.
@@ -935,7 +946,7 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
   A request that arrives passes no waiting ticket of its band: it takes a ticket, and the order may then choose it.
 
 - **Listed alone** means that the word refuses the name until a build has it.
-  The counts by band and the wait's series say when one is needed.
+  The counts by band and the wait's series say which order a band needs.
   The gateway's scheduler builds first come, first served alone, in a form that a fair order by tenant can later replace.
 
 ## One fact, three readers
@@ -1606,6 +1617,17 @@ Log lines come at an edge, and none at a request:
   A turn under an entry that ages pays 3 in the pass of the starved tickets, and a filing reads 1 fewer.
   Main's six cells read level.
 
+- **`best-fit`, as built.**
+  A turn reads the measure once, 135 instructions, and a look reads 124.
+  Under the word a ticket's issue reads level with first-fit's, and its turn pays 944 instructions more than first-fit's.
+
+- **Under `best-fit` an order that stops at a full load limit pays 283 fewer than first-fit's**: the measure says that the ticket cannot fit, and no look is taken.
+
+- **The worst pass under `best-fit` loses 32 bookings**: 32 reads of the measure and 528 looks, about 70,000 instructions by those figures.
+  No cell counts it.
+
+- **A spec without `best-fit` reads level**: main's six cells, and the cells of `fifo` and of `first-fit`, move by 38 instructions at the most.
+
 - **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
 
 - **A tenant's highest band, as built.**
@@ -1775,6 +1797,8 @@ The cells to count, head against parent:
 - A band's ageing and its order: `--bands 2` lists an entry that ages for the requests' band, and `--bands 3` one that says `first-fit` too.
   `--admission enforced-stopped` times an order that is woken at a full load limit and stops at its first ticket.
 
+- Any other order: `--order W` lists an entry that says the order `W` and ages, so `--order first-fit` is `--bands 3`.
+
 - A band's reserve: `--reserve 1` puts the requests' band under an entry's reserve, and `--reserve 2` above every reserve, under an `--admission` that holds that band.
 
 - Piece 5 of the build order changes the gateway's routes.
@@ -1930,8 +1954,8 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     Recommended: yes, with `fifo` as its default.
 
 36. The orders that are built.
-    Recommended: `fifo`, then `first-fit` with a reach of 32 tickets.
-    `best-fit`, `smallest-first` and `tenant-fair` are listed, and the word refuses each until evidence asks for it.
+    Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
+    The word refuses `smallest-first` and `tenant-fair` each until its build lands.
     Every order but `fifo` requires a threshold.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
@@ -1973,8 +1997,8 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes.
 
 53. The meaning of `best-fit`: the candidate that leaves the least room on the tightest load limit that sizes a request.
-    Recommended: define it so, and do not build it yet.
-    The value `best-fit` of `order` stays refused until evidence asks for it, as decision 36 says.
+    Recommended: define it so, and build it.
+    The value `best-fit` of `order` is built, in a queue that states a threshold, as decision 36 says.
 
 54. The word in the place of `lines`.
     Recommended: the first candidate of [A word for lines](#a-word-for-lines).
@@ -2058,7 +2082,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
 9. **`first-fit`**, behind the ageing of piece 8.
 
-   Built, in the same engine: a queue's word `order`, with `fifo` and `first-fit`.
+   Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit` and `best-fit`.
+   Proposed and not built: `smallest-first` and `tenant-fair`, each a piece of its own in that engine.
    No case of the gateway reads the word yet, and none asks a controller with it.
 
 10. **The flags' road**, row by row as each is decided.
@@ -2128,7 +2153,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
   [A note](#where-a-rate-limit-fits) says where it fits.
   Its design is a page of its own, and the gateway's own limiter stays.
 
-- An order among bands other than strict with ageing, and the three orders that [The order inside a band](#the-order-inside-a-band) lists alone.
+- An order among bands other than strict with ageing.
 
 - A second pool for a request that its first has no room for, and a share of an idle pool lent to another kind of request.
   [Two labelled pools](#two-labelled-pools) says what a later page must lift.

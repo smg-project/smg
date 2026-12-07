@@ -209,9 +209,11 @@ A queue can also state `starvation_threshold_ms`: the age at which its first wai
 Where room opens, a starved request that fits goes ahead of every higher band, and ahead of a request that arrives.
 A queue that states no threshold does not age.
 
-A queue's `order` says which waiting request of a band goes next: `fifo`, the default, or `first-fit`, which needs the queue's `starvation_threshold_ms`.
+A queue's `order` says which waiting request of a band goes next: `fifo`, the default, or `first-fit` or `best-fit`, each of which needs the queue's `starvation_threshold_ms`.
 Under `first-fit`, where the first held request does not fit, the earliest of its band's first 32 that fits goes, then the next, while room lasts.
-No request passes one that has waited the queue's threshold, and no request of a lower band passes this way.
+Under `best-fit`, whenever room opens, the one of its band's first 32 that fits and fills the tightest load limit best goes, then the next.
+
+Under every order, no request passes one that has waited the queue's threshold, and no request of a lower band passes this way.
 A request that arrives takes its place behind the waiting requests of its band, and the order may then choose it.
 [Admissions](policy-spec.md#admissions) has a queue's fields and rules.
 

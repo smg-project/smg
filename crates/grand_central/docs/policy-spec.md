@@ -474,6 +474,7 @@ No reserve holds such a ticket back: it is tried against each load limit's whole
 
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
+Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -531,7 +532,7 @@ admissions:                          # at most 16
           timeout_ms:                # required; the longest that a ticket of the queue waits
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
-          order: fifo                # fifo | first-fit; first-fit needs starvation_threshold_ms
+          order: fifo                # fifo | first-fit | best-fit; each but fifo needs starvation_threshold_ms
 ```
 
 | Field | What it holds | Default |
@@ -582,7 +583,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` in a queue that ages. | `fifo` |
+| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` or `best-fit` in a queue that ages. | `fifo` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -664,13 +665,22 @@ A queue states what the scheduler keeps for a range of bands:
 - Under `order: first-fit` a band's turn reads on where its first ticket does not fit.
   It reads the band's first 32 tickets at the most, and each one that fits takes its turn.
 
+- Under `order: best-fit` every turn of a band reads its first 32 tickets again.
+  Of those that fit, the one whose part leaves the least room on the tightest load limit goes.
+  A tie goes to the earliest.
+
+- The tightest load limit is the one whose room is the smallest share of its band's ceiling.
+  Only a load limit that names a `sent.` term can be it, and a tie goes to the first listed.
+
+- Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
+
 - No ticket passes one that waited the queue's `starvation_threshold_ms`: past that age the band is `fifo` again.
-  So a queue that says `first-fit` states a threshold, and the validator refuses one that states none.
+  So a queue that says `first-fit` or `best-fit` states a threshold, and the validator refuses one that states none.
 
 - Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
   A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
 
-- `order` lists `best-fit`, `smallest-first` and `tenant-fair` too.
+- `order` lists `smallest-first` and `tenant-fair` too.
   The validator refuses each by its name until a build has it.
 
 - A limit states one amount at least, of the five.

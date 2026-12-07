@@ -274,10 +274,10 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
 }
 
 /// A queue states the order of its bands' waiting tickets. `fifo` is the
-/// default, and a queue may write it with no other word. `first-fit` lets
-/// a ticket pass an earlier one, so it is taken only beside the queue's
-/// threshold. The document writes the word back as it was written, and a
-/// queue that states none writes none.
+/// default, and a queue may write it with no other word. `first-fit` and
+/// `best-fit` let a ticket pass an earlier one, so each is taken only
+/// beside the queue's threshold. The document writes the word back as it
+/// was written, and a queue that states none writes none.
 #[test]
 fn a_queues_order_but_fifo_needs_its_threshold() {
     let ordered = |order: &str, starves: Option<u32>| {
@@ -293,28 +293,34 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
     assert_eq!(listed(&plain)[0].order, Some(QueueOrder::Fifo));
     assert!(ordered("fifo", Some(500)).validate().is_ok());
 
-    let fitted = ordered("first-fit", Some(500));
-    assert!(fitted.validate().is_ok());
-    assert_eq!(listed(&fitted)[0].order, Some(QueueOrder::FirstFit));
-    assert_eq!(written(&fitted)[0]["order"], "first-fit");
+    let passing = [
+        ("first-fit", QueueOrder::FirstFit),
+        ("best-fit", QueueOrder::BestFit),
+    ];
+    for (word, order) in passing {
+        let stated = ordered(word, Some(500));
+        assert!(stated.validate().is_ok(), "{word}");
+        assert_eq!(listed(&stated)[0].order, Some(order));
+        assert_eq!(written(&stated)[0]["order"], word);
 
-    let unaged = ordered("first-fit", None);
-    assert_eq!(refused_field(&unaged), bad(path, "first-fit"));
-    let words = refusal(&unaged).to_string();
-    assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+        let unaged = ordered(word, None);
+        assert_eq!(refused_field(&unaged), bad(path, word));
+        let words = refusal(&unaged).to_string();
+        assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+    }
 
     let unordered = queues(json!([queue(json!({ "min": 0, "max": 0 }))]));
     assert_eq!(listed(&unordered)[0].order, None);
     assert!(written(&unordered)[0].get("order").is_none());
 }
 
-/// Three orders are listed and not built. The reader takes each word, and
+/// Two orders are listed and not built. The reader takes each word, and
 /// the validator refuses it in words that name it, beside a threshold or
 /// with none. A word that is no order at all is the reader's refusal.
 #[test]
 fn an_order_that_no_build_has_is_refused_by_its_name() {
     let path = "admissions.held.scheduler.queues[0].order";
-    for order in ["best-fit", "smallest-first", "tenant-fair"] {
+    for order in ["smallest-first", "tenant-fair"] {
         for starves in [None, Some(500)] {
             let mut words = json!({ "order": order });
             if let Some(starves) = starves {

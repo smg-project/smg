@@ -292,10 +292,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
-- A queue's order other than `fifo` and `first-fit`: `order` in a queue of an admission's `scheduler`.
-  The spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
-  Every host that holds requests runs `first-fit`, in a queue that states a `starvation_threshold_ms`.
-  The policy spec has [the two built orders](docs/policy-spec.md#admissions).
+- A queue's order other than `fifo`, `first-fit` and `best-fit`: `order` in a queue of an admission's `scheduler`.
+  The spec lists `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
+  Every host that holds requests runs `first-fit` and `best-fit`, each in a queue that states a `starvation_threshold_ms`.
+  The policy spec has [the built orders](docs/policy-spec.md#admissions).
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
