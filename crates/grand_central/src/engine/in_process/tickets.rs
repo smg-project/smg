@@ -602,13 +602,6 @@ impl Turned {
         self.wake.notify_one();
     }
 
-    /// Lists the number `id` at this instant: the way of a session's
-    /// case, for a number that stands for no ticket on file.
-    #[cfg(all(test, feature = "controller"))]
-    pub(crate) fn tell(&self, id: u64) {
-        self.list((Instant::now(), Reverse(0), id));
-    }
-
     /// Ends where a turn was listed since the last wait ended.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) async fn told(&self) {
@@ -633,13 +626,6 @@ impl Turned {
         }
         let taken = std::mem::take(&mut *listed);
         Some(taken.into_iter().map(|(.., id)| id).collect())
-    }
-
-    /// [`Self::take_unless`] with no word asked: a case's read of the
-    /// list.
-    #[cfg(test)]
-    pub(crate) fn take(&self) -> Vec<u64> {
-        self.take_unless(|| false).unwrap_or_default()
     }
 
     /// Lists each turn of `standing` that is not listed, in its place
