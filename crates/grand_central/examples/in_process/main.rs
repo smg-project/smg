@@ -33,6 +33,10 @@
 //! 8. A policy that sends a prompt to the worker that holds its beginning.
 //!    Each request states its prompt. The program lends its own token tree of
 //!    the prompts it sent, and keeps that tree itself.
+//! 9. A custom sub-millisecond external KV prefix cache mirror attached to
+//!    `WorkerData`. It routes warm prefixes via `match.uncached_tokens` and
+//!    self-heals stale entries from `RequestEnd::note_cached_tokens` with zero
+//!    eviction RPCs.
 //!
 //! `engine_load.rs` is a stage of the program's own, a scorer added in code.
 //! This file shows it once over records made by hand, as a program tests a
@@ -67,6 +71,7 @@ use smg_worker::{
 };
 
 mod engine_load;
+mod external_kv;
 mod program;
 mod ring;
 
@@ -206,6 +211,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     on_one_wire(&asked).await?;
     by_rule(&asked).await?;
     by_tree(&asked).await?;
+    external_kv::by_external_kv().await?;
     own_stage()
 }
 

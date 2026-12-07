@@ -133,6 +133,7 @@ use crate::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
+        external_prefix::{ExternalPrefixCache, ExternalPrefixCaches, SharedExternalCache},
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
@@ -574,14 +575,34 @@ pub trait CacheIndexes: Send + Sync {
         let _ = (model, phase);
         None
     }
+
+    /// Optional shared external KV prefix cache for `model`
+    /// ([`ExternalPrefixCache`]), when the host provides external caches
+    /// through its [`CacheIndexes`] implementation instead of
+    /// [`WorkerData::with_external_caches`](crate::engine::WorkerData::with_external_caches).
+    ///
+    /// Queried when a pool's table is built (which can happen on the routing
+    /// path), never once per request on a warm table. Implementations **must**
+    /// read non-blocking, in-process metadata only and **must never** perform
+    /// network or disk I/O (such as querying a remote catalog).
+    ///
+    /// `None`, the default, means no external cache is attached through this
+    /// trait.
+    fn external_cache(&self, model: &str) -> Option<Arc<dyn ExternalPrefixCache>> {
+        let _ = model;
+        None
+    }
 }
 
 /// What the engine keeps for the affinity stages across decisions: the
-/// host's indexes of cache events, and its own record of the prefixes it
-/// sent, one a model.
+/// host's indexes of cache events, any shared external KV prefix caches,
+/// and its own record of the prefixes it sent, one a model.
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
+    /// Optional shared external KV prefix caches registered at startup
+    /// (`WorkerData::with_external_caches` or `WorkerData::with_external_cache`).
+    external: OnceLock<Arc<dyn ExternalPrefixCaches>>,
     /// The record of sent prefixes of each model, by the id a list's first
     /// worker lists the model under. Locked where a list's table is read, at a
     /// change of membership and at the timer's sweep: never by a decision's naming
@@ -608,6 +629,7 @@ impl fmt::Debug for Affinity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Affinity")
             .field("indexes", &self.indexes.get().is_some())
+            .field("external", &self.external.get().is_some())
             .field("records", &self.records.lock().len())
             .finish()
     }
@@ -622,11 +644,116 @@ impl Affinity {
         drop(self.indexes.set(indexes));
     }
 
+    /// Registers a per-model external KV prefix cache lookup once at startup.
+    /// A later call is ignored.
+    pub fn set_external_caches(&self, caches: Arc<dyn ExternalPrefixCaches>) {
+        drop(self.external.set(caches));
+    }
+
+    /// Registers one shared external KV prefix cache once at startup. A later
+    /// call is ignored.
+    ///
+    /// Intended for single-model hosts or deployments whose models share an
+    /// interchangeable KV namespace (or distinct cache seeds). Multi-model
+    /// hosts with separate KV namespaces must use [`Self::set_external_caches`].
+    pub fn set_external_cache(&self, cache: Arc<dyn ExternalPrefixCache>) {
+        self.set_external_caches(Arc::new(SharedExternalCache(cache)));
+    }
+
+    /// Whether the engine has any external prefix caches or cache indexes
+    /// registered that could report an external hit.
+    #[inline]
+    pub(crate) fn may_have_external(&self) -> bool {
+        self.external.get().is_some() || self.indexes.get().is_some()
+    }
+
     /// The size of one cache block of `model` in tokens, as the host's
-    /// indexes know it: what a prompt of the model is hashed by. `None`
-    /// where they know none, and the document's size serves.
+    /// indexes or external prefix caches know it: what a prompt of the model
+    /// is hashed by. `None` where neither knows a block size, and the
+    /// document's size serves.
     pub fn block_size(&self, model: &str) -> Option<u32> {
-        self.indexes.get()?.block_size(model)
+        self.indexes
+            .get()
+            .and_then(|indexes| indexes.block_size(model))
+            .or_else(|| {
+                self.external
+                    .get()
+                    .and_then(|caches| caches.block_size(model))
+            })
+    }
+
+    /// Resolves the cache block size for `requested` against `worker` without
+    /// allocating:
+    /// 1. If a local [`CacheIndex`] is registered for `registered`, uses
+    ///    [`CacheIndexes::block_size`] for `registered` so token hashing stays
+    ///    aligned with the local index.
+    /// 2. Otherwise checks external-cache sizing — [`ExternalPrefixCaches::block_size`]
+    ///    first, else [`CacheIndexes::block_size`] for keys backed by
+    ///    [`CacheIndexes::external_cache`] — along `Table::read`'s canonical
+    ///    model chain: exact card id -> card alias -> `requested` ->
+    ///    `registered` (never cross-falling back to a different primary card).
+    /// 3. Finally falls back to [`CacheIndexes::block_size`] for `registered`
+    ///    when `registered` is not an external-only cache entry (preserving
+    ///    local-size-only `CacheIndexes` hosts whose `index(registered)` is
+    ///    empty while preventing an external-only primary model's block size
+    ///    from leaking onto a secondary model).
+    pub(super) fn block_size_for(
+        &self,
+        worker: Option<&Arc<dyn Worker>>,
+        requested: &str,
+    ) -> Option<u32> {
+        let registered = worker.map_or(requested, |w| w.model_id());
+        let lent = self.indexes.get();
+        if lent.is_some_and(|indexes| indexes.index(registered).is_some()) {
+            if let Some(size) = lent.and_then(|indexes| indexes.block_size(registered)) {
+                return Some(size);
+            }
+        }
+        let external = self.external.get();
+        if external.is_some() || lent.is_some() {
+            let external_entry = |key: &str| -> Option<Option<u32>> {
+                if let Some(caches) = external.filter(|caches| caches.cache(key).is_some()) {
+                    return Some(caches.block_size(key));
+                }
+                if let Some(indexes) = lent.filter(|indexes| indexes.external_cache(key).is_some())
+                {
+                    return Some(indexes.block_size(key));
+                }
+                None
+            };
+            let selected: Option<Option<u32>> = if let Some(worker) = worker {
+                let mut exact: Option<Option<Option<u32>>> = None;
+                let mut alias: Option<Option<Option<u32>>> = None;
+                worker.any_model(&mut |card| {
+                    if card.id == requested {
+                        exact = Some(external_entry(&card.id));
+                        return true;
+                    }
+                    if alias.is_none() && card.matches(requested) {
+                        alias = Some(external_entry(&card.id));
+                    }
+                    false
+                });
+                if let Some(entry) = exact {
+                    entry
+                } else if let Some(entry) = alias {
+                    entry.or_else(|| external_entry(requested))
+                } else {
+                    external_entry(requested).or_else(|| {
+                        (registered != requested)
+                            .then(|| external_entry(registered))
+                            .flatten()
+                    })
+                }
+            } else {
+                external_entry(requested)
+            };
+            if let Some(size) = selected {
+                return size;
+            }
+        }
+        lent.filter(|indexes| indexes.external_cache(registered).is_none())
+            .and_then(|indexes| indexes.block_size(registered))
     }
 
     /// How many leaves the records were told ([`Self::forget`],
@@ -1469,6 +1596,14 @@ struct Table {
     /// sent prefixes stands, keyed at [`Self::boundaries`]. The host's own
     /// map, kept while the table stands.
     placed: Option<Placed>,
+    /// Optional shared external KV prefix cache for the model, resolved at
+    /// table read time from [`Affinity::external`] or
+    /// [`CacheIndexes::external_cache`].
+    external: Option<Arc<dyn ExternalPrefixCache>>,
+    /// Cached [`ExternalPrefixCache::holds_a_block`] word read at table build
+    /// time so [`Self::stands_by_index`] refreshes immediately on empty/non-empty
+    /// transitions.
+    holds_external: bool,
     /// The document's block size, in tokens: what a tree's match is
     /// counted by for a request its host counted with none
     /// ([`Self::blocks_of`]).
@@ -1658,6 +1793,8 @@ impl Table {
             sent: None,
             sent_text: None,
             placed: None,
+            external: None,
+            holds_external: false,
             block: spec.block_size(),
             by_address: Box::default(),
             by_id: Box::default(),
@@ -1690,15 +1827,15 @@ impl Table {
         // ahead of an alias as the registry reads a name: a list of a model
         // holds workers of different first models. A name no card answers
         // to is the caller's own word, and reads the first model's record.
-        let mut named = None;
+        let mut matched_card = None;
         first.any_model(&mut |card| {
             let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
+            if id || (matched_card.is_none() && card.matches(model)) {
+                matched_card = Some(card.id.clone());
             }
             id
         });
-        let named = named.as_deref().unwrap_or(registered);
+        let named = matched_card.as_deref().unwrap_or(registered);
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
         let record = by.map_or_else(
@@ -1706,6 +1843,34 @@ impl Table {
             |by| by.sent.then_some(by.sent_alone),
         );
         let lent = affinity.indexes.get();
+        let lookup_external = |key: &str| {
+            affinity
+                .external
+                .get()
+                .and_then(|caches| caches.cache(key))
+                .or_else(|| lent.and_then(|indexes| indexes.external_cache(key)))
+        };
+        let external = if let Some(canonical) = matched_card.as_deref() {
+            // A model card matched `model`: use its canonical id first (falling
+            // back to the requested alias if keyed by alias), and never fall
+            // back to a different primary `registered` model on multi-model
+            // workers.
+            lookup_external(canonical).or_else(|| {
+                (model != canonical)
+                    .then(|| lookup_external(model))
+                    .flatten()
+            })
+        } else {
+            // No card matched (for example, a cardless worker or an un-aliased
+            // request name): try `model` before `registered`.
+            lookup_external(model).or_else(|| {
+                (registered != model)
+                    .then(|| lookup_external(registered))
+                    .flatten()
+            })
+        };
+        table.holds_external = external.as_ref().is_some_and(|ext| ext.holds_a_block());
+        table.external = external;
         // Under a hash index the host is asked for its placement map of
         // the place, here and nowhere else, where the profile reads who a
         // prompt was sent to and its rows are named under a cap. It is
@@ -1924,43 +2089,93 @@ impl Table {
     /// first decision that finds the word moved. A table that was handed no
     /// index answers at one test.
     fn stands_by_index(&self) -> bool {
-        let Some(index) = self.index.as_ref() else {
-            return true;
-        };
-        index.holds_a_block() == self.holds
-            && (!self.holds || index.numbers_reused() == self.reused)
+        let index_ok = self.index.as_ref().is_none_or(|index| {
+            index.holds_a_block() == self.holds
+                && (!self.holds || index.numbers_reused() == self.reused)
+        });
+        let external_ok = self
+            .external
+            .as_ref()
+            .is_none_or(|ext| ext.holds_a_block() == self.holds_external);
+        index_ok && external_ok
     }
 
-    /// The deepest prefix of the request a worker of the list holds by the
-    /// index, in blocks ([`deepest_held`]): the leading blocks of the
-    /// index's one deepest holder among the rows it speaks for, each of
-    /// the size the request's blocks were counted with. `0` for a request
-    /// hashed by its text and for one that states no block, under a table
-    /// whose index speaks for no row, and behind a lookup under which a
-    /// number of the index changed hands ([`Self::numbered`]).
-    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
-        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
-        let index = self.index.as_deref();
-        let Some(index) = index.filter(|_| tokens && self.heard_any) else {
+    /// Queries the table's external KV prefix cache for `facts`, clamping the
+    /// reported prefix depth to `facts.block_hashes.len()`. Returns `None`
+    /// when the cache is absent or empty, the profile reads trees alone, the
+    /// table serves the decode phase, the prompt is not token-hashed, or the
+    /// cache reports zero matching blocks.
+    fn external_blocks(
+        &self,
+        facts: &RequestFacts<'_>,
+    ) -> Option<(Arc<dyn ExternalPrefixCache>, u32)> {
+        if !self.holds_external
+            || self.tree_alone
+            || self.phase == Phase::Decode
+            || facts.block_hashes.is_empty()
+            || facts.hash_kind != HashKind::Token
+            || self.under_one_block(facts)
+        {
+            return None;
+        }
+        let cache = self.external.as_ref()?;
+        let block_size = facts.block_size_or(self.block).max(1);
+        let blocks = cache
+            .prefix_blocks(facts.block_hashes, block_size)
+            .min(count(facts.block_hashes.len()));
+        (blocks > 0).then(|| (Arc::clone(cache), blocks))
+    }
+
+    /// Queries the external prefix cache, records any positive hit into the
+    /// active placement scope for passive lazy invalidation, and returns the
+    /// clamped external prefix depth in blocks.
+    fn record_external_hit(&self, facts: &RequestFacts<'_>) -> u32 {
+        let Some((cache, blocks)) = self.external_blocks(facts) else {
             return 0;
         };
-        // One holder is asked for, the deepest. No draw is made among the
-        // holders of that depth: each of them holds the same blocks.
-        index.deepest_into(
-            facts.block_hashes,
-            facts.block_size,
-            &self.within,
-            1,
-            &mut |_| 0,
-            kept,
-        );
-        if !self.numbered() {
-            return 0;
+        note_external_hit(cache, facts, self.block, blocks);
+        blocks
+    }
+
+    /// The deepest prefix of the request held by either a worker of the list
+    /// in the local index or the shared external KV prefix cache, in blocks
+    /// ([`deepest_held`]).
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> HeldEstimate {
+        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+        if !tokens {
+            return HeldEstimate::ZERO;
         }
-        // A request states 8,190 block hashes at the most
-        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
-        let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
-        u16::try_from(blocks).unwrap_or(u16::MAX)
+        let local = if let Some(index) = self.index.as_deref().filter(|_| self.heard_any) {
+            // One holder is asked for, the deepest. No draw is made among the
+            // holders of that depth: each of them holds the same blocks.
+            index.deepest_into(
+                facts.block_hashes,
+                facts.block_size,
+                &self.within,
+                1,
+                &mut |_| 0,
+                kept,
+            );
+            if self.numbered() {
+                // A request states 8,190 block hashes at the most
+                // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+                let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
+                u16::try_from(blocks).unwrap_or(u16::MAX)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let (cache, external_blocks) = match self.external_blocks(facts) {
+            Some((cache, blocks)) => (Some(cache), u16::try_from(blocks).unwrap_or(u16::MAX)),
+            None => (None, 0),
+        };
+        HeldEstimate {
+            effective_blocks: local.max(external_blocks),
+            external_blocks,
+            cache,
+        }
     }
 
     /// Whom the record of sent prefixes speaks for on a request hashed by
@@ -2331,7 +2546,7 @@ impl Table {
     /// decision that is named its rows and that no lent tree or placement
     /// map decides reads its answer ([`Self::hashes`]).
     fn names_by_hashes(&self) -> bool {
-        self.named_by_record() || self.lookup
+        self.named_by_record() || self.lookup || (self.holds_external && !self.tree_alone)
     }
 
     /// Names a request's rows into `buffers`: its deepest holders and the
@@ -3701,6 +3916,10 @@ pub fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
 ) -> Decision {
+    // Isolate public decision-only calls from any enclosing `InProcess::place`
+    // call so a nested `overlap::decide` can neither inherit an outer
+    // `ACTIVE_EXTERNAL` depth nor overwrite the caller's `LAST_EXTERNAL_HIT`.
+    let _isolate = SuspendExternalHitScope::enter();
     // Under a document a binding of which matches by a fact of the request
     // a request is named its holders where the profile that decides it
     // reads them, from the table of that profile's rows, and any other
@@ -3803,11 +4022,13 @@ pub(super) fn decide_hashed<'p, 'h>(
         "a phase's needs hold the needs of each of its decisions"
     );
     if unread {
+        let _external = ActiveExternalGuard::enter(0);
         return decide(facts);
     }
     if !facts.affinity.is_empty() || facts.named.is_some() {
         // Its host fed the decision itself. The pick states what that feed
         // says, where the request's own profile reads it.
+        let _external = ActiveExternalGuard::enter(0);
         let mut decision = decide(facts);
         if spec
             .engine()
@@ -3882,20 +4103,273 @@ pub(super) fn decide_behind<'p, 'h>(
     )
 }
 
+/// Combined local-index and external-cache prefix estimate returned by
+/// [`deepest_held`] for `match.uncached_tokens`.
+pub(super) struct HeldEstimate {
+    /// `max(local_blocks, external_blocks)` written into `RequestFacts::held_blocks`.
+    pub(super) effective_blocks: u16,
+    /// Clamped external-cache blocks (`0` when no external hit occurred).
+    pub(super) external_blocks: u16,
+    /// External cache handle that produced `external_blocks`, when positive.
+    pub(super) cache: Option<Arc<dyn ExternalPrefixCache>>,
+}
+
+impl HeldEstimate {
+    pub(super) const ZERO: Self = Self {
+        effective_blocks: 0,
+        external_blocks: 0,
+        cache: None,
+    };
+}
+
+/// Captured external prefix hit propagated from decision/estimate lookups to
+/// [`Placement`](crate::tracking::Placement) for passive lazy invalidation.
+pub(super) struct ExternalHit {
+    pub(super) cache: Arc<dyn ExternalPrefixCache>,
+    pub(super) block_hashes: Box<[u64]>,
+    pub(super) block_size: u32,
+    pub(super) prompt_tokens: u32,
+    pub(super) blocks: u16,
+}
+
+thread_local! {
+    /// External prefix depth in blocks active for the enclosing decision, read
+    /// by [`state`], [`deepest`], and [`state_head`].
+    static ACTIVE_EXTERNAL: Cell<u32> = const { Cell::new(0) };
+    /// Whether an [`ExternalHitScope`] is active on this thread. Checked with a
+    /// plain [`Cell`] so requests with no external hit never touch the
+    /// [`RefCell`] below.
+    static EXTERNAL_SCOPE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Whether [`LAST_EXTERNAL_HIT`] currently holds `Some(_)`.
+    static HAS_EXTERNAL_HIT: Cell<bool> = const { Cell::new(false) };
+    /// Deepest [`ExternalHit`] observed during the current `InProcess::place`
+    /// call. Touched only when an external hit is recorded or during nested
+    /// placement scopes.
+    static LAST_EXTERNAL_HIT: RefCell<Option<ExternalHit>> = const { RefCell::new(None) };
+}
+
+/// RAII guard binding [`ACTIVE_EXTERNAL`] for the duration of one decision,
+/// restoring the outer value on drop (including panics and nested decisions).
+struct ActiveExternalGuard {
+    prev: u32,
+}
+
+impl ActiveExternalGuard {
+    #[inline]
+    fn enter(blocks: u32) -> Self {
+        let prev = ACTIVE_EXTERNAL.with(|cell| {
+            let prev = cell.get();
+            if prev != blocks {
+                cell.set(blocks);
+            }
+            prev
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveExternalGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_EXTERNAL.with(|cell| {
+            if cell.get() != self.prev {
+                cell.set(self.prev);
+            }
+        });
+    }
+}
+
+/// Returns the active decision's external prefix depth in blocks (`0` when none).
+#[inline]
+fn active_external_blocks() -> u32 {
+    ACTIVE_EXTERNAL.with(Cell::get)
+}
+
+/// RAII scope isolating [`LAST_EXTERNAL_HIT`] and [`ACTIVE_EXTERNAL`] for one
+/// `InProcess::place` call so nested placements never inherit or clobber an
+/// enclosing placement's external-cache state.
+pub(super) struct ExternalHitScope {
+    prev_active: bool,
+    prev_external: ActiveExternalGuard,
+    prev_hit: Option<ExternalHit>,
+}
+
+impl ExternalHitScope {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        let prev_external = ActiveExternalGuard::enter(0);
+        let prev_active = EXTERNAL_SCOPE_ACTIVE.with(|cell| cell.replace(true));
+        // Always stash any pending hit regardless of `prev_active` so a nested
+        // placement can never inherit or overwrite a hit left in TLS.
+        let prev_hit = if HAS_EXTERNAL_HIT.with(|cell| cell.replace(false)) {
+            LAST_EXTERNAL_HIT.with(|slot| slot.borrow_mut().take())
+        } else {
+            None
+        };
+        Self {
+            prev_active,
+            prev_external,
+            prev_hit,
+        }
+    }
+}
+
+impl Drop for ExternalHitScope {
+    #[inline]
+    fn drop(&mut self) {
+        let had_hit = HAS_EXTERNAL_HIT.with(|cell| cell.replace(false));
+        let prev_hit = self.prev_hit.take();
+        if had_hit || prev_hit.is_some() {
+            let has_prev = prev_hit.is_some();
+            LAST_EXTERNAL_HIT.with(|slot| {
+                *slot.borrow_mut() = prev_hit;
+            });
+            if has_prev {
+                HAS_EXTERNAL_HIT.with(|cell| cell.set(true));
+            }
+        }
+        EXTERNAL_SCOPE_ACTIVE.with(|cell| cell.set(self.prev_active));
+        // `self.prev_external` drops automatically right after, restoring `ACTIVE_EXTERNAL`.
+        let _ = &self.prev_external;
+    }
+}
+
+/// RAII guard suspending [`EXTERNAL_SCOPE_ACTIVE`], [`ACTIVE_EXTERNAL`], and
+/// any pending [`LAST_EXTERNAL_HIT`] for public decision-only entry points
+/// (`overlap::decide`, `InProcess::decide_at`, `PairLists::decide`,
+/// `EncodeLists::decide`, `InProcess::decide_encode_at`) so neither the
+/// decision itself nor a nested `InProcess::place` started from inside its
+/// callback can inherit, steal, or clobber an enclosing placement's
+/// external-cache state.
+pub(super) struct SuspendExternalHitScope {
+    prev_active: bool,
+    prev_external: ActiveExternalGuard,
+    prev_hit: Option<ExternalHit>,
+}
+
+impl SuspendExternalHitScope {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        let prev_external = ActiveExternalGuard::enter(0);
+        let prev_active = EXTERNAL_SCOPE_ACTIVE.with(|cell| {
+            let prev = cell.get();
+            if prev {
+                cell.set(false);
+            }
+            prev
+        });
+        let prev_hit = if HAS_EXTERNAL_HIT.with(|cell| cell.replace(false)) {
+            LAST_EXTERNAL_HIT.with(|slot| slot.borrow_mut().take())
+        } else {
+            None
+        };
+        Self {
+            prev_active,
+            prev_external,
+            prev_hit,
+        }
+    }
+}
+
+impl Drop for SuspendExternalHitScope {
+    #[inline]
+    fn drop(&mut self) {
+        let had_hit = HAS_EXTERNAL_HIT.with(|cell| cell.replace(false));
+        let prev_hit = self.prev_hit.take();
+        if had_hit || prev_hit.is_some() {
+            let has_prev = prev_hit.is_some();
+            LAST_EXTERNAL_HIT.with(|slot| {
+                *slot.borrow_mut() = prev_hit;
+            });
+            if has_prev {
+                HAS_EXTERNAL_HIT.with(|cell| cell.set(true));
+            }
+        }
+        if self.prev_active {
+            EXTERNAL_SCOPE_ACTIVE.with(|cell| cell.set(true));
+        }
+        let _ = &self.prev_external;
+    }
+}
+
+/// Records an external hit into the active [`ExternalHitScope`], keeping the
+/// deepest hit observed during the placement call. Does nothing (and allocates
+/// nothing) when no placement scope is active.
+pub(super) fn note_external_hit(
+    cache: Arc<dyn ExternalPrefixCache>,
+    facts: &RequestFacts<'_>,
+    default_block: u32,
+    blocks: u32,
+) {
+    let blocks = u16::try_from(blocks).unwrap_or(u16::MAX);
+    if blocks == 0 || facts.block_hashes.is_empty() || !EXTERNAL_SCOPE_ACTIVE.with(Cell::get) {
+        return;
+    }
+    LAST_EXTERNAL_HIT.with(|slot| {
+        let mut current = slot.borrow_mut();
+        if current.as_ref().is_some_and(|prev| prev.blocks >= blocks) {
+            return;
+        }
+        *current = Some(ExternalHit {
+            cache,
+            block_hashes: facts.block_hashes.into(),
+            block_size: facts.block_size_or(default_block).max(1),
+            prompt_tokens: facts.prompt_tokens,
+            blocks,
+        });
+        HAS_EXTERNAL_HIT.with(|cell| cell.set(true));
+    });
+}
+
+/// Takes the deepest [`ExternalHit`] captured inside the current
+/// [`ExternalHitScope`].
+#[inline]
+pub(super) fn take_external_hit() -> Option<ExternalHit> {
+    if !HAS_EXTERNAL_HIT.with(|cell| cell.replace(false)) {
+        return None;
+    }
+    LAST_EXTERNAL_HIT.with(|slot| slot.borrow_mut().take())
+}
+
+/// Peeks the shared external prefix [`Overlap`] captured inside the current
+/// [`ExternalHitScope`] without consuming it. Used by `Placement::taken` when
+/// an alternate target (`index > 0`, `target.id != first.id`) is admitted
+/// after the first target is rejected so shared external hits remain credited
+/// without transferring the rejected target's local-only overlap.
+#[inline]
+pub(crate) fn peek_external_overlap() -> Option<Overlap> {
+    if !HAS_EXTERNAL_HIT.with(Cell::get) {
+        return None;
+    }
+    LAST_EXTERNAL_HIT.with(|slot| {
+        let hit = slot.borrow();
+        let hit = hit.as_ref()?;
+        let of = (hit.prompt_tokens / hit.block_size.max(1))
+            .max(1)
+            .max(count(hit.block_hashes.len()));
+        Some(Overlap::of(u32::from(hit.blocks), true, of, false))
+    })
+}
+
+/// Returns `true` when overlap `a` represents a strictly larger cached fraction
+/// than overlap `b`.
+#[inline]
+fn overlap_exceeds(a: Overlap, b: Overlap) -> bool {
+    if a.of == 0 {
+        return false;
+    }
+    if b.of == 0 {
+        return a.blocks > 0;
+    }
+    u64::from(a.blocks) * u64::from(b.of) > u64::from(b.blocks) * u64::from(a.of)
+}
+
 /// The deepest prefix of a request that a worker of its list holds by the
-/// model's index of cache events, in blocks of the request: a single
-/// request's list, or a pair's prefill list. It is what the estimate of a
-/// request's uncached tokens takes off its prompt's size
-/// ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]). `0`
-/// where the index names no worker of the list for the request, and where
-/// the list's table holds no index: its host hands none for the model, or
-/// the table took a placement map.
-///
-/// The list's own table is asked, whichever profile's rows a decision of
-/// the request is named from: the index is the model's, one for every
-/// profile of it. The parameters are [`decide`]'s, and `facts` hold the
-/// request's block hashes and its instant. Nothing is allocated once the
-/// calling thread's buffers have grown, but where a table is read.
+/// model's index of cache events or its shared external prefix cache, in
+/// blocks of the request: a single request's list, or a pair's prefill list.
+/// It is what the estimate of a request's uncached tokens takes off its
+/// prompt's size ([`RequestFacts::held_blocks`],
+/// [`RequestFacts::uncached_tokens`]).
 pub(super) fn deepest_held(
     affinity: &Affinity,
     pool: &PoolAffinity,
@@ -3903,7 +4377,7 @@ pub(super) fn deepest_held(
     workers: &[Arc<dyn Worker>],
     ids: &[WorkerId],
     facts: &RequestFacts<'_>,
-) -> u16 {
+) -> HeldEstimate {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,
@@ -3948,7 +4422,7 @@ pub(super) fn deepest_held(
     clippy::too_many_arguments,
     reason = "the list as `decide` takes it, the phase a pair's request does not carry, and the column"
 )]
-fn column(
+fn column_with_external(
     affinity: &Affinity,
     pool: &PoolAffinity,
     spec: &AppliedSpec,
@@ -3957,7 +4431,7 @@ fn column(
     phase: Phase,
     facts: &RequestFacts<'_>,
     column: &mut Column,
-) -> Option<PrefixRead> {
+) -> (Option<PrefixRead>, u32) {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,
@@ -3976,9 +4450,29 @@ fn column(
     // them.
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_reader, buffers, column, workers.len())
+            let read = table.fill(facts, table.side_reader, buffers, column, workers.len());
+            let external = table.record_external_hit(facts);
+            (read, external)
         })
     })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches `column_with_external` for unit tests that inspect the column fill alone"
+)]
+fn column(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    phase: Phase,
+    facts: &RequestFacts<'_>,
+    column_out: &mut Column,
+) -> Option<PrefixRead> {
+    column_with_external(affinity, pool, spec, workers, ids, phase, facts, column_out).0
 }
 
 /// One list of a pair, as its side's column is read from it: what is kept
@@ -4159,14 +4653,17 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         // copy of the facts that holds it.
         let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
         let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
+        let prefill_has_external =
+            prefill_table.is_some_and(|table| table.holds_external && !table.tree_alone);
         let unlisted = facts.block_hashes.is_empty()
-            && (prefill_unwalked.is_some() || decode_unwalked.is_some());
+            && (prefill_unwalked.is_some() || decode_unwalked.is_some() || prefill_has_external);
         let mut whole = None;
         let listed = if unlisted {
             late_list(&mut whole, &mut hashed, facts)
         } else {
             facts
         };
+        let prefill_external = prefill_table.map_or(0, |table| table.record_external_hit(listed));
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
             let rows = list?.workers.len();
             let table = table?;
@@ -4203,30 +4700,34 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             decision
         };
         let mut decided = None;
-        walk_side(
-            prefill_walks.zip(key),
-            prefill_workers,
-            facts,
-            prefill_column,
-            &mut decided,
-            prefill_address,
-            |prefills, decided| {
-                walk_side(
-                    decode_walks.zip(key),
-                    decode_workers,
-                    facts,
-                    decode_column,
-                    decided,
-                    decode_address,
-                    |decodes, decided| *decided = Some(decide_over(prefills, decodes)),
-                );
-            },
-        );
-        // A tree asks for the worker once, so the decision was made there.
-        // Were it not asked, the pair is decided here over the columns as
-        // they stand, and that tree stores nothing.
+        let decision = {
+            let _external = ActiveExternalGuard::enter(prefill_external);
+            walk_side(
+                prefill_walks.zip(key),
+                prefill_workers,
+                facts,
+                prefill_column,
+                &mut decided,
+                prefill_address,
+                |prefills, decided| {
+                    walk_side(
+                        decode_walks.zip(key),
+                        decode_workers,
+                        facts,
+                        decode_column,
+                        decided,
+                        decode_address,
+                        |decodes, decided| *decided = Some(decide_over(prefills, decodes)),
+                    );
+                },
+            );
+            // A tree asks for the worker once, so the decision was made there.
+            // Were it not asked, the pair is decided here over the columns as
+            // they stand, and that tree stores nothing.
+            let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
+            decided.unwrap_or_else(|| decide_over(prefills, decodes))
+        };
         let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
-        let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
                 record_by_column(list.pool, Phase::Prefill, listed, read, prefills, sent.id);
@@ -4351,24 +4852,27 @@ pub(super) fn decide_by_columns<'a, S>(
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
-        column(affinity, pool, spec, workers, ids, phase, facts, column_of)
+        column_with_external(affinity, pool, spec, workers, ids, phase, facts, column_of)
     };
     let [prefill_column, decode_column] = columns;
     // A side that reads no affinity shows no row: its copy stands on.
     prefill_column.rest();
     decode_column.rest();
-    let prefill_read = match &prefill {
+    let (prefill_read, prefill_external) = match &prefill {
         Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
-        _ => None,
+        _ => (None, 0),
     };
-    let decode_read = if reads(Phase::Decode) {
+    let (decode_read, _) = if reads(Phase::Decode) {
         fill(decode(), Phase::Decode, decode_column)
     } else {
-        None
+        (None, 0)
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    decide(scratch, prefill_column, decode_column, room);
-    turn(scratch, room, prefill_column, decode_column);
+    {
+        let _external = ActiveExternalGuard::enter(prefill_external);
+        decide(scratch, prefill_column, decode_column, room);
+        turn(scratch, room, prefill_column, decode_column);
+    }
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
@@ -4428,9 +4932,29 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
         Feed::Named(named) => named.tree.filter(|_| named.names(row)),
         Feed::Column(_) => None,
     };
+    let external = active_external_blocks();
+    let request_blocks = facts.blocks(block);
     let stated = match tree {
-        Some(tree) => Overlap::in_tree(tree.matched, tree.of, false),
-        None => Overlap::held(feed.entry_or_default(row), facts.blocks(block)),
+        Some(tree) => {
+            let tree_overlap = Overlap::in_tree(tree.matched, tree.of, false);
+            if external > 0 {
+                let ext = Overlap::of(external, true, request_blocks, false);
+                if overlap_exceeds(ext, tree_overlap) {
+                    ext
+                } else {
+                    tree_overlap
+                }
+            } else {
+                tree_overlap
+            }
+        }
+        None => {
+            let mut entry = feed.entry_or_default(row);
+            if external > entry.overlap_blocks {
+                entry.overlap_blocks = external;
+            }
+            Overlap::held(entry, request_blocks)
+        }
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
@@ -4451,6 +4975,7 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
 /// its send then counts more than the request booked.
 pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {
     let depth = |entry: &AffinityFacts| entry.overlap_blocks.max(entry.predicted_blocks);
+    let external = active_external_blocks();
     let entry = match feed {
         Feed::Named(named) => {
             let mut held = named
@@ -4458,10 +4983,17 @@ pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u3
                 .iter()
                 .filter(|holder| among(places, holder.row));
             if let Some(tree) = named.tree {
-                return match held.next() {
+                let tree_overlap = match held.next() {
                     Some(_) => Overlap::in_tree(tree.matched, tree.of, false),
                     None => Overlap::NONE,
                 };
+                if external > 0 {
+                    let ext = Overlap::of(external, true, request_blocks, false);
+                    if overlap_exceeds(ext, tree_overlap) {
+                        return ext;
+                    }
+                }
+                return tree_overlap;
             }
             held.map(|holder| holder.facts()).max_by_key(depth)
         }
@@ -4473,28 +5005,54 @@ pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u3
             None => column.iter().copied().max_by_key(depth),
         },
     };
-    entry.map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
+    let mut best = entry.unwrap_or_default();
+    if external > best.overlap_blocks {
+        best.overlap_blocks = external;
+    }
+    if best.overlap_blocks == 0 && best.predicted_blocks == 0 && entry.is_none() {
+        Overlap::NONE
+    } else {
+        Overlap::held(best, request_blocks)
+    }
 }
 
 /// States in a pick made inside a lent placement map the head its first
 /// target holds ([`Overlap::in_map`]): for a worker named among `named`,
 /// the holders of the deepest head of the request that the map keeps and
 /// the decision's pass kept, that head's tokens of the request's token
-/// ids. A pick of any other worker states nothing, and so does a request
-/// the map named nobody for: the classic policy books a holder it picks
-/// at the tokens past the boundary the holder holds, and any other pick at
-/// the whole prompt. Asked only under a count of sends that credits a
-/// send's remainder ([`Table::states_head`]), by the rule every statement
-/// follows ([`told_target`]).
-fn state_head(decision: &mut Decision, named: AffinityRows<'_>) {
+/// ids. A pick of any other worker states nothing unless the active external
+/// prefix cache holds a leading prefix of the prompt. Asked only under a
+/// count of sends that credits a send's remainder ([`Table::states_head`]),
+/// by the rule every statement follows ([`told_target`]).
+fn state_head(
+    decision: &mut Decision,
+    named: AffinityRows<'_>,
+    facts: &RequestFacts<'_>,
+    block: u32,
+) {
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
     };
-    let Some(head) = named.tree.filter(|_| named.names(row)) else {
-        return;
+    let external = active_external_blocks();
+    let map_overlap = named
+        .tree
+        .filter(|_| named.names(row))
+        .map(|head| Overlap::in_map(head.matched, head.of));
+    let stated = match (map_overlap, external) {
+        (Some(map), 0) => Some(map),
+        (Some(map), ext) => {
+            let ext_overlap = Overlap::of(ext, true, facts.blocks(block), false);
+            Some(if overlap_exceeds(ext_overlap, map) {
+                ext_overlap
+            } else {
+                map
+            })
+        }
+        (None, 0) => None,
+        (None, ext) => Some(Overlap::of(ext, true, facts.blocks(block), false)),
     };
-    if let Decision::Pick(pick) = decision {
-        pick.targets.state(Overlap::in_map(head.matched, head.of));
+    if let (Some(stated), Decision::Pick(pick)) = (stated, decision) {
+        pick.targets.state(stated);
     }
 }
 
@@ -4840,6 +5398,7 @@ impl Table {
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         if !self.reads {
+            let _external = ActiveExternalGuard::enter(0);
             return decide(facts);
         }
         if self.cap == 0 {
@@ -4851,9 +5410,17 @@ impl Table {
         if let Some(placed) = self.placed.as_ref() {
             // The host lends the place a map: the entry is asked for once,
             // at a page of one token, since the map is keyed by the ids
-            // themselves. No list of hashes is asked for.
+            // themselves. Block hashes are requested lazily only if an
+            // active external prefix cache is attached.
             let lent = token_key(1).map(|key| (placed, key));
             let facts = &*facts;
+            let ext_whole =
+                (self.holds_external && !self.tree_alone && facts.block_hashes.is_empty())
+                    .then(hashed)
+                    .flatten()
+                    .map(|hashes| hashes.over(facts));
+            let ext_facts = ext_whole.as_ref().unwrap_or(facts);
+            let _external = ActiveExternalGuard::enter(self.record_external_hit(ext_facts));
             return self.decide_in_map(
                 lent, kept, now, sends_to, workers, facts, places, buffers, decide,
             );
@@ -4864,6 +5431,13 @@ impl Table {
         let keyed = sent.and_then(|sent| Some((sent, token_key(sent.page_size())?)));
         if let Some((sent, key)) = keyed {
             let facts = &*facts;
+            let ext_whole =
+                (self.holds_external && !self.tree_alone && facts.block_hashes.is_empty())
+                    .then(hashed)
+                    .flatten()
+                    .map(|hashes| hashes.over(facts));
+            let ext_facts = ext_whole.as_ref().unwrap_or(facts);
+            let _external = ActiveExternalGuard::enter(self.record_external_hit(ext_facts));
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
@@ -4881,6 +5455,7 @@ impl Table {
         let sent = self.sent_text.as_deref().filter(|_| text);
         if let Some((sent, key)) = sent.and_then(|sent| Some((sent, text_key()?))) {
             let facts = &*facts;
+            let _external = ActiveExternalGuard::enter(0);
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.text, |found| {
                     // The match and the key count the marker's chars too.
@@ -4929,11 +5504,15 @@ impl Table {
             self.name_kept(facts, places, buffers, kept);
         }
         let named = self.named_rows(buffers);
-        let mut decision = decide(&mut RequestFacts {
-            named: Some(named),
-            ..*facts
-        });
-        self.state_named(&mut decision, named, facts);
+        let decision = {
+            let _external = ActiveExternalGuard::enter(self.record_external_hit(facts));
+            let mut decision = decide(&mut RequestFacts {
+                named: Some(named),
+                ..*facts
+            });
+            self.state_named(&mut decision, named, facts);
+            decision
+        };
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
         };
@@ -5238,7 +5817,7 @@ impl Table {
         // worker the head named states the head ([`Self::states_head`]).
         debug_assert!(!self.states, "the table of a lent map states no share");
         if self.states_head {
-            state_head(&mut decision, named);
+            state_head(&mut decision, named, facts, self.block);
         }
         if let Some(((placed, marker, ids, reached), now)) = reached {
             if let Some(address) = sent_address(workers, &decision, &sends_to) {
@@ -5261,18 +5840,22 @@ impl Table {
         // A single decision reads by the word its table read.
         let mut column = mem::take(&mut buffers.column);
         let read = self.fill(facts, self.reader, buffers, &mut column, self.column.len());
-        let mut decision = decide(&mut RequestFacts {
-            affinity: column.rows(),
-            ..*facts
-        });
-        if self.states {
-            state(
-                &mut decision,
-                Feed::Column(column.rows()),
-                facts,
-                self.block,
-            );
-        }
+        let decision = {
+            let _external = ActiveExternalGuard::enter(self.record_external_hit(facts));
+            let mut decision = decide(&mut RequestFacts {
+                affinity: column.rows(),
+                ..*facts
+            });
+            if self.states {
+                state(
+                    &mut decision,
+                    Feed::Column(column.rows()),
+                    facts,
+                    self.block,
+                );
+            }
+            decision
+        };
         buffers.column = column;
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;

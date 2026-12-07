@@ -21,6 +21,7 @@ pub(crate) mod decision_engine;
 pub(crate) mod decision_slot;
 pub(crate) mod demands;
 pub(crate) mod explain;
+pub(crate) mod external_prefix;
 pub(crate) mod framework;
 #[cfg(feature = "in-process")]
 pub(crate) mod in_process;
@@ -52,6 +53,7 @@ pub use explain::{
     shadow::{ShadowCount, ShadowSide, SHADOW_ROWS},
     DecisionNames, DecisionRecord,
 };
+pub use external_prefix::{chain_block_hash, ExternalPrefixCache, ExternalPrefixCaches};
 #[cfg(feature = "in-process")]
 pub use framework::admission::{AdmissionCount, AdmissionLoadLimitUse, AdmissionResult};
 pub use framework::{

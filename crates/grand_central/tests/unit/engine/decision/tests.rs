@@ -442,8 +442,16 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
                 Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
                 #[cfg(feature = "in-process")]
-                Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
-                    panic!("no decision's list bears a booked word")
+                Placing::StagesBooked
+                | Placing::RuleBooked
+                | Placing::RuleUntoldBooked
+                | Placing::StagesTaken
+                | Placing::RuleTaken
+                | Placing::RuleUntoldTaken
+                | Placing::StagesBookedTaken
+                | Placing::RuleBookedTaken
+                | Placing::RuleUntoldBookedTaken => {
+                    panic!("no decision's list bears a booked or taken word")
                 }
             }
             pick.targets
@@ -542,8 +550,16 @@ fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
             Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
             Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
             #[cfg(feature = "in-process")]
-            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
-                panic!("no decision's list bears a booked word")
+            Placing::StagesBooked
+            | Placing::RuleBooked
+            | Placing::RuleUntoldBooked
+            | Placing::StagesTaken
+            | Placing::RuleTaken
+            | Placing::RuleUntoldTaken
+            | Placing::StagesBookedTaken
+            | Placing::RuleBookedTaken
+            | Placing::RuleUntoldBookedTaken => {
+                panic!("no decision's list bears a booked or taken word")
             }
         }
         let (prefill, verdict) = (Target::default(), SessionVerdict::None);

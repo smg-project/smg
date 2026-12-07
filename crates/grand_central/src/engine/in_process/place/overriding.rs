@@ -15,7 +15,10 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
+use super::{
+    attach_external_hit, declined, encode, pair, placed_under, single, Call, Made, PlaceRequest,
+    Unplaced,
+};
 use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
@@ -121,6 +124,8 @@ impl InProcess {
         if profile.is_empty() || stray {
             return self.place(request);
         }
+        let tracks_external = self.affinity.may_have_external();
+        let _ext_scope = tracks_external.then(super::super::overlap::ExternalHitScope::enter);
         let document = self.in_force();
         // The call answers its own refusals from here, and counts the shed
         // of each where it is made: three arms, each a refusal's own.
@@ -175,6 +180,9 @@ impl InProcess {
                 return Err(unplaced);
             }
         };
+        if tracks_external && !placement.owes_external() {
+            attach_external_hit(self, &mut placement);
+        }
         placement.named = kept;
         Ok(placement)
     }

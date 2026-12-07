@@ -158,7 +158,9 @@ use crate::{
     fresh_seed,
     policies::consistent_hashing::LentRing,
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Encoders, Placement},
+    tracking::{
+        lease::ReleaseReason, placement::ExternalPrediction, DecisionGuard, Encoders, Placement,
+    },
 };
 
 impl<'a> Made<'_, 'a> {
@@ -1895,7 +1897,9 @@ fn placed_under<'a>(
     if own.cuts_bands() && !request.band_cut {
         return placed_cut(own, request);
     }
-    match request.lists {
+    let tracks_external = own.object.affinity.may_have_external();
+    let _ext_scope = tracks_external.then(super::overlap::ExternalHitScope::enter);
+    let result = match request.lists {
         // Whether a binding names a target source was decided when the
         // document was applied: under one that names none, a request
         // pays this test and no read of a header.
@@ -1935,6 +1939,28 @@ fn placed_under<'a>(
             target::encode(own, request, lists)
         }
         WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
+    };
+    let mut placement = result?;
+    if tracks_external {
+        attach_external_hit(own.object, &mut placement);
+    }
+    Ok(placement)
+}
+
+/// Attaches any [`super::overlap::ExternalHit`] captured inside the active
+/// [`super::overlap::ExternalHitScope`] to `placement`.
+#[inline]
+fn attach_external_hit(door: &'static InProcess, placement: &mut Placement<'_>) {
+    if let Some(hit) = super::overlap::take_external_hit() {
+        placement.with_external(ExternalPrediction {
+            door,
+            cache: hit.cache,
+            block_hashes: hit.block_hashes,
+            block_size: hit.block_size,
+            prompt_tokens: hit.prompt_tokens,
+            external_blocks: hit.blocks,
+            cached_min: None,
+        });
     }
 }
 

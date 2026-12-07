@@ -1100,3 +1100,28 @@ These calls belong to a host's own code, not to a spec.
 
 - A request that was not placed may hold an id with no pin under it.
   [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.
+
+### An external KV store
+
+A host backed by a shared external KV store such as Mooncake Store, LMCache, or a peer-to-peer KV pool can expose prefix hits without adding I/O to the decision path.
+
+- Implement `engine::ExternalPrefixCache` over an in-memory client mirror that a background subscriber or control plane keeps warm.
+  Do not perform network RPCs, disk reads, or blocking waits inside `prefix_blocks`, `holds_a_block`, or `invalidate_from`.
+
+- Return the number of contiguous leading blocks held externally from `prefix_blocks`.
+  Return `false` from `holds_a_block` while the mirror is empty so decisions skip block-hash lookups at the cost of one atomic read.
+
+- Attach one shared store with `WorkerData::with_external_cache`, or a per-model lookup with `WorkerData::with_external_caches` (`engine::ExternalPrefixCaches`).
+  A controller host can register per-model caches on `store::MemoryStore::lend_external_caches`.
+
+- Fold per-block content hashes into position-sensitive prefix keys with `engine::chain_block_hash` and `engine::PromptHashes::hash_token_blocks`.
+
+- External hits lift `match.uncached_tokens`, rate-limit cached estimates, `spill.uncached_credit`, and `sent.uncached_tokens` across single, `pd-pair`, and `epd` plans.
+  Local worker affinity ranks remain untouched so a worker holding the prefix locally still beats a cold peer.
+
+- To heal stale external entries without eviction RPCs, check `RequestEnd::reads_cached_tokens` or `RequestEnd::reads_cached_of` and report the backend's `cached_tokens` through `RequestEnd::note_cached_tokens` or `SharedEnd::note_cached_tokens`.
+  On a clean completion whose reported cached blocks fall below the verifiable prefix, the engine calls `ExternalPrefixCache::invalidate_from` inside its panic guard.
+
+- For `pd-pair` and `epd` plans, report `cached_tokens` on the prefill handle before prefill ends, as decode guards return `false` from `reads_cached_of` and ignore it.
+
+[External KV example](../examples/in_process/external_kv.rs)

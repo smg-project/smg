@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod column;
+mod external_prefix;
 mod hash_index;
 mod index;
 mod kept_writes;
