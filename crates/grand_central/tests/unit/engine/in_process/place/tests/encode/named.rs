@@ -75,7 +75,14 @@ fn rings() -> &'static InProcess {
 /// labels.
 fn gold_rings() -> &'static InProcess {
     let ring = "consistent_hashing";
-    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    gold_of(ring, ring)
+}
+
+/// [`stock`] whose binding holds its workers to those that carry
+/// `tier=gold`, under a host whose catalog says that it holds a binding's
+/// labels.
+fn gold_of(prefill: &str, decode: &str) -> &'static InProcess {
+    let presets = PolicySpec::epd_presets("power_of_two", prefill, decode);
     let mut document = presets.expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
@@ -2310,6 +2317,35 @@ fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
     assert_eq!(at("1"), Ok((1, 1)));
     assert_eq!(at("0"), Err(missed_on(PairSide::Decode)));
     assert_eq!(at("2"), Err(missed_on(PairSide::Prefill)));
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);
+        let placement = engine.place(&request).expect("a placement");
+        let (prefill, decode, encoders) = three.places(&placement);
+        assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
+        assert_eq!(encoders, [1], "{key}: the encoder that carries the label");
+    }
+}
+
+/// An encode request named on its decode side alone misses its worker, for
+/// the decode's side, where its binding lists labels, whatever its number.
+/// Its decision counts a number among the decodes it is lent and takes no
+/// labels' road with one: it would count the decodes the labels leave out.
+/// A request that names no worker goes to workers that carry the labels on
+/// each of its three lists.
+///
+/// A labelled pair named so has its number counted
+/// (`a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out`).
+/// An encode request's count under labels is not built.
+#[test]
+fn a_labelled_encode_request_named_on_its_decode_side_alone_misses_its_worker() {
+    let engine = gold_of("round_robin", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, decodes 1 and 2, and encoder 1.
+    let three = gold_lists([&[true, true, false], &[false, true, true], &[false, true]]);
+    let at = |number: &str| named(engine, &three, three.lists((&[PLAIN; 2], &[1; 3])), number);
+    for number in ["0", "1", "2", "3", "one"] {
+        assert_eq!(at(number), Err(missed_on(PairSide::Decode)), "{number}");
+    }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
         let headers = [(MANUAL_SESSION_HEADER, key)];
         let request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);

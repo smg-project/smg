@@ -1991,6 +1991,8 @@ bindings:
   For a request whose decode needs to take images it counts those that take them alone.
   A number that reaches none of them sheds the request under `target-worker`, for the decode's side.
 
+- Under a binding that lists labels, such a request is shed that way whatever its number.
+
 - A standalone controller counts such a request's number as it counts a pair's, under no route's rule.
   Where the prefill's side reads the number, a number that reaches a worker on each side that reads it gets one decision, held to those workers.
 

@@ -63,7 +63,7 @@ use super::{
 #[cfg(any(doc, test))]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
-    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS},
+    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, TARGET_WORKER},
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
@@ -711,17 +711,31 @@ impl EncodeLists<'_> {
                 // and the pair's decision inside it take it by the thread's
                 // word in the place of a lookup each. A request whose
                 // binding lists no label takes no road. One that names its
-                // decode by a number is declined by the engine's pass under
-                // the number's name, whatever its binding: its labels are
-                // not asked, and nothing is looked up for it here.
+                // decode by a number beside no places is declined by the
+                // engine's pass under the number's name, whatever its
+                // binding: its labels are not asked, and nothing is looked
+                // up for it here.
                 let mask;
                 if labelled
                     && prefill.asks_ahead(spec, facts.model, Phase::Prefill)
-                    && cx.target_worker.is_none()
+                    && (cx.target_worker.is_none() || decode_cx.places.is_some())
                 {
                     let mut stated = None;
                     mask = spec.engine().pair_labels_lent(facts, &mut stated);
                     lending = stated;
+                    // A number beside places takes no labels' road: the
+                    // pass counts a number among the decodes it is lent,
+                    // and would count those the labels leave out. Under a
+                    // binding that lists a label the request misses its
+                    // worker, for the decode's side, as every such request
+                    // did before its number was counted.
+                    if mask != 0 && cx.target_worker.is_some() {
+                        placed.clear();
+                        let (seed, generation) = (facts.seed, pool.generation);
+                        *into = shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation)
+                            .of_side(PairSide::Decode);
+                        return;
+                    }
                 } else {
                     mask = 0;
                     lending = None;
@@ -821,7 +835,17 @@ impl EncodeLists<'_> {
                             shed(ShedReason::NoEndpoints, stage, seed, generation).of_side(side);
                         return;
                     }
-                    (met.each_ref(), demanded)
+                    // A number beside no places is the pass's to decline, as
+                    // a pair's is ([`Constraints::target_worker`]). The
+                    // demand's cut states places that the decodes' host
+                    // never lent, and the number would count them: the pass
+                    // is handed the decode side as its host stated it.
+                    let [prefill_met, decode_met, encode_met] = met.each_ref();
+                    if cx.target_worker.is_some() && decode_cx.places.is_none() {
+                        ([prefill_met, &decode_cx, encode_met], demanded)
+                    } else {
+                        ([prefill_met, decode_met, encode_met], demanded)
+                    }
                 }
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
