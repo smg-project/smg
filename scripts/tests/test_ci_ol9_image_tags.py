@@ -164,9 +164,13 @@ def run_backfill(tmp_path):
         first_read = tmp_path / "first-read"
         if first is not None:
             first_read.write_text(json.dumps(first))
-        for attempt, conclusion in enumerate(history, start=1):
-            step = {"name": "Start the v1.15.0 gateway release", "conclusion": conclusion}
-            (tmp_path / f"{attempt}.json").write_text(json.dumps({"jobs": [{"steps": [step]}]}))
+        for attempt, earlier in enumerate(history, start=1):
+            if isinstance(earlier, dict):
+                job_record = earlier
+            else:
+                step = {"name": "Start the v1.15.0 gateway release", "conclusion": earlier}
+                job_record = {"steps": [step]}
+            (tmp_path / f"{attempt}.json").write_text(json.dumps({"jobs": [job_record]}))
         metadata = {
             "state": "closed",
             "merged": True,
@@ -208,6 +212,7 @@ def run_backfill(tmp_path):
         ({"base": {"ref": "release"}}, False),
         ({"tip": "later", "commits": ["other"]}, False),
         ({"history": ["skipped"]}, True),
+        ({"history": [{"conclusion": "cancelled", "steps": []}]}, True),
         ({"history": ["success", "skipped"]}, False),
     ],
 )
@@ -235,6 +240,7 @@ def test_versioned_backfill_requires_the_maintainers_merge(run_backfill, case, d
         {"merged_by": None},
         {"merge_commit_sha": None},
         {"history": ["failure"]},
+        {"history": [{"conclusion": "success", "steps": []}]},
         {"history": ["cancelled", "skipped"]},
     ],
 )
