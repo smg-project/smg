@@ -126,8 +126,7 @@ It says `p50_ns` and `p99_ns`, the middle and the 99th percentile of one decisio
 A line of `enforced-mix` counts its requests by kind, and times each call of the engine by kind.
 Its `turned_per_s` is the turns taken up a second on their own: its decisions a second count each pass too.
 Its decisions a second hold each caller's wait for its turn, so they say little of the engine.
-A line of `enforced-queue` says the same, and its `room`.
-A run that names its order says `order` too.
+A line of `enforced-queue` says the same, with its `room` and, where the run names one, its `order`.
 Under `--room 1` its turns pass one behind another, each behind the wake of one parked caller.
 
 What such a line cannot say:
