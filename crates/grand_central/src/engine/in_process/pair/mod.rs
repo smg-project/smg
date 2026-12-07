@@ -2917,7 +2917,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// The word is one byte of the document, which says too what an
 /// admission of it does with a pair ([`PairBeside`]). Under a document
 /// that turns an admission on, a first decision is judged out of line
-/// ([`admitted::pair`]), ahead of the decision, and is then decided here
+/// ([`judged_first`]), ahead of the decision, and is then decided here
 /// as any pair is, by its draws where its binding's pair draws. One that
 /// the decision declines for its wires is not judged, as it was not
 /// where the decision held the judge. One that a limit of its admission
@@ -2988,76 +2988,147 @@ pub(super) fn decided<'p, 'h>(
         PairBeside::Nothing => false,
         PairBeside::Shadows => true,
         PairBeside::Judges | PairBeside::Holds => {
-            // An admission is on. The pair is judged first, out of line:
-            // the judge counts a pair whose own admission keeps no
-            // booking. A pair that a limit of its admission refuses is
-            // answered here as a hold's refusal is: shed, with no lease,
-            // by neither road. A pair of a band that an admission which
-            // keeps a booking holds is then theirs to answer, by a road
-            // of its own. A document none of whose admissions keeps a
-            // booking has no such band. Every other pair is decided here.
-            //
-            // Under a document that states a limit of tokens the judge is
-            // the one that keeps the word of the pair's charge. A pair
-            // that such a limit charged is its admission's to answer, by
-            // the road that keeps the word behind the pair's issue. A
-            // pair that none charged goes on as under any other document.
-            let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-            // What a limit of tokens charged a pair that takes its step
-            // inside its decision.
-            let mut kept = None;
-            let judged = if own.document.settles {
-                match admitted::pair_keeping(own, facts, lists, wires, late, loads, now) {
-                    Ok((word, None)) if word.any() => {
-                        decided_settling(
-                            own, lists, request, loads, now, token_key, hashed, sends_to, counted,
-                            lends, unread, late, word, answer,
-                        );
-                        return;
-                    }
-                    Ok((word, inside)) => {
-                        kept = word.any().then_some(word);
-                        Ok(inside)
-                    }
-                    Err(refused) => Err(refused),
-                }
-            } else {
-                admitted::pair(own, facts, lists, wires, late, loads, now)
-            };
-            // The judge's answer is read where it was written: a refusal
-            // is copied once, into the answer's room.
-            let inside = match judged {
-                Ok(inside) => inside,
-                Err(refused) => {
-                    answer.decision = refused;
-                    issued(own, request, answer, None, now, false);
+            // An admission is on. The pair is judged first, out of line,
+            // and the judge's step names the road it takes
+            // ([`judged_first`]). A pair that a limit of its admission
+            // refuses is answered there as a hold's refusal is: shed, with
+            // no lease, by no road. A pair that a limit of tokens charged,
+            // a pair that is sized by its prefills' column and a pair of a
+            // band that an admission which keeps a booking holds are their
+            // admission's to answer, each by a road of its own. Every
+            // other pair is decided here.
+            match judged_first(own, lists, request, loads, now, late, answer) {
+                Road::On => own.document.any_shadow,
+                Road::Refused => return,
+                Road::Settling(word) => {
+                    decided_settling(
+                        own, lists, request, loads, now, token_key, hashed, sends_to, counted,
+                        lends, unread, late, word, answer,
+                    );
                     return;
                 }
-            };
-            // A pair that is sized by its prefills' column takes its step
-            // inside its decision, under either kind of admission: the
-            // judge answered its load limits.
-            if let Some(sized) = inside {
-                decided_sizing(
-                    own, lists, request, sized, loads, now, token_key, hashed, sends_to, counted,
-                    lends, unread, late, kept, answer,
-                );
-                return;
+                Road::Sizing(sized, kept) => {
+                    decided_sizing(
+                        own, lists, request, sized, loads, now, token_key, hashed, sends_to,
+                        counted, lends, unread, late, kept, answer,
+                    );
+                    return;
+                }
+                Road::Holding => {
+                    decided_holding(
+                        own, lists, request, loads, now, token_key, hashed, sends_to, counted,
+                        lends, unread, late, answer,
+                    );
+                    return;
+                }
             }
-            if own.document.holds_band(request.facts.priority) {
-                decided_holding(
-                    own, lists, request, loads, now, token_key, hashed, sends_to, counted, lends,
-                    unread, late, answer,
-                );
-                return;
-            }
-            own.document.any_shadow
         }
     };
     decided_beside(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
         shadowed, answer,
     );
+}
+
+/// The road a pair takes behind the step that judges it ahead of its
+/// first decision ([`judged_first`]).
+enum Road<'m> {
+    /// No admission answers the pair: its entry decides it as it decides a
+    /// pair of any other document.
+    On,
+    /// A limit of the pair's admission refused it: its shed stands in the
+    /// answer's room, issued with no lease, and nothing is left to decide.
+    Refused,
+    /// A limit of tokens charged the pair this word: the pair goes by the
+    /// road that keeps the word behind its issue ([`decided_settling`]).
+    Settling(Charged),
+    /// The pair is sized by its prefills' column: it takes its step inside
+    /// its decision, under these load limits ([`decided_sizing`]), with
+    /// what a limit of tokens charged it.
+    Sizing(&'m Arc<LoadLimits>, Option<Charged>),
+    /// An admission that keeps a booking holds the pair's band: the pair
+    /// goes by the hold's road ([`decided_holding`]).
+    Holding,
+}
+
+/// The step that judges a pair ahead of its first decision, under a
+/// document that turns an admission on ([`decided`]). The pair is charged
+/// and judged ([`admitted::pair`]), by the step that keeps the word of its
+/// charge under a document that states a limit of tokens
+/// ([`admitted::pair_keeping`]): the judge counts a pair whose own
+/// admission keeps no booking. A pair that a limit of its admission
+/// refuses is answered here as a hold's refusal is: its shed is written
+/// into `answer` and issued with no lease ([`issued`]). Of every other
+/// pair the answer names the road, and the pair's entry takes it
+/// ([`Road`]).
+///
+/// Out of line and cold: a pair of a document that turns no admission on
+/// runs none of it, and no single request does. It is one function of no
+/// type parameter, and the judge stands in line in it: a pair under an
+/// admission pays one call for the step, as it paid one for its judge.
+///
+/// In line, the step stood in every entry's pass
+/// ([`Loaded::placed_or`]), a single request's too. The catch of a host's
+/// own entry ([`InProcess::decide_at`]) is built into its caller only
+/// while the compiler counts the guarded pass small enough. With one road
+/// more behind the judge the pass was past that count, and the guarded
+/// decision stood out of line: a single request's decision by that entry
+/// ran 89 to 121 instructions more, counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn judged_first<'m>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'m>,
+    request: &Request<'_>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    late: Option<&Made<'_, '_>>,
+    answer: &mut DecideOutcome,
+) -> Road<'m> {
+    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+    // What a limit of tokens charged a pair that takes its step inside
+    // its decision.
+    let mut kept = None;
+    // Under a document that states a limit of tokens the judge is the one
+    // that keeps the word of the pair's charge. A pair that such a limit
+    // charged is its admission's to answer, by the road that keeps the
+    // word behind the pair's issue. A pair that none charged goes on as
+    // under any other document.
+    let judged = if own.document.settles {
+        match admitted::pair_keeping(own, facts, lists, wires, late, loads, now) {
+            Ok((word, None)) if word.any() => return Road::Settling(word),
+            Ok((word, inside)) => {
+                kept = word.any().then_some(word);
+                Ok(inside)
+            }
+            Err(refused) => Err(refused),
+        }
+    } else {
+        admitted::pair(own, facts, lists, wires, late, loads, now)
+    };
+    // The judge's answer is read where it was written: a refusal is
+    // copied once, into the answer's room.
+    let inside = match judged {
+        Ok(inside) => inside,
+        Err(refused) => {
+            answer.decision = refused;
+            issued(own, request, answer, None, now, false);
+            return Road::Refused;
+        }
+    };
+    // A pair that is sized by its prefills' column takes its step inside
+    // its decision, under either kind of admission: the judge answered
+    // its load limits.
+    if let Some(sized) = inside {
+        return Road::Sizing(sized, kept);
+    }
+    // A pair of a band that an admission which keeps a booking holds is
+    // theirs to answer. A document none of whose admissions keeps a
+    // booking has no such band.
+    if own.document.holds_band(facts.priority) {
+        return Road::Holding;
+    }
+    Road::On
 }
 
 /// The decode call of a pair behind `held`: the first decision its guard
