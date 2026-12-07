@@ -192,7 +192,7 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
 
 /// Compute a blake3 hex-digest hash for a single audio payload's raw bytes.
 ///
-/// The modality is folded in under [`MEDIA_PARAM_DOMAIN`], so the digest is
+/// The modality is folded in under `MEDIA_PARAM_DOMAIN`, so the digest is
 /// never the plain one an image or a video of the same bytes takes: the
 /// `mm_hashes` the backend keys its caches on hold one modality's item apart
 /// from another's.
