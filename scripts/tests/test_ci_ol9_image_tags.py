@@ -131,77 +131,118 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     assert "cannot mirror" in result.stdout
 
 
-@pytest.mark.parametrize(
-    "merged,merger,base,tip,commits,dispatch",
-    [
-        (True, "slin1237", "main", "merge", [], True),
-        (True, "slin1237", "main", "later", ["merge", "later"], True),
-        (True, "smg-project-bot", "main", "merge", ["merge"], False),
-        (False, "slin1237", "main", "merge", ["merge"], False),
-        (True, "slin1237", "release", "merge", ["merge"], False),
-        (True, "slin1237", "main", "later", ["other"], False),
-    ],
-)
-def test_versioned_backfill_requires_the_maintainers_merge(
-    tmp_path, merged, merger, base, tip, commits, dispatch
-):
+@pytest.fixture
+def run_backfill(tmp_path):
     name = "backfill-gateway-v1.15.0.yml"
     document = workflow(name)
     events = document.get("on", document.get(True))
     assert events == {"push": {"branches": ["main"], "paths": [f".github/workflows/{name}"]}}
     job = document["jobs"]["dispatch"]
-    assert job["if"] == "github.repository == 'smg-project/smg' && github.run_attempt == '1'"
     gh = tmp_path / "gh"
     gh.write_text(
         "#!/bin/sh\n"
-        'if [ "$1" = api ] && [ "$2" = repos/smg-project/smg/pulls/10746 ]; then\n'
-        '  if [ "$FIRST_OPEN" = yes ] && [ ! -f "$READ_ONCE" ]; then\n'
-        '    touch "$READ_ONCE"; echo \'{"state":"open","merged":false}\'\n'
-        '  else printf "%s\\n" "$PR_JSON"; fi\n'
-        'elif [ "$1" = workflow ]; then\n'
-        '  printf "%s\\n" "$@" > "$DISPATCH_LOG"\n'
-        "else exit 1; fi\n"
+        'case "$1 $2" in\n'
+        '  "api repos/smg-project/smg/pulls/10746")\n'
+        '    if [ -s "$FIRST_READ" ]; then cat "$FIRST_READ"; rm "$FIRST_READ";\n'
+        '    else echo "$PR_JSON"; fi ;;\n'
+        '  "api repos/smg-project/smg/actions/runs/42/attempts/"*/jobs)\n'
+        "    attempt=${2%/jobs}; attempt=${attempt##*/}\n"
+        '    jq -r "$4" "$HISTORY/$attempt.json" ;;\n'
+        '  "workflow run") printf "%s\\n" "$@" > "$DISPATCH_LOG" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
     )
     gh.chmod(0o755)
     sleep = tmp_path / "sleep"
-    sleep.write_text('#!/bin/sh\n[ "$1" = 15 ]\n')
+    sleep.write_text("#!/bin/sh\nexit 0\n")
     sleep.chmod(0o755)
-    event = tmp_path / "event.json"
-    event.write_text(json.dumps({"after": tip, "commits": [{"id": sha} for sha in commits]}))
     log = tmp_path / "dispatch"
-    result = run_step(
-        job["steps"][0],
-        tmp_path,
-        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
-        GITHUB_REPOSITORY="smg-project/smg",
-        GITHUB_EVENT_PATH=str(event),
-        FIRST_OPEN="yes" if dispatch and commits else "no",
-        READ_ONCE=str(tmp_path / "first-read"),
-        PR_JSON=json.dumps(
-            {
-                "state": "closed",
-                "merged": merged,
-                "merged_by": {"login": merger},
-                "base": {"ref": base},
-                "merge_commit_sha": "merge",
-            }
-        ),
-        DISPATCH_LOG=str(log),
-    )
+
+    def invoke(*, tip="merge", commits=(), first=None, history=(), **pr):
+        event = tmp_path / "event.json"
+        event.write_text(json.dumps({"after": tip, "commits": [{"id": sha} for sha in commits]}))
+        first_read = tmp_path / "first-read"
+        if first is not None:
+            first_read.write_text(json.dumps(first))
+        for attempt, conclusion in enumerate(history, start=1):
+            step = {"name": "Start the v1.15.0 gateway release", "conclusion": conclusion}
+            (tmp_path / f"{attempt}.json").write_text(json.dumps({"jobs": [{"steps": [step]}]}))
+        metadata = {
+            "state": "closed",
+            "merged": True,
+            "merged_by": {"login": "slin1237"},
+            "base": {"ref": "main"},
+            "merge_commit_sha": "merge",
+            **pr,
+        }
+        env = {
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "GITHUB_REPOSITORY": "smg-project/smg",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ATTEMPT": str(len(history) + 1),
+            "FIRST_READ": str(first_read),
+            "HISTORY": str(tmp_path),
+            "PR_JSON": json.dumps(metadata),
+            "DISPATCH_LOG": str(log),
+        }
+        result = run_step(job["steps"][0], tmp_path, **env)
+        if result.returncode == 0 and outputs(tmp_path / "output").get("dispatch") == "true":
+            assert job["if"] == "github.repository == 'smg-project/smg'"
+            publish = job["steps"][1]
+            assert publish["name"] == "Start the v1.15.0 gateway release"
+            assert publish["if"] == "steps.verify.outputs.dispatch == 'true'"
+            result = run_step(publish, tmp_path, **env)
+        return result, log.read_text().splitlines() if log.exists() else []
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "case,dispatch",
+    [
+        ({}, True),
+        ({"tip": "later", "commits": ["merge", "later"], "first": {"state": "open"}}, True),
+        ({"merged_by": {"login": "smg-project-bot"}}, False),
+        ({"merged": False, "merged_by": None}, False),
+        ({"base": {"ref": "release"}}, False),
+        ({"tip": "later", "commits": ["other"]}, False),
+        ({"history": ["skipped"]}, True),
+        ({"history": ["success", "skipped"]}, False),
+    ],
+)
+def test_versioned_backfill_requires_the_maintainers_merge(run_backfill, case, dispatch):
+    result, arguments = run_backfill(**case)
     assert result.returncode == 0, result.stderr
-    assert log.exists() == dispatch
-    if dispatch:
-        assert log.read_text().splitlines() == [
-            "workflow",
-            "run",
-            "release-docker.yml",
-            "--repo",
-            "smg-project/smg",
-            "--ref",
-            "main",
-            "-f",
-            "gateway_release_tag=v1.15.0",
-        ]
+    expected = [
+        "workflow",
+        "run",
+        "release-docker.yml",
+        "--repo",
+        "smg-project/smg",
+        "--ref",
+        "main",
+        "-f",
+        "gateway_release_tag=v1.15.0",
+    ]
+    assert arguments == (expected if dispatch else [])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"state": "open", "merged": False},
+        {"merged_by": None},
+        {"merge_commit_sha": None},
+        {"history": ["failure"]},
+        {"history": ["cancelled", "skipped"]},
+    ],
+)
+def test_versioned_backfill_reports_uncertain_merge_or_dispatch(run_backfill, case):
+    result, arguments = run_backfill(**case)
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert arguments == []
 
 
 @pytest.mark.parametrize("version", ["1.16.0", "1.16.0-rc.1", "1.17.0-dev"])
