@@ -39,7 +39,9 @@ use futures::{
     FutureExt, StreamExt,
 };
 use k8s_openapi::{
-    api::core::v1::Namespace, apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp,
+    api::core::v1::{ConfigMap, Namespace, Secret},
+    apimachinery::pkg::apis::meta::v1::Time,
+    jiff::Timestamp,
 };
 use kube::{
     api::{Api, Patch, PatchParams},
@@ -54,8 +56,12 @@ use tokio::time::{sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::{
-    compiler::{compile, CompiledGatewayState, CompilerConfig, GatewayInputs},
-    crds::{Gateway, GatewayClass, HTTPRoute, InferencePool, ReferenceGrant},
+    compiler::{
+        compile,
+        tls::{config_map_ca_bytes, secret_bytes},
+        CompiledGatewayState, CompilerConfig, GatewayInputs,
+    },
+    crds::{BackendTLSPolicy, Gateway, GatewayClass, HTTPRoute, InferencePool, ReferenceGrant},
     snapshot::{snapshot_channel, GatewaySnapshotHandle, GatewaySnapshotPublisher, Leadership},
     status, ObjectKey,
 };
@@ -81,6 +87,20 @@ pub struct GatewayControllerConfig {
     /// namespace selector. Without it such listeners admit no route from
     /// another namespace.
     pub watch_namespace_labels: bool,
+    /// Whether to watch `BackendTLSPolicy` resources and patch their status
+    /// when leading (opt-in so minimal RBAC deployments do not hit 403s).
+    pub watch_backend_tls_policies: bool,
+    /// Whether to watch `Secret` resources for listener certificates, Gateway
+    /// backend client certificates, and `BackendTLSPolicy` CA refs (opt-in for
+    /// RBAC safety). Automatically enables `compiler.require_secret_objects`.
+    /// Note this reflects every Secret in scope into memory, so prefer a
+    /// namespace-scoped controller in clusters with many unrelated Secrets.
+    pub watch_tls_secrets: bool,
+    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` CA refs
+    /// (opt-in for RBAC safety). Automatically enables
+    /// `compiler.config_maps_watched`; without it a policy's ConfigMap CA ref
+    /// reports that ConfigMaps are not watched (and its targets fail closed).
+    pub watch_config_maps: bool,
     /// How long to wait after a change for more before recompiling.
     pub debounce: Duration,
     /// How often to recompile and rewrite status regardless of changes, so
@@ -96,6 +116,9 @@ impl Default for GatewayControllerConfig {
             namespace: None,
             gateway: None,
             watch_namespace_labels: false,
+            watch_backend_tls_policies: false,
+            watch_tls_secrets: false,
+            watch_config_maps: false,
             debounce: Duration::from_millis(200),
             resync_period: Duration::from_secs(30),
         }
@@ -149,6 +172,9 @@ struct Stores {
     routes: Store<HTTPRoute>,
     pools: Store<InferencePool>,
     grants: Store<ReferenceGrant>,
+    backend_tls_policies: Option<Store<BackendTLSPolicy>>,
+    secrets: Option<Store<Secret>>,
+    config_maps: Option<Store<ConfigMap>>,
     namespaces: Option<Store<Namespace>>,
 }
 
@@ -176,14 +202,28 @@ impl Stores {
             http_routes: self.routes.state(),
             inference_pools: self.pools.state(),
             reference_grants: self.grants.state(),
+            backend_tls_policies: self
+                .backend_tls_policies
+                .as_ref()
+                .map(Store::state)
+                .unwrap_or_default(),
+            secrets: self.secrets.as_ref().map(Store::state).unwrap_or_default(),
+            config_maps: self
+                .config_maps
+                .as_ref()
+                .map(Store::state)
+                .unwrap_or_default(),
             namespace_labels,
         }
     }
 }
 
-/// A digest of what the compiled state depends on: each object's identity and
-/// generation (the API server bumps a custom resource's `generation` on every
-/// change outside `metadata`, `ReferenceGrant` included), and namespace labels.
+/// A digest of what the compiled state depends on: each custom resource's
+/// identity and generation (the API server bumps a custom resource's
+/// `generation` on every change outside `metadata`, `ReferenceGrant`
+/// included), each `Secret`'s and `ConfigMap`'s identity and TLS content (not
+/// its `resourceVersion`, so unrelated writes do not republish), and namespace
+/// labels.
 /// Status writes change none of these, so they do not republish the state.
 pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     fn add<K: Resource>(hasher: &mut DefaultHasher, tag: u8, objects: &[Arc<K>]) {
@@ -208,6 +248,46 @@ pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     add(&mut hasher, 2, &inputs.http_routes);
     add(&mut hasher, 3, &inputs.inference_pools);
     add(&mut hasher, 4, &inputs.reference_grants);
+    add(&mut hasher, 5, &inputs.backend_tls_policies);
+    let mut secret_keys: Vec<_> = inputs
+        .secrets
+        .iter()
+        .map(|s| {
+            let meta = s.meta();
+            let mut content = blake3::Hasher::new();
+            for key in ["tls.crt", "tls.key", "ca.crt"] {
+                if let Some(bytes) = secret_bytes(s, key) {
+                    content.update(key.as_bytes());
+                    content.update(&(bytes.len() as u64).to_le_bytes());
+                    content.update(&bytes);
+                }
+            }
+            (
+                meta.namespace.clone(),
+                meta.name.clone(),
+                meta.uid.clone(),
+                *content.finalize().as_bytes(),
+            )
+        })
+        .collect();
+    secret_keys.sort();
+    (6u8, secret_keys).hash(&mut hasher);
+    let mut cm_keys: Vec<_> = inputs
+        .config_maps
+        .iter()
+        .map(|cm| {
+            let meta = cm.meta();
+            let ca_hash = config_map_ca_bytes(cm).map(|b| *blake3::hash(&b).as_bytes());
+            (
+                meta.namespace.clone(),
+                meta.name.clone(),
+                meta.uid.clone(),
+                ca_hash,
+            )
+        })
+        .collect();
+    cm_keys.sort();
+    (7u8, cm_keys).hash(&mut hasher);
     inputs.namespace_labels.hash(&mut hasher);
     hasher.finish()
 }
@@ -543,6 +623,29 @@ impl GatewayController {
         } else {
             drop(grant_writer);
         }
+        let backend_tls_policies = self.config.watch_backend_tls_policies.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(
+                watches.len(),
+                self.scoped::<BackendTLSPolicy>(),
+                writer,
+            ));
+            store
+        });
+        let secrets = self.config.watch_tls_secrets.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(watches.len(), self.scoped::<Secret>(), writer));
+            store
+        });
+        let config_maps = self.config.watch_config_maps.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(
+                watches.len(),
+                self.scoped::<ConfigMap>(),
+                writer,
+            ));
+            store
+        });
         let namespaces = self.config.watch_namespace_labels.then(|| {
             let (store, writer) = reflector::store();
             watches.push(watch_stream(
@@ -558,6 +661,9 @@ impl GatewayController {
             routes,
             pools,
             grants,
+            backend_tls_policies,
+            secrets,
+            config_maps,
             namespaces,
         };
         let watch_count = watches.len();
@@ -611,11 +717,10 @@ impl GatewayController {
         changed: bool,
         write: bool,
     ) -> Vec<StatusWrite> {
-        let state = Arc::new(compile(
-            &self.config.compiler,
-            inputs,
-            &Time(Timestamp::now()),
-        ));
+        let mut compiler = self.config.compiler.clone();
+        compiler.require_secret_objects |= self.config.watch_tls_secrets;
+        compiler.config_maps_watched |= self.config.watch_config_maps;
+        let state = Arc::new(compile(&compiler, inputs, &Time(Timestamp::now())));
         if changed {
             *fingerprint = Some(digest);
             let version = self.publisher.publish(state.clone());
@@ -715,6 +820,38 @@ impl GatewayController {
                 writes.push(StatusWrite::patch(
                     Api::<InferencePool>::namespaced(self.client.clone(), &key.namespace),
                     &*pool,
+                    update,
+                ));
+            }
+        }
+        let watch_namespace = self.config.namespace.as_deref();
+        for policy in stores.backend_tls_policies.iter().flat_map(Store::state) {
+            let key = ObjectKey::new(policy.namespace().unwrap_or_default(), policy.name_any());
+            let desired = state
+                .status
+                .backend_tls_policies
+                .get(&key)
+                .map_or(&[][..], Vec::as_slice);
+            let merge = status::backend_tls_policy_status(
+                policy.status.as_ref(),
+                controller,
+                &key.namespace,
+                watch_namespace,
+                target_gateway,
+                desired,
+            );
+            if !merge.overflowed_ancestors.is_empty() {
+                warn!(
+                    policy = %key,
+                    limit = crate::compiler::MAX_POLICY_STATUS_ANCESTORS,
+                    overflowed = merge.overflowed_ancestors.len(),
+                    "BackendTLSPolicy reached the ancestor status limit; excess Gateway ancestor statuses could not be written"
+                );
+            }
+            if let Some(update) = merge.status {
+                writes.push(StatusWrite::patch(
+                    Api::<BackendTLSPolicy>::namespaced(self.client.clone(), &key.namespace),
+                    &*policy,
                     update,
                 ));
             }
@@ -1135,6 +1272,9 @@ mod tests {
             routes,
             pools,
             grants,
+            backend_tls_policies: None,
+            secrets: None,
+            config_maps: None,
             namespaces: None,
         };
         let gw_a = ObjectKey::new("ml", "gw-a");
@@ -1211,6 +1351,53 @@ mod tests {
 
         // Deleting the grant changes it too.
         inputs.reference_grants.clear();
+        assert_ne!(inputs_fingerprint(&inputs), second);
+    }
+
+    #[test]
+    fn fingerprint_detects_secret_and_config_map_tls_changes() {
+        let mut secret = Secret::default();
+        secret.metadata.namespace = Some("ml".to_owned());
+        secret.metadata.name = Some("tls-cert".to_owned());
+        secret.string_data = Some(BTreeMap::from([
+            ("tls.crt".to_owned(), "CERT-A".to_owned()),
+            ("tls.key".to_owned(), "KEY-A".to_owned()),
+        ]));
+        let mut cm = ConfigMap::default();
+        cm.metadata.namespace = Some("ml".to_owned());
+        cm.metadata.name = Some("ca".to_owned());
+        cm.data = Some(BTreeMap::from([("ca.crt".to_owned(), "CA-A".to_owned())]));
+
+        let mut inputs = GatewayInputs {
+            secrets: vec![Arc::new(secret.clone())],
+            config_maps: vec![Arc::new(cm.clone())],
+            ..Default::default()
+        };
+        let first = inputs_fingerprint(&inputs);
+
+        // An unrelated write (only resourceVersion moves) republishes nothing.
+        secret.metadata.resource_version = Some("2".to_owned());
+        cm.metadata.resource_version = Some("3".to_owned());
+        inputs.secrets = vec![Arc::new(secret.clone())];
+        inputs.config_maps = vec![Arc::new(cm.clone())];
+        assert_eq!(inputs_fingerprint(&inputs), first);
+
+        // Rotating Secret cert changes fingerprint even without resourceVersion bump.
+        secret
+            .string_data
+            .as_mut()
+            .unwrap()
+            .insert("tls.crt".to_owned(), "CERT-B".to_owned());
+        inputs.secrets = vec![Arc::new(secret)];
+        let second = inputs_fingerprint(&inputs);
+        assert_ne!(second, first);
+
+        // Rotating ConfigMap ca.crt changes fingerprint.
+        cm.data
+            .as_mut()
+            .unwrap()
+            .insert("ca.crt".to_owned(), "CA-B".to_owned());
+        inputs.config_maps = vec![Arc::new(cm)];
         assert_ne!(inputs_fingerprint(&inputs), second);
     }
 }

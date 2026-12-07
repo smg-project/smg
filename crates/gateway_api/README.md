@@ -5,8 +5,9 @@ Kubernetes [Gateway API](https://gateway-api.sigs.k8s.io/) (v1, release v1.5) an
 (v1, release v1.5; `endpointPickerRef` is required through GAIE v1.5 and optional
 from GAIE v1.6.0 on, where the gateway picks natively when unset) support for SMG.
 
-- `crds`: the `GatewayClass`, `Gateway`, `HTTPRoute` and `InferencePool`
-  resource types, as `kube` custom resources.
+- `crds`: the `GatewayClass`, `Gateway`, `HTTPRoute`, `ReferenceGrant`,
+  `BackendTLSPolicy`, and `InferencePool` resource types, as `kube` custom
+  resources.
 - `matcher`: compiled routing table, listener/hostname matching, Gateway API
   precedence, and deterministic weighted backend selection.
 - `compiler`: pure fail-closed validation, route compilation, and status

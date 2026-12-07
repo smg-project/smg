@@ -9,11 +9,11 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
 use crate::{
-    compiler::gateway_parent_key,
+    compiler::{gateway_parent_key, MAX_POLICY_STATUS_ANCESTORS},
     crds::{
         GatewayClassStatus, GatewayStatus, HTTPRouteStatus, InferencePoolParentReference,
         InferencePoolParentStatus, InferencePoolStatus, ListenerStatus, ParentReference,
-        RouteParentStatus,
+        PolicyAncestorStatus, PolicyStatus, RouteParentStatus,
     },
     ObjectKey,
 };
@@ -161,7 +161,7 @@ fn merge_parent_statuses<T, K>(
     key_of: impl Fn(&T) -> &K,
     conditions_of: impl Fn(&T) -> &[Condition],
     merge_one: impl Fn(&[Condition], &T) -> T,
-) -> Option<Vec<T>>
+) -> (Option<Vec<T>>, Vec<T>)
 where
     T: Clone + PartialEq,
     K: Eq + ?Sized,
@@ -198,10 +198,21 @@ where
             parents.push(want);
         }
     }
-    if let Some(limit) = max_entries {
-        parents.truncate(limit);
-    }
-    (parents.as_slice() != old).then_some(parents)
+    let overflowed = if let Some(limit) = max_entries {
+        if parents.len() > limit {
+            parents
+                .split_off(limit)
+                .into_iter()
+                .filter(&is_ours)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let updated = (parents.as_slice() != old).then_some(parents);
+    (updated, overflowed)
 }
 
 /// The status to write to an HTTPRoute: entries owned by other controllers
@@ -234,6 +245,7 @@ pub fn http_route_status(
             ..d.clone()
         },
     )
+    .0
     .map(|parents| HTTPRouteStatus { parents })
 }
 
@@ -269,9 +281,69 @@ pub fn inference_pool_status(
             ..d.clone()
         },
     )
+    .0
     .map(|parents| InferencePoolStatus {
         parents: Some(parents),
     })
+}
+
+/// Result of merging `BackendTLSPolicy` ancestor statuses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyStatusMerge {
+    /// Updated `PolicyStatus` to patch, or `None` when nothing changed.
+    pub status: Option<PolicyStatus>,
+    /// Owned ancestor references that could not fit within the Gateway API
+    /// 16-entry `PolicyStatus.ancestors` limit (for example, because other
+    /// controllers already occupy all 16 slots).
+    pub overflowed_ancestors: Vec<ParentReference>,
+}
+
+/// Merge desired `BackendTLSPolicy` ancestor statuses with existing entries.
+///
+/// Ancestor entries owned by other controllers—and entries for Gateways outside
+/// this controller's ownership scope (`target_gateway`, or `watch_namespace`
+/// when namespace-scoped without an explicit Gateway target)—are kept in place.
+/// Any owned entry that does not fit within the 16-ancestor API limit is
+/// returned in [`PolicyStatusMerge::overflowed_ancestors`] so reconciliation
+/// can surface the overflow instead of dropping it silently.
+pub fn backend_tls_policy_status(
+    current: Option<&PolicyStatus>,
+    controller: &str,
+    policy_namespace: &str,
+    watch_namespace: Option<&str>,
+    target_gateway: Option<&ObjectKey>,
+    desired: &[PolicyAncestorStatus],
+) -> PolicyStatusMerge {
+    let old = current.map_or(&[][..], |c| c.ancestors.as_slice());
+    let (ancestors, overflowed) = merge_parent_statuses(
+        old,
+        desired,
+        Some(MAX_POLICY_STATUS_ANCESTORS),
+        |a| {
+            if a.controller_name != controller {
+                return false;
+            }
+            if let Some(target) = target_gateway {
+                return route_parent_gateway(&a.ancestor_ref, policy_namespace).as_ref()
+                    == Some(target);
+            }
+            if let Some(watch_ns) = watch_namespace {
+                return route_parent_gateway(&a.ancestor_ref, policy_namespace)
+                    .is_some_and(|gw| gw.namespace == watch_ns);
+            }
+            true
+        },
+        |a| &a.ancestor_ref,
+        |a| a.conditions.as_slice(),
+        |prev, d| PolicyAncestorStatus {
+            conditions: merge_conditions(prev, &d.conditions),
+            ..d.clone()
+        },
+    );
+    PolicyStatusMerge {
+        status: ancestors.map(|ancestors| PolicyStatus { ancestors }),
+        overflowed_ancestors: overflowed.into_iter().map(|a| a.ancestor_ref).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -603,6 +675,66 @@ mod tests {
             ),
             None
         );
+
+        // BackendTLSPolicy with `[ours, theirs]` order: unchanged -> None, changed -> updated in place.
+        let policy_entry =
+            |controller: &str, gateway: &str, status: &str, ts: i64| PolicyAncestorStatus {
+                ancestor_ref: ParentReference {
+                    name: gateway.to_owned(),
+                    ..Default::default()
+                },
+                controller_name: controller.to_owned(),
+                conditions: vec![cond("Accepted", status, "Accepted", ts)],
+            };
+        let policy_current = PolicyStatus {
+            ancestors: vec![
+                policy_entry(ours, "gw", "True", 5),
+                policy_entry(theirs, "other-gw", "True", 5),
+            ],
+        };
+        assert_eq!(
+            backend_tls_policy_status(
+                Some(&policy_current),
+                ours,
+                "ml",
+                None,
+                None,
+                &[policy_entry(ours, "gw", "True", 80)],
+            ),
+            PolicyStatusMerge::default()
+        );
+        let policy_updated = backend_tls_policy_status(
+            Some(&policy_current),
+            ours,
+            "ml",
+            None,
+            None,
+            &[policy_entry(ours, "gw", "False", 80)],
+        )
+        .status
+        .unwrap();
+        assert_eq!(policy_updated.ancestors[0].controller_name, ours);
+        assert_eq!(policy_updated.ancestors[1].controller_name, theirs);
+        assert_eq!(
+            backend_tls_policy_status(
+                Some(&policy_updated),
+                ours,
+                "ml",
+                None,
+                None,
+                &[policy_entry(ours, "gw", "False", 90)],
+            ),
+            PolicyStatusMerge::default()
+        );
+        let policy_cleared =
+            backend_tls_policy_status(Some(&policy_updated), ours, "ml", None, None, &[])
+                .status
+                .unwrap();
+        assert_eq!(policy_cleared.ancestors.len(), 1);
+        assert_eq!(
+            backend_tls_policy_status(None, ours, "ml", None, None, &[]),
+            PolicyStatusMerge::default()
+        );
     }
 
     #[test]
@@ -701,6 +833,100 @@ mod tests {
         let remaining = pool_cleared_a.parents.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].parent_ref.name, "gw-b");
+
+        // BackendTLSPolicy ancestors follow the same per-Gateway ownership boundary.
+        let policy_entry = |gw: &str, status: &str, ts: i64| PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                name: gw.to_owned(),
+                ..Default::default()
+            },
+            controller_name: controller.to_owned(),
+            conditions: vec![cond("Accepted", status, "Accepted", ts)],
+        };
+        let policy_current = PolicyStatus {
+            ancestors: vec![
+                policy_entry("gw-a", "True", 5),
+                policy_entry("gw-b", "True", 5),
+            ],
+        };
+        assert_eq!(
+            backend_tls_policy_status(
+                Some(&policy_current),
+                controller,
+                "ml",
+                None,
+                Some(&gw_b),
+                &[policy_entry("gw-b", "True", 40)],
+            ),
+            PolicyStatusMerge::default()
+        );
+        let policy_cleared_a = backend_tls_policy_status(
+            Some(&policy_current),
+            controller,
+            "ml",
+            None,
+            Some(&gw_a),
+            &[],
+        )
+        .status
+        .unwrap();
+        assert_eq!(policy_cleared_a.ancestors.len(), 1);
+        assert_eq!(policy_cleared_a.ancestors[0].ancestor_ref.name, "gw-b");
+
+        // Namespace-scoped controller (`watch_namespace = Some("ml")`, no target
+        // Gateway) preserves cross-namespace ancestors written by a cluster-scoped
+        // instance sharing `controller` while still cleaning up stale `ml/*` entries.
+        let cross_ns_entry = |ns: &str, gw: &str| PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                namespace: Some(ns.to_owned()),
+                name: gw.to_owned(),
+                ..Default::default()
+            },
+            controller_name: controller.to_owned(),
+            conditions: vec![cond("Accepted", "True", "Accepted", 5)],
+        };
+        let mixed_ns = PolicyStatus {
+            ancestors: vec![
+                cross_ns_entry("edge", "gw-edge"),
+                cross_ns_entry("ml", "gw-stale"),
+            ],
+        };
+        let ns_cleared =
+            backend_tls_policy_status(Some(&mixed_ns), controller, "ml", Some("ml"), None, &[])
+                .status
+                .unwrap();
+        assert_eq!(ns_cleared.ancestors.len(), 1);
+        assert_eq!(
+            ns_cleared.ancestors[0].ancestor_ref.namespace.as_deref(),
+            Some("edge")
+        );
+        assert_eq!(ns_cleared.ancestors[0].ancestor_ref.name, "gw-edge");
+
+        // When 16 other-controller entries already occupy all PolicyStatus.ancestors
+        // slots, overflowed_ancestors surfaces our dropped ancestor without patch-looping.
+        let full_other = PolicyStatus {
+            ancestors: (0..MAX_POLICY_STATUS_ANCESTORS)
+                .map(|i| PolicyAncestorStatus {
+                    ancestor_ref: ParentReference {
+                        name: format!("other-{i}"),
+                        ..Default::default()
+                    },
+                    controller_name: "example.net/other".to_owned(),
+                    conditions: vec![cond("Accepted", "True", "Accepted", 5)],
+                })
+                .collect(),
+        };
+        let overflow = backend_tls_policy_status(
+            Some(&full_other),
+            controller,
+            "ml",
+            None,
+            Some(&gw_a),
+            &[policy_entry("gw-a", "True", 40)],
+        );
+        assert_eq!(overflow.status, None);
+        assert_eq!(overflow.overflowed_ancestors.len(), 1);
+        assert_eq!(overflow.overflowed_ancestors[0].name, "gw-a");
     }
 
     #[test]
