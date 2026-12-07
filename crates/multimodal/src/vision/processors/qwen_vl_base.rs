@@ -2838,6 +2838,28 @@ mod tests {
     }
 
     #[test]
+    fn a_portrait_frame_is_held_to_the_limit_by_its_height() {
+        // A portrait frame of 3500 by 14000, whole factors inside a budget
+        // this large, plans as it stands: its float tensor passes the limit
+        // the image decoder admits for one decoded image while a square of
+        // its width fits it, so the frame is read by both of its sides. The
+        // plan alone is read, no buffer is built.
+        let processor = QwenVLProcessorBase::new(QwenVLConfig {
+            video_max_pixels: 1 << 30,
+            ..create_test_config()
+        });
+        let (height, width) = (14_000_u64, 3_500_u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.smart_resize_video(2, 14_000, 3_500).is_err());
+        // The default budget shrinks the same frame within the limit.
+        assert!(QwenVLProcessorBase::new(create_test_config())
+            .smart_resize_video(2, 14_000, 3_500)
+            .is_ok());
+    }
+
+    #[test]
     fn test_smart_resize_extreme_aspect_ratio_error() {
         let processor = QwenVLProcessorBase::new(create_test_config());
         let result = processor.smart_resize(100, 30000);
