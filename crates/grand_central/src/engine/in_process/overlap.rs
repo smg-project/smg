@@ -137,8 +137,8 @@ use crate::{
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
-            Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
+            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -1280,6 +1280,24 @@ struct Table {
     /// The most rows of each list a decision is named: the profile's
     /// sample. `0` where the profile is named no row.
     cap: usize,
+    /// Whether a tree's draw that fills the cap is left to the draw of a
+    /// decision that may be asked again ([`Cap::Filled`]): the draw of the
+    /// place's profile asks its filters about the holders named
+    /// ([`Engine::affinity_rows_join`]). A full naming is then held to the
+    /// pass's test by that draw, and read past where it refuses the naming
+    /// ([`Self::sent_drawn`]). Not so under any other picker, over a list
+    /// too short for that profile to draw from, and for the table of a
+    /// later set of rows: there a full naming is held to the test ahead of
+    /// its decision, as under a caller that cannot be asked again
+    /// ([`Again`]).
+    ///
+    /// [`Engine::affinity_rows_join`]: crate::engine::Engine::affinity_rows_join
+    draw_asks: bool,
+    /// [`Self::draw_asks`] for the index's naming: not so either where the
+    /// table looks no index up ([`Self::lookup`]). Such a naming holds
+    /// the record's holders alone and is read past by no second read
+    /// ([`Self::name_kept`]), so no decision is asked again for it.
+    draw_asks_looked: bool,
     /// The place's stages read affinity. Where they do and the profile is
     /// named no row, a single decision is handed the column whole.
     reads: bool,
@@ -1626,11 +1644,18 @@ impl Table {
             cap => cap as usize,
         };
         let reads = cap != 0 || engine.needs_for(model, phase).affinity;
+        // The draw is left a full naming's test where its join asks the
+        // profile's filters about the holders named: the list's own table,
+        // under a picker that the rows named join, over a list of a size
+        // that the profile draws from.
+        let draw_asks = !LATER && engine.affinity_rows_join(model, phase, workers.len());
         let mut table = Self {
             model: model.into(),
             phase,
             read_at: now,
             cap,
+            draw_asks,
+            draw_asks_looked: false,
             reads,
             states: engine.profile_reads_affinity(model, phase),
             states_head: false,
@@ -1896,6 +1921,9 @@ impl Table {
         // either test: one that asks reads the answer kept here.
         table.lookup = table.looks_up();
         table.hashes = table.names_by_hashes();
+        // The index's naming is left to the draw where its second read has
+        // an index to ask.
+        table.draw_asks_looked = table.draw_asks && table.lookup && table.index.is_some();
         table
     }
 
@@ -2204,11 +2232,14 @@ impl Table {
     /// pass stand, a cap of them at most ([`stand_kept`]). Where none does,
     /// the first naming stands as it was made. Where the test answers none
     /// the naming stands as made too.
+    ///
+    /// `tested` says a draw's own filters refused each drawn holder
+    /// ([`Self::name_kept`]): they are not asked again.
     #[cold]
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "what the naming takes, and the pass's test"
+        reason = "what the naming takes, the pass's test, and whether a draw asked it"
     )]
     fn sent_kept<'a>(
         &self,
@@ -2219,6 +2250,7 @@ impl Table {
         places: Option<&[u32]>,
         buffers: &mut Buffers,
         kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        tested: bool,
     ) {
         let Buffers {
             holders,
@@ -2226,7 +2258,7 @@ impl Table {
             refused,
             ..
         } = buffers;
-        if kept(facts, holders, false) != Some(None) {
+        if kept(facts, untested(holders, tested), false) != Some(None) {
             return;
         }
         first.clear();
@@ -2250,9 +2282,10 @@ impl Table {
     /// table's, and for a request held to `places` the table's bits of the
     /// rows among them, written into `own`. A request that states no places
     /// is handed the table's by one test and no write.
-    // In line in the naming, as with its one caller: a naming's second read
-    // is its second, out of line.
-    #[inline(always)]
+    // The naming is its one caller, and holds it in line. A naming's second
+    // read writes its mask by this rule in its own place
+    // ([`Self::name_kept`]): as a second caller it moved the naming's own
+    // code, 29 instructions a full naming, counted with Callgrind.
     fn mask<'m>(&'m self, places: Option<&[u32]>, own: &'m mut Vec<u64>) -> &'m [u64] {
         let Some(places) = places else {
             return &self.within;
@@ -2501,6 +2534,20 @@ impl Table {
     /// the draw. And a holder the pass takes is not named where five caps
     /// of refused holders stand ahead of it.
     ///
+    /// A naming short of its cap is not read past, also where the cap cut
+    /// its lookup: the record of sent prefixes and the index can name one
+    /// worker twice, and it counts once ([`Self::name`]). The test is asked
+    /// by the count of the holders that stand, here and where a draw asks
+    /// it.
+    ///
+    /// `tested` says who asked the first test. A decision that is asked
+    /// once has it asked here, ahead of it. One that may be asked again
+    /// ([`Again`]) leaves it to its draw, whose join asks the pass's own
+    /// filters about each holder named: where they kept none, the draw
+    /// made no decision and said so ([`Decision::asks_again`]), and no
+    /// holder is asked a second time here. The test is then asked of no
+    /// holder, for whether it answers at all.
+    ///
     /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
     #[cold]
     #[inline(never)]
@@ -2510,6 +2557,7 @@ impl Table {
         places: Option<&[u32]>,
         buffers: &mut Buffers,
         kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        tested: bool,
     ) {
         // The second read is the index's: where the naming asks it nothing,
         // the naming stands as made, and the test is not asked.
@@ -2520,20 +2568,31 @@ impl Table {
         let Buffers {
             holders,
             kept: read,
-            within,
             first,
             passing,
             ..
         } = buffers;
-        if kept(facts, holders, false) != Some(None) {
+        if kept(facts, untested(holders, tested), false) != Some(None) {
             return;
         }
         first.clear();
         first.extend_from_slice(holders);
-        // No holder of the first naming passes: each leaves the mask the
-        // second read is kept within.
+        // The mask the second read is kept within: the request's own, by
+        // the naming's rule ([`Self::mask`]), written here.
         passing.clear();
-        passing.extend_from_slice(self.mask(places, within));
+        match places {
+            None => passing.extend_from_slice(&self.within),
+            Some(places) => {
+                passing.resize(self.within.len(), 0);
+                for &row in places {
+                    let number = self.numbers.get(row as usize).copied().unwrap_or(NONE);
+                    if number != NONE && is_set(&self.within, number as usize) {
+                        set(passing, number as usize);
+                    }
+                }
+            }
+        }
+        // No holder of the first naming passes: each leaves that mask.
         for holder in holders.iter() {
             let number = self.numbers.get(holder.row as usize);
             let number = number.copied().unwrap_or(NONE);
@@ -3070,6 +3129,18 @@ fn unset(mask: &mut [u64], at: usize) {
 /// every row is, for a request that states none.
 fn among(places: Option<&[u32]>, row: u32) -> bool {
     places.is_none_or(|places| places.binary_search(&row).is_ok())
+}
+
+/// The holders that a naming's first test is asked of
+/// ([`Table::name_kept`], [`Table::sent_kept`]): `holders`, and none of
+/// them where a draw's own filters refused each one (`tested`). Asked of
+/// none, the test still says whether it answers at all.
+fn untested(holders: &[AffinityHolder], tested: bool) -> &[AffinityHolder] {
+    if tested {
+        &[]
+    } else {
+        holders
+    }
 }
 
 /// What stands of a naming's second read ([`Table::name_kept`],
@@ -3723,8 +3794,9 @@ pub fn decide<'p>(
     // No test of the pass's is handed here: a naming stands as made.
     let kept = |_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None;
     // This call is handed no instant: a request that reaches a boundary of
-    // a lent placement map reads the process clock, once.
-    decide_hashed(
+    // a lent placement map reads the process clock, once. Its decision is
+    // asked once, so no naming handed it says its cap.
+    decide_hashed::<Never>(
         affinity,
         pool,
         spec,
@@ -3738,8 +3810,43 @@ pub fn decide<'p>(
         hashed,
         &kept,
         Instant::now,
-        decide,
+        |facts, _| decide(facts),
     )
+}
+
+/// What a caller of the lookup that names a request's holders says of the
+/// decision it hands ([`decide_hashed`]): whether that decision may be
+/// asked again.
+///
+/// One that may is handed a full naming with its cap said filled
+/// ([`Cap::Filled`]). Its draw holds the holders named to the pass's own
+/// filters where they join it. Where the filters keep none it makes no
+/// decision and answers so ([`Decision::asks_again`]), as does every road
+/// of it that asks no filter about a holder. The lookup then reads past
+/// the holders refused and asks the decision once more
+/// ([`Table::asked_again`], [`Cap::ReadPast`]). So a naming whose holder
+/// passes costs no test of its own. A naming under its cap says nothing of
+/// it, and its decision is the one a caller that may not be asked again
+/// hands: the lookup tells the decision, beside its facts, whether their
+/// naming says the cap ([`decide_hashed`]).
+///
+/// One that may not is asked once: a full naming is held to the pass's
+/// test ahead of it ([`Table::name_kept`], [`Table::sent_kept`]).
+///
+/// The word is a type's: a caller's lookup holds one of the two roads and
+/// no test of the other.
+pub(super) trait Again {
+    /// Whether the decision may be asked again.
+    const ASKS: bool;
+}
+
+/// The word of a decision that is asked once ([`Again`]): one that runs a
+/// step, a canary or a second profile, an answer made ahead of the lookup,
+/// and one whose caller hands no test of the pass.
+pub(super) enum Never {}
+
+impl Again for Never {
+    const ASKS: bool = false;
 }
 
 /// [`decide`] for a request whose making may have left its prompt's block
@@ -3769,6 +3876,19 @@ pub fn decide<'p>(
 /// steps aside where a worker passes every filter. A naming under its cap
 /// never asks it.
 ///
+/// `A` says whether `decide` may be asked again ([`Again`]). Such a
+/// decision's own draw asks the first of those two tests of a full naming,
+/// and `kept` is asked behind a draw that refused the naming.
+///
+/// `decide` is handed the facts to decide by, and one word beside them:
+/// whether their naming says its cap ([`Cap::Filled`], [`Cap::ReadPast`]).
+/// The word is `true` only under an `A` that may be asked again, for a
+/// naming of the table's that fills its cap. At every other ask it is a
+/// constant. So a caller that hands two decisions by the word pays no test
+/// of it where the plain one is asked, and each ask made ahead of the
+/// table holds that decision's one call: two of them stand in this body,
+/// which a host's guarded pass holds in line.
+///
 /// `now` answers the decision's own instant. It is asked once, by a request
 /// that reaches a boundary of a placement map its host lends
 /// ([`Table::decide_in_map`]), and by no other: the map's holders live and
@@ -3780,7 +3900,7 @@ pub fn decide<'p>(
     clippy::too_many_arguments,
     reason = "what `decide` takes, the prompt's hashes where the request's making left them out, the pass's test of a holder, and the decision's instant"
 )]
-pub(super) fn decide_hashed<'p, 'h>(
+pub(super) fn decide_hashed<'p, 'h, A: Again>(
     affinity: &Affinity,
     pool: &PoolAffinity,
     spec: &AppliedSpec,
@@ -3794,7 +3914,7 @@ pub(super) fn decide_hashed<'p, 'h>(
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
     now: impl FnOnce() -> Instant,
-    mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
     // No binding of the phase reads affinity: one test, and no table.
     let unread = !spec.engine().needs_for_phase(facts.phase).affinity;
@@ -3803,12 +3923,12 @@ pub(super) fn decide_hashed<'p, 'h>(
         "a phase's needs hold the needs of each of its decisions"
     );
     if unread {
-        return decide(facts);
+        return decide(facts, false);
     }
     if !facts.affinity.is_empty() || facts.named.is_some() {
         // Its host fed the decision itself. The pick states what that feed
         // says, where the request's own profile reads it.
-        let mut decision = decide(facts);
+        let mut decision = decide(facts, false);
         if spec
             .engine()
             .profile_reads_affinity(facts.model, facts.phase)
@@ -3830,7 +3950,7 @@ pub(super) fn decide_hashed<'p, 'h>(
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
             let keys = (token_key, text_key);
-            table.decide(
+            table.decide::<A>(
                 workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
             )
         })
@@ -3860,7 +3980,7 @@ pub(super) fn decide_behind<'p, 'h>(
     leaves: u64,
     made: Decision,
 ) -> Decision {
-    decide_hashed(
+    decide_hashed::<Never>(
         affinity,
         pool,
         spec,
@@ -3878,7 +3998,7 @@ pub(super) fn decide_behind<'p, 'h>(
         // The answer is made: no holder is tested for it.
         &|_, _, _| None,
         now,
-        |_| made,
+        |_, _| made,
     )
 }
 
@@ -4818,12 +4938,17 @@ impl Table {
     /// That road holds the holders of each head to the pass's own test,
     /// `kept`. A tree's draw and the index's naming that fill their cap are
     /// held to the same test ahead of the decision ([`Self::sent_kept`],
-    /// [`Self::name_kept`]).
+    /// [`Self::name_kept`]). A decision that may be asked again (`A`,
+    /// [`Again`]) is told that the cap is filled in their place, where the
+    /// table leaves the test to its draw ([`Self::draw_asks`]) and the
+    /// request is held to no places: its own draw asks the test, and it is
+    /// asked once more where the draw refused the naming
+    /// ([`Self::asked_again`], [`Self::sent_drawn`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
     )]
-    fn decide<'p, 'h>(
+    fn decide<'p, 'h, A: Again>(
         &self,
         workers: &[Arc<dyn Worker>],
         facts: &mut RequestFacts<'_>,
@@ -4837,23 +4962,27 @@ impl Table {
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
         now: impl FnOnce() -> Instant,
-        mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+        mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     ) -> Decision {
         if !self.reads {
-            return decide(facts);
+            return decide(facts, false);
         }
         if self.cap == 0 {
             // The fill reads the prompt's hashes: the list is asked for.
             let whole = hashed().map(|hashes| hashes.over(facts));
             let facts = whole.as_ref().unwrap_or(facts);
+            // A column says no cap.
+            let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
             return self.decide_by_column(facts, buffers, sends_to, decide);
         }
         if let Some(placed) = self.placed.as_ref() {
             // The host lends the place a map: the entry is asked for once,
             // at a page of one token, since the map is keyed by the ids
-            // themselves. No list of hashes is asked for.
+            // themselves. No list of hashes is asked for. A head's holders
+            // are tested ahead of the decision, and say no cap.
             let lent = token_key(1).map(|key| (placed, key));
             let facts = &*facts;
+            let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
             return self.decide_in_map(
                 lent, kept, now, sends_to, workers, facts, places, buffers, decide,
             );
@@ -4873,7 +5002,7 @@ impl Table {
                 });
             };
             let tree = (walk, sends_to, kept);
-            return self.decide_in_tree(tree, workers, facts, places, buffers, decide);
+            return self.decide_in_tree::<A>(tree, workers, facts, places, buffers, decide);
         }
         // A request hashed by its text is asked for its entry where the
         // host lends the place a string tree, once.
@@ -4915,7 +5044,7 @@ impl Table {
                 });
             };
             let tree = (walk, sends_to, kept);
-            return self.decide_in_tree(tree, workers, facts, places, buffers, decide);
+            return self.decide_in_tree::<A>(tree, workers, facts, places, buffers, decide);
         }
         // The naming reads the prompt's hashes for the record and for the
         // index's lookup: the list is asked for by the table's answer for
@@ -4924,16 +5053,51 @@ impl Table {
         let whole = whole.map(|hashes| hashes.over(facts));
         let facts = whole.as_ref().unwrap_or(facts);
         let read = self.name(facts, places, buffers);
-        // A naming that fills its cap may hide a holder the pass takes.
-        if buffers.holders.len() >= self.cap {
-            self.name_kept(facts, places, buffers, kept);
+        // A naming that fills its cap may hide a holder the pass takes. A
+        // decision that may be asked again is told so, where the table
+        // leaves that test to its draw and the request is held to no
+        // places: the draw holds the holders named to the pass's filters.
+        // Any other is asked behind the test.
+        let full = buffers.holders.len() >= self.cap;
+        let mut decision;
+        if A::ASKS && full && self.draw_asks_looked && places.is_none() {
+            let named = AffinityRows {
+                cap: Cap::Filled,
+                ..self.named_rows(buffers)
+            };
+            decision = decide(
+                &mut RequestFacts {
+                    named: Some(named),
+                    ..*facts
+                },
+                true,
+            );
+            // A pick of no target is no decision: the draw refused each
+            // holder of the naming, or a road asked no filter about one.
+            if let Some(tested) = decision.asks_again() {
+                let mut capped = |facts: &mut RequestFacts<'_>| decide(facts, true);
+                decision = self.asked_again(tested, facts, places, buffers, kept, &mut capped);
+            } else {
+                self.state_named(&mut decision, named, facts);
+            }
+        } else {
+            // Every other naming runs the code it ran. One under its cap
+            // says nothing of it, and the decision is told so beside the
+            // facts: its caller hands the plain one, and neither that
+            // decision nor this road holds a test of the word.
+            if full {
+                self.name_kept(facts, places, buffers, kept, false);
+            }
+            let named = self.named_rows(buffers);
+            decision = decide(
+                &mut RequestFacts {
+                    named: Some(named),
+                    ..*facts
+                },
+                false,
+            );
+            self.state_named(&mut decision, named, facts);
         }
-        let named = self.named_rows(buffers);
-        let mut decision = decide(&mut RequestFacts {
-            named: Some(named),
-            ..*facts
-        });
-        self.state_named(&mut decision, named, facts);
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
         };
@@ -4963,8 +5127,108 @@ impl Table {
         decision
     }
 
+    /// The decision of a request whose first ask made none
+    /// ([`Decision::asks_again`]): handed a naming of the index's that
+    /// fills its cap, with that said ([`Cap::Filled`]), its draw kept no
+    /// holder named, or its road asked no filter about one. The naming is
+    /// read past where the pass's test refuses it ([`Self::name_kept`],
+    /// which asks no holder twice behind a draw's refusal, `tested`), and
+    /// the decision is asked once more over the rows that stand
+    /// ([`Cap::ReadPast`]). Its pick is stated here, as [`Self::decide`]
+    /// states the pick of a decision asked once.
+    ///
+    /// The first ask left nothing of a decision: no pick, no claim and no
+    /// step. The draw it made is kept, and the second ask takes it up: no
+    /// value of the request's seed is drawn twice.
+    ///
+    /// Cold and out of line: a decision whose naming holds a holder that
+    /// the pass keeps never comes here.
+    #[cold]
+    #[inline(never)]
+    fn asked_again(
+        &self,
+        tested: bool,
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        buffers: &mut Buffers,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        decide: &mut impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        debug_assert!(
+            buffers.holders.len() >= self.cap,
+            "a naming under its cap asks nothing"
+        );
+        self.name_kept(facts, places, buffers, kept, tested);
+        let named = AffinityRows {
+            cap: Cap::ReadPast,
+            ..self.named_rows(buffers)
+        };
+        let mut decision = decide(&mut RequestFacts {
+            named: Some(named),
+            ..*facts
+        });
+        debug_assert!(
+            decision.asks_again().is_none(),
+            "a decision that is asked again is made"
+        );
+        self.state_named(&mut decision, named, facts);
+        decision
+    }
+
+    /// The decision of a request inside a lent tree's match that names
+    /// more rows than the cap ([`Self::decide_in_tree`]), where the draw
+    /// of a decision that may be asked again is left the pass's test
+    /// ([`Self::draw_asks`]). The decision is asked over the draw as it
+    /// was named, with its cap said filled ([`Cap::Filled`]). Where it
+    /// makes none ([`Decision::asks_again`]), the match is drawn past the
+    /// holders refused ([`Self::sent_kept`], which asks no holder twice
+    /// behind a draw's refusal), and the decision is asked once more over
+    /// the rows that stand ([`Cap::ReadPast`]): that ask takes up the draw
+    /// which the first one left. `rows` are the match's tenants, their
+    /// depth and the match, and `list` the workers and the request's
+    /// places. The caller states the pick.
+    ///
+    /// Cold and out of line: a match within the cap never comes here, and
+    /// keeps the code it had.
+    #[cold]
+    #[inline(never)]
+    fn sent_drawn<'a>(
+        &self,
+        (sent, blocks, tree): (impl IntoIterator<Item = &'a str>, u32, Option<TreeMatch>),
+        (workers, places): (&[Arc<dyn Worker>], Option<&[u32]>),
+        facts: &RequestFacts<'_>,
+        buffers: &mut Buffers,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        decide: &mut impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        let decision = decide(&mut RequestFacts {
+            named: Some(AffinityRows {
+                cap: Cap::Filled,
+                ..self.named_with(buffers, tree)
+            }),
+            ..*facts
+        });
+        let Some(tested) = decision.asks_again() else {
+            return decision;
+        };
+        self.sent_kept(sent, blocks, workers, facts, places, buffers, kept, tested);
+        let decision = decide(&mut RequestFacts {
+            named: Some(AffinityRows {
+                cap: Cap::ReadPast,
+                ..self.named_with(buffers, tree)
+            }),
+            ..*facts
+        });
+        debug_assert!(
+            decision.asks_again().is_none(),
+            "a decision that is asked again is made"
+        );
+        decision
+    }
+
     /// The rows named into `buffers`, as a decision is handed them in the
-    /// affinity column's place.
+    /// affinity column's place: with nothing said of their cap
+    /// ([`Cap::Unsaid`]), as a naming that stands as made.
     fn named_rows<'b>(&self, buffers: &'b Buffers) -> AffinityRows<'b> {
         AffinityRows {
             holders: &buffers.holders,
@@ -4972,6 +5236,7 @@ impl Table {
             thin: self.ruled.thin,
             mean_in_flight: None,
             tree: None,
+            cap: Cap::Unsaid,
         }
     }
 
@@ -5049,8 +5314,12 @@ impl Table {
     /// reads affinity, and a miss for any other worker.
     ///
     /// A match that names more rows than the cap is a draw of them, and the
-    /// draw is held to the pass's own test, `kept` ([`Self::sent_kept`]).
-    fn decide_in_tree<'w>(
+    /// draw is held to the pass's own test, `kept` ([`Self::sent_kept`]):
+    /// ahead of a decision that is asked once, and behind the refusal of
+    /// one that may be asked again (`A`, [`Again`]), whose own draw asks
+    /// the test first where the table leaves it that
+    /// ([`Self::sent_drawn`]).
+    fn decide_in_tree<'w, A: Again>(
         &self,
         (walk, sends_to, kept): (
             impl FnOnce(&mut Over<'_, 'w>),
@@ -5061,7 +5330,7 @@ impl Table {
         facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
         buffers: &mut Buffers,
-        mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+        mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     ) -> Decision {
         // The decision is handed back as its maker returns it, and stated
         // where its caller keeps it. Stated here, in a place of this
@@ -5077,12 +5346,25 @@ impl Table {
                 let sent = holders.iter().map(|tenant| &**tenant);
                 let seen = self.name_sent(sent.clone(), blocks, workers, facts, places, buffers);
                 if seen > self.cap {
-                    self.sent_kept(sent, blocks, workers, facts, places, buffers, kept);
+                    // A draw of more rows than the cap is held to the
+                    // pass's test: by the draw of a decision that may be
+                    // asked again, where the table leaves it that test and
+                    // the request is held to no places, and here ahead of
+                    // any other.
+                    if A::ASKS && self.draw_asks && places.is_none() {
+                        let (rows, list) = ((sent, blocks, tree), (workers, places));
+                        let mut capped = |facts: &mut RequestFacts<'_>| decide(facts, true);
+                        return self.sent_drawn(rows, list, facts, buffers, kept, &mut capped);
+                    }
+                    self.sent_kept(sent, blocks, workers, facts, places, buffers, kept, false);
                 }
-                decide(&mut RequestFacts {
-                    named: Some(self.named_with(buffers, tree)),
-                    ..*facts
-                })
+                decide(
+                    &mut RequestFacts {
+                        named: Some(self.named_with(buffers, tree)),
+                        ..*facts
+                    },
+                    false,
+                )
             };
         let mut decided = None;
         walk(&mut |holders, tree, blocks| {

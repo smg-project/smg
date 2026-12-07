@@ -27,6 +27,7 @@ use crate::{
     },
 };
 
+mod asked_again;
 mod column;
 mod hash_index;
 mod index;
@@ -794,7 +795,7 @@ impl Bed {
         let hashes = hashed(&key[marker..]);
         let entry = TokenKey::of(Cow::Borrowed(key), marker);
         let mut named = None;
-        let decision = decide_hashed(
+        let decision = decide_hashed::<Never>(
             &self.affinity,
             &self.pool,
             &self.spec,
@@ -818,7 +819,7 @@ impl Bed {
                 kept(holders).map(|stands| stands.then_some(0))
             },
             || now,
-            |facts| {
+            |facts, _| {
                 named = facts.named.map(Named::of);
                 match target {
                     Some(position) => picked(position, self.ids[position as usize]),

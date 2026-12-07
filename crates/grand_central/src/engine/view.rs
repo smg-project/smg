@@ -600,6 +600,31 @@ pub struct AffinityRows<'a> {
     /// as the classic policy divides a tree's match, and holds every row
     /// named a holder alike.
     pub tree: Option<TreeMatch>,
+    /// What the host says of the cap on the holders it names ([`Cap`]):
+    /// nothing for a naming that stands as made, which every naming of a
+    /// host outside this crate is. The in-process engine alone says more.
+    pub(crate) cap: Cap,
+}
+
+/// What a host says of the cap on the holders it names
+/// ([`AffinityRows::cap`]): the sample it capped them at. Holders that the
+/// pass refuses may hide a holder it would take behind a naming that fills
+/// the cap, so a host that can name past them asks to be asked again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Cap {
+    /// Nothing: the naming stands as made, and its decision is asked once.
+    #[default]
+    Unsaid,
+    /// The naming fills the cap, and the pass's test was asked of none of
+    /// its holders: a decision whose filters keep none of them is not made
+    /// ([`AffinityRows::asks_again`]).
+    Filled,
+    /// The naming follows an answer to ask again: the host read past the
+    /// cap where the pass's test said so. It stands as made, and its
+    /// decision takes up the draw that the answer left
+    /// ([`AffinityRows::asked_again`]).
+    #[cfg(feature = "in-process")]
+    ReadPast,
 }
 
 /// The match of a tree a host lends, where it named a decision's rows
@@ -733,6 +758,46 @@ impl<'a> AffinityRows<'a> {
         self.holders
             .get(at)
             .is_some_and(|holder| holder.row == index)
+    }
+
+    /// Whether the host asks to be asked again: its naming fills the cap
+    /// ([`Cap::Filled`]). A draw that keeps none of the holders named
+    /// then makes no decision. It answers a pick of no target that names
+    /// its profile
+    /// ([`Decision::again_under`](super::Decision::again_under)): the
+    /// profile's filters refused each holder. Every other road answers a
+    /// pick of no target before it reads a row
+    /// ([`Decision::again`](super::Decision::again)). The host names past
+    /// the holders refused and asks once more ([`Self::asked_again`]).
+    ///
+    /// A decision whose host is not ready for that answer is handed no
+    /// word of the cap: the host holds such a naming to the pass's test
+    /// first.
+    #[inline]
+    pub(crate) fn asks_again(&self) -> bool {
+        self.cap == Cap::Filled
+    }
+
+    /// Whether the naming follows an answer to ask again
+    /// ([`Cap::ReadPast`]). It stands as made, as one that says nothing of
+    /// its cap does. Its decision takes up the draw that the answer left
+    /// with the thread's buffers, and no other decision does: the ask
+    /// stands right behind that answer, on the same thread.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn asked_again(&self) -> bool {
+        self.cap == Cap::ReadPast
+    }
+
+    /// Whether the host says a word of the cap, either one. Such a request
+    /// is decided by the records' decision that may answer to ask again
+    /// ([`decide_or_again`](super::records::decide_or_again)), and every
+    /// other by the plain one. The host's lookup knows which naming it
+    /// hands and asks no test of the word: a debug build asserts it here.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn says_cap(&self) -> bool {
+        self.cap != Cap::Unsaid
     }
 
     /// Whether the engine drew the rows a stage is handed: it set their

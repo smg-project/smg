@@ -696,6 +696,18 @@ pub(super) trait WholeDecision {
     /// the model's, with no word of the document read.
     const BY_REQUEST: bool = false;
 
+    /// Whether the lookup that names a request's holders may ask the
+    /// form's decision again ([`overlap::Again`]). Of a naming that says
+    /// its cap it then asks the records' decision that may answer so
+    /// ([`records::decide_or_again`]) in the place of [`Self::decide`],
+    /// and a naming whose holder the pass keeps costs no test of its own.
+    /// A form says so where its own decision is the records' plain one
+    /// ([`records::decide`]) and nothing runs with it: no step, no canary
+    /// and no second profile. A constant of the form: under a form that
+    /// says nothing, a full naming is held to the pass's test ahead of the
+    /// decision, as it was.
+    const ASKS_AGAIN: bool = false;
+
     /// The rows the request is named who holds its prompt from, where a
     /// binding of its phase reads them ([`Engine::names_holders`]): zero
     /// for a request that is named none, one for the list's own table,
@@ -768,6 +780,7 @@ pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
     const TURNS_RETRIES: bool = true;
+    const ASKS_AGAIN: bool = true;
 
     #[inline(always)]
     fn decide(
@@ -798,6 +811,7 @@ pub(super) struct ByRequest(pub(super) u16);
 impl WholeDecision for ByRequest {
     const TURNS_RETRIES: bool = true;
     const BY_REQUEST: bool = true;
+    const ASKS_AGAIN: bool = true;
 
     #[inline(always)]
     fn rows(&self) -> u16 {
@@ -865,6 +879,8 @@ impl WholeDecision for SecondByRequest {
 pub(super) struct Unmade;
 
 impl WholeDecision for Unmade {
+    const ASKS_AGAIN: bool = true;
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -1321,7 +1337,9 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         None if W::KEYED_BEHIND && engine.may_key(facts) => {
             let mut ahead = *facts;
             let named = (rows, W::BY_REQUEST);
-            looked_up(
+            // A step and the keyed entry run inside this decision: it is
+            // asked once.
+            looked_up::<overlap::Never>(
                 own,
                 members,
                 records,
@@ -1332,7 +1350,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                 late,
                 now,
                 named,
-                |facts| {
+                |facts, _| {
                     if RETRY && turns_retries(&whole) {
                         records::decide_retried(engine, records, workers, live, facts, cx)
                     } else {
@@ -1346,7 +1364,22 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         }
         None => {
             let named = (rows, W::BY_REQUEST);
-            looked_up(
+            // The lookup may ask this decision again where the road says
+            // so ([`Road`]), a constant. It then says beside the facts
+            // whether their naming says its cap (`capped`), and such a
+            // naming is the records' decision that may answer so. Every
+            // other naming is the form's plain decision, as under any
+            // other word of the road: the code it was.
+            //
+            // The lookup says that word as a constant at each ask it makes
+            // ahead of its table, so the decision is one call there. It
+            // holds the decision in line at each ask, two of them in the
+            // guarded pass of a host's own entry, and that pass is built
+            // into its caller only while the compiler counts it small
+            // enough: a test of the naming here, with a second call behind
+            // it, put it out of line and cost every decision 89 to 121
+            // instructions by that entry, counted with Callgrind.
+            looked_up::<(W, Road<RETRY>)>(
                 own,
                 members,
                 records,
@@ -1357,9 +1390,11 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                 late,
                 now,
                 named,
-                |facts| {
+                |facts, capped| {
                     if RETRY && turns_retries(&whole) {
                         records::decide_retried(engine, records, workers, live, facts, cx)
+                    } else if <(W, Road<RETRY>) as overlap::Again>::ASKS && capped {
+                        records::decide_or_again(engine, records, workers, live, facts, cx)
                     } else {
                         whole.decide(engine, records, workers, live, facts, cx)
                     }
@@ -1369,22 +1404,38 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     }
 }
 
+/// The road of [`by_facts`] that a form's plain decision is asked on, for
+/// the word of that decision ([`overlap::Again`]): a first attempt's
+/// instance, or a retry's (`RETRY`). No value of it is made.
+enum Road<const RETRY: bool> {}
+
+/// A form's plain decision may be asked again where the form says so
+/// ([`WholeDecision::ASKS_AGAIN`]), but on a retry's road under a form
+/// that asks the records' decision of a retry
+/// ([`WholeDecision::TURNS_RETRIES`]): that decision answers a full naming
+/// as it stands.
+impl<W: WholeDecision, const RETRY: bool> overlap::Again for (W, Road<RETRY>) {
+    const ASKS: bool = W::ASKS_AGAIN && !(RETRY && W::TURNS_RETRIES);
+}
+
 /// [`by_facts`]'s decision through the lookup that names a request's holders
 /// ([`overlap::decide_hashed`]): `decide` makes the decision over the facts
 /// that the lookup hands it. `named` is the form's two words of the naming:
 /// the rows a request is named its holders from ([`WholeDecision::rows`]),
 /// and whether the request's own profile is asked where profiles read rows
-/// of their own ([`WholeDecision::BY_REQUEST`]).
+/// of their own ([`WholeDecision::BY_REQUEST`]). `A` says whether the
+/// lookup may ask `decide` again ([`overlap::Again`]), and the lookup
+/// tells `decide` beside the facts whether their naming says its cap.
 ///
 /// In line at both arms of [`by_facts`] that ask it, which differ by the
-/// decision they hand and by nothing else: each arm runs what the one call
-/// ran there.
+/// decision they hand, by that word of it and by nothing else: each arm
+/// runs what the one call ran there.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "what `by_facts` takes, the form's two words of the naming, and the decision"
 )]
-fn looked_up(
+fn looked_up<A: overlap::Again>(
     own: Loaded<'_, '_>,
     members: &PoolMembers,
     records: &PoolRecords,
@@ -1395,11 +1446,11 @@ fn looked_up(
     late: Option<&Made<'_, '_>>,
     now: Instant,
     (rows, by_request): (u16, bool),
-    decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
-    overlap::decide_hashed(
+    overlap::decide_hashed::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
         spec,
@@ -1415,7 +1466,9 @@ fn looked_up(
         // names: asked of each holder's record as a read of one worker
         // writes it, up to the first that every filter keeps. A lent
         // placement map asks it of each head (`head`), and a naming that
-        // fills its cap asks it of the holders named. A head stands by a
+        // fills its cap asks it of the holders named, but where the
+        // decision's own draw asked its filters about them
+        // ([`overlap::Again`]). A head stands by a
         // holder every filter keeps. Where none of its named holders is
         // one, the head's word is said out of line (`refused`). The test
         // is made anew for each ask: one more lookup of the request's

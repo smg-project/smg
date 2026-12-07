@@ -330,7 +330,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
         live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = engine.decide_drawn(
+    let decision = engine.decide_drawn::<false>(
         drawn.expect("a pick of two over eight workers is its draw's"),
         &facts,
         &unsaid,
@@ -1320,7 +1320,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = spec.engine().decide_drawn(
+    let decision = spec.engine().decide_drawn::<false>(
         drawn,
         &facts,
         &unsaid,

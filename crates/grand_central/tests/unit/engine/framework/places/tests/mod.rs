@@ -14,7 +14,7 @@ use crate::{
         decision::{Decision, LiftedVeto, MAX_TARGETS},
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{
-            AffinityHolder, AffinityRows, Candidate, Constraints, Engines, Health, Identity,
+            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Engines, Health, Identity,
             PoolFacts, RequestFacts, WorkerId,
         },
         Scratch,
@@ -307,7 +307,7 @@ fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let mut rows = vec![Candidate::default(); fixed.len()];
     let mut write = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
     let (cx, mut scratch) = (stating(&[3, 40]), Scratch::new());
-    let _decision = engine.decide_drawn(
+    let _decision = engine.decide_drawn::<false>(
         drawn,
         &request,
         &unsaid,
@@ -526,6 +526,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 thin: false,
                 mean_in_flight: None,
                 tree: None,
+                cap: Cap::Unsaid,
             }),
             ..facts(seed)
         };
