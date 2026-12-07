@@ -1283,6 +1283,26 @@ impl File {
         );
     }
 
+    /// The numbers of the tickets that `gateway` holds, whatever their
+    /// state.
+    #[cfg(any(test, feature = "controller"))]
+    fn held_by(&self, gateway: GatewayId) -> Vec<u64> {
+        let theirs = |(&id, ticket): (&u64, &Ticket)| (ticket.gateway == gateway).then_some(id);
+        self.tickets.iter().filter_map(theirs).collect()
+    }
+
+    /// Takes each ticket of `gone` off the file as its host's give-up
+    /// ([`TicketEnd::Client`]): nobody waits on it more. A turn that stood
+    /// booked ends its booking, and each order a ticket left is woken.
+    #[cfg(any(test, feature = "controller"))]
+    fn leave_as_given_up(&mut self, gone: Vec<u64>, rooms: &impl Rooms, now: Instant) {
+        for id in gone {
+            if let Some(ticket) = self.leave(id) {
+                self.left(&ticket, (TicketEnd::Client, now), rooms, now);
+            }
+        }
+    }
+
     /// The orders that hold a ticket, by their two names and the pools
     /// their first ticket books: a model's requests are of one plan.
     fn orders(&self) -> Vec<(Arc<str>, Arc<str>, u8)> {
@@ -1856,21 +1876,50 @@ impl Tickets {
         if rooms.number() < file.under {
             return false;
         }
-        let theirs = |ticket: &Ticket| ticket.gateway == gateway;
-        let gone: Vec<u64> = file
-            .tickets
-            .iter()
-            .filter(|(_, ticket)| theirs(ticket))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            if let Some(ticket) = file.leave(id) {
-                file.left(&ticket, (TicketEnd::Client, now), rooms, now);
-            }
-        }
+        let gone = file.held_by(gateway);
+        file.leave_as_given_up(gone, rooms, now);
         // The list goes last. A ticket that leaves can give the next
         // turn to another of the gateway's, listed until its own leave.
         file.turned.remove(&gateway);
+        true
+    }
+
+    /// [`Self::let_go`] for a gateway that stays: a session of it says
+    /// that the gateway holds nothing, as a process that started again
+    /// under the gateway's name holds nothing. Its tickets are those of
+    /// requests that are gone, and each leaves as where the gateway goes.
+    ///
+    /// The list of the gateway's turns stays, as the gateway does. Each
+    /// ticket that leaves takes its own place off it ([`File::leave`]), so
+    /// the list holds none of them behind the call. A session of the
+    /// gateway is told the turns of its later tickets through that list,
+    /// whether it took the list ahead of this call or behind it
+    /// ([`Self::turned_of`]).
+    ///
+    /// `replaced` says whether a newer session of the gateway took the
+    /// place of the one that said so. A session that was replaced takes
+    /// nothing off. The word is asked under the file's lock, behind the
+    /// read of the gateway's tickets and ahead of the first that leaves.
+    /// A ticket that an ask of the newer session took stands in that read
+    /// only where that session took the place first, so no ticket of the
+    /// newer session leaves here.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn let_go_unless(
+        &self,
+        gateway: GatewayId,
+        rooms: &impl Rooms,
+        now: Instant,
+        replaced: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut file = self.file.lock();
+        if rooms.number() < file.under {
+            return false;
+        }
+        let gone = file.held_by(gateway);
+        if replaced() {
+            return true;
+        }
+        file.leave_as_given_up(gone, rooms, now);
         true
     }
 
@@ -2197,6 +2246,19 @@ impl InProcess {
     pub(crate) fn let_go(&self, gateway: GatewayId) {
         let now = Instant::now();
         once_more(|| self.tickets.let_go(gateway, &*self.in_force(), now));
+    }
+
+    /// Drops every ticket of `gateway` behind the word of a session that
+    /// says its gateway holds nothing ([`Tickets::let_go_unless`]), and
+    /// none where `replaced` says that a newer session took that
+    /// session's place. It asks once more as [`Self::let_go`] does.
+    #[cfg(feature = "controller")]
+    pub(crate) fn let_go_unless(&self, gateway: GatewayId, replaced: impl Fn() -> bool) {
+        let now = Instant::now();
+        once_more(|| {
+            self.tickets
+                .let_go_unless(gateway, &*self.in_force(), now, &replaced)
+        });
     }
 
     /// [`InProcess::close_admission`]. The close that closes the step

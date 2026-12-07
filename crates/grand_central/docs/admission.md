@@ -996,12 +996,15 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
   An older gateway's door reads that shed under `controller`, and the gateway answers by the pool's state, as today: 503 `no_available_workers`, or the overload shed's 503.
 
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
+  It drops them sooner at a `Hello` that sends no page and says it states all its gateway holds.
+  A gateway says so only where it holds no ticket.
 
 - The controller releases a gateway's leases there too, and a dispatched lease that the pages of the gateway's `Hello` do not list.
   No `Completed` frame follows such a release, so a lease that it finds dispatched ends its send there.
   The load limit reads that end as any other.
 
 - The release at a `Hello` that sends no page and says it states all its gateway holds ends a send in the same way.
+  The gateway's tickets go ahead of that release, so a send's room goes to a request that waits.
 
 - A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
 
@@ -1351,7 +1354,7 @@ Log lines come at an edge, and none at a request:
 | A worker's load figures lag behind its work. | A report sampled behind a send ends its count and may not state it: the load limit reads low until one does. [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above the lag keeps it counted. |
 | `sent_report_delay_ms` is longer than a worker's lag. | A send counts on beside the report that states it. The load limit reads high by each until a report sampled past the delay, and holds requests that fit. |
 | A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
-| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller releases each dispatched lease of the process before, and each ends its send. |
+| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller drops the tickets of the process before, then releases each of its dispatched leases, and each ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. A `starvation_threshold_ms` in the band's entry lets its first ticket go ahead. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |

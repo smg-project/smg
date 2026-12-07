@@ -234,7 +234,9 @@ message Hello {
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
   // The gateway says it where this Hello and its pages state all that it
-  // holds: nothing is cut out of the list. A Hello with pages is restored
+  // holds: nothing is cut out of the list, and no request of the gateway
+  // waits on a ticket. A Hello counts no ticket, so a gateway that holds
+  // one says no such word. A Hello with pages is restored
   // whole whatever it says: what the pages list is restored, and of the
   // gateway's single leases the controller holds that they omit, each
   // that was dispatched is released (the inverse rule, design 4.3). One
@@ -244,14 +246,17 @@ message Hello {
   // alone: a gateway that says it lists each pair it holds. Where neither
   // is so, a pair's lease stays. A Hello with no page that says it on
   // protocol 3, and counts neither a lease nor a pin, restores nothing
-  // and releases each dispatched side of the gateway on file, a pair's
-  // sides too: the gateway holds none of them. A Hello with no page that
-  // does not say it restores and releases nothing: a gateway of a build
-  // before this meaning sends it so, and so does one whose list is cut
-  // short. Neither does one on an older protocol, which counts no lease.
+  // and lets go what the controller holds of the gateway. It drops each
+  // ticket of the gateway, and then releases each dispatched side of the
+  // gateway on file, a pair's sides too: the gateway holds none of them,
+  // as a process that started again under its name holds none. A Hello
+  // with no page that does not say it restores and releases nothing, and
+  // the gateway's tickets stay: a gateway of a build before this meaning
+  // sends it so, and so does one whose list is cut short, or that holds
+  // a ticket. Neither does one on an older protocol, which counts no lease.
   // A controller of an older build reads the word on a Hello with no page
-  // alone, and one older still reads no such word. The vetoes are no
-  // page's: `vetoes` below lists them whole.
+  // alone, and one older still reads no such word. Neither drops a ticket
+  // at it. The vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;

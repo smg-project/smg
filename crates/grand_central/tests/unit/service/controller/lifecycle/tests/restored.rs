@@ -566,8 +566,9 @@ fn a_replaced_sessions_word_releases_nothing_more() {
             dispatched(&bed.store, &hand, &a_dispatched(id), bed.now).expect("the frame reads");
         }
         // The newer session takes the place behind this many releases.
+        // The seat's first ask is the tickets', ahead of every release.
         let asked = Cell::new(0_u32);
-        let replaced = || asked.replace(asked.get() + 1) >= releases;
+        let replaced = || asked.replace(asked.get() + 1) > releases;
         release_held(&bed.store, &hand, replaced);
         let left = [1, 2].map(|id| state(&bed.store, id));
         let standing = left.iter().filter(|found| found.is_some()).count();
