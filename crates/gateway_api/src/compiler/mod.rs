@@ -47,6 +47,7 @@ use http::{HeaderMap, Method};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::ResourceExt;
 pub use pools::CompiledInferencePool;
+pub(crate) use routes::gateway_parent_key;
 
 use crate::{
     crds::{

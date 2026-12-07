@@ -7,12 +7,25 @@
 //! natively when unset).
 //!
 //! [`matcher`] is the compiled routing table a request is matched against,
-//! with the weighted choice of a backend; [`compiler::rule`] translates the
-//! matches, filters and timeouts of a route's rules into it.
+//! with the weighted choice of a backend; [`compiler`] validates resources
+//! and builds that state; [`snapshot`] swaps it lock-free and defines
+//! [`Leadership`]; [`status`] merges conditions without dropping transition
+//! times; and [`controller`] (behind the `kubernetes` feature) runs the
+//! watches and leader-gated status writer.
 
 pub mod compiler;
+#[cfg(feature = "kubernetes")]
+pub mod controller;
 pub mod crds;
 mod key;
 pub mod matcher;
+pub mod snapshot;
+pub mod status;
 
+#[cfg(feature = "kubernetes")]
+pub use controller::{inputs_fingerprint, GatewayController, GatewayControllerConfig};
 pub use key::ObjectKey;
+pub use snapshot::{
+    snapshot_channel, AlwaysLeader, GatewaySnapshotHandle, GatewaySnapshotPublisher, Leadership,
+    LeadershipFn,
+};
