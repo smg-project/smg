@@ -61,8 +61,8 @@
 //! thread's filing keeps it under the lease that it files
 //! ([`take_unfiled`]). A seed is its gateway's to state, so a word that
 //! waited under one could be taken by another request of that seed. An
-//! encode request's ask that a controller decides keeps none: no end trues
-//! such a request up.
+//! encode request that a controller decides keeps its word the same way,
+//! as its pair's ([`Unfiled`]): its pick is filed its pair's lease.
 //!
 //! **A charge by the estimate.** Under a limit that states an input kind,
 //! a made single request is charged inside its decision, where the part
@@ -524,7 +524,10 @@ pub(super) fn keep_pair_charged(
 /// the entry of a host that files the pair's lease itself, a controller
 /// ([`Loaded::decide_without_lease_beside`]): the part that the hold booked
 /// for the pair, and under a document that states a limit of tokens the
-/// word of what the limits charged it.
+/// word of what the limits charged it. An encode request's entry at that
+/// host leaves the same for behind its own decision, under such a document
+/// ([`Loaded::decide_encode_without_lease`]): its pick is filed its pair's
+/// lease.
 ///
 /// One value holds the two, so the entry tests once behind the decision
 /// for both ([`Self::keep`]). A pair that booked no part and that no limit

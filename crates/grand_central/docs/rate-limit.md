@@ -3,7 +3,7 @@
 **Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
-Proposed and not built: a controller's true-up and three budgets for an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
+Proposed and not built: a controller's three budgets for an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
 
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
@@ -170,7 +170,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names, under a controller: it trues up no request with an item to encode yet. |
+| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names, under a controller: such a budget is not built there yet. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
 
@@ -353,7 +353,7 @@ Its answers may hold 400,000 tokens.
   A request with an item to encode settles at its pair's decode's end too.
 
 - **A controller settles the same ends.**
-  A pair that it decides settles at its decode's `Completed` frame, and a request with an item to encode stays charged.
+  A pair that it decides settles at its decode's `Completed` frame, and so does a request with an item to encode.
 
 - **Which ends keep the charge.**
   An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
@@ -527,7 +527,8 @@ Each budget is the limit's whole amount: the controller's count reads no `share`
 Its validator still refuses `enforce` where an amount times `share` is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
-**A good end trues the controller's count up**, by the counts that its `Completed` frame states: a single request's end, and a pair's decode's.
+**A good end trues the controller's count up**, by the counts that its `Completed` frame states.
+That end is a single request's, or the decode's of a pair or of a request with an item to encode.
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
@@ -1017,7 +1018,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A good end that states its counts settles each limit of tokens that charged its request.
    Built: in a host's own process and under a controller.
    The gateway's routes state those counts with piece 4.
-   No case of the gateway trues a pair up under a controller yet.
+   Under a controller the gateway's cases true only a single request up.
 
 10. **The end's third count.**
     Built: the crate's field and its two calls, and the wire's field, which a controller's stages hear.
@@ -1028,7 +1029,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     Built: the three words, the counter's slot, the charge and its correction, the answer's amount, the label `amount` and the series of tokens.
 
     Piece 14 gives a single request's decision its estimate: any other charges the whole body as uncached.
-    A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names, until a controller trues such a request up.
+    A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names: piece 12 has not built those budgets there.
 
 12. **Three budgets under a controller**, on piece 8.
     Built: the wire's field of the amount that a shed names, which a gateway under a controller writes in its 429.

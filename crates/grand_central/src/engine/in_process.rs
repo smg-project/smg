@@ -2466,8 +2466,8 @@ impl Loaded<'_, '_> {
     /// its charge ([`admitted::pair_unleased_keeping`]). That host, a
     /// controller, files the pair's lease behind this entry, and the end
     /// of the pair's decode trues the limits up by the word. A request
-    /// that hands an encode request's three lists keeps no word: no end
-    /// trues such a request up.
+    /// that hands an encode request's three lists keeps no word here: its
+    /// own entry keeps it ([`Loaded::decide_encode_without_lease`]).
     ///
     /// **The hold.** The admission step of a pair whose host states who
     /// asks: [`hold::pair`] over the two lists, under a document one of

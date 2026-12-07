@@ -35,6 +35,7 @@ use crate::{
     store::LeaseRefused,
 };
 
+mod encode_request;
 mod kinds;
 mod pair;
 

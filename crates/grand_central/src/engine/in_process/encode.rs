@@ -46,7 +46,9 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
-use self::decision::{asked_of_its_admission, decide, decided_unfiled, left_to_its_pair, Entry};
+use self::decision::{
+    asked_of_its_admission, decide, decided_keeping, decided_unfiled, left_to_its_pair, Entry,
+};
 use super::{
     hold::Step,
     overlap,
@@ -1104,6 +1106,15 @@ impl Loaded<'_, '_> {
     /// moves the booking under it. A caller that is no controller hands
     /// none, and its request takes no step under `enforce`.
     ///
+    /// Under a document that states a limit of tokens, a request that is
+    /// handed an asker's word is charged by the step that keeps the word
+    /// of its charge, and the word waits with the calling thread behind
+    /// the decision, under no seed ([`decided_keeping`]). The controller
+    /// files the pair's lease on that thread, and its filing takes the
+    /// word: the good end of the pair's decode trues the limits up by it,
+    /// as a pair's does. A request of any other document leaves none, and
+    /// pays one test of the document's byte for it.
+    ///
     /// In the crate's own test program the entry takes its maker behind
     /// `dyn`, as [`InProcess::decide_at`] does and for its reason.
     ///
@@ -1144,6 +1155,19 @@ impl Loaded<'_, '_> {
             // The decision below asks no admission: a first decision is
             // asked here, as a pair's is at this thread's entry.
             if self.document.admits {
+                // Under a document that states a limit of tokens, a
+                // controller's request is charged by the step that keeps
+                // the word of its charge and is decided out of line, with
+                // that word: one test of the document's byte stands here
+                // for it.
+                if let Some(asker) = asker.filter(|_| self.document.settles) {
+                    let room = sides
+                        .filter(|_| self.document.any_shadow)
+                        .map(|said| (said, lends));
+                    let calls = (token_key, sends_to, encoder, counted);
+                    let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
+                    return decided_keeping(by, of, calls, asker);
+                }
                 // The ask reads a copy: the decision's own items are
                 // lent to no call, and stay where the pass keeps them.
                 let copy = items;
