@@ -23,6 +23,11 @@ pub(super) struct Mistral3Spec;
 /// no `spatial_merge_size` (the family's default).
 const DEFAULT_SPATIAL_MERGE: u32 = 2;
 
+/// An architecture whose config also reads `mistral3` but which the serving
+/// engine prepares by a flat form of its own: the image token alone for every
+/// merged patch, no break or end token, the box from its vision config.
+const FLAT_FORM_ARCHITECTURE: &str = "LightOnOCRForConditionalGeneration";
+
 /// The `spatial_merge_size` of `config.json`. A value that is present but
 /// is no positive `u32` is refused rather than replaced: a stand-in merge
 /// would size and count every image by a grid the tower does not merge.
@@ -49,9 +54,19 @@ impl ModelProcessorSpec for Mistral3Spec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        metadata
-            .config_model_type()
-            .is_some_and(|model_type| model_type == "mistral3")
+        let flat_form = metadata
+            .config
+            .get("architectures")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str() == Some(FLAT_FORM_ARCHITECTURE))
+            });
+        !flat_form
+            && metadata
+                .config_model_type()
+                .is_some_and(|model_type| model_type == "mistral3")
     }
 
     /// `[IMG]` (the config's `image_token_index`) is the single token the
@@ -143,7 +158,7 @@ mod tests {
     use image::{DynamicImage, Rgb, RgbImage};
     use serde_json::json;
 
-    use super::Mistral3Spec;
+    use super::{Mistral3Spec, FLAT_FORM_ARCHITECTURE};
     use crate::{
         registry::{
             test_helpers::*, ModelMetadata, ModelProcessorSpec, ModelRegistry, ModelRegistryError,
@@ -204,6 +219,28 @@ mod tests {
             spec.field_layouts().get("image_sizes"),
             Some(&FieldLayout::Batched)
         );
+    }
+
+    /// A config of the model type whose architecture is the flat form takes
+    /// no spec of this family: its images keep the reading they get without
+    /// one (prepared by the worker under `--mm-processing worker`).
+    #[test]
+    fn the_flat_form_architecture_takes_no_spec_of_the_family() {
+        let registry = ModelRegistry::new();
+        let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 151_655)]);
+        let config = json!({
+            "architectures": [FLAT_FORM_ARCHITECTURE],
+            "model_type": "mistral3",
+            "image_token_id": 151_655,
+            "spatial_merge_size": 2,
+            "vision_config": {"model_type": "pixtral", "patch_size": 14, "image_size": 1540}
+        });
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        assert!(registry.lookup(&metadata).is_none());
     }
 
     /// An image fits the longest edge, each side rounds up to whole 28-pixel
