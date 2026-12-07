@@ -2485,13 +2485,6 @@ impl KeptRows {
         self.stands = Standing::default();
         &mut self.rows
     }
-
-    /// The rows as the last write left them: a case reads what a decision
-    /// wrote.
-    #[cfg(test)]
-    pub(crate) fn rows(&self) -> &[Candidate] {
-        &self.rows
-    }
 }
 
 /// What one thread keeps for its decisions over records: the records and
