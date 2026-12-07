@@ -229,7 +229,9 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 /// no ticket of one caller, and one that reserves room where its admission
 /// does not hold the requests' band. A run of `enforced-mix` takes any
 /// number of callers, at the one call of a single request's cell and by
-/// the clock (`--seconds`): its load limit holds a request a caller.
+/// the clock (`--seconds`): its load limit holds a request a caller. It
+/// takes no `--limit`: its requests state no tenant, so a limit by tenant
+/// would count none of them, and a refused request is none of its kinds.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -243,6 +245,10 @@ pub(super) fn fits(run: &Run) {
     assert!(
         fits,
         "--admission enforced-issue, -turn and -stopped: a single request's cell, one caller, --entry place; enforced-mix: such a cell and entry, under --seconds"
+    );
+    assert!(
+        run.ticketed != Ticketed::Mix || run.limit.is_none(),
+        "--limit: a request of enforced-mix states no tenant, and a refused one is none of its kinds"
     );
     assert!(
         !run.elsewhere || !run.cell.name.starts_with("pair_"),

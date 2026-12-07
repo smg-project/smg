@@ -183,8 +183,8 @@
 //! `--seconds S` has the callers ask their turns by the clock: each of the
 //! run's two stretches ends `S` seconds behind the callers' common start,
 //! and the line says the middle and the 99th percentile of one decision's
-//! time beside the decisions a second. `--tenants N` has the requests of a
-//! run under a limit by tenant take turns among `N` tenants, and
+//! time beside the decisions a second. `--tenants N` has the requests of
+//! such a run under a limit by tenant take turns among `N` tenants, and
 //! `--admission enforced-mix` has the callers take the tickets of one load
 //! limit (the bench's `threads` file).
 //!

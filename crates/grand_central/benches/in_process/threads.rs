@@ -15,10 +15,10 @@
 //! under a switch that adds a word of its own to a counted run's line
 //! ([`fits`]).
 //!
-//! `--tenants N` has the requests of a run under a limit by tenant take
-//! turns among `N` tenants, where they take turns among 1,024. Under `1`
-//! every request charges one counter: the most that callers can stand in
-//! each other's way at a limit.
+//! `--tenants N` has the requests of such a run under a limit by tenant
+//! take turns among `N` tenants, where they take turns among 1,024. Under
+//! `1` every request charges one counter: the most that callers can stand
+//! in each other's way at a limit. The line says the number (`tenants`).
 //!
 //! `--admission enforced-mix`: the callers take the tickets of one load
 //! limit ([`Mixed`]; the bench's `admitted` file says the admission). The
@@ -74,14 +74,23 @@ const LOOK: u64 = 32;
 /// The turns of the read that says what the clock itself takes.
 const CLOCK_TURNS: u64 = 1_000_000;
 
-/// Stops a run that states its tenants where no limit by tenant passes its
-/// requests. And a run by the clock that this file cannot make: on a cell
-/// whose callers make turns of their own or whose run is another file's,
-/// or under a switch that adds a word of its own to a counted run's line.
+/// Stops a run that states its tenants where its line would not say them
+/// or its requests would not state them: anywhere but by the clock, at
+/// the entry `place`, with no ticket, under a limit by tenant that passes.
+/// And a run by the clock that this file cannot make: on a cell whose
+/// callers make turns of their own or whose run is another file's, or
+/// under a switch whose word a counted run's line says and this one's
+/// does not. And a second engine beside `enforced-mix`, whose callers ask
+/// one.
 pub(super) fn fits(run: &Run) {
+    let states = run.seconds != 0
+        && run.entry == "place"
+        && run.ticketed == Ticketed::No
+        && admitted::states_tenants(run)
+        && !admitted::refuses(run);
     assert!(
-        run.tenants == 0 || (admitted::states_tenants(run) && !admitted::refuses(run)),
-        "--tenants: under --limit tenant or both, in a mode that passes"
+        run.tenants == 0 || states,
+        "--tenants: a run by the clock (--seconds) at the entry `place`, with no ticket, under --limit tenant or both in a mode that passes"
     );
     if run.seconds == 0 {
         return;
@@ -98,10 +107,15 @@ pub(super) fn fits(run: &Run) {
         && run.other_models == 0
         && run.labels == 0
         && run.lists == 1
-        && run.unready == 0;
+        && run.unready == 0
+        && !run.overloaded;
     assert!(
         plain,
-        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists and --unready"
+        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready and --overloaded"
+    );
+    assert!(
+        run.engines == 1 || run.ticketed != Ticketed::Mix,
+        "--engines 2: the callers of enforced-mix ask one engine"
     );
 }
 
@@ -114,12 +128,19 @@ pub(super) fn passed(host: &Host) -> Option<u32> {
 
 /// What one caller keeps between its turns.
 trait Own {
+    /// Forgets what the caller counted of its first turns, ahead of the
+    /// start: the line's counts and spans by kind hold the stretch alone,
+    /// as its decisions do.
+    fn warmed(&mut self);
+
     /// Ends what the caller still keeps, behind its last turn, and says its
     /// turns by kind where it counted them.
     fn rest(self) -> Option<Kinds>;
 }
 
 impl Own for () {
+    fn warmed(&mut self) {}
+
     fn rest(self) -> Option<Kinds> {
         None
     }
@@ -310,6 +331,10 @@ impl<'h> Mixed<'h> {
 }
 
 impl Own for Mixed<'_> {
+    fn warmed(&mut self) {
+        self.kinds = Kinds::default();
+    }
+
     fn rest(mut self) -> Option<Kinds> {
         // Behind the stretch: the last end is in no span.
         self.timed = false;
@@ -350,10 +375,10 @@ impl Told {
     }
 }
 
-/// One caller's turns by `turn`: its first untimed, then, behind the start
-/// every caller waits at, its turns until the deadline. Under `EACH` it
-/// reads the clock behind every turn and counts the span since its last
-/// read.
+/// One caller's turns by `turn`: its first untimed and uncounted, then,
+/// behind the start every caller waits at, its turns until the deadline.
+/// Under `EACH` it reads the clock behind every turn and counts the span
+/// since its last read.
 fn one<const EACH: bool, O: Own>(
     caller: u64,
     (start, done): (&Barrier, &AtomicBool),
@@ -364,6 +389,7 @@ fn one<const EACH: bool, O: Own>(
     for at in 0..CALLER_WARM {
         black_box(turn(&mut own, seed(at)));
     }
+    own.warmed();
     // Made ahead of the start: no timed turn pays for it.
     let mut spans = Spans::new();
     start.wait();
