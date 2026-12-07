@@ -90,7 +90,7 @@ The three cost a fleet differently, so one number for all of them fits none.
 
 Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
 A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for single requests and pairs with no estimate.
-No case of the gateway runs a kind's budget under a controller yet.
+The gateway's cases run each kind's budget under a controller, by tenant in `enforce`: a gRPC generation and an HTTP chat.
 Under a controller an admission that an `epd` binding names takes no kind's budget yet: [The spec](#the-spec) has the refusal.
 
 | Kind | What it is |
@@ -1036,7 +1036,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
     Built too: the three budgets at a controller, for single requests and pairs.
     An ask charges the body whole as uncached, and a single request's good end or a pair's decode's corrects the three by its frame's counts.
-    The cases are the controller's own: no case of the gateway runs a kind's budget under a controller yet.
+    The controller's own cases hold it, and the gateway's cases run each kind's budget under a served controller, by tenant in `enforce`.
     Not built: the three budgets under an `epd` binding there, and a controller's estimate of an ask.
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.

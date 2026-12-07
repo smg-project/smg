@@ -194,7 +194,7 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match: the model's index of cache events alone, in a host's own process and, on a `single` binding, at a controller.
 Built, for a load limit of the `single` side there: each road of a host's own process, below.
-Built, for a pair's load limit there: the three roads that hand a pair its prefills' column, below.
+Built, for a pair's load limit in a host's own process: the three roads that hand a pair its prefills' column, below.
 Built, for a load limit of the `single` side at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
 
 No match takes an estimate from a tree or from the record of sent prefixes.
