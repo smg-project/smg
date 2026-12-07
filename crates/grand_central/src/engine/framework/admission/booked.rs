@@ -601,9 +601,17 @@ impl LoadLimits {
     /// counted beside what it is judged against. In line at its three
     /// callers, each with its own words settled: one rule in the source,
     /// and the booking's road reads no word of the others.
+    ///
+    /// Under a `share` below 1 the host's own sends in what the workers
+    /// hold are read with that pair, and stay on the host's side of the
+    /// share ([`super::LoadLimitSums::whole_and_sent`]). Only load limits
+    /// that keep a booking state such a share ([`Hold::keeps`]): the
+    /// judgment that keeps none tests for no share.
     #[inline(always)]
     fn holds_booked(&self, part: impl Booked, pools: u8, own: bool, among: bool) -> bool {
         let mut holds = true;
+        // Whether the host keeps to a share of each load limit's room.
+        let shared = own && self.hold.share < 1.0;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A load limit of a pool the request books nothing on reads no
             // part.
@@ -630,7 +638,14 @@ impl LoadLimits {
             } else {
                 (asked, tried, added)
             };
-            let (held, whole) = sums.whole();
+            // Under a share the host's own sends in what the workers hold
+            // are read with the two, as one restate left the three.
+            let (held, whole, sent) = if shared {
+                sums.whole_and_sent()
+            } else {
+                let (held, whole) = sums.whole();
+                (held, whole, 0.0)
+            };
             // The ceiling of the part's band: the load limit's own, less
             // the reserves of the entries over the band. A part that states
             // no level reads the load limit's own, and multiplies nothing.
@@ -664,7 +679,19 @@ impl LoadLimits {
                 } else {
                     added + tried + asked
                 };
-                with <= self.hold.share * (ceiling - held)
+                if shared {
+                    // The room is the ceiling less what the reports hold,
+                    // and the workers' parts hold this host's own sends
+                    // beside the reports' values. Those sends are the
+                    // host's, as what it added since: its whole side
+                    // stays under its share of the ceiling less the
+                    // reports' side. Here the host's terms stand on the
+                    // left, so the whole share's rule is the arm below.
+                    let share = self.hold.share;
+                    with <= share * (ceiling - held) - (1.0 - share) * sent
+                } else {
+                    with <= self.hold.share * (ceiling - held)
+                }
             };
         }
         holds

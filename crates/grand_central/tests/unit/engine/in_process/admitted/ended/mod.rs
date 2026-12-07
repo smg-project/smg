@@ -73,7 +73,7 @@ fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
 
 /// The model's first ask over `members`: it enters the list's workers in
 /// the load limits. The request is given up unsent.
-fn asked(engine: &'static InProcess, members: &PublishedList) {
+pub(super) fn asked(engine: &'static InProcess, members: &PublishedList) {
     let asked = request(0, 0, WorkerLists::Single(members.lent()));
     drop(engine.place(&asked).expect("a placement"));
 }
@@ -83,7 +83,7 @@ fn asked(engine: &'static InProcess, members: &PublishedList) {
 /// them. The sample stands apart from the sends on either side of it: a
 /// send made in the sample's own microsecond reads as one that the report
 /// states.
-fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
+pub(super) fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
     thread::sleep(Duration::from_millis(2));
     let sampled = Instant::now();
     let report = |worker: &Arc<dyn Worker>| {
@@ -98,7 +98,7 @@ fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
 
 /// One request of the band `priority` over `members`, placed and sent.
 /// Its placement says the request's end where it is dropped.
-fn sent<'a>(
+pub(super) fn sent<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
     priority: i32,
@@ -111,7 +111,7 @@ fn sent<'a>(
 
 /// The upkeep's pass over the load limits, as the engine's task runs it once a
 /// second.
-fn swept(engine: &InProcess) {
+pub(super) fn swept(engine: &InProcess) {
     engine.admitted_swept(Instant::now());
 }
 

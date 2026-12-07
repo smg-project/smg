@@ -50,6 +50,7 @@ use crate::{
 mod ended;
 mod labels;
 mod limits;
+mod shared;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `count-only`, holding every band under
