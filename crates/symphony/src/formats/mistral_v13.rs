@@ -245,4 +245,37 @@ mod tests {
         assert_eq!(format.name(), "mistral_v13");
         assert_eq!(format.turn_opener(), Some("[/INST]"));
     }
+
+    /// An argument string may spell the calls marker: inside one of the object's strings it is
+    /// that string's text, whole and with the marker cut across two pieces, and the next call
+    /// starts at the marker behind the object's close.
+    #[test]
+    fn the_calls_marker_inside_an_argument_string_is_that_strings_text() {
+        let first = "{\"note\": \"write [TOOL_CALLS] here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let at = output
+            .find("CALLS] here")
+            .expect("the marker inside the string");
+        for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+            let events = drive(
+                &mut Engine::new(mistral_v13(), Declared::default()),
+                PROMPT,
+                &pieces,
+            );
+            assert_eq!(content(&events), "", "{pieces:?}");
+            assert_eq!(
+                calls(&events),
+                [
+                    ("save_note".to_string(), first.to_string()),
+                    (
+                        "get_weather".to_string(),
+                        "{\"city\": \"Rome\"}".to_string()
+                    ),
+                ],
+                "{pieces:?}"
+            );
+        }
+    }
 }

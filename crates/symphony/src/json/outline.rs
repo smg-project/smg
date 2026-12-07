@@ -277,6 +277,23 @@ impl Scanner {
         (matches!(self.stage, Stage::Done) && self.found.close.is_none()).then_some(self.at)
     }
 
+    /// Whether the text so far ends inside a string of the object, a key or a value at any
+    /// depth, whose every byte up to its closing quote is the string's.
+    pub(crate) fn in_string(&self) -> bool {
+        match &self.stage {
+            Stage::Key { .. } => true,
+            Stage::Value { shape, .. } => matches!(
+                shape,
+                Shape::String { .. }
+                    | Shape::Container {
+                        in_string: true,
+                        ..
+                    }
+            ),
+            _ => false,
+        }
+    }
+
     /// Stop too where a member's value other than the arguments stops being a JSON prefix: a
     /// literal that runs into the text after an object whose brace was left off (`true</f>`), or
     /// a container that text cuts (`{"x": 1</f>`), at the byte that broke it or at the first
