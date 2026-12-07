@@ -383,22 +383,28 @@ fn v1_responses(
                 "Responses WebSockets require a streamed, non-stored request with connection-local history",
             );
         }
-        cancel
-            .guard(async {
-                if let Some(refresh) = turn.and_then(|turn| turn.prewarm) {
-                    if let Err(unavailable) = WorkerSelector::new(&state.context.worker_registry)
-                        .discover_openai_model(&model, &refresh)
-                        .await
-                    {
-                        return unavailable;
-                    }
-                    return responses_ws::prewarm_response(body);
+        // This future holds the request once: each road takes it into a box
+        // of its own. A socket's prewarm is rare, so its road and the
+        // discovery's future lie in that box, and a plain request pays for
+        // neither: its routing's future goes under the guard as it is.
+        if let Some(refresh) = turn.and_then(|turn| turn.prewarm) {
+            let prewarm = Box::pin(async move {
+                if let Err(unavailable) = WorkerSelector::new(&state.context.worker_registry)
+                    .discover_openai_model(&model, &refresh)
+                    .await
+                {
+                    return unavailable;
                 }
+                responses_ws::prewarm_response(body)
+            });
+            return cancel.guard(prewarm).await;
+        }
+        cancel
+            .guard(
                 state
                     .router
-                    .route_responses(Some(&headers), &tenant_meta, body, &model)
-                    .await
-            })
+                    .route_responses(Some(&headers), &tenant_meta, body, &model),
+            )
             .await
     }
 }
@@ -4448,6 +4454,15 @@ mod tests {
         size_of::<R>()
     }
 
+    /// [`future_size`] of a handler of six arguments: the responses handler
+    /// takes a socket's turn beside its request.
+    fn future_size_of_six<F, A, B, C, D, E, G, R>(_: &F) -> usize
+    where
+        F: FnOnce(A, B, C, D, E, G) -> R,
+    {
+        size_of::<R>()
+    }
+
     /// The chat handler puts its request in the request's one allocation
     /// before it builds its future, so the future, which axum keeps in the
     /// box it makes of every call, holds the pointer and not the request.
@@ -4483,7 +4498,7 @@ mod tests {
 
     #[test]
     fn the_responses_handler_future_holds_its_request_once() {
-        let future = future_size(&v1_responses);
+        let future = future_size_of_six(&v1_responses);
         let request = size_of::<ResponsesRequest>();
         assert!(
             future < 2 * request,
