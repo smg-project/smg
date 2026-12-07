@@ -69,7 +69,7 @@ fn store_under(prefill: &str, decode: &str) -> Arc<MemoryStore> {
 
 /// Says that the worker object of the member `name` is over its
 /// thresholds.
-fn overload(objects: &Objects<Members>, name: &str) {
+pub(super) fn overload(objects: &Objects<Members>, name: &str) {
     let object = objects
         .registry()
         .get_by_url(&format!("http://{name}:8000"));

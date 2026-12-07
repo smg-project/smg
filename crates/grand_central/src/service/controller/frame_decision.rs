@@ -1396,10 +1396,9 @@ fn decide_sides(
 /// alone, and is decided as a pair's frame that names that worker. Its
 /// entry is the pair's: what the entry for three lists alone declines
 /// does not apply to it. Where a side reads its number, a spec that binds
-/// its model no encode plan decides it as that pair. For
-/// any other, where its items carry a key the count holds each side to
-/// every part of a demand but the media's, as that request's decision
-/// holds its pair
+/// its model no encode plan decides it as that pair. For any other, where
+/// its items carry a key the count holds each side to every part of a
+/// demand but the media's, as that request's decision holds its pair
 /// ([`Demands::beside_encoders`](crate::engine::demands::Demands::beside_encoders)).
 /// Its one decision is the engine's entry for three lists
 /// ([`Loaded::decide_encode_without_lease`]), held to the places the
@@ -1428,8 +1427,10 @@ fn decide_sides(
 ///
 /// Each decision the frame is given states `asker`, what its gateway says
 /// of the admission step, as the decision of a frame that names no worker
-/// does. A number that reaches no worker sheds the pair ahead of that
-/// step.
+/// does. A frame the encode pass is not laid for is asked of its
+/// admission as a pair, over the pair's two lists, where its number is
+/// left unread too. A number that reaches no worker sheds the pair ahead
+/// of that step.
 ///
 /// Out of line and cold: a frame that names no worker holds no part of
 /// it.
@@ -1456,20 +1457,25 @@ fn decide_named_pair(
         return decided(front, &maker, three, &asker, now, room);
     }
     // An encode request's frame the encode pass is not laid for is its
-    // pair's alone from here on. Each decision below is a pair's: over
-    // the pair's two lists held to their places, or over the frame's
-    // three, which that entry decides as their pair
-    // ([`Loaded::decide_without_lease_beside`]). A pair's decision writes nothing
-    // where the thread keeps its last encode decision's items, and the
-    // frame's answer reads that room: it is emptied here, so the answer
-    // names no encoder of an earlier frame.
-    let three = match three {
-        Some(three) if three.items.lays_a_pass(frame.media().holds_pixels()) => Some(three),
+    // pair's alone from here on: its request is made over the pair's two
+    // lists, and each decision below is a pair's. The engine's entry asks
+    // a pair of its admission, and a request that hands three lists of
+    // none: the entry for three lists asks that one
+    // ([`Loaded::decide_without_lease_beside`]). So the frame is asked of
+    // its admission on every road below, those that leave its number
+    // unread too. A pair's decision writes nothing where the thread keeps
+    // its last encode decision's items, and the frame's answer reads that
+    // room: it is emptied here, so the answer names no encoder of an
+    // earlier frame.
+    let (three, maker) = match three {
+        Some(three) if three.items.lays_a_pass(frame.media().holds_pixels()) => {
+            (Some(three), maker)
+        }
         Some(three) => {
             three.placed.clear();
-            None
+            (None, maker.over(WorkerLists::Pair(pair)))
         }
-        None => None,
+        None => (None, maker),
     };
     // The shed of a frame whose number reaches no worker on `side`.
     let missed = |side| {

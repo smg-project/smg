@@ -1343,10 +1343,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// them: no encoder takes a number. A request with no item, whose
     /// decode is held to no images, is decided as a pair that names that
     /// worker, where a side of its binding reads the number. For any other
-    /// the decision is held to the two workers the
-    /// number reaches, or to the prefill alone where the decode's side does
-    /// not read it, and each item's encoder is placed beside them. A number
-    /// that reaches no worker on a side sheds the request with no endpoint.
+    /// the decision is held to the two workers the number reaches, or to
+    /// the prefill alone where the decode's side does not read it, and each
+    /// item's encoder is placed beside them. A number that reaches no
+    /// worker on a side sheds the request with no endpoint.
     /// So does a held decision that finds no endpoint for its pair: the
     /// request goes to the worker it names or to none. What that decision
     /// answers for the request's encoders stands as it is, and so does a
