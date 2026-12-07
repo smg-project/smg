@@ -844,7 +844,8 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **A pair pays nothing for it either**, with no limit of tokens: its word reads 4 fewer or level, and its deciding path 2 fewer or level.
   A decode call's cell, which tells three words, reads 11 fewer.
 
-- **No cell runs a pair under a limit of tokens**: a charged pair's price is not counted.
+- **Under a controller a charged pair pays 702 instructions for its true-up**, by `decide_stream`'s `pair-limited` cell under one limit of tokens in `enforce`.
+  That is a sum by function at 64 members, read against the `pair` cell's own move.
 
 - **Under a limit of tokens** the new cells show a charge with its end, at one thread and at many.
 

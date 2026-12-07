@@ -1506,8 +1506,9 @@ Log lines come at an edge, and none at a request:
   Its issue reads level, at 4,109.8, and no cell counts a starved turn.
 
 - **A spec whose entries do not age pays on a held request's road alone**: 35.0 instructions more across a turn with no entry, and 36.2 with one.
-  A ticket's issue reads 21.0 more, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
   An open gate and main's six cells read level.
+
+- Under such a spec a ticket's issue reads 21.0 more, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
 
 - **`first-fit`, as built.**
   A look reads 115 instructions.
