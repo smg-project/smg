@@ -276,12 +276,9 @@ Called from the router Deployment template.
 - "--port"
 - {{ .Values.router.port | quote }}
 {{- /* The admin listener's values the gateway would refuse at start are
-     refused here: a host without the port, and a port another rendered
-     listener holds (the data and metrics ports; the mesh port when the
-     mesh is on). */}}
-{{- if and .Values.router.adminHost (not .Values.router.adminPort) -}}
-{{- fail "router.adminHost without router.adminPort: the gateway refuses --admin-host without --admin-port" -}}
-{{- end -}}
+     refused here: a port another rendered listener holds (the data and
+     metrics ports; the mesh port when the mesh is on). A host without the
+     port renders nothing: --admin-host goes out only with --admin-port. */}}
 {{- if .Values.router.adminPort }}
 {{- $admin := int .Values.router.adminPort -}}
 {{- $taken := "" -}}

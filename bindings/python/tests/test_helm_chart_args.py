@@ -1641,10 +1641,10 @@ def services(documents: list[dict]) -> dict[str, dict]:
 
 
 @needs_helm
-def test_an_admin_host_without_an_admin_port_is_refused_at_render():
-    """A host without the port fails at the gateway's start; the chart refuses
-    it where the values are written."""
-    assert "router.adminPort" in render_error("router.adminHost=0.0.0.0")
+def test_an_admin_host_without_an_admin_port_renders_as_no_host():
+    """A host without the port renders what no host renders: --admin-host goes
+    out only with --admin-port, so the gateway never reads a host alone."""
+    assert render("router.adminHost=0.0.0.0")[0] == render()[0]
 
 
 LISTENER_PORT_KEYS = ("router.port", "router.metrics.port", "router.mesh.port")
