@@ -22,7 +22,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{future::OptionFuture, StreamExt};
 use memchr::memmem;
 use openai_protocol::{
     chat::{
@@ -75,7 +75,7 @@ use crate::{
                         attach_mcp_server_label, ChatChunkParts, Relayed,
                         ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
                     },
-                    BackgroundStream, ResponsesContext,
+                    writes_record, BackgroundStream, ResponsesContext,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
@@ -659,32 +659,38 @@ async fn process_and_transform_sse_stream(
     // under the ids they carry, so the stored object and the stream agree. A
     // stream cut short before its finish closes its open items first (a
     // generation that failed leaves them in progress), the record follows,
-    // then the terminal event.
+    // then the terminal event. Only the record reads that object: a response
+    // that writes none (an unstored one in the foreground) builds none.
     if terminal_error.is_some() {
         event_emitter.set_finish_reason(Some("failed"));
     }
     event_emitter.close_items(&tx).await?;
     let usage = usage.as_ref().map(ResponseUsage::from);
-    let final_response = match terminal_error.as_ref() {
-        Some(error) => event_emitter.finalize_failed(usage, error.clone()),
-        None => event_emitter.finalize(usage),
-    };
-    let usage_json = final_response.usage.as_ref().map(|usage| json!(usage));
-    let persist = persist_response_if_needed(
-        conversation_storage,
-        conversation_item_storage,
-        response_storage,
-        Cow::Owned(final_response),
-        &original_request,
-        tenant.as_deref(),
-        request_context,
-    );
+    let usage_json = usage.as_ref().map(|usage| json!(usage));
+    let persist = OptionFuture::from(writes_record(&original_request).then(|| {
+        let final_response = match terminal_error.as_ref() {
+            Some(error) => event_emitter.finalize_failed(usage, error.clone()),
+            None => event_emitter.finalize(usage),
+        };
+        persist_response_if_needed(
+            conversation_storage,
+            conversation_item_storage,
+            response_storage,
+            Cow::Owned(final_response),
+            &original_request,
+            tenant.as_deref(),
+            request_context,
+        )
+    }));
     if stored_foreground(&original_request) {
         // A foreground response the client expects stored is written before
         // its terminal event: a record that could not be written ends the
         // stream with response.failed, not with a completed response that
         // can be neither retrieved nor continued.
-        let not_stored = persist.await.err().map(|e| e.error_object());
+        let not_stored = persist
+            .await
+            .and_then(Result::err)
+            .map(|e| e.error_object());
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         event_emitter.emit_terminal(usage_json, error, &tx).await?;
     } else {
@@ -694,7 +700,7 @@ async fn process_and_transform_sse_stream(
         event_emitter
             .emit_terminal(usage_json, terminal_error.as_ref(), &tx)
             .await?;
-        if let Err(e) = persist.await {
+        if let Some(Err(e)) = persist.await {
             debug!(response_id = %event_emitter.response_id, error = %e.message, "Response not stored");
         }
     }
@@ -1291,25 +1297,30 @@ async fn execute_tool_loop_streaming_internal(
     let closed = emitter.close_items(&tx).await;
     // The final object, read before the terminal event drains the emitter's
     // items; a background response needs its terminal record under the id
-    // the client polls.
-    let final_response = match terminal_error.as_ref() {
-        Some(error) => emitter.finalize_failed(state.usage.clone(), error.clone()),
-        None => emitter.finalize(state.usage.clone()),
-    };
+    // the client polls. A response that writes no record builds none.
     let tenant = crate::tenant::storage_tenant(&params.tenant_request_meta);
-    let persist = persist_response_if_needed(
-        ctx.conversation_storage.clone(),
-        ctx.conversation_item_storage.clone(),
-        ctx.response_storage.clone(),
-        Cow::Owned(final_response),
-        original_request,
-        tenant.as_deref(),
-        ctx.request_context.clone(),
-    );
+    let persist = OptionFuture::from(writes_record(original_request).then(|| {
+        let final_response = match terminal_error.as_ref() {
+            Some(error) => emitter.finalize_failed(state.usage.clone(), error.clone()),
+            None => emitter.finalize(state.usage.clone()),
+        };
+        persist_response_if_needed(
+            ctx.conversation_storage.clone(),
+            ctx.conversation_item_storage.clone(),
+            ctx.response_storage.clone(),
+            Cow::Owned(final_response),
+            original_request,
+            tenant.as_deref(),
+            ctx.request_context.clone(),
+        )
+    }));
     if stored_foreground(original_request) {
         // Written before its terminal event: a record that could not be
         // written ends the stream with response.failed.
-        let not_stored = persist.await.err().map(|e| e.error_object());
+        let not_stored = persist
+            .await
+            .and_then(Result::err)
+            .map(|e| e.error_object());
         closed?;
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         emitter.emit_terminal(terminal_usage, error, &tx).await?;
@@ -1318,7 +1329,7 @@ async fn execute_tool_loop_streaming_internal(
         emitter
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;
-        if let Err(e) = persist.await {
+        if let Some(Err(e)) = persist.await {
             debug!(response_id = %emitter.response_id, error = %e.message, "Response not stored");
         }
     }
