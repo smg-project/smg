@@ -89,10 +89,9 @@ mod pair_pools;
 mod places;
 mod profiles;
 mod request_match;
+mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
-#[cfg(feature = "in-process")]
-mod tenant_bands;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
@@ -109,10 +108,8 @@ pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::{
-    BesideAPair, CountedRings, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, RingRead,
-    Tenant,
-};
+pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
+pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::render_spec;
 use vetoed::{AllVetoed, Count, Half};
@@ -7111,7 +7108,7 @@ pub struct Engine {
     /// writes no such section. The walk of the bindings holds it too
     /// ([`ByModel::walked`]).
     #[cfg(feature = "in-process")]
-    tenant_bands: Option<Arc<tenant_bands::TenantBands>>,
+    tenant_bands: Option<Arc<request_match::TenantBands>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -7983,7 +7980,7 @@ struct ByModel {
     /// band as cut to it ([`Self::walked`]). `None` under every other
     /// document.
     #[cfg(feature = "in-process")]
-    bands: Option<Arc<tenant_bands::TenantBands>>,
+    bands: Option<Arc<request_match::TenantBands>>,
 }
 
 impl ByModel {

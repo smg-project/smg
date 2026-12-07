@@ -3,10 +3,7 @@
 //! a model alone answers, and what a document that states no such field
 //! keeps.
 
-use super::{
-    super::{DecisionScope, Engine, Filter, InTheWay, NotAlone, Place},
-    HoldersNamed,
-};
+use super::super::{DecisionScope, Engine, Filter, HoldersNamed, InTheWay, NotAlone, Place};
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, SpecError},
     engine::{
@@ -24,6 +21,8 @@ mod holders;
 mod pairs;
 mod rings;
 mod shadows;
+#[cfg(feature = "in-process")]
+mod tenant_bands;
 
 /// A document of the three profiles `first`, `second` and `third`, in
 /// that order of their names, under `bindings`. `first` reads load
