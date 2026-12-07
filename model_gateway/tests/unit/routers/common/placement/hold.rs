@@ -23,10 +23,11 @@
 //! band's ticket waits on. The band's cap refuses its next request while
 //! another band still takes a ticket.
 //!
-//! Two more are of a tenant's highest band, the spec's `tenants`. The
+//! Three more are of a tenant's highest band, the spec's `tenants`. The
 //! engine cuts a request's band to it ahead of the admission, so a request
 //! that states a higher band is held as one of its tenant's highest is.
-//! The key `"*"` bounds a request of no tenant too.
+//! The key `"*"` bounds a request of no tenant too, and a pair's band is
+//! cut as a single request's is.
 //!
 //! Ten helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
@@ -403,9 +404,18 @@ fn banded(words: serde_json::Value) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&banded_spec(words))
 }
 
+/// What a request of the tenant `tenant` states in the band `band`. An
+/// empty `tenant` states none.
+fn caller(tenant: &str, band: i32) -> Stated {
+    let tenant = match tenant {
+        "" => 0,
+        id => fingerprint(id.as_bytes()),
+    };
+    Stated::nothing().of_caller(tenant, band)
+}
+
 /// One ask of the gateway's engine for a request of the tenant `tenant`
-/// that states the band `band`, with `hold` lent. An empty `tenant` states
-/// none.
+/// that states the band `band` ([`caller`]), with `hold` lent.
 fn ask_as(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -416,11 +426,7 @@ fn ask_as(
         hold: Some(hold),
         ..PlacementInputs::default()
     };
-    let tenant = match tenant {
-        "" => 0,
-        id => fingerprint(id.as_bytes()),
-    };
-    let stated = move || Stated::nothing().of_caller(tenant, band);
+    let stated = move || caller(tenant, band);
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
@@ -491,13 +497,18 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_is_held() {
 const BOUND_TENANT: &str = "auth:acme";
 
 /// [`holding_spec`] for a single request, with `wait_ms` as its longest
-/// wait, whose `tenants` holds `tenant` to the band zero. Where `others`
-/// says so, the key `"*"` holds every other tenant to it too, and a request
-/// of no tenant with them. The section is laid into the spec's text and
-/// the text is read back, so a build that does not know the section
-/// refuses the spec here.
+/// wait, whose `tenants` holds `tenant` to the band zero ([`tenant_bound`]).
 pub(crate) fn tenant_bound_spec(wait_ms: u32, tenant: &str, others: bool) -> PolicySpec {
-    let mut text = serde_json::to_value(holding_spec(wait_ms, false)).expect("the spec's text");
+    tenant_bound(&holding_spec(wait_ms, false), tenant, others)
+}
+
+/// `document` whose `tenants` holds `tenant` to the band zero. Where
+/// `others` says so, the key `"*"` holds every other tenant to it too, and
+/// a request of no tenant with them. The section is laid into the spec's
+/// text and the text is read back, so a build that does not know the
+/// section refuses the spec here.
+fn tenant_bound(document: &PolicySpec, tenant: &str, others: bool) -> PolicySpec {
+    let mut text = serde_json::to_value(document).expect("the spec's text");
     let highest = serde_json::json!({ "max_priority": 0 });
     let mut tenants = serde_json::Map::new();
     tenants.insert(tenant.to_owned(), highest.clone());
@@ -565,6 +576,60 @@ async fn the_key_of_every_other_tenant_bounds_a_request_of_no_tenant() {
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
+}
+
+/// [`ask_as`] for a pair over `pairs`.
+fn ask_pair_as(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    pairs: &PdPairIndex,
+    (tenant, band): (&str, i32),
+    hold: &RequestHold,
+) -> Result<PlacedPair, Box<PairFailure>> {
+    let inputs = PlacementInputs {
+        hold: Some(hold),
+        ..PlacementInputs::default()
+    };
+    let stated = move || caller(tenant, band);
+    select_pair(
+        registry, policies, MODEL, pairs, None, None, inputs, stated, None,
+    )
+}
+
+/// A pair's band is cut to its tenant's highest as a single request's is.
+/// The spec holds every band up to zero behind the one send of the pair's
+/// prefill worker, and its `tenants` holds one tenant to the band zero.
+/// That tenant's pair of the band -100 keeps its band and takes the send:
+/// nothing is cut. Its next pair states the band 100. The engine cuts it
+/// to zero, so the pair takes a ticket and waits. Another tenant's pair of
+/// the band 100 is held by nothing, and is placed though the load limit is
+/// full. The engine's page counts the one cut.
+#[tokio::test(start_paused = true)]
+async fn a_tenants_highest_band_holds_its_pair_that_states_a_higher_one() {
+    let registry = Arc::new(one_pair());
+    let spec = tenant_bound(&holding_spec(60_000, true), BOUND_TENANT, false);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &spec));
+    let pairs = pairs_of(&registry, &policies);
+    let ask = |stated: (&str, i32), hold: &RequestHold| {
+        ask_pair_as(&registry, &policies, &pairs, stated, hold)
+    };
+    let hold = RequestHold::default();
+    let first = ask((BOUND_TENANT, -100), &hold);
+    let _first = first.expect("the load limit has room");
+    assert_eq!(cuts(&policies), 0, "a lower band is its pair's own");
+
+    let hold = RequestHold::default();
+    let cut = ask((BOUND_TENANT, 100), &hold);
+    assert!(cut.is_err(), "the cut band is one that the admission holds");
+    assert!(hold.waits(), "the pair takes a ticket");
+    assert_eq!(cuts(&policies), 1, "the cut is counted");
+
+    let other = RequestHold::default();
+    let free = ask(("auth:other", 100), &other);
+    assert!(free.is_ok(), "another tenant's band is its own");
+    assert!(!other.waits(), "no ticket is taken for it");
+    assert_eq!(cuts(&policies), 1, "nothing of it is cut");
 }
 
 /// The policies of a gateway over `registry` under a controller's address,
