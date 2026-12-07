@@ -577,7 +577,7 @@ pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
     stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
-    let live = Live::at(spec.engine(), &own.clock, now, loads, None);
+    let live = Live::of_front(spec.engine(), &own.clock, now, loads, None);
     let records = members.records(spec, &own.clock);
     let held = records.cells(members.workers(), &live);
     let mut lent = Request {

@@ -29,6 +29,8 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use super::records::RowWords;
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -6934,6 +6936,23 @@ pub struct Engine {
     /// (`StageRegistry::own`): none for an engine made in code.
     #[cfg(feature = "in-process")]
     stage_table: Option<u64>,
+    /// The two words a front's own decision keeps of a row, made ready
+    /// (`RowWords`): whether a stage reads a worker's count of session
+    /// keys, as the needs say, and whether a row is stamped the age of its
+    /// report (`LoadRow::report_age_ms`).
+    ///
+    /// No row is stamped where nothing a decision of the document runs
+    /// can read that age: the stage table that made the stages is the
+    /// stock one, whose number is zero (`StageRegistry::own`). A table
+    /// takes another number with each stage a host adds and with each
+    /// plugin it is handed: a plugin's view shows the age, and a stage of
+    /// a host's own reads its row whole. The stock stages read the
+    /// sample's instant. Said where a document's build makes the engine
+    /// ([`Engine::built`]): one made in code says nothing, and its rows
+    /// are stamped the age as ever ([`Self::reads_report_age`]). Said
+    /// again behind each write of the needs ([`Self::rows_said`]).
+    #[cfg(feature = "in-process")]
+    front_rows: RowWords,
     /// The kinds of event the document takes, but for its counts of sends
     /// ([`Lifecycle::hears`] adds those): each stage's answer, asked once at
     /// the build, with the engine's own. A request's word may go to a
@@ -8949,6 +8968,8 @@ impl Engine {
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table: None,
+            #[cfg(feature = "in-process")]
+            front_rows: RowWords::said(needs.active_sessions, true),
             hears,
             stages_hear,
         }
@@ -9767,6 +9788,34 @@ impl Engine {
     #[inline]
     pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>) -> bool {
         self.rows_stand_by(|| self.pair_entry_of(facts), || false)
+    }
+
+    /// Whether a front's own decision of the document stamps the age of
+    /// each row's report (`Live::of_front`): yes unless nothing it runs
+    /// can read one, which a document's build says of the stock stage
+    /// table ([`Engine::built`]). An engine made in code answers yes.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn reads_report_age(&self) -> bool {
+        self.front_rows.aged()
+    }
+
+    /// The two words a front's own decision keeps of a row, as the engine
+    /// holds them ready: one load where its reads are made
+    /// (`Live::of_front`), in the place of the load of the needs' word.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn front_rows(&self) -> RowWords {
+        self.front_rows
+    }
+
+    /// Says a front's two words on a row again: the needs' word of a count
+    /// of session keys as it stands now, and a row stamped the age of its
+    /// report where `aged`. Called behind each write of the needs, so the
+    /// byte a front loads never lags them.
+    #[cfg(feature = "in-process")]
+    fn rows_said(&mut self, aged: bool) {
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
     }
 
     /// [`Self::rows_stand_under`] by the lookup of the decision's pair
