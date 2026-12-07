@@ -251,9 +251,15 @@ impl BufferPool {
         buf
     }
 
-    /// [`Self::take`] for a producer that reports a refused allocation.
+    /// [`Self::take`] for a producer that reports a refused allocation, with
+    /// a fresh buffer reserved plain and cleared over `len` alone, as in
+    /// [`Self::take_kept_plain`].
     pub(crate) fn try_take(&self, len: usize) -> Result<Vec<u8>, TryReserveError> {
-        self.sized(len, class_capacity(len), zeroed, zeroed)
+        let reserved = |capacity| {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(capacity).map(|()| buf)
+        };
+        self.sized(len, class_capacity(len), reserved, zeroed)
     }
 
     /// A buffer of `len` zero bytes, for a producer that may leave some of
@@ -664,6 +670,34 @@ mod tests {
     fn a_length_no_allocation_can_hold_is_refused() {
         let pool = BufferPool::new();
         assert!(pool.try_take(usize::MAX).is_err());
+    }
+
+    /// A fresh fallible take holds its class's capacity, so it goes back to
+    /// the pool and serves the next take of the class unfilled; a length
+    /// outside the pooled range is a zeroed allocation of that length.
+    #[test]
+    fn a_fresh_fallible_take_holds_its_class_and_serves_the_next_take() {
+        let pool = BufferPool::new();
+        let mut fresh = pool.try_take(SMALLEST + 1).unwrap();
+        assert_eq!(
+            (fresh.len(), fresh.capacity()),
+            (SMALLEST + 1, 2 * SMALLEST)
+        );
+        fresh.fill(0x17);
+        let address = fresh.as_ptr();
+        pool.recycle(fresh);
+        assert_eq!(pool.held(), 2 * SMALLEST);
+        let kept = pool.try_take(2 * SMALLEST).unwrap();
+        assert_eq!((kept.as_ptr(), kept.len()), (address, 2 * SMALLEST));
+        if !cfg!(debug_assertions) {
+            assert!(kept[..=SMALLEST].iter().all(|&byte| byte == 0x17));
+        }
+        let outside = pool.try_take(SMALLEST - 1).unwrap();
+        assert_eq!(
+            (outside.len(), outside.capacity()),
+            (SMALLEST - 1, SMALLEST - 1)
+        );
+        assert!(outside.iter().all(|&byte| byte == 0));
     }
 
     #[test]
