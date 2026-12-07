@@ -80,7 +80,10 @@
 //! at which its first ticket is starved too: no ticket of the run waits so
 //! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
 //! filing takes a look at its part, and an order that stops reads on
-//! through its first ticket's band. `--reserve 1` has an admission that
+//! through its first ticket's band. `--order W` names the order by its
+//! `queue_order` word, in an entry that ages: for one caller's ticket,
+//! and for the callers of `enforced-queue`, which take no `--bands`.
+//! `--reserve 1` has an admission that
 //! holds the requests' band list an entry of `bands` over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
@@ -1989,6 +1992,10 @@ struct Run {
     /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
     /// under `--bands 2`.
     first_fit: bool,
+    /// The order that an entry of `bands` says for the band of the cell's
+    /// requests (`--order`), beside the age at which its first ticket is
+    /// starved: the bench's `admitted` file reads it.
+    order: Option<String>,
     /// Where the cell's admission lists an entry of `bands` that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
@@ -2102,6 +2109,7 @@ fn run() -> Run {
         bands: false,
         ages: false,
         first_fit: false,
+        order: None,
         reserve: 0,
         callers: 1,
         canary: 0,
@@ -2194,6 +2202,7 @@ fn run() -> Run {
             "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
             "--no-room" => run.no_room = number() as usize,
+            "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
