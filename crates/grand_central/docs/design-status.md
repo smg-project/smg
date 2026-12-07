@@ -142,6 +142,7 @@ The record writer and its tests are 3,354 more.
   A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
+  Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
   Cases of the crate hold that, and no sheet's line.
   Open: a pair's and an encode request's sides under those scorers, and the balance `bucket` reads over a prefill's rows.
 

@@ -913,6 +913,9 @@ So is `least-cost` where it prices a worker with no report over the least cost, 
 So is `consistent-hash` under a bounded-load rule.
 So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
+A first attempt that states no demand and no budget is the exception over 16 workers or more, where every single place of the document is a draw of two.
+Its draw asks the rule of each worker drawn; the list is asked where the draws run out, and where it holds a data-parallel engine's ranks (section 5.6).
+
 A rule that takes none sheds the request ahead of a decision, under the rule's name.
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.
 

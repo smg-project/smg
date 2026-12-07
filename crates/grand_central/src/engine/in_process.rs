@@ -97,8 +97,8 @@ pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
-    cell::RefCell,
-    panic::{catch_unwind, AssertUnwindSafe},
+    cell::{Cell, RefCell},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -469,6 +469,13 @@ pub(crate) struct PoolMembers {
     /// draw ([`PoolFacts::word`](super::view::PoolFacts::word)), so the
     /// pick and that draw turn the one rotation.
     rotation: OwnWord,
+    /// How the list's last draws under a route's rule ended
+    /// ([`Self::ruled_draw_behind`]): how many named no place in a row,
+    /// how many of its next ruled requests are asked whole, and whether a
+    /// rule that takes few of its workers sent a request to the list not
+    /// long ago. A word of its own, as the rotation is: a request asked
+    /// whole behind such a draw writes it.
+    ruled_draws: OwnWord,
     /// What a whole decision reads of the list beside its workers' live
     /// state ([`Self::records`]): made with the value where a list's cell
     /// is filled ([`InProcess::pool_members_with_fixed_facts`]). A value
@@ -565,11 +572,193 @@ const LABELLED_ASKED: u8 = 2;
 #[repr(align(128))]
 struct OwnWord(AtomicU64);
 
+/// The half of a list's word of its ruled draws that counts the ruled
+/// requests still asked whole ([`PoolMembers::ruled_draw_behind`]): the
+/// low one. The high half counts the draws that named no place in a row
+/// ([`RULED_OUTS_AT`]), and says above that count whether the list is
+/// wary ([`RULED_WARY_AT`]).
+const RULED_LEFT: u64 = (1 << RULED_OUTS_AT) - 1;
+/// Where the count of ruled draws that named no place in a row stands in
+/// that word: the eight bits from here ([`RULED_OUTS`]).
+const RULED_OUTS_AT: u32 = 32;
+/// That count's bits, once it is moved down.
+const RULED_OUTS: u64 = 0xFF;
+/// The most ruled draws a list counts as run out in a row. Behind so many
+/// the shortest list a draw is asked of is asked whole for fifteen ruled
+/// requests, so a rule whose draws all run out pays one draw in sixteen
+/// requests there.
+const RULED_OUTS_MOST: u64 = 4;
+/// The size of the shortest list a draw is asked of under a route's rule,
+/// as a power of two ([`super::framework::DRAW_FROM`]): what a longer
+/// list's wait is counted from ([`PoolMembers::ruled_draw_out`]).
+const RULED_SHORTEST: u32 = super::framework::DRAW_FROM.ilog2();
+/// Where a list's wariness stands in its word of ruled draws, above the
+/// count of draws: zero where the list is not wary
+/// ([`PoolMembers::ruled_draw_behind`]).
+const RULED_WARY_AT: u32 = 40;
+/// What a list's wariness is set to where a rule that takes few of its
+/// workers sent a request to the list ([`PoolMembers::ruled_draw_out`]).
+const RULED_WARY_MOST: u64 = 15;
+/// The bits of a draw's seed that say whether its answer counts a wary
+/// list's wariness one down: all clear, at one answer in 256
+/// ([`PoolMembers::ruled_draw_answered`]). So a list stays wary for about
+/// 3,800 answered draws behind the last request of such a rule, and its
+/// word is written at one of them in 256.
+const RULED_WARY_STEP: u64 = 0xFF;
+/// The share of the shortest list's workers under which a rule takes few
+/// of them, as a power of two: one in eight
+/// ([`PoolMembers::ruled_draw_out`]).
+const RULED_FEW: u32 = 3;
+
+/// What a ruled request does ahead of its draw, under a list's word that
+/// keeps something of its last ruled draws
+/// ([`PoolMembers::ruled_draw_behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuledBehind {
+    /// The draw is made.
+    Draw,
+    /// The request is one of those the list is asked whole for: no draw
+    /// is tried.
+    Whole,
+    /// The list is wary, and the workers asked first turned the request
+    /// away: no draw is tried, and the request's end is told the list
+    /// ([`PoolMembers::ruled_draw_out`]).
+    TurnedAway,
+}
+
 impl PoolMembers {
     /// The workers of the pool: the list the value was made from.
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    /// The list's word of how its last draws under a route's rule ended,
+    /// as it reads (`place::single::drawn_under_rule`). Zero where it
+    /// keeps nothing of them: the request's draw is made at once, and a
+    /// draw that answers then writes nothing. Under any other word the
+    /// request asks what it does ahead of its draw
+    /// ([`Self::ruled_draw_behind`]).
+    ///
+    /// The word is the list's and no rule's: two rules over one list
+    /// share it. It steers what a request costs and nothing of its
+    /// answer: by either road the request is placed among its rule's
+    /// workers, by one rule. No request waits for another's word: two
+    /// requests may both draw where one draw was due.
+    fn ruled_draw_word(&self) -> u64 {
+        self.ruled_draws.0.load(Ordering::Relaxed)
+    }
+
+    /// What a ruled request does ahead of its draw under `word`, the
+    /// list's word where it keeps something of its last ruled draws
+    /// ([`Self::ruled_draw_word`]).
+    ///
+    /// A draw that runs out is paid beside the list its request then
+    /// asks, so a rule that takes few workers would pay both at every
+    /// request. Behind one such draw the list's next ruled request is
+    /// asked whole. Behind two in a row its next three are, then seven,
+    /// then fifteen ([`RULED_OUTS_MOST`]), and a draw that answers ends
+    /// it. A rule whose draws all run out so pays one draw in sixteen
+    /// requests. A longer list waits later and less
+    /// ([`Self::ruled_draw_out`]). A request the list is asked whole for
+    /// is counted here, by one store.
+    ///
+    /// That wait is ended by any rule's draw that answers. So on a list
+    /// whose requests state two rules, one that takes most workers would
+    /// keep ending it, and each request of one that takes few would draw
+    /// and run out. A list such a rule sent a request to is therefore
+    /// wary for a while ([`RULED_WARY_AT`]). Its ruled requests are asked
+    /// `most_take` ahead of a draw: whether the rule takes most of three
+    /// workers drawn at random, by the two asked first where they agree.
+    /// A request they turn away tries no draw. One they pass draws as
+    /// before, so a rule that takes most workers pays two calls of its
+    /// rule more on such a list, and one that takes few pays those calls
+    /// in place of a draw that runs out.
+    #[inline(never)]
+    fn ruled_draw_behind(&self, word: u64, most_take: impl FnOnce() -> bool) -> RuledBehind {
+        if word & RULED_LEFT != 0 {
+            self.ruled_draws.0.store(word - 1, Ordering::Relaxed);
+            return RuledBehind::Whole;
+        }
+        if word >> RULED_WARY_AT != 0 && !most_take() {
+            return RuledBehind::TurnedAway;
+        }
+        RuledBehind::Draw
+    }
+
+    /// The end of a draw under a route's rule that named a place, under
+    /// a `word` that kept something ([`Self::ruled_draw_word`]): it ends
+    /// the list's count of draws that named no place, and its wait. A
+    /// wary list stays wary. One answer in 256 counts its wariness one
+    /// down, by the bits of the draw's `seed` ([`RULED_WARY_STEP`]): so
+    /// the word of a list that stays wary is written at few of its
+    /// requests, and the list forgets a rule that comes no more.
+    fn ruled_draw_answered(&self, word: u64, seed: u64) {
+        let wary = word >> RULED_WARY_AT;
+        let wary = wary.saturating_sub(u64::from(seed & RULED_WARY_STEP == 0));
+        let ended = wary << RULED_WARY_AT;
+        if ended != word {
+            self.ruled_draws.0.store(ended, Ordering::Relaxed);
+        }
+    }
+
+    /// The end of a ruled request that was sent to the list behind a
+    /// draw that named no place, or behind the workers a wary list asked
+    /// first (`asked_first`, [`Self::ruled_draw_behind`]). `taken` is how
+    /// many workers of the list its rule takes, where the list's answer
+    /// says it: the places the call was held to, and none for a rule
+    /// that shed its request. The word is read again here: the request
+    /// that was sent to the list wrote nothing of it.
+    ///
+    /// A draw that names no place counts one more, to
+    /// [`RULED_OUTS_MOST`] at the most, and the list is asked whole for
+    /// one ruled request less than two to that power: one, three, seven,
+    /// fifteen.
+    ///
+    /// A longer list waits later and less. What a draw that runs out
+    /// costs does not grow with the list, and what asking the list costs
+    /// does, so the same draws weigh less on a longer list. For each four
+    /// times the workers of the shortest list a draw is asked of
+    /// ([`RULED_SHORTEST`]), the count stands one lower in that power. So
+    /// a list of 64 workers bears one draw run out before it waits, and
+    /// is asked whole for seven requests at the most. One of 256 bears
+    /// two and waits three, and from 4,096 workers on no list waits.
+    ///
+    /// A request the workers asked first turned away paid no draw, so it
+    /// counts one lower again: the shortest list waits behind the second
+    /// such request in a row, and for seven requests at the most.
+    ///
+    /// A rule that takes few workers makes the list wary
+    /// ([`RULED_WARY_MOST`]): one worker in eight of the shortest list or
+    /// fewer ([`RULED_FEW`]), and half that share for each four times its
+    /// workers. Under such a rule a draw costs more than it saves. A rule
+    /// that takes more leaves the list as wary as it stood: its draw ran
+    /// out by chance. Where the workers asked first turned its request
+    /// away, nothing is counted of it.
+    ///
+    /// A list the draw is not asked of, one that holds an engine's ranks,
+    /// reads as one whose draws run out.
+    fn ruled_draw_out(&self, asked_first: bool, taken: Option<usize>) {
+        let word = self.ruled_draws.0.load(Ordering::Relaxed);
+        let workers = self.workers.len();
+        let size = workers.checked_ilog2().unwrap_or(0);
+        let borne = size.saturating_sub(RULED_SHORTEST) / 2;
+        let few = taken.is_some_and(|taken| taken << (RULED_FEW + borne) <= workers);
+        if asked_first && !few {
+            return;
+        }
+        let outs = (((word >> RULED_OUTS_AT) & RULED_OUTS) + 1).min(RULED_OUTS_MOST);
+        let borne = u64::from(borne) + u64::from(asked_first);
+        let whole = (1 << outs.saturating_sub(borne)) - 1;
+        let wary = if few {
+            RULED_WARY_MOST
+        } else {
+            word >> RULED_WARY_AT
+        };
+        let ended = wary << RULED_WARY_AT | outs << RULED_OUTS_AT | whole;
+        if ended != word {
+            self.ruled_draws.0.store(ended, Ordering::Relaxed);
+        }
     }
 
     /// The list's records under the document `spec`, on `clock`: the half
@@ -1633,6 +1822,7 @@ impl InProcess {
             // A pool starts its turns at a drawn worker, so a fleet whose
             // membership keeps changing does not lean on its first one.
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
+            ruled_draws: OwnWord(AtomicU64::new(0)),
             records: OnceLock::new(),
             ahead: OnceLock::new(),
             wires: OnceLock::new(),
@@ -2189,6 +2379,35 @@ impl InProcess {
     ) -> Result<R, DecisionRefused> {
         match catch_unwind(AssertUnwindSafe(decide)) {
             Ok(decided) => decided,
+            Err(payload) => {
+                release(payload);
+                self.held.decisions.fetch_add(1, Ordering::Relaxed);
+                Err(DecisionRefused::Faulted)
+            }
+        }
+    }
+
+    /// A draw that asks a host's rule, under the engine's catch
+    /// ([`Self::caught`]): `asking` is set while the rule is asked. A panic
+    /// raised then is the rule's own, so it is raised again here with its
+    /// payload. It passes to the caller and counts no fault of the engine,
+    /// as a rule's panic inside a decision does ([`Made::asks`]). Any
+    /// other panic costs its request alone and is counted, as under that
+    /// catch.
+    ///
+    /// The rule is so asked under no catch of its own: a draw pays two
+    /// writes of the flag for each worker it asks the rule of.
+    ///
+    /// Built into its caller, as that catch is.
+    #[inline(always)]
+    fn caught_asking<R>(
+        &self,
+        asking: &Cell<bool>,
+        decide: impl FnOnce() -> Result<R, DecisionRefused>,
+    ) -> Result<R, DecisionRefused> {
+        match catch_unwind(AssertUnwindSafe(decide)) {
+            Ok(decided) => decided,
+            Err(payload) if asking.get() => resume_unwind(payload),
             Err(payload) => {
                 release(payload);
                 self.held.decisions.fetch_add(1, Ordering::Relaxed);
@@ -3070,6 +3289,48 @@ impl Loaded<'_, '_> {
             }
         }
         self.first_decided(records, workers, live, facts)
+    }
+
+    /// [`Self::place_drawn`] for a plain request that states a rule of
+    /// its route (`takes`, the rule as its caller asks it): the first
+    /// target of the profile's draw of two, made among the workers the
+    /// rule takes
+    /// ([`records::pick_drawn_ruled`](super::records::pick_drawn_ruled)).
+    /// The rule is asked of the workers the draws land on and of no
+    /// other: of two, where it takes both and every test keeps both.
+    ///
+    /// `None` where that draw is not asked of the list or holds no two
+    /// rows: a list under sixteen workers, where a refused row ends a
+    /// draw; a list that holds an engine's ranks; and a draw whose bound
+    /// of refused rows ran out, as under a rule that takes few workers.
+    /// The call then asks the rule of the list and decides among the
+    /// workers it takes, as it does for every other request so held.
+    ///
+    /// The draw is asked whether the list stands or not. From sixteen
+    /// rows on a draw is made again behind a row a test refuses, so a
+    /// worker that is not ready is drawn past, as one the rule refuses
+    /// is.
+    pub(super) fn place_drawn_ruled(
+        self,
+        members: &PoolMembers,
+        profile: AloneProfile,
+        facts: &mut super::view::RequestFacts<'_>,
+        now: Instant,
+        takes: &impl Fn(&dyn Worker) -> bool,
+    ) -> Option<super::decision::Target> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        let records = members.records(spec, &self.clock);
+        if records.len() < super::framework::DRAW_FROM || records.has_ranks() {
+            return None;
+        }
+        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
+            .turning(&members.rotation.0);
+        facts.now_micros = live.now_micros();
+        let workers = members.workers();
+        super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
     }
 
     /// The first target of the whole decision of `facts` over `records`,

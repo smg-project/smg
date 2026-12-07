@@ -59,6 +59,57 @@ pub(crate) fn pick_drawn(
     })
 }
 
+/// [`pick_drawn`] for a plain request that states a rule of its route
+/// (`takes`): the first target of the profile's draw of two, made among
+/// the workers the rule takes ([`Engine::pick_drawn_admitted`]). The rule
+/// is asked of a worker where a draw lands on its row, ahead of the
+/// record's write: of the rows drawn and of no other, and a worker it
+/// refuses is written no record. `None` where the draws hold no two rows
+/// before their bound of refused rows: the caller asks the rule of the
+/// list, and decides among the workers it takes. Its caller asks it of a
+/// list of sixteen rows or more that holds no engine's ranks, under a
+/// picker that draws two rows: there a draw is made again behind a
+/// refused row, by a test as by the rule, so no worker of the list need
+/// stand.
+pub(crate) fn pick_drawn_ruled(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    takes: &impl Fn(&dyn Worker) -> bool,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+            let worker = workers.get(fixed.position as usize);
+            let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
+            if taken {
+                singly.write(fixed, row);
+            }
+            taken
+        };
+        let target = engine.pick_drawn_admitted(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
+
 impl PoolRecords {
     /// [`decide`]'s plain draw over the list ([`Engine::decide_drawn`]):
     /// the engine draws over the list's fixed rows, and a worker's record

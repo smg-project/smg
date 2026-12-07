@@ -548,6 +548,40 @@ pub struct PlaceRequest<'a> {
     /// binding asks a fact of the request is not held so, whatever its
     /// stages: its rule is asked of its picks.
     ///
+    /// One request that such a scorer holds is asked its rule of no list:
+    /// a first attempt that states no demand and no budget, under a
+    /// document whose every single place is a draw of two workers, over a
+    /// list of sixteen workers or more that holds no worker of several
+    /// ranks. Its place is drawn among the workers the
+    /// rule takes, with no decision made, as the place of a request with
+    /// no rule is drawn there. The rule is asked of each worker a draw
+    /// lands on, ready or not, and of no other: of two workers where it
+    /// takes both, and a worker it refuses is drawn past. It is not asked
+    /// of the pick again. Where the draws name no place within their
+    /// bound of refused workers, as under a rule that takes few, the rule
+    /// is asked of the list and the request is held as above. The list's
+    /// next such requests are then asked their rule of the list with no
+    /// draw tried: one behind a draw that named no place, and up to
+    /// fifteen behind four in a row, until a draw names a place again. A
+    /// list of 64 workers or more waits later and for fewer requests, and
+    /// one of 4,096 or more not at all. A request that states a budget is
+    /// not drawn: its rule is asked of the list as above, and the time of
+    /// those calls is counted in its budget.
+    ///
+    /// A list keeps for a while that a rule which takes few of its
+    /// workers sent a request to it: one worker in eight or fewer of a
+    /// list of sixteen, and a smaller share of a longer list. A request
+    /// that states a rule then has the rule asked of two workers drawn at
+    /// random ahead of its draw, and of a third where the two differ.
+    /// Where the rule refuses most of them, no draw is tried and the rule
+    /// is asked of the list at once. So on a list whose requests state
+    /// two rules, the one that takes few workers pays those calls and
+    /// not a draw at each of its requests, and the other pays them ahead
+    /// of its draws. The list forgets such a rule behind a few thousand
+    /// draws that named a place with no request of its kind. The counts
+    /// and sizes named here are the engine's own tuning: they may change
+    /// with no word of a break.
+    ///
     /// Where a picker that may decide a side of its pair takes turns,
     /// the rule of a pair or of an encode request that names no worker
     /// is asked of both of the pair's lists ahead of the call's first

@@ -1400,8 +1400,9 @@ impl InProcess {
     /// orders by its rows
     /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
     /// a single request's
-    /// rule is asked of its whole list first, but for the one exception
-    /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
+    /// rule is asked of its whole list first, but for the exceptions
+    /// the rule's own doc names ([`PlaceRequest::admits`]): a draw of two
+    /// workers asks it of the workers drawn. Behind the
     /// first decision
     /// none of whose picks can be sent to, whether the rule refused them
     /// or they were not ready, it is given up and the rule is asked of

@@ -443,9 +443,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// no other row, so its figure counts no worker the request cannot
     /// be sent to. That call asks the rule of every worker of its list
     /// ahead of the first decision, as under a picker that takes turns
-    /// ([`Picker::takes_turns`]). It holds no request that names its
-    /// worker, and none of a model whose first binding asks a fact of
-    /// the request, as under that picker. Where the rule refuses a
+    /// ([`Picker::takes_turns`]), but for the draw named below. It holds
+    /// no request that names its worker, and none of a model whose first
+    /// binding asks a fact of the request, as under that picker. Where
+    /// the rule refuses a
     /// worker and takes another, every decision of the call is made
     /// among the workers it takes. Where it takes none, the request is
     /// shed ahead of a decision, under the rule's name. A request whose
@@ -463,8 +464,11 @@ pub trait Scorer: Lifecycle + Debug {
     /// their pickers' word alone. A request that states no rule is
     /// decided as before, whatever is said here. A scorer may say yes
     /// here and to [`Self::row_wise`]: behind a draw its figure is taken
-    /// over the rows drawn, and a held request's draw is made among the
-    /// workers its rule takes. The engine reads the word of every
+    /// over the rows drawn. Under a picker that draws two rows, a first
+    /// attempt that states no demand and no budget is drawn among the
+    /// workers its rule takes, where the document draws each single place
+    /// over a list of sixteen rows or more: the draw asks the rule of the
+    /// rows it lands on, and of no other. The engine reads the word of every
     /// profile's scorers once at its build, bound or not, so a scorer
     /// must answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
@@ -6502,6 +6506,96 @@ fn pick_drawn_written(
     targets.as_slice().first().copied()
 }
 
+/// [`pick_drawn_written`] for a plain request that states a rule of its
+/// host's, under a picker that draws two rows ([`DRAWS_TWO`]) over a pool
+/// of [`DRAW_FROM`] rows or more: the first target of the draw made among
+/// the workers the rule takes. The writer of a row answers for the host
+/// (`write`): it asks the rule of the row's worker ahead of the record's
+/// write, and a row it refuses is written no record and is kept by no
+/// test. A draw is made again while its row is refused, by the rule as by
+/// a test. So the two rows held are two distinct uniform rows among those
+/// the rule takes and every test keeps, as the whole pass draws them
+/// among the rule's workers, and the scores are of those two rows alone.
+/// The host is asked of the rows the draws land on and of no other.
+///
+/// `None` where the draws hold no two rows before their bound of refused
+/// rows ([`DRAW_BOUND`]), as under a rule that takes few workers. The
+/// host then asks its rule of the list, and a decision among the workers
+/// it takes answers, under a seed of its own: nothing this draw read of
+/// the stream reaches it.
+///
+/// The body is [`pick_drawn_written`]'s, written again with the writer's
+/// answer: that pick holds no test of it.
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
+)]
+#[inline(never)]
+fn pick_drawn_admitted(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    buf: &mut Buffers,
+) -> Option<Target> {
+    let at = usize::from(index);
+    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
+    debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    debug_assert!(
+        fixed.len() >= DRAW_FROM && DRAWS_TWO.contains(&profile.picker.name()),
+        "a draw of two, made again behind a refused row"
+    );
+    #[cfg(debug_assertions)]
+    for (row, fixed) in rows.iter_mut().zip(fixed) {
+        *row = unwritten(fixed);
+    }
+    buf.reserve_empty(fixed.len());
+    let mut draw = Draw::new(facts.seed);
+    let cx = &Constraints::default();
+    let drew = {
+        // The row a draw lands on: its writer asks the host of the place
+        // first, and writes the record of a place the host admits.
+        let mut ask = |fixed: &Candidate| {
+            let Some(row) = rows.get_mut(fixed.position as usize) else {
+                return false;
+            };
+            if !write(fixed, row) {
+                return false;
+            }
+            let row = &*row;
+            match tests {
+                Some(tests) => tests.keeps(facts, row, cx),
+                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            }
+        };
+        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
+    };
+    if !drew {
+        return None;
+    }
+    // A picker that read no value of the stream left the seed as it was.
+    let resumed;
+    let after = if draw.state() == facts.seed {
+        facts
+    } else {
+        resumed = RequestFacts {
+            seed: draw.state(),
+            ..*facts
+        };
+        &resumed
+    };
+    let band = buf.combine(profile, after, rows);
+    let mut targets = Targets::new();
+    profile
+        .picker
+        .order_drawn(after, rows, &buf.kept, buf.scores(), band, &mut targets);
+    targets.as_slice().first().copied()
+}
+
 /// One side of a pair by its draw ([`Engine::decide_pair_drawn`]): the two
 /// rows the seed's stream draws over `fixed`, each written at its place
 /// (`write`) and put to the profile's tests, then scored and ordered as
@@ -12316,6 +12410,21 @@ impl Engine {
         self.orders_by_rows[at].then_some(false)
     }
 
+    /// Whether the profile `profile` names holds a single request that
+    /// states a route's rule by a scorer's word: what [`Self::turns_for`]
+    /// answers `Some(false)` by, for a model whose every request resolves
+    /// to that profile. Its picker takes no turns, and one of its scorers
+    /// orders a single request's rows by a figure it takes over them
+    /// ([`Scorer::orders_by_its_rows`]). Two reads of the build's tables
+    /// and no binding looked up, for a caller that holds the profile of a
+    /// list's bare word already ([`Self::alone_for`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn held_by_rows(&self, profile: AloneProfile) -> bool {
+        let at = usize::from(profile.0);
+        !self.takes_turns[at] && self.orders_by_rows[at]
+    }
+
     /// Whether any profile's picker takes turns, bound or not: the build's
     /// mark, one read. Under a document where none does, the call that
     /// places a pair or an encode request opens no hold for a route's rule
@@ -13024,6 +13133,42 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Target> {
         pick_drawn_written(
+            self,
+            profile.0,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            &mut scratch.single,
+        )
+    }
+
+    /// [`Self::pick_drawn`] for a plain request that states a rule of its
+    /// host's: the first target of the profile's draw of two, made among
+    /// the workers the rule takes ([`pick_drawn_admitted`]). `write`
+    /// answers whether the host admits the row's place, and writes the
+    /// record of a place it admits. The host asks it over a list of
+    /// [`DRAW_FROM`] rows or more, of a profile whose picker draws two
+    /// rows: there a draw is made again behind a refused row. `None` where
+    /// the draws hold no two rows: the host asks its rule of the list, and
+    /// a decision among the workers it takes answers.
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one pick's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
+    )]
+    pub(crate) fn pick_drawn_admitted(
+        &self,
+        profile: AloneProfile,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+        scratch: &mut Scratch,
+    ) -> Option<Target> {
+        pick_drawn_admitted(
             self,
             profile.0,
             facts,

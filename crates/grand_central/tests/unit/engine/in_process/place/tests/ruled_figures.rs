@@ -406,6 +406,7 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ("prefix_hash", true),
         ("random", false),
         ("passthrough", false),
+        ("manual", false),
     ];
     for (name, holds) in presets {
         let mut document = PolicySpec::preset(name).expect("a built-in preset");
