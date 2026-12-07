@@ -1,7 +1,7 @@
 # Run Grand Central inside the gateway
 
 This page is for an operator who runs one SMG gateway today and wants Grand Central to choose its workers.
-It covers the three flags, what runs when you write no spec, and what changes when you supply one.
+It covers the four flags, what runs when you write no spec, and what changes when you supply one.
 Here Grand Central runs *in process*: inside the gateway's own program.
 Remote mode, where gateways ask a standalone service, has [its own page](run-as-a-service.md).
 
@@ -37,19 +37,23 @@ Print each to read its spec.
 A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
-## The three flags
+## The four flags
 
 | Flag | What it does | Default |
 |---|---|---|
 | `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `off` |
 | `--policy-spec FILE` | Runs this spec in place of the one the routing flags mean. | none |
 | `--print-policy-spec` | Prints the spec the routing flags mean, then exits. | off |
+| `--check-policy-spec` | Checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | off |
 
 With `--grand-central off`, the gateway's built-in policies choose, as before.
 The start then refuses `--policy-spec`: a spec runs under `on` alone.
 
 `--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
 The command line refuses it together with `--policy-spec`.
+
+`--check-policy-spec` needs `--policy-spec`, and the command line refuses it together with `--print-policy-spec`.
+[Check the file before a start](#check-the-file-before-a-start) shows it.
 
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
@@ -100,6 +104,33 @@ Some facts about the file:
   A start that refuses the file prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
+
+## Check the file before a start
+
+Add `--check-policy-spec` to your start line, and the gateway checks the file without a start:
+
+```sh
+./target/debug/smg launch --host 127.0.0.1 --port 39410 --prometheus-port 39419 \
+  --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 \
+  --grand-central on --policy-spec policy.yaml --check-policy-spec
+```
+
+```text
+Grand Central: the policy spec policy.yaml passes this gateway's checks
+```
+
+That line and exit 0 mean that a start of the same command line would take the spec.
+Where a start would refuse the spec, the check prints the start's own `Error:` line, and the exit is 1.
+A line that the command line itself refuses exits 2, as at a start.
+
+The check starts nothing: it binds no port and reaches no worker, so a pipeline can run it before a rollout.
+Keep the rest of the start line as you run it, because [the start's refusals](#what-the-start-refuses) read it too.
+For example, a spec that holds requests is refused beside `--priority-scheduler-enabled`, and passes without that flag.
+
+The check reads the files that a start reads while it builds its configuration, such as the listener's certificate.
+It does not read a file that a start opens later, such as the controller's root certificate of `--grand-central-ca-cert-path`: a pass says nothing of such a file.
+It prints none of the warnings that a start logs.
+A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
 ## Check it, restart it, turn it off
 
@@ -177,7 +208,7 @@ With no spec file, the gateway writes four `cache_aware` flags into the `prefix-
 | `--balance-uncached-credit` | `spill.uncached_credit` |
 
 Under `--cache-index hash` it leaves `decay` out, as the built-in policy reads no decay there.
-Beside your own spec the four flags are refused, so write these parameters on the scorer yourself.
+Beside your own spec the four cache flags are refused, so write these parameters on the scorer yourself.
 
 ## Reading a decision
 

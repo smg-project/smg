@@ -310,6 +310,7 @@ A gateway under a controller (section 11) brings `--grand-central-address` and t
 As it went: the address came first and alone, with a plain dial.
 The root came next (`--grand-central-ca-cert-path`), and the dial is TLS under it.
 A client certificate and its key are not built.
+A fourth option of section 9 came later: `--check-policy-spec` (section 9.3).
 
 ### Decision 10: what the controller needs in the worker crate
 

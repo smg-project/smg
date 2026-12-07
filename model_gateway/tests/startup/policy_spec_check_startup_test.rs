@@ -1,0 +1,170 @@
+//! `--check-policy-spec` says whether a start of its command line would take
+//! the file of `--policy-spec`, and starts nothing. A spec that a start would
+//! take is one line on stdout and a zero exit. One that a start would refuse
+//! is the start's own `Error:` line on stderr and exit 1. A line that the
+//! parser refuses is exit 2, as at a start.
+
+use std::{
+    io::{self, Write},
+    net::TcpListener,
+    process::{Command, Output},
+};
+
+use smg_grand_central::document::PolicySpec;
+
+/// A spec with a hold: an admission under `enforce`. A gateway takes it,
+/// but for one whose priority scheduler is on.
+const HOLDING: &str = r#"apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    enabled: true
+    mode: enforce
+    load_limits:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity: 4
+    queue_timeout_ms: 60000
+    queue_size: 500
+    retry_after_s: { min: 10, max: 30 }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+"#;
+
+/// The binary's whole answer to `args`.
+fn run(args: &[&str]) -> io::Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_smg")).args(args).output()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A file named `.yaml` that holds `words`.
+fn file_of(words: &str) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new().suffix(".yaml").tempfile()?;
+    file.write_all(words.as_bytes())?;
+    Ok(file)
+}
+
+/// The start's line for one worker and the spec at `path`, with `more`
+/// behind it.
+fn line<'a>(path: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    let mut line = vec![
+        "launch",
+        "--worker-urls",
+        "http://worker-a:8000",
+        "--grand-central",
+        "on",
+        "--policy-spec",
+        path,
+    ];
+    line.extend_from_slice(more);
+    line
+}
+
+/// A port that the test holds, with its number as a flag's value: a start
+/// of a line that names it cannot bind it.
+fn held_port() -> io::Result<(TcpListener, String)> {
+    let held = TcpListener::bind("127.0.0.1:0")?;
+    let port = held.local_addr()?.port();
+    Ok((held, port.to_string()))
+}
+
+/// Whether `stderr` is one `Error:` line that holds `Grand Central:`.
+fn is_the_starts_refusal(stderr: &str) -> bool {
+    let one_line = stderr
+        .strip_suffix('\n')
+        .is_some_and(|said| !said.contains('\n'));
+    one_line && stderr.starts_with("Error: ") && stderr.contains("Grand Central:")
+}
+
+#[test]
+fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
+    let preset = PolicySpec::preset("round_robin").expect("a preset");
+    let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
+    // The port is held: a start of this line could not bind it.
+    let (_held, port) = held_port().expect("a held port");
+    for words in [preset.as_str(), HOLDING] {
+        let file = file_of(words).expect("a spec file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        let more = [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--check-policy-spec",
+        ];
+        let answer = run(&line(path, &more)).expect("the binary runs");
+        assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+        assert_eq!(text(&answer.stderr), "");
+        let passes =
+            format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
+        assert_eq!(text(&answer.stdout), passes);
+    }
+}
+
+#[test]
+fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() {
+    let holding = file_of(HOLDING).expect("a spec file");
+    let holding = holding.path().to_str().expect("a UTF-8 path");
+    let no_spec = file_of("not: [a spec\n").expect("a file");
+    let no_spec = no_spec.path().to_str().expect("a UTF-8 path");
+    // The port is held here too. A start that took one of these lines would
+    // end at its bind, on another line: the case would fail, and not wait
+    // on a gateway that serves.
+    let (_held, port) = held_port().expect("a held port");
+    let listener = ["--host", "127.0.0.1", "--port", port.as_str()];
+    // The file that does not read, the hold beside the gateway's own
+    // scheduler, and the spec beside the option off.
+    let mut scheduler = listener.to_vec();
+    scheduler.push("--priority-scheduler-enabled");
+    let mut off = vec!["launch", "--policy-spec", holding];
+    off.extend_from_slice(&listener);
+    for start in [line(no_spec, &listener), line(holding, &scheduler), off] {
+        let mut check = start.clone();
+        check.push("--check-policy-spec");
+        let checked = run(&check).expect("the binary runs");
+        let said = text(&checked.stderr);
+        assert_eq!(checked.status.code(), Some(1), "{check:?}: {said}");
+        assert_eq!(text(&checked.stdout), "", "{check:?}");
+        assert!(is_the_starts_refusal(&said), "{check:?}: {said}");
+        // A start of the same line ends on the same line.
+        let started = run(&start).expect("the binary runs");
+        assert_eq!(started.status.code(), Some(1), "{start:?}");
+        let ended = text(&started.stderr);
+        assert_eq!(ended.lines().last(), said.lines().last(), "{start:?}");
+    }
+}
+
+#[test]
+fn the_parser_refuses_the_switch_with_no_file_and_beside_the_print() {
+    // The parser knows the switch: it names the flag that the switch needs,
+    // and not an argument it did not expect.
+    let alone = run(&["launch", "--check-policy-spec"]).expect("the binary runs");
+    assert_eq!(alone.status.code(), Some(2));
+    assert_eq!(text(&alone.stdout), "");
+    let said = text(&alone.stderr);
+    assert!(
+        said.contains("required") && said.contains("--policy-spec <FILE>"),
+        "{said}"
+    );
+
+    let beside = ["launch", "--print-policy-spec", "--check-policy-spec"];
+    let beside = run(&beside).expect("the binary runs");
+    assert_eq!(beside.status.code(), Some(2));
+    assert_eq!(text(&beside.stdout), "");
+    let said = text(&beside.stderr);
+    assert!(said.contains("cannot be used with"), "{said}");
+    assert!(
+        said.contains("--print-policy-spec") && said.contains("--check-policy-spec"),
+        "{said}"
+    );
+}

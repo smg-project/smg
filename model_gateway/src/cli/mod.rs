@@ -824,6 +824,24 @@ struct RoutingArgs {
     /// the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
+
+    /// Check the file of --policy-spec as a start of this command line
+    /// checks it, say the result in one line, and exit. The whole line is
+    /// read as a start reads it, since a spec's checks read it too: the
+    /// priority scheduler's flags, the tenant header's and the overload
+    /// thresholds. A spec that a start would take is one line on stdout and
+    /// exit 0. One that a start would refuse is the start's own error line
+    /// on stderr and exit 1. Nothing is started: no listener, no worker and
+    /// no dial of a controller. Needs --policy-spec, and is refused beside
+    /// --print-policy-spec
+    #[arg(
+        long,
+        default_value_t = false,
+        help_heading = "Routing Policy",
+        requires = "policy_spec",
+        conflicts_with = "print_policy_spec"
+    )]
+    check_policy_spec: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2232,9 +2250,15 @@ fn refused_print(refusal: &str) -> ExitCode {
 /// of the secrets and the banner: its output is the document alone, it
 /// reads no secret, and nothing is started. A refusal of it is a failing
 /// exit with its sentence on stderr; every other failure is the error return.
+///
+/// `--check-policy-spec` is answered behind the secrets' sources and ahead
+/// of the banner. The configuration is built as a start builds it, which
+/// reads the spec's file, and the spec is checked as a start checks it
+/// ([`server::policy_spec_checked`]). A spec that passes is one line on
+/// stdout. A refusal is the error return, so its line is a start's own.
 #[expect(
     clippy::print_stdout,
-    reason = "the answers of the version flags and of --print-policy-spec"
+    reason = "the answers of the version flags and of the two policy spec switches"
 )]
 pub(super) fn main_from_args(
     extensions: Extensions,
@@ -2258,6 +2282,13 @@ pub(super) fn main_from_args(
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
+    if cli_args.routing.check_policy_spec {
+        let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
+        server::policy_spec_checked(&cli_args.configure(prefill, encode)?, extensions)?;
+        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
+        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        return Ok(ExitCode::SUCCESS);
+    }
     cli_args.announce(
         igw_enabled_for_discovery,
         &command_line.prefill_urls,
@@ -2433,12 +2464,13 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 10] = [
+    const BESIDE_A_DOCUMENT: [&str; 11] = [
         "grand_central",
         "grand_central_address",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
+        "check_policy_spec",
         "dp_aware",
         "routing_key_headers",
         "enable_igw",

@@ -13,7 +13,7 @@
 //! run behind a gateway: no part of the reference, and held the same way.
 //! `docs/how-a-decision-works.md` is the page of one decision's steps and
 //! its answers, held as the try-it page is.
-//! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
+//! `docs/run-in-the-gateway.md` is the page of the gateway's four flags
 //! and its start, held as the try-it page is. Each page `docs/` gains beside
 //! these is held the same way with no row of its own here: a walk of the
 //! folder finds it, the design's pages aside, and its own mark states
@@ -389,7 +389,7 @@ fn how_a_decision_works() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/how-a-decision-works.md")
 }
 
-/// The page of running in the gateway: the three flags, what a start
+/// The page of running in the gateway: the four flags, what a start
 /// refuses and what changes for an operator's metrics.
 fn in_gateway() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/run-in-the-gateway.md")

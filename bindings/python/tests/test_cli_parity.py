@@ -56,6 +56,7 @@ def test_the_executable_takes_the_stock_allocator_in_one_line():
 
 # Flags of the Rust CLI the launcher does not take, with the reason.
 CLI_ONLY = {
+    "--check-policy-spec": "the binary checks its policy spec file and exits; the launcher does not",
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
     "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-class-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
