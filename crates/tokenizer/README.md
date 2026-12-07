@@ -15,8 +15,8 @@ Key capabilities:
 - stop sequence handling via `StopSequenceDecoder` with token-level and string-level triggers
 - optional Jinja2 chat-template rendering that matches Hugging Face semantics
 
-The implementation deliberately keeps the surface area small—metrics, batching, or SentencePiece
-support mentioned in earlier drafts do **not** exist today. This document reflects the actual code
+The implementation deliberately keeps the surface area small—SentencePiece (`.model`) support
+mentioned in earlier drafts does **not** exist today. This document reflects the actual code
 as of `tokenizer/src/*`.
 
 ## Source Map
@@ -92,8 +92,9 @@ as of `tokenizer/src/*`.
 
 ### Native Inkling2 requests (`encoders/inkling2.rs`)
 
-The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or model type
-`inkling2`. It uses the checkpoint's `tokenizer.json`, not a built-in
+The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or
+`Inkling2LoopForConditionalGeneration`, or model type `inkling2` or `inkling2_loop`. It uses the
+checkpoint's `tokenizer.json`, not a built-in
 OpenAI vocabulary or a Jinja template. Loading validates the structural token IDs.
 
 Use `apply_chat_template_with_encoding` and run its deferred `EncodeJob`. The
@@ -137,8 +138,8 @@ Direct typed thinking, tool-error and tool-call parts also require support in th
 gateway's request schema.
 
 ### TiktokenTokenizer (`tiktoken.rs`)
-- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
-- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4`, `text-davinci-003`) to those
+- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `o200k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
+- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4o`, `gpt-4`, `text-davinci-003`) to those
   bases. Unknown model names return an error rather than silently defaulting.
 - `from_dir` loads hub-hosted tiktoken models (e.g. Kimi K2, DeepSeek) from a directory containing
   `tiktoken.model` and `tokenizer_config.json`, with full vocab maps and chat template support.
@@ -167,8 +168,9 @@ gateway's request schema.
       without tools (`processor_chat_template`, one read): the tiktoken backend does so for every
       vocabulary format it loads (`tiktoken.model`, `*.tiktoken`, `tekken.json`), as the engine's
       processor and the conversion of the same checkpoint do.
-   2. Strings that look like OpenAI model names (`gpt-*`, `davinci`, `curie`, `babbage`, `ada`) use
-      `TiktokenTokenizer`.
+   2. Strings that look like OpenAI model names (`gpt-` followed by a digit, `chatgpt-*`,
+      `o1`/`o3`/`o4`-style names, `davinci`, `curie`, `babbage`, `ada` and the `text-`/`code-` names
+      of those families) use `TiktokenTokenizer`.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
 - Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
   beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
@@ -574,7 +576,8 @@ difference between implementations.
 - `Encoding::Plain` is a general-purpose `Vec<u32>` container used by mock tokenizers and cache merge logic.
 - Built-in `TiktokenTokenizer` models (via `from_model_name`) keep no text-to-id map, so
   `token_to_id` returns `None`; `id_to_token` reads the encoder and answers. Hub-loaded models (via `from_dir`) answer both.
-- There is no metrics or batching layer inside this module; the router records metrics elsewhere.
+- The crate keeps process-lifetime activity counters, which the gateway exports (see
+  [Prometheus cache activity](#prometheus-cache-activity)); there is no dynamic batching layer.
 - Dynamic batching / sequence pooling code that earlier READMEs mentioned never landed in Rust.
 
 ## Usage Examples
@@ -623,7 +626,7 @@ match stop.finish()? {
 
 ```rust
 // Apply a chat template when one is bundled with the tokenizer
-use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer};
+use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer, TokenizerTrait as _};
 
 let hf = HuggingFaceTokenizer::from_file_with_chat_template(
     "./tokenizer.json",
@@ -637,9 +640,7 @@ let prompt = hf.apply_chat_template(
     &messages,
     ChatTemplateParams {
         add_generation_prompt: true,
-        tools: None,
-        documents: None,
-        template_kwargs: None,
+        ..Default::default()
     },
 )?;
 ```
