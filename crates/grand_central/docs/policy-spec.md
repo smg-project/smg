@@ -158,6 +158,10 @@ Some fields have rules of their own:
   A text request states its own window, in bytes.
   Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 
+- **`block_size` under a controller.**
+  Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
+  With another size no block of a prompt matches the controller's index of cache events, for any stage.
+
 - **`boundaries`.**
   A `hash` index entry requires at least one.
   Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most.
@@ -977,13 +981,41 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 Only a host whose engine takes the estimate takes the field.
 The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
 An SMG gateway says that sum.
+The standalone controller takes the estimate too, of a `single` request alone.
 Every other host refuses the field as not in this build.
-The standalone controller is one: no frame carries an estimate.
 
-The field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
+In a host's own process the field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
 
-The field stands beside `override: allowed`.
+There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
+
+Under the standalone controller the field stands on a `single` binding alone.
+No frame carries an estimate, so the controller takes one where it decides the frame.
+It reads the frame's block hashes in its own index of cache events, over its own list of the model's workers.
+
+- The controller refuses the field on a `pd-pair` and on an `epd` binding, by the field's path.
+  No frame of a pair or of an encode request is estimated.
+
+- A frame is made where no estimate is taken.
+  Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
+
+- So two bindings that the estimate tells apart name the same key sources, and their profiles read a hash ring alike or not at all.
+  The controller refuses a spec where they differ, by the later binding's `routing_key`, `sessions` or `profile`.
+
+- Neither of two such bindings says `override: allowed`.
+  The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
+
+- A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
+  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading on that binding.
+
+- A block is of the size the frame states, which is its gateway's.
+  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With another size no block matches the controller's index, and the estimate is the whole prompt.
+
+- A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.
+  That index hears no worker of the controller's list, so the request counts whole there.
+
+- A held request keeps its depth with its ticket there too, and a kept decision record names the binding that the estimate found.
 
 The match's estimate reads the index of cache events alone in this build.
 It reads no record of sent prefixes and no tree that a host lends.
@@ -1249,7 +1281,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
-`match.uncached_tokens` needs a host whose engine takes the estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
+`match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -2733,7 +2765,7 @@ The validator checks each reserved field for shape and refuses its active use.
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
-| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
 | `match.labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |

@@ -76,6 +76,7 @@
 //! `Busy` and reads no list for them.
 
 use std::{
+    cell::Cell,
     mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc},
@@ -87,7 +88,7 @@ use tracing::error;
 
 use super::{
     decision_slots::{DecisionCall, Part},
-    frame_request::FrameRequest,
+    frame_request::{EntryRequest, FrameRequest},
     gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
     lease_words::{issued_later, issuing},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
@@ -105,7 +106,7 @@ use crate::{
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
-            Asker, Loaded, WorkerLists,
+            Asker, Loaded, PoolMembers, WorkerLists,
         },
         lease_events,
         records::PoolRecords,
@@ -481,7 +482,15 @@ fn decide_at(
                         // engine asks where it is lent that tree.
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
-                            front.decide_without_lease_asked(&maker, &asker, now)
+                            // Under a document a binding of which matches
+                            // by the estimate the decider takes it first,
+                            // out of line. Any other pays this one test.
+                            if spec.engine().matches_by_estimate() {
+                                let asked = (frame, &read, depth);
+                                decide_estimated(front, members, asked, maker, &asker, now)
+                            } else {
+                                front.decide_without_lease_asked(&maker, &asker, now)
+                            }
                         }
                         // A frame that names its worker goes its own way
                         // to its end, out of line, and names no entry.
@@ -514,6 +523,79 @@ fn decide_at(
         None => front.decide_without_lease(&over_none(), now)?,
     };
     Ok(booked(decision, said, frame, &read, true))
+}
+
+thread_local! {
+    /// What the calling thread's last decision under a document that
+    /// matches by a request's estimated uncached tokens took of its frame
+    /// ([`decide_estimated`]): the leading blocks that a worker holds of
+    /// the prompt, and the size of one block as the request made of the
+    /// frame states it. It waits here for the sample that the thread may
+    /// keep of that decision ([`estimate_taken`]). No block where no such
+    /// decision left one.
+    static ESTIMATED: Cell<(u16, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// The decision of a single request's frame under a document a binding of
+/// which matches by a request's estimated uncached tokens
+/// (`match.uncached_tokens`), behind what [`decide_at`] read for it. No
+/// frame carries an estimate: the decider takes it here, ahead of the
+/// engine's ask. It is the leading blocks of the frame's prompt that a
+/// worker of `members` holds, the list the frame is decided over, by the
+/// replica's own index of cache events
+/// ([`Loaded::held_blocks_of_frame`]). The frame's block hashes are read
+/// as deep as the decision reads them (`depth`), and the lookup is dated
+/// at the decision's instant. The request made of the frame states the
+/// count ([`EntryRequest::estimated`]), so the engine finds the request's
+/// binding by it, and a ticket that the request takes keeps it.
+///
+/// An ask that hands back a ticket states the count its ticket keeps, and
+/// no list is asked: its turn finds the binding whose admission held it,
+/// whatever the index learned while it waited.
+///
+/// A frame over no list takes no estimate, and neither does one that
+/// names its worker: each is matched by its whole prompt. No binding of
+/// such a document reads a worker's number, so a frame names one only
+/// where its gateway read it under another document.
+///
+/// What was taken waits with the calling thread for the sample of this
+/// decision ([`estimate_taken`]).
+///
+/// Out of line and cold: a frame under any other document holds no part
+/// of it. Such a frame pays one test of its document's word, and its
+/// request one test of the count.
+#[cold]
+#[inline(never)]
+fn decide_estimated(
+    front: Loaded<'_, '_>,
+    members: &PoolMembers,
+    (frame, read, depth): (&Checked, &FrameLists<'_>, usize),
+    maker: EntryRequest<'_>,
+    asker: &Asker,
+    now: Instant,
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    let mut facts = frame.facts(read, depth, 0);
+    facts.now_micros = front.clock().micros(now);
+    // A frame that states no size of a block reads the document's, as the
+    // wire says of the field. The lookup counts by it what a worker's
+    // other cache groups can serve again, so it is stated first.
+    facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
+    let held = front.held_blocks_of_frame(members, &facts, asker);
+    ESTIMATED.set((held, facts.block_size));
+    front.decide_without_lease_asked(&maker.estimated(held), asker, now)
+}
+
+/// Takes what the calling thread's last decision under a document that
+/// matches by the estimate took of its frame ([`decide_estimated`]), once:
+/// the blocks held, and the size of one. No block waits behind the take.
+///
+/// A deciding thread that keeps a sample takes it twice: ahead of the
+/// decision, so that nothing of an earlier frame waits, and behind it, for
+/// the binding that the sample names. A decision that took no estimate
+/// leaves no block, and its sample names the binding that the frame's
+/// whole prompt finds.
+pub(super) fn estimate_taken() -> (u16, u32) {
+    ESTIMATED.replace((0, 0))
 }
 
 /// The hash ring the replica lends a decision of the request of `frame`

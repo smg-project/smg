@@ -134,8 +134,16 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
-  Every other host refuses the field, the standalone service among them: no frame carries an estimate.
-  The field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
+  The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
+  It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
+  Every other host refuses the field.
+  In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
+  The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
+  It refuses two such bindings that name two keys, or whose profiles read a hash ring by two rules or one alone: a frame's key and its ring places are read where no estimate is taken.
+  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request: a longer prompt finds no binding where its frame is made, and that frame states neither.
+  A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
+  A frame's blocks are of the size its gateway cut them at: cut at another size than the workers', none matches the service's index, and the request counts whole.
+  A frame that names its worker is matched by its whole prompt in the standalone service, and so is a frame over no list.
   A pair's estimate reads its prefill list alone, and so does an encode request's, with an item and with none.
   A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.

@@ -673,3 +673,34 @@ pub(crate) fn stored_chain(
         placed.expect("stored");
     })
 }
+
+/// One batch of `sequence` that writes `row`'s view of a second cache
+/// group, through its lane at rank 0: a state group, number 1, whose
+/// blocks are `width` tokens wide. The view names the main blocks that
+/// the batch `chain` stored for `contents` ([`stored_chain`]), and the
+/// group retains the block that ends on each main block of `ends`.
+pub(crate) fn stored_state_group(
+    tables: &KvTables,
+    row: WorkerId,
+    sequence: u64,
+    (chain, contents): (u64, &[u64]),
+    width: u32,
+    ends: &[u64],
+) -> BatchOutcome {
+    let named = |content: &u64| kv_tables::SequenceHash(1_000 * chain + content);
+    let main = contents.iter();
+    let main: Vec<_> = main
+        .map(|content| (named(content), kv_index::ContentHash(*content)))
+        .collect();
+    let ends: Vec<_> = ends.iter().map(named).collect();
+    let facts = BatchFacts {
+        sequence,
+        ..BatchFacts::default()
+    };
+    tables.admit_through(row, 0, facts, &mut |lane| {
+        let view = lane.groups();
+        view.learn(1, Some(kv_index::GroupKind::State), width);
+        view.main_stored(None, &main);
+        view.group_stored(1, &ends);
+    })
+}

@@ -644,6 +644,18 @@ impl<'a> BesideAPair<'a> {
         PHASES.iter().any(shared)
     }
 
+    /// Whether a request that the binding at `first` does not take may be
+    /// taken by no binding at all: at a phase that binding covers, no
+    /// binding asks nothing, covers the phase and names every model of it
+    /// ([`Takers::taker`]). A host that reads a fact at two ends, apart,
+    /// holds what such a binding states to a request that no binding took.
+    pub(crate) fn leaves_to_none(&self, first: usize) -> bool {
+        let own = &self.bindings[first];
+        let untaken =
+            |&phase: &Phase| own.covers(phase) && self.takers.taker(first, phase) == usize::MAX;
+        PHASES.iter().any(untaken)
+    }
+
     /// The later of two bindings whose profiles read who holds a prompt
     /// by rows of their own for one model's requests: the first such pair
     /// in the document's order, by the place of its later binding. `None`
@@ -2015,7 +2027,8 @@ impl Engine {
     /// facts [`Self::matches_requests`] answers for. The engine's own
     /// placing call then takes the estimate of each request it makes under
     /// the document, once a call, and states it in the request's facts:
-    /// one test of the byte the door reads.
+    /// one test of the byte the door reads. A controller takes it of a
+    /// single request's frame, where it decides the frame.
     #[cfg(feature = "in-process")]
     pub(crate) const fn matches_by_estimate(&self) -> bool {
         self.seat_flags & super::ESTIMATES != 0

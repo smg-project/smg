@@ -188,10 +188,10 @@ Past the read depth the estimate reads high instead: what lies deeper counts as 
 The request's end is counted by its worker's own numbers, which [a limit](rate-limit.md) reads.
 
 **Where the estimate is taken, and how deep it reads.**
-Built, for a match in a host's own process: the model's index of cache events alone.
+Built, for a match: the model's index of cache events alone, in a host's own process and, on a `single` binding, at a controller.
 Built, for a load limit of the `single` side there: each road of a host's own process, below.
 Built, for a load limit of the `single` side at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
-No match takes an estimate from a tree or from the record of sent prefixes, and no match takes one under a controller.
+No match takes an estimate from a tree or from the record of sent prefixes.
 
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
 |---|---|---|---|
@@ -1538,6 +1538,12 @@ Log lines come at an edge, and none at a request:
 - **Under a spec without the field a lookup of a request's binding reads nothing of the estimate**, whatever its bindings match on.
   In the crate's bench the lookup costs what it costs without the field, but for 1 instruction of a pair beside a decode ring.
 
+- **A controller's decision of a single request pays two tests under a spec without the field**: 5.8 to 6.2 instructions more at 8 members, summed over the crate's functions.
+  They are 4 where the decision tests the spec's byte, and 2 where the request's maker tests the estimate's count.
+
+- **No cell runs the match under a controller**: its lookup of the deepest holder there is not counted.
+  A pair's decisions there read level: no function of the crate moves by 0.3.
+
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
   Under a controller a frame bounds the hashes it carries: 8,190 of eight bytes each, in 64 KiB.
@@ -1923,7 +1929,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
     The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth its request's lookup read, and the call at its turn matches by it.
     It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
-    A controller refuses a spec that states it, until piece 13.
+    A controller takes it on a `single` binding alone, by piece 13.
 
 12. **A load limit's new term**, with a request's part by the estimate and its bench cells.
     A held band's request takes its step inside its binding's naming.
@@ -1937,9 +1943,24 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     Built so far: the term on a load limit of the `single` side, with a request's part at its estimate by the controller's own index of cache events.
     The cases are the controller's own, over frames that hash tokens: no case of the gateway runs the term under a controller yet.
 
+    Built too: the match on a `single` binding, by the same index over the controller's own list.
+    No frame carries an estimate: the controller takes it where it decides a single request's frame.
+    A held request's ticket keeps that count, and the ask at its turn matches by it.
+    No case of the gateway runs the match under a controller yet.
+
+    A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
+    So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
+    It refuses two such bindings that differ in their key, or whose profiles read a hash ring by two rules or one alone.
+    It refuses the match on a `pd-pair` or an `epd` binding.
+
+    A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
+    Such a frame states no key and no ring place, so a controller refuses a key or a hash ring's reading on that binding.
+
     A frame that hashes text matches no block of that index.
     A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.
     Where a model's workers publish another size, no block of a frame matches the controller's index.
+    A request that its gateway decides by itself is matched by its whole prompt, and can take another binding there than at its controller.
+    So is a frame that names its worker, and one that is decided over no list.
 
 14. **The two new words**: one piece, a marked break of main, and no word of the wire.
 

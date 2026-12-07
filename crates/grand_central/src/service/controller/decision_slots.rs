@@ -470,6 +470,13 @@ impl Shared {
         taken: &DecisionCall<'_, Checked>,
         order: impl FnOnce() -> Answered,
     ) -> Answered {
+        // Under a document that matches by a request's estimated uncached
+        // tokens a decision leaves what it took of its frame with this
+        // thread. Nothing of an earlier frame waits behind this take.
+        let estimates = engine.matches_by_estimate();
+        if estimates {
+            frame_decision::estimate_taken();
+        }
         let answer = order()?;
         if count.keeps(answer.0, engine, &answer.1) {
             let seats = self
@@ -484,7 +491,17 @@ impl Shared {
             let request = &taken.request;
             let mut lists = wire::Lists::default();
             let read = lists.of(request);
-            let facts = request.facts(&read, 0, 0);
+            let mut facts = request.facts(&read, 0, 0);
+            // No frame carries an estimate. Where the decision took one,
+            // the facts state it as the request made of the frame did: the
+            // record names the binding that the estimate found.
+            if estimates {
+                let (held, block) = frame_decision::estimate_taken();
+                if held != 0 {
+                    facts.held_blocks = held;
+                    facts.block_size = block;
+                }
+            }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),
                 None => engine.binding_position_of(&facts, request.phase()),

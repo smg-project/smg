@@ -11,7 +11,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::load::state::{one_rank_load, LoadReceiver, LoadSnapshot};
+use smg_worker::{
+    kv_events::port::BatchOutcome,
+    load::state::{one_rank_load, LoadReceiver, LoadSnapshot},
+};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -61,12 +64,15 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         DecodeIssue, DecodeMark, GatewayId, LeaseState, MembershipChange, MemoryStore, Registrant,
-        WorkerFacts, WorkerPatch, WorkerStatus,
+        Signals, WorkerFacts, WorkerPatch, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL,
     },
-    worker_host::{tests::stand, Members, Objects},
+    worker_host::{
+        tests::{stand, stored_chain},
+        KvTables, Members, Objects,
+    },
 };
 
 impl DecisionSlots {
@@ -426,6 +432,48 @@ pub(crate) fn fleet(
         (proto::Phase::Encode, member("e0", Role::Encode)),
     ];
     (singles.to_vec(), sides)
+}
+
+/// A store under `spec` that is lent its holder's indexes of cache events,
+/// as a controller's build lends them, with one ready worker of `model`
+/// on the HTTP wire that reports cache events. That index says that the
+/// worker stored the chain of blocks `chain`, from the root. The store
+/// mints its leases under term 1. The answer is the store, the holder of
+/// its worker objects, the tables that the index reads, and the worker.
+pub(crate) fn hearing_events(
+    spec: AppliedSpec,
+    model: &str,
+    chain: &[u64],
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<KvTables>,
+    WorkerId,
+) {
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let key = "http://events:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        wire_modes: WireModes::HTTP,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let worker = written_ready(&store, &objects, facts);
+    let stored = stored_chain(&tables, worker, 1, chain);
+    assert_eq!(stored, BatchOutcome::Applied);
+    store.set_term(1);
+    (store, objects, tables, worker)
 }
 
 /// The fleet under `spec` (the unbound generation with none), a
