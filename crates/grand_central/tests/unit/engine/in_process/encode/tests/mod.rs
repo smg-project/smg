@@ -23,7 +23,7 @@ use super::*;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
     engine::{
-        decision::{LiftedVeto, ShedReason, Targets, SUBSET_HINT},
+        decision::{LiftedVeto, ShedReason, Targets, DECODE_LATER, SUBSET_HINT, WIRES},
         decision_engine::{Decides, DecisionEngine, HeldDecision, HeldDecode, RequestMaker},
         demands::{DemandFacts, References},
         explain::shadow::ShadowSide,
