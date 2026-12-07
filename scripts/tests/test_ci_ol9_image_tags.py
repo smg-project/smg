@@ -1,5 +1,6 @@
 """Exercise OL9 publication tags, release gates, mirrors, and operator summaries."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -107,6 +108,7 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
         **env,
         PUSH="true",
         PUBLISH_OUTCOME="success",
+        GATEWAY_VERIFICATION="success",
         VERSION=version,
         DIGEST=DIGEST,
     )
@@ -129,6 +131,63 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     result = run_step(by_id["version"], tmp_path, **mirror)
     assert result.returncode != 0
     assert "cannot mirror" in result.stdout
+
+
+@pytest.mark.parametrize("fault", [None, "wrong-digest", "missing-arm64", "missing-tag"])
+def test_backfill_reads_both_published_gateway_tags(tmp_path, fault):
+    release = steps("release-docker.yml")
+    step = next(s for s in release if s.get("id") == "verify-gateway")
+    assert step["if"] == "inputs.gateway_release_tag && steps.should-push.outputs.push == 'true'"
+    assert step["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+    architectures = ["amd64"] if fault == "missing-arm64" else ["amd64", "arm64"]
+    index = {
+        "manifests": [{"platform": {"os": "linux", "architecture": arch}} for arch in architectures]
+        + [{"platform": {"os": "unknown", "architecture": "unknown"}}],
+    }
+    raw = json.dumps(index).encode()
+    (tmp_path / "hub.json").write_bytes(raw)
+    if fault != "missing-tag":
+        (tmp_path / "ghcr.json").write_bytes(raw + (b" " if fault == "wrong-digest" else b""))
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        '[ "$#" = 5 ] && [ "$1 $2 $3 $4" = "buildx imagetools inspect --raw" ] || exit 1\n'
+        'echo "$5" >> checked\n'
+        'case "$5" in\n'
+        "  lightseekorg/smg:1.15.0) cat hub.json ;;\n"
+        "  ghcr.io/smg-project/smg:1.15.0) cat ghcr.json ;;\n"
+        "  *) exit 1 ;;\nesac\n"
+    )
+    docker.chmod(0o755)
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    actual = run_step(
+        step,
+        tmp_path,
+        PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+        VERSION="1.15.0",
+        GITHUB_REPOSITORY_OWNER="smg-project",
+        DIGEST=digest,
+    )
+    assert (actual.returncode == 0) == (fault is None), actual.stderr
+    if fault is None:
+        refs = (tmp_path / "checked").read_text().splitlines()
+        assert refs == ["lightseekorg/smg:1.15.0", "ghcr.io/smg-project/smg:1.15.0"]
+        assert all(ref in actual.stdout for ref in refs) and digest in actual.stdout
+    else:
+        report = next(s for s in release if s.get("name") == "Summary")
+        assert report["env"]["GATEWAY_VERIFICATION"] == "${{ steps.verify-gateway.outcome }}"
+        for outcome in ("failure", "cancelled", "skipped"):
+            result = run_step(
+                report,
+                tmp_path,
+                GATEWAY_RELEASE_TAG="v1.15.0",
+                PUSH="true",
+                PUBLISH_OUTCOME="success",
+                GATEWAY_VERIFICATION=outcome,
+            )
+            assert result.returncode != 0
+        summary = (tmp_path / "summary").read_text().lower()
+        assert "verification incomplete" in summary and "images available" not in summary
 
 
 @pytest.fixture
