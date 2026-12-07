@@ -214,4 +214,19 @@ mod tests {
                 .is_err());
         }
     }
+
+    #[test]
+    fn the_image_count_is_unbounded() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let config = config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        assert_eq!(
+            HunyuanVlSpec.modality_limits(&metadata).unwrap(),
+            HashMap::from([(Modality::Image, usize::MAX)])
+        );
+    }
 }
