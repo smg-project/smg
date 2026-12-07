@@ -337,7 +337,7 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     assert!(!counted.needs().loads && !counted.needs().prompt_size);
     assert_eq!(engine.asks_of_callers(), (false, false));
     let limit = &admitted.limits_of(0)[0];
-    let passed = |_: &u32| limit.charge(0, 0, 0) == Answer::Passed;
+    let passed = |_: &u32| limit.charge(0, 0, 0, |_| ()) == Answer::Passed;
     assert_eq!(
         (0..8).filter(passed).count(),
         4,

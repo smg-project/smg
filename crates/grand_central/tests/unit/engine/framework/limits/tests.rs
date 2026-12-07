@@ -59,7 +59,7 @@ impl Limit {
     /// How many of `asks` requests of no token the limit charges at `now`,
     /// asked one behind the other with no tenant stated.
     fn passes(&self, asks: usize, now: u64) -> usize {
-        let passed = |_: &usize| self.charge(NOBODY, 0, now) == Answer::Passed;
+        let passed = |_: &usize| self.charge(NOBODY, 0, now, |_| ()) == Answer::Passed;
         (0..asks).filter(passed).count()
     }
 
@@ -97,13 +97,13 @@ fn a_counter_starts_full_and_a_charge_takes_from_it() {
     let limit = Limit::new(RateLimitBy::Admission, Some(3), None, 1.0);
     for _ in 0..3 {
         assert_eq!(
-            limit.charge(NOBODY, 10, 0),
+            limit.charge(NOBODY, 10, 0, |_| ()),
             Answer::Passed,
             "the budget holds three requests"
         );
     }
     assert_eq!(
-        limit.charge(NOBODY, 10, 0),
+        limit.charge(NOBODY, 10, 0, |_| ()),
         Answer::WouldRefuse,
         "the fourth finds no room"
     );
@@ -138,24 +138,24 @@ fn a_budget_fills_again_evenly_and_never_past_its_amount() {
 #[test]
 fn a_request_needs_room_in_both_amounts_and_one_with_none_takes_nothing() {
     let limit = Limit::new(RateLimitBy::Admission, Some(10), Some(100), 1.0);
-    assert_eq!(limit.charge(NOBODY, 80, 0), Answer::Passed);
+    assert_eq!(limit.charge(NOBODY, 80, 0, |_| ()), Answer::Passed);
     assert_eq!(
-        limit.charge(NOBODY, 80, 0),
+        limit.charge(NOBODY, 80, 0, |_| ()),
         Answer::WouldRefuse,
         "the tokens have room for twenty"
     );
     assert_eq!(
-        limit.charge(NOBODY, 20, 0),
+        limit.charge(NOBODY, 20, 0, |_| ()),
         Answer::Passed,
         "the request with no room took none of it"
     );
     assert_eq!(
-        limit.charge(NOBODY, 1, 0),
+        limit.charge(NOBODY, 1, 0, |_| ()),
         Answer::WouldRefuse,
         "the tokens are spent"
     );
     assert_eq!(
-        limit.charge(NOBODY, 0, 0),
+        limit.charge(NOBODY, 0, 0, |_| ()),
         Answer::Passed,
         "and the requests are not"
     );
@@ -167,14 +167,14 @@ fn an_amount_a_limit_does_not_state_has_no_budget() {
     let one = tenant(1);
     for _ in 0..1_000 {
         assert_eq!(
-            limit.charge(one, 0, MINUTE),
+            limit.charge(one, 0, MINUTE, |_| ()),
             Answer::Passed,
             "requests have no budget"
         );
     }
-    assert_eq!(limit.charge(one, 100, MINUTE), Answer::Passed);
+    assert_eq!(limit.charge(one, 100, MINUTE, |_| ()), Answer::Passed);
     assert_eq!(
-        limit.charge(one, 1, MINUTE),
+        limit.charge(one, 1, MINUTE, |_| ()),
         Answer::WouldRefuse,
         "tokens have one"
     );
@@ -189,7 +189,7 @@ fn an_amount_a_limit_does_not_state_has_no_budget() {
 #[test]
 fn a_share_scales_both_amounts() {
     let limit = Limit::new(RateLimitBy::Admission, Some(10), Some(1_000), 0.5);
-    let passed = |_: &usize| limit.charge(NOBODY, 100, 0) == Answer::Passed;
+    let passed = |_: &usize| limit.charge(NOBODY, 100, 0, |_| ()) == Answer::Passed;
     assert_eq!(
         (0..100).filter(passed).count(),
         5,
@@ -216,10 +216,10 @@ fn a_clock_behind_the_last_refill_gives_nothing_back() {
 #[test]
 fn each_tenant_has_a_counter_of_its_own() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
-    assert_eq!(limit.charge(tenant(1), 0, 0), Answer::Passed);
-    assert_eq!(limit.charge(tenant(1), 0, 0), Answer::WouldRefuse);
+    assert_eq!(limit.charge(tenant(1), 0, 0, |_| ()), Answer::Passed);
+    assert_eq!(limit.charge(tenant(1), 0, 0, |_| ()), Answer::WouldRefuse);
     assert_eq!(
-        limit.charge(tenant(2), 0, 0),
+        limit.charge(tenant(2), 0, 0, |_| ()),
         Answer::Passed,
         "another tenant's budget is whole"
     );
@@ -230,18 +230,18 @@ fn each_tenant_has_a_counter_of_its_own() {
 fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
     let by_tenant = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for _ in 0..3 {
-        assert_eq!(by_tenant.charge(NOBODY, 0, 0), Answer::NoTenant);
+        assert_eq!(by_tenant.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
     }
     assert_eq!(by_tenant.held(), 0, "no counter is kept for it");
     assert_eq!(by_tenant.counted("no-tenant"), 3);
     let by_admission = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
     assert_eq!(
-        by_admission.charge(NOBODY, 0, 0),
+        by_admission.charge(NOBODY, 0, 0, |_| ()),
         Answer::Passed,
         "a limit by admission needs no tenant"
     );
     assert_eq!(
-        by_admission.charge(tenant(1), 0, 0),
+        by_admission.charge(tenant(1), 0, 0, |_| ()),
         Answer::WouldRefuse,
         "and charges every tenant in its one counter"
     );
@@ -251,12 +251,15 @@ fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
 fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
-        assert_eq!(limit.charge(tenant(number), 0, MINUTE), Answer::Passed);
+        assert_eq!(
+            limit.charge(tenant(number), 0, MINUTE, |_| ()),
+            Answer::Passed
+        );
     }
     assert_eq!(limit.held(), TENANTS);
     let new = tenant(TENANTS as u64);
     assert_eq!(
-        limit.charge(new, 0, MINUTE),
+        limit.charge(new, 0, MINUTE, |_| ()),
         Answer::PastBound,
         "the table is full"
     );
@@ -266,7 +269,7 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
         "and it takes no counter past its bound"
     );
     assert_eq!(
-        limit.charge(tenant(0), 0, MINUTE),
+        limit.charge(tenant(0), 0, MINUTE, |_| ()),
         Answer::WouldRefuse,
         "a tenant it counts is still judged"
     );
@@ -274,16 +277,16 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
     // all, and the new tenant is counted.
     limit.sweep(3 * MINUTE);
     assert_eq!(limit.held(), 0);
-    assert_eq!(limit.charge(new, 0, 3 * MINUTE), Answer::Passed);
+    assert_eq!(limit.charge(new, 0, 3 * MINUTE, |_| ()), Answer::Passed);
     assert_eq!(limit.counted("past-bound"), 1);
 }
 
 #[test]
 fn the_upkeeps_pass_drops_a_counter_that_has_filled_again_and_keeps_one_that_has_not() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
-    assert_eq!(limit.charge(tenant(1), 0, MINUTE), Answer::Passed);
+    assert_eq!(limit.charge(tenant(1), 0, MINUTE, |_| ()), Answer::Passed);
     for _ in 0..60 {
-        assert_eq!(limit.charge(tenant(2), 0, MINUTE), Answer::Passed);
+        assert_eq!(limit.charge(tenant(2), 0, MINUTE, |_| ()), Answer::Passed);
     }
     limit.sweep(MINUTE + 2 * SECOND);
     assert_eq!(
@@ -292,7 +295,7 @@ fn the_upkeeps_pass_drops_a_counter_that_has_filled_again_and_keeps_one_that_has
         "two seconds give one request back, and not sixty"
     );
     assert_eq!(
-        limit.charge(tenant(2), 0, MINUTE + 2 * SECOND),
+        limit.charge(tenant(2), 0, MINUTE + 2 * SECOND, |_| ()),
         Answer::Passed,
         "the counter that stays keeps what it spent, less two seconds' refill"
     );
@@ -304,7 +307,7 @@ fn the_upkeeps_pass_drops_a_counter_that_has_filled_again_and_keeps_one_that_has
 fn a_table_gives_its_slots_back_once_its_counters_are_dropped() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..10_000 {
-        limit.charge(tenant(number), 0, MINUTE);
+        limit.charge(tenant(number), 0, MINUTE, |_| ());
     }
     assert!(limit.slots() >= 10_000, "every counter has a slot");
     limit.sweep(3 * MINUTE);
@@ -324,7 +327,7 @@ fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     );
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
-        limit.charge(tenant(number), 0, MINUTE);
+        limit.charge(tenant(number), 0, MINUTE, |_| ());
     }
     // The standard table keeps one byte beside each slot, and sixteen more
     // a table.
@@ -402,7 +405,7 @@ fn many_threads_never_take_more_than_the_budget_of_a_limit_by_admission() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..1_000 {
-                    limit.charge(NOBODY, 0, MINUTE);
+                    limit.charge(NOBODY, 0, MINUTE, |_| ());
                 }
             });
         }
@@ -419,7 +422,7 @@ fn tenants_that_race_for_the_last_places_never_take_a_table_past_its_bound() {
             let limit = &limit;
             scope.spawn(move || {
                 for number in runner * each..(runner + 1) * each {
-                    limit.charge(tenant(number), 0, MINUTE);
+                    limit.charge(tenant(number), 0, MINUTE, |_| ());
                 }
             });
         }
@@ -437,15 +440,15 @@ fn tenants_that_race_for_the_last_places_never_take_a_table_past_its_bound() {
 fn a_limit_hands_each_cause_of_an_uncounted_request_once() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     assert!(limit.says().is_empty(), "nothing passed uncounted yet");
-    limit.charge(NOBODY, 0, MINUTE);
-    limit.charge(NOBODY, 0, MINUTE);
+    limit.charge(NOBODY, 0, MINUTE, |_| ());
+    limit.charge(NOBODY, 0, MINUTE, |_| ());
     assert_eq!(limit.says(), [Answer::NoTenant]);
     assert!(limit.says().is_empty(), "a cause is handed once");
     for number in 0..=TENANTS as u64 {
-        limit.charge(tenant(number), 0, MINUTE);
+        limit.charge(tenant(number), 0, MINUTE, |_| ());
     }
     assert_eq!(limit.says(), [Answer::PastBound]);
-    limit.charge(NOBODY, 0, MINUTE);
+    limit.charge(NOBODY, 0, MINUTE, |_| ());
     assert!(limit.says().is_empty(), "and not again for a later request");
     let next = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     next.succeed(&limit);
@@ -453,7 +456,7 @@ fn a_limit_hands_each_cause_of_an_uncounted_request_once() {
         next.says().is_empty(),
         "the next document's limit has passed nothing uncounted yet"
     );
-    next.charge(NOBODY, 0, MINUTE);
+    next.charge(NOBODY, 0, MINUTE, |_| ());
     assert_eq!(
         next.says(),
         [Answer::NoTenant],
@@ -473,7 +476,7 @@ fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount
         "ten of the twenty-five were spent under the document before"
     );
     assert_eq!(
-        standing.charge(NOBODY, 0, MINUTE),
+        standing.charge(NOBODY, 0, MINUTE, |_| ()),
         Answer::WouldRefuse,
         "a request still decided under that document is judged in the same counter"
     );
@@ -496,7 +499,7 @@ fn a_limit_takes_over_what_its_place_spent_under_the_same_key_and_the_new_amount
 #[test]
 fn a_settled_limit_is_paid_its_idle_time_by_the_amounts_it_was_spent_under() {
     for by in [RateLimitBy::Admission, RateLimitBy::Tenant] {
-        let charged = |limit: &Limit, now| limit.charge(tenant(1), 0, now);
+        let charged = |limit: &Limit, now| limit.charge(tenant(1), 0, now, |_| ());
         let spent = || {
             let standing = Limit::new(by, Some(60), None, 1.0);
             for _ in 0..60 {
@@ -594,7 +597,7 @@ fn measure_a_charge_under_many_threads() {
                                 let start = Instant::now();
                                 for turn in 0..CHARGES {
                                     let who = tenant(runner * 256 + turn % 256);
-                                    black_box(limit.charge(who, 1, MINUTE + turn));
+                                    black_box(limit.charge(who, 1, MINUTE + turn, |_| ()));
                                 }
                                 start.elapsed().as_nanos()
                             })
@@ -630,7 +633,7 @@ fn measure_the_upkeeps_pass_over_a_full_limit() {
     // later, and not before.
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
-        limit.charge(tenant(number), 0, MINUTE);
+        limit.charge(tenant(number), 0, MINUTE, |_| ());
     }
     assert_eq!(limit.held(), TENANTS, "a full limit");
     let mut kept = Vec::new();

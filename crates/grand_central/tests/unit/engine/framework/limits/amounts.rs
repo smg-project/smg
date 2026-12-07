@@ -3,7 +3,7 @@
 //! refuse; and a limit's counts of the requests it refused, and would
 //! refuse, by that amount.
 
-use std::thread;
+use std::{cell::RefCell, thread};
 
 use super::*;
 
@@ -18,7 +18,7 @@ fn enforcing(by: RateLimitBy, requests: Option<u32>, tokens: Option<u32>) -> Lim
 /// of it enforces. `None` for a request that goes on.
 fn refused(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<NoRoom> {
     let enforces = limits.iter().any(Limit::enforces);
-    judge(limits, enforces, tenant, tokens, now)
+    judge(limits, enforces, tenant, tokens, now, |_| ())
 }
 
 /// The amount that the refusal of one request names; `None` for a request
@@ -161,9 +161,9 @@ fn the_judge_that_marks_names_the_amount_too() {
         enforcing(RateLimitBy::Admission, None, Some(100)),
         enforcing(RateLimitBy::Admission, Some(1), None),
     ];
-    assert_eq!(judge_marking(&limits, NOBODY, 90, MINUTE), Ok(0b11));
+    assert_eq!(judge_marking(&limits, NOBODY, 90, MINUTE, |_| ()), Ok(0b11));
     assert_eq!(
-        judge_marking(&limits, NOBODY, 20, MINUTE).map_err(|no_room| no_room.amount),
+        judge_marking(&limits, NOBODY, 20, MINUTE, |_| ()).map_err(|no_room| no_room.amount),
         Err(Some(LimitAmount::Requests))
     );
     assert_eq!(limits[0].read().refused, [0, 1, 0, 0, 0]);
@@ -180,9 +180,12 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     let limit = Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0);
     let answers = [(60, Answer::Passed), (60, Answer::WouldRefuse)];
     for (tokens, answer) in answers.into_iter().chain([(10, Answer::Passed)]) {
-        assert_eq!(limit.charge(NOBODY, tokens, MINUTE), answer);
+        assert_eq!(limit.charge(NOBODY, tokens, MINUTE, |_| ()), answer);
     }
-    assert_eq!(limit.charge(NOBODY, 10, MINUTE), Answer::WouldRefuse);
+    assert_eq!(
+        limit.charge(NOBODY, 10, MINUTE, |_| ()),
+        Answer::WouldRefuse
+    );
     let counts = limit.read();
     assert_eq!(counts.results, [2, 0, 2, 0, 0]);
     assert_eq!(counts.would_refuse, [1, 1, 0, 0, 0], "once by each amount");
@@ -220,6 +223,51 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     );
     assert_eq!(limits[1].read().would_refuse, [0, 2, 0, 0, 0]);
     assert_eq!(limits[1].read().counters, 1, "a look takes no counter");
+}
+
+/// A limit that does not enforce tells the amount it would refuse a
+/// request by, where the request goes on: once for each such limit, by
+/// each judge. A request it has room for tells nothing, and a limit by
+/// tenant tells nothing of a request that states no tenant. Neither does a
+/// request that a limit in `enforce` refuses: the limit that looks at it
+/// counts it, and the refusal names its own amount.
+#[test]
+fn a_limit_that_does_not_enforce_tells_the_amount_it_would_refuse_by() {
+    let told = RefCell::new(Vec::new());
+    let tell = |amount| told.borrow_mut().push(amount);
+    // Two requests and a hundred tokens a minute, counted alone, by
+    // admission and by tenant.
+    let limits = [
+        Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0),
+        Limit::new(RateLimitBy::Tenant, Some(2), Some(100), 1.0),
+    ];
+    let a = tenant(1);
+    assert_eq!(judge(&limits, false, a, 60, MINUTE, tell), None);
+    assert!(told.take().is_empty(), "each limit has room");
+    assert_eq!(judge(&limits, false, a, 60, MINUTE, tell), None);
+    assert_eq!(told.take(), [LimitAmount::Tokens; 2], "once a limit");
+    // Each limit took one request and sixty tokens: ten more pass, and
+    // the request behind them lacks a request in each.
+    assert_eq!(judge_marking(&limits, a, 10, MINUTE, tell), Ok(0b11));
+    assert!(told.take().is_empty(), "room for ten tokens more");
+    assert_eq!(judge_marking(&limits, a, 10, MINUTE, tell), Ok(0));
+    assert_eq!(told.take(), [LimitAmount::Requests; 2]);
+    let held = Held::of(10, 0);
+    assert_eq!(judge_estimated(&limits, a, held, MINUTE, tell), Ok(0));
+    assert_eq!(told.take(), [LimitAmount::Requests; 2]);
+    assert_eq!(judge(&limits, false, NOBODY, 10, MINUTE, tell), None);
+    assert_eq!(told.take(), [LimitAmount::Requests], "no tenant stated");
+
+    // One request a minute is enforced, and one is counted.
+    let limits = [
+        enforcing(RateLimitBy::Admission, Some(1), None),
+        Limit::new(RateLimitBy::Admission, Some(1), None, 1.0),
+    ];
+    assert_eq!(judge(&limits, true, NOBODY, 0, MINUTE, tell), None);
+    let refused = judge(&limits, true, NOBODY, 0, MINUTE, tell);
+    assert!(refused.is_some(), "the limit that enforces refuses");
+    assert!(told.take().is_empty(), "a refused request tells nothing");
+    assert_eq!(limits[1].read().would_refuse, [1, 0, 0, 0, 0]);
 }
 
 /// The requests of many threads are each counted once under one amount,
@@ -272,7 +320,7 @@ fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
         assert_eq!(rows(&both, answer), None, "{answer:?}");
     }
     // A request over the tokens alone: the row of the tokens counts it.
-    assert_eq!(both.charge(NOBODY, 11, MINUTE), Answer::WouldRefuse);
+    assert_eq!(both.charge(NOBODY, 11, MINUTE, |_| ()), Answer::WouldRefuse);
     assert_eq!(
         rows(&both, Answer::WouldRefuse),
         Some(vec![(LimitAmount::Requests, 0), (LimitAmount::Tokens, 1)])

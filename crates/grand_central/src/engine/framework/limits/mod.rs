@@ -529,16 +529,18 @@ impl<const N: usize> Judged<N> {
         }
     }
 
-    /// Counts one request by whether the limit had `room` for it, and
-    /// names the answer. A request the limit had no room for is counted
-    /// under the amount that `lacks` names, which is asked for it alone.
-    fn count(&mut self, room: bool, lacks: impl FnOnce() -> LimitAmount) -> Answer {
+    /// Counts one request by whether the limit had `room` for it. A
+    /// request the limit had no room for is counted under the amount that
+    /// `lacks` names, which is asked for it alone, and that amount is
+    /// returned: none for a request with room.
+    fn count(&mut self, room: bool, lacks: impl FnOnce() -> LimitAmount) -> Option<LimitAmount> {
         if room {
             self.passed += 1;
-            Answer::Passed
+            None
         } else {
-            count_by(&mut self.would_refuse, lacks());
-            Answer::WouldRefuse
+            let amount = lacks();
+            count_by(&mut self.would_refuse, amount);
+            Some(amount)
         }
     }
 
@@ -646,8 +648,16 @@ impl<const N: usize> Tenants<N> {
     /// Judges one request of `tenant` with `tokens` tokens at `now` under
     /// its shard's lock, and counts the answer there. A tenant the table
     /// does not hold takes a place first, and passes uncounted where the
-    /// table is full.
-    fn charge(&self, tenant: u64, budget: &Budget, tokens: impl Size, now: u64) -> Answer {
+    /// table is full. Beside [`Answer::WouldRefuse`] stands the amount that
+    /// the request lacked ([`Judged::count`]), and beside each other answer
+    /// none: the caller tells it with the lock free again.
+    fn charge(
+        &self,
+        tenant: u64,
+        budget: &Budget,
+        tokens: impl Size,
+        now: u64,
+    ) -> (Answer, Option<LimitAmount>) {
         let mut shard = self.shard(tenant).0.lock();
         let Counted {
             counters,
@@ -660,13 +670,16 @@ impl<const N: usize> Tenants<N> {
             Entry::Vacant(free) => {
                 if !self.takes_place() {
                     *past_bound += 1;
-                    return Answer::PastBound;
+                    return (Answer::PastBound, None);
                 }
                 free.insert(Counter::default())
             }
         };
         let room = counter.charge(budget, tokens, now);
-        judged.count(room, || counter.lacks(budget, tokens))
+        match judged.count(room, || counter.lacks(budget, tokens)) {
+            None => (Answer::Passed, None),
+            lacked => (Answer::WouldRefuse, lacked),
+        }
     }
 
     /// Takes a place for a new tenant's counter. `false` where the table
@@ -1093,14 +1106,23 @@ impl Limit {
     /// and counts the answer: the request of the tenant whose fingerprint
     /// is `tenant`, zero where it states none, with `tokens` tokens of
     /// its body as its host states them. A request the limit has room for
-    /// is charged; one it has no room for takes nothing.
+    /// is charged; one it has no room for takes nothing, and `lacked` is
+    /// told the first amount that had no room for it, in the order a
+    /// refusal names them. It is told with the limit's lock free again,
+    /// and of no other request: one with room pays nothing for the word.
     ///
     /// In line at each judge ([`judge`], [`judge_marking`]): it stood in
     /// line while one judge called it, and the judge that marks is a second
     /// caller, which would put it out of line for both.
     #[inline(always)]
-    pub(crate) fn charge(&self, tenant: u64, tokens: u32, now: u64) -> Answer {
-        self.charge_sized(tenant, f64::from(tokens), now)
+    pub(crate) fn charge(
+        &self,
+        tenant: u64,
+        tokens: u32,
+        now: u64,
+        lacked: impl FnOnce(LimitAmount),
+    ) -> Answer {
+        self.charge_sized(tenant, f64::from(tokens), now, lacked)
     }
 
     /// [`Self::charge`] by the size its request states in one of the forms
@@ -1108,11 +1130,17 @@ impl Limit {
     /// of it that the engine estimates as cached. In line at each judge,
     /// as [`Self::charge`] is.
     #[inline(always)]
-    fn charge_sized(&self, tenant: u64, tokens: impl Size, now: u64) -> Answer {
+    fn charge_sized(
+        &self,
+        tenant: u64,
+        tokens: impl Size,
+        now: u64,
+        lacked: impl FnOnce(LimitAmount),
+    ) -> Answer {
         let state = self.state();
         match &state.counters {
-            Slot::Plain(counters) => self.charge_in(counters, state, tenant, tokens, now),
-            Slot::ByKind(counters) => self.charge_in(counters, state, tenant, tokens, now),
+            Slot::Plain(counters) => self.charge_in(counters, state, tenant, tokens, now, lacked),
+            Slot::ByKind(counters) => self.charge_in(counters, state, tenant, tokens, now, lacked),
         }
     }
 
@@ -1125,13 +1153,22 @@ impl Limit {
         tenant: u64,
         tokens: impl Size,
         now: u64,
+        lacked: impl FnOnce(LimitAmount),
     ) -> Answer {
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
                 let (counter, judged, _) = &mut *held;
                 let room = counter.charge(&self.budget, tokens, now);
-                judged.count(room, || counter.lacks(&self.budget, tokens))
+                let lacks = judged.count(room, || counter.lacks(&self.budget, tokens));
+                // A request with room leaves here, and gives the lock back
+                // as it did: it runs no test for the word.
+                let Some(amount) = lacks else {
+                    return Answer::Passed;
+                };
+                drop(held);
+                lacked(amount);
+                Answer::WouldRefuse
             }
             Counters::Tenants(tenants) => {
                 if tenant == 0 {
@@ -1139,9 +1176,15 @@ impl Limit {
                     self.latch(NO_TENANT);
                     return Answer::NoTenant;
                 }
-                let answer = tenants.charge(tenant, &self.budget, tokens, now);
-                if answer == Answer::PastBound {
-                    self.latch(PAST_BOUND);
+                let (answer, lacks) = tenants.charge(tenant, &self.budget, tokens, now);
+                // One test for a request that the table charged, as before
+                // the word. The table answers no room with its amount, and
+                // else that it is past its bound.
+                if answer != Answer::Passed {
+                    match lacks {
+                        Some(amount) => lacked(amount),
+                        None => self.latch(PAST_BOUND),
+                    }
                 }
                 answer
             }
@@ -1601,6 +1644,11 @@ struct Ask<S = f64> {
 /// each other limit that has room for it ([`Limit::charge`]): those judge
 /// alone, each under its own lock.
 ///
+/// A request that goes on may find no room in a limit that does not
+/// enforce. `lacked` is told the first amount with no room there, once for
+/// each such limit. A request that a limit refuses tells nothing: its
+/// refusal names its amount.
+///
 /// `enforces` is the list's word: whether a limit of it enforces
 /// ([`Limit::enforces`]), as the engine keeps it beside the list. Where
 /// the word says that none does, no limit can refuse: the walk of the
@@ -1622,6 +1670,7 @@ pub(crate) fn judge(
     tenant: u64,
     tokens: u32,
     now: u64,
+    lacked: impl Fn(LimitAmount),
 ) -> Option<NoRoom> {
     let ask = Ask {
         tenant,
@@ -1642,7 +1691,7 @@ pub(crate) fn judge(
     let passed = answer.is_ok();
     for limit in limits.iter().filter(|limit| !limit.enforces) {
         if passed {
-            limit.charge(tenant, tokens, now);
+            limit.charge(tenant, tokens, now, &lacked);
         } else {
             limit.look(ask);
         }
@@ -1657,7 +1706,7 @@ pub(crate) fn judge(
 /// its own: the other judge runs as it did before a limit trued up. For a
 /// request that goes on it returns the limits that charged it, a bit a
 /// limit by its place in the list: what the word of its charge is made of
-/// ([`Charged::first`]).
+/// ([`Charged::first`]). `lacked` is told as [`judge`] tells it.
 ///
 /// Always in line: with the estimate's step as a second caller a build
 /// left it out of line, and each charge under a limit that states no
@@ -1674,8 +1723,9 @@ pub(crate) fn judge_marking(
     tenant: u64,
     tokens: u32,
     now: u64,
+    lacked: impl Fn(LimitAmount),
 ) -> Result<u8, NoRoom> {
-    marking(limits, tenant, f64::from(tokens), now)
+    marking(limits, tenant, f64::from(tokens), now, lacked)
 }
 
 /// [`judge_marking`] for a request of whose body the engine estimates a
@@ -1684,7 +1734,7 @@ pub(crate) fn judge_marking(
 /// budget and the rest of the body of its uncached one ([`Parted`]), and
 /// every other amount as ever. It is the request's one charge: the limits
 /// that enforce answer together, and a request that one of them refuses
-/// charges none.
+/// charges none. `lacked` is told as [`judge`] tells it.
 ///
 /// # Errors
 ///
@@ -1695,8 +1745,9 @@ pub(crate) fn judge_estimated(
     tenant: u64,
     held: Held,
     now: u64,
+    lacked: impl Fn(LimitAmount),
 ) -> Result<u8, NoRoom> {
-    marking(limits, tenant, held.parted(), now)
+    marking(limits, tenant, held.parted(), now, lacked)
 }
 
 /// The one body of the judges that mark ([`judge_marking`],
@@ -1704,7 +1755,13 @@ pub(crate) fn judge_estimated(
 /// ([`Size`]) and in line at each: a request with no estimate runs the
 /// body it ran.
 #[inline(always)]
-fn marking<S: Size>(limits: &[Limit], tenant: u64, tokens: S, now: u64) -> Result<u8, NoRoom> {
+fn marking<S: Size>(
+    limits: &[Limit],
+    tenant: u64,
+    tokens: S,
+    now: u64,
+    lacked: impl Fn(LimitAmount),
+) -> Result<u8, NoRoom> {
     let ask = Ask {
         tenant,
         tokens,
@@ -1716,7 +1773,7 @@ fn marking<S: Size>(limits: &[Limit], tenant: u64, tokens: S, now: u64) -> Resul
     for (place, limit) in counted.filter(|(_, limit)| !limit.enforces) {
         match &mut passed {
             Ok(charged) => {
-                if limit.charge_sized(tenant, tokens, now) == Answer::Passed {
+                if limit.charge_sized(tenant, tokens, now, &lacked) == Answer::Passed {
                     *charged = charged.with(place);
                 }
             }

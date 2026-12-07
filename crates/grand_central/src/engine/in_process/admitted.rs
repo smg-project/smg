@@ -161,11 +161,12 @@ use super::{
     hold,
     made::{first_ask, Made},
     pair::PairLists,
+    request::PlaceRequest,
     tickets::Rooms,
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
-    decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+    decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
     framework::{
         admission::{
             AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
@@ -760,6 +761,97 @@ pub(super) fn charge(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Option<Decision> {
+    let told = |amount| would_refuse(requested(late), asker, amount);
+    charge_telling(own, facts, body_tokens, pools, late, asker, now, told)
+}
+
+/// [`charge`] for a host's own request ahead of a making, at a place that
+/// a pick or a draw decides: no call's request stands for the step to
+/// read, and no asker's word. The request is charged the size it states
+/// of its body, on the pool of its one list. A rate limit under
+/// `count-only` that has no room for it says so in the request's own cell
+/// ([`PlaceRequest::would_refuse_kept`]).
+///
+/// Out of line and cold, as [`charge`] is.
+#[cold]
+#[inline(never)]
+pub(super) fn charge_unmade(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+) -> Option<Decision> {
+    let told = |amount| would_refuse(Some(request), None, amount);
+    charge_telling(
+        own,
+        facts,
+        request.body_tokens,
+        FIRST,
+        None,
+        None,
+        now,
+        told,
+    )
+}
+
+/// The request of a host's own placing call, where the step is handed
+/// the request as that call made it (`late`): the one whose cell the
+/// limits' teller writes ([`would_refuse`]).
+#[inline(always)]
+fn requested<'m, 'a>(late: Option<&'m Made<'_, 'a>>) -> Option<&'m PlaceRequest<'a>> {
+    late.map(|made| made.request)
+}
+
+/// The limits' one teller: a rate limit under `count-only` had no room
+/// for `amount`, and the request goes on. The word goes to the one that
+/// reads the request's decision, by one rule
+/// ([`would_refuse_into`](super::request::would_refuse_into)):
+///
+/// - **An ask that a controller decides** (`asker`): the word waits with
+///   the deciding thread ([`hold::would_refuse_unfiled`]), whose answer
+///   states it to the request's gateway.
+/// - **A host's own request** (`request`): the word is written in the
+///   cell that the request lends for it
+///   ([`PlaceRequest::would_refuse_kept`]).
+///
+/// It writes nothing else. A host's own process hands no asker's word, so
+/// it never writes the thread's cell, and a request that neither stands
+/// for tells nobody.
+///
+/// A limit calls it with its lock free again, behind the charge of a
+/// request that it has no room for. It allocates nothing: it reads one
+/// cell and stores one amount at the most.
+///
+/// Out of line: a request that each limit has room for calls it nowhere,
+/// and its step runs as it did before the word.
+#[cold]
+#[inline(never)]
+fn would_refuse(request: Option<&PlaceRequest<'_>>, asker: Option<&Asker>, amount: LimitAmount) {
+    match (asker, request) {
+        (Some(_), _) => hold::would_refuse_unfiled(amount),
+        (None, Some(request)) => request.would_refuse(amount),
+        (None, None) => {}
+    }
+}
+
+/// The body of [`charge`], in line at its two entries. `told` is told the
+/// amount that a rate limit under `count-only` had no room for, where the
+/// request goes on ([`limits::judge`]).
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the limits' step reads of a request, and who is told of a limit that lacks"
+)]
+fn charge_telling(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    told: impl Fn(LimitAmount),
+) -> Option<Decision> {
     if facts.attempt != 0 || !first_ask(late) {
         return None;
     }
@@ -787,7 +879,8 @@ pub(super) fn charge(
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
+    hold::would_refuse_begins(asker);
+    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
     let generation = own.document.spec.generation();
     Some(limited(no_room, late, facts.seed, generation))
 }
@@ -967,14 +1060,18 @@ fn charge_at(
         return Ok(again(under == Rooms::number(own.document)));
     }
     let now_micros = own.clock.micros(now);
+    // A limit under `count-only` that lacks says so: to the request's host,
+    // or to the thread that decides the request for a controller.
+    hold::would_refuse_begins(asker);
+    let told = |amount| would_refuse(requested(late), asker, amount);
     let no_room = match place {
-        Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros) {
+        Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
             Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
             Err(no_room) => no_room,
         },
         // No limit of the admission counts a token: the judge that keeps
         // no word, handed the list's word of a limit that enforces.
-        None => match limits::judge(list, enforces, tenant, body_tokens, now_micros) {
+        None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
             None => return Ok(Charged::NONE),
             Some(no_room) => no_room,
         },
@@ -1120,7 +1217,9 @@ pub(super) fn charge_looking<'d>(
     if enforces && limits::lacks_ahead(list, tenant, body_tokens, now_micros) {
         // An amount that needs no estimate keeps the request out: it is
         // judged as with no estimate, and that judge counts it.
-        return match limits::judge_marking(list, tenant, body_tokens, now_micros) {
+        // A host's own request: no asker's word stands for it.
+        let told = |amount| would_refuse(requested(late), None, amount);
+        return match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
             Ok(charged) => {
                 let word = Charged::first(list, place, charged, tenant, body_tokens);
                 Ok(Looked::Kept(word))
@@ -1171,7 +1270,9 @@ pub(super) fn charge_owed(
     cached: u32,
 ) -> Result<Charged, Decision> {
     let held = Held::of(owed.body_tokens, cached);
-    match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros) {
+    // A host's own request: no asker's word stands for it.
+    let told = |amount| would_refuse(requested(late), None, amount);
+    match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
             let (list, tokens) = (owed.list, owed.body_tokens);
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);

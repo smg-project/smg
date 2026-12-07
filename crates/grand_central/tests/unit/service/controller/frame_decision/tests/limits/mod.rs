@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{
     document::spec::SpecError,
-    engine::{decision::LimitAmount, in_process::take_unfiled},
+    engine::{
+        decision::LimitAmount,
+        in_process::{take_unfiled, take_would_refuse},
+    },
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
         Controller,
@@ -159,9 +162,12 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     let decided = |id: u8, size: u32, attempt: u32| {
         let frame = sized(frame_for(MODEL, id, u64::from(id)), size, attempt);
         let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
-        // The case files no lease. It takes the word that a charged
-        // frame's decision left with this thread, as a filing does.
+        // The case files no lease and stands in no decider's answer. It
+        // takes what a charged frame's decision left with this thread: the
+        // word of its charge, as a filing does, and the amount that a
+        // counted limit lacked, as a decider does behind each decision.
         let _unfiled = take_unfiled();
+        let _lacked = take_would_refuse();
         decision
     };
     let page = series_of(&store);
@@ -279,7 +285,11 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
     let now = Instant::now();
     let decided = |n: u8, size: u32| {
         let frame = sized(at_prefill(n, WireModes::HTTP, None), size, 0);
-        served_pair(&store, &objects, frame, GATEWAY, now)
+        let decision = served_pair(&store, &objects, frame, GATEWAY, now);
+        // The case stands in no decider's answer: it takes the amount that
+        // a counted limit lacked, as a decider does behind each decision.
+        let _lacked = take_would_refuse();
+        decision
     };
     assert_eq!(pairs_of(&decided(1, 15)).len(), 1);
     // The second pair's fifteen tokens have no room of the five left: the
@@ -390,7 +400,9 @@ fn charged(store: &MemoryStore) -> [u64; 2] {
 /// it states on each road its number takes: under a binding that names no
 /// target source, at the place the number reaches, and where no worker can
 /// be counted. The limit counts ten tokens a minute: a frame of eleven is
-/// counted over, and one charged no size would pass.
+/// counted over, and one charged no size would pass. On each road the
+/// frame's decision leaves the amount that the limit lacked with its
+/// thread: the case takes it, as a decider does behind each decision.
 #[test]
 fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -404,6 +416,7 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
     assert!(decision.pick().is_some());
     assert_eq!(charged(&store), [0, 1], "under no target source");
+    assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens));
 
     // The stock hash ring document's binding names a target source.
     let ring = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
@@ -415,7 +428,9 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     }
     let asked = |id: u8| {
         let frame = naming(sized(frame_for(PAIRED, id, u64::from(id)), 11, 0), 1);
-        served(&store, &objects, frame, GATEWAY, (now, now), None)
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens), "{id}");
+        decision
     };
     assert!(asked(1).pick().is_some());
     assert_eq!(charged(&store), [0, 1], "at the place its number reaches");
@@ -434,7 +449,8 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
 /// A pair's frame that names its worker is charged by the size it states
 /// on each road its number takes: under a binding that names no target
 /// source, where both sides read the number, and where the decode's side
-/// alone reads it.
+/// alone reads it. On each road the pair's decision leaves the amount
+/// that the limit lacked with its thread.
 #[test]
 fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -458,6 +474,8 @@ fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
         let decision = served_pair(&store, &objects, frame, GATEWAY, now);
         assert_eq!(pairs_of(&decision).len(), 1, "road {road}");
         assert_eq!(charged(&store), [0, 1], "road {road}");
+        let lacked = take_would_refuse();
+        assert_eq!(lacked, Some(LimitAmount::Tokens), "road {road}");
     }
 }
 

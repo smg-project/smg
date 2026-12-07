@@ -41,7 +41,8 @@ impl Decided {
                 lease,
                 encode,
                 minted: _,
-            } => decided(id, term, &decision, lease.as_ref(), encode),
+                would_refuse,
+            } => decided(id, term, &decision, lease.as_ref(), encode, would_refuse),
             Self::Frame(frame) => frame,
         }
     }
@@ -1145,7 +1146,7 @@ fn a_pick_is_its_targets_in_order_with_the_trace_and_no_lease() {
         trace: traced(),
         ..Pick::default()
     });
-    let answer = decided(vec![1, 2], 9, &pick, None, None);
+    let answer = decided(vec![1, 2], 9, &pick, None, None, None);
     assert_eq!(
         (answer.request_id.as_slice(), answer.term),
         (&[1, 2][..], 9)
@@ -1211,11 +1212,11 @@ fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
         placed: placed.clone(),
     };
     let handed = Some(ItemsPlaced(Box::new(items)));
-    let answer = decided(vec![1], 9, &pick, None, handed);
+    let answer = decided(vec![1], 9, &pick, None, handed, None);
     assert_eq!(answer.encode, Some(placed));
     let (_, _, leases) = carried(answer);
     assert_eq!(leases, 0, "no lease for an encoder");
-    let plain = decided(vec![1], 9, &pick, None, None);
+    let plain = decided(vec![1], 9, &pick, None, None, None);
     assert_eq!(plain.encode, None);
 }
 
@@ -1240,7 +1241,7 @@ fn a_drawn_decisions_trace_says_drew_first_and_carries_no_count() {
         },
         ..Pick::default()
     });
-    let (_, trace, _) = carried(decided(Vec::new(), 1, &pick, None, None));
+    let (_, trace, _) = carried(decided(Vec::new(), 1, &pick, None, None, None));
     let drawn = proto::Trace {
         survivors: None,
         drew_first: true,
@@ -1270,7 +1271,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
             side: None,
             trace: traced(),
         });
-        let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &shed, None, None));
+        let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &shed, None, None, None));
         assert_eq!(
             outcome,
             Outcome::Shed(proto::Shed {
@@ -1295,7 +1296,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         side: None,
         trace: traced(),
     });
-    let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None));
+    let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None, None));
     assert_eq!(
         outcome,
         Outcome::Shed(proto::Shed {
@@ -1311,7 +1312,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         max_wait_micros: 62,
         trace: traced(),
     });
-    let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &queue, None, None));
+    let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &queue, None, None, None));
     assert_eq!(
         outcome,
         Outcome::Queue(proto::Queue {
@@ -1355,7 +1356,7 @@ fn a_limits_shed_names_the_amount_with_no_room() {
             side: None,
             trace: traced(),
         });
-        let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None));
+        let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None, None));
         assert_eq!(
             outcome,
             Outcome::Shed(proto::Shed {
