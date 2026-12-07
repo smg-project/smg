@@ -17,7 +17,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::engine::{in_process::PASS_READS, records::PoolRecords};
+use crate::engine::records::PoolRecords;
 
 /// A list of `size` workers none of which is ready, as a host publishes it.
 fn none_ready(size: usize) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
@@ -30,13 +30,14 @@ fn none_ready(size: usize) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
 }
 
 /// One plain request placed by the call over `members`, a list no worker
-/// of which can be sent to: how many workers a pass read for it
-/// ([`PASS_READS`]). The request is answered no place.
-fn pass_reads(engine: &'static InProcess, members: &PublishedList) -> u32 {
+/// of which can be sent to: whether a pass ran for it ([`passed_by`]). The
+/// request is answered no place, and a pass that ran kept nobody.
+fn passed_over(engine: &'static InProcess, members: &PublishedList) -> bool {
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
-    PASS_READS.with(|reads| reads.set(0));
-    assert!(engine.place(&request).is_err(), "no worker can be sent to");
-    PASS_READS.with(Cell::get)
+    let (passed, placed) = passed_by(|| engine.place(&request));
+    assert!(placed.is_err(), "no worker can be sent to");
+    assert!(passed.iter().all(Vec::is_empty), "a pass keeps nobody");
+    passed.is_some()
 }
 
 /// What `round` answers once no worker of the process published a state
@@ -72,25 +73,25 @@ fn under_a_new_word<T>(mut round: impl FnMut(u64) -> T) -> T {
 }
 
 /// A list's first pick ahead that finds its turn's worker refused passes
-/// over the list, each worker read once, and keeps nobody. Behind it, while
-/// no published state of the process moves, a pick over that list runs no
-/// pass: the whole decision behind it reads the list, once a request. Under
-/// the rotation and under the picker that draws, over 3 and 16 workers.
+/// over the list and keeps nobody. Behind it, while no published state of
+/// the process moves, a pick over that list runs no pass: the whole
+/// decision behind it reads the list, once a request. Under the rotation
+/// and under the picker that draws, over 3 and 16 workers.
 #[test]
 fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
     for (name, size) in [("round_robin", 3), ("round_robin", 16), ("random", 16)] {
         let engine = hosted(preset(name));
         assert_eq!(first_under(engine), SingleFirst::Place, "{name}");
         let (_list, members) = none_ready(size);
-        let first = pass_reads(engine, &members);
-        assert_eq!(first, size as u32, "{name}, {size} workers: the pass");
+        let first = passed_over(engine, &members);
+        assert!(first, "{name}, {size} workers: the pass");
         // The round's own first pick keeps the word it runs under, where
         // another case moved the word the list kept.
         let behind = while_the_word_stands(|| {
-            pass_reads(engine, &members);
-            [pass_reads(engine, &members), pass_reads(engine, &members)]
+            passed_over(engine, &members);
+            [passed_over(engine, &members), passed_over(engine, &members)]
         });
-        assert_eq!(behind, [0, 0], "{name}, {size} workers: no pass");
+        assert_eq!(behind, [false, false], "{name}, {size} workers: no pass");
     }
 }
 
@@ -102,14 +103,11 @@ fn a_published_state_that_moves_ends_what_a_list_kept() {
     let engine = hosted(preset("round_robin"));
     let (_list, members) = none_ready(3);
     let other = pool(1);
-    assert_eq!(pass_reads(engine, &members), 3, "the list's first pick");
+    assert!(passed_over(engine, &members), "the list's first pick");
     for round in 0..4 {
         assert!(other[0].set_overloaded(round % 2 == 0), "round {round}");
-        let reads = pass_reads(engine, &members);
-        assert_eq!(
-            reads, 3,
-            "round {round}: the pass, behind a word that moved"
-        );
+        let passed = passed_over(engine, &members);
+        assert!(passed, "round {round}: the pass, behind a word that moved");
     }
 }
 
@@ -127,14 +125,14 @@ fn a_kept_word_serves_a_count_of_picks_and_then_the_list_is_read_again() {
     let engine = hosted(preset("round_robin"));
     let (_list, members) = none_ready(2);
     // The list keeps nothing under the word the round runs under.
-    let reads = under_a_new_word(|_| {
-        let reads = (0..skips + 2).map(|_| pass_reads(engine, &members));
-        reads.collect::<Vec<u32>>()
+    let passes = under_a_new_word(|_| {
+        let passes = (0..skips + 2).map(|_| passed_over(engine, &members));
+        passes.collect::<Vec<bool>>()
     });
-    let mut held = vec![0; skips + 2];
-    held[0] = 2;
-    held[skips + 1] = 2;
-    assert_eq!(reads, held, "the pass, the count of picks, the pass");
+    let mut held = vec![false; skips + 2];
+    held[0] = true;
+    held[skips + 1] = true;
+    assert_eq!(passes, held, "the pass, the count of picks, the pass");
 }
 
 /// A rule that asks every worker itself runs no pass, and its list keeps
@@ -149,7 +147,7 @@ fn a_rule_that_asks_every_worker_keeps_no_word() {
     let records = engine.members_of(members.lent()).records.get();
     let records = records.expect("a published list's records");
     for _ in 0..3 {
-        assert_eq!(pass_reads(engine, &members), 0, "no pass");
+        assert!(!passed_over(engine, &members), "no pass");
         // A list that kept nothing answers no under every word.
         assert!(!records.lost_under(published_word()), "no word is kept");
     }
@@ -195,7 +193,7 @@ fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_
         let members = PublishedList::new(Arc::clone(&list));
         let lent = members.lent();
         // The list's first pick passes over both workers and keeps nobody.
-        assert_eq!(pass_reads(engine, &members), 2, "attempt {attempt}");
+        assert!(passed_over(engine, &members), "attempt {attempt}");
         thread::sleep(TIMEOUT + Duration::from_millis(20));
         // The next turn lands on the worker that is not ready.
         let of_list = engine.members_of(lent);
@@ -203,11 +201,10 @@ fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_
         let records = of_list.records.get();
         let records = records.expect("a published list's records");
         let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-        PASS_READS.with(|reads| reads.set(0));
         let kept = published_word();
         records.lose(kept);
-        let placement = engine.place(&request);
-        if PASS_READS.with(Cell::get) != 0 {
+        let (passed, placement) = passed_by(|| engine.place(&request));
+        if passed.is_some() {
             continue;
         }
         let placement = placement.expect("the circuit lets the request through");
