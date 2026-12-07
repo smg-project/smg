@@ -22,6 +22,7 @@ use super::{
     *,
 };
 use crate::{
+    engine::view::Role,
     store::{Signals, WorkerFacts, WorkerStatus},
     worker_host::{KvTables, Members},
 };
@@ -1478,6 +1479,54 @@ fn a_told_next_life_over_a_draining_object_lays_the_status_its_row_tells() {
         }
     }
     assert_eq!((replaced, left_a_drain), (1, 0), "a registration's write");
+    drop(in_flight);
+    assert_eq!(after.load(), 0, "its end");
+}
+
+/// Another worker's next life, told a follower, turns pending ahead of its
+/// replacement. The follower's object stands ready, by its leader's
+/// connect signal, with a request in flight. The leader tells the key's
+/// next life as another worker, which starts pending. The registry tells
+/// the pending status first, on the object that stands, then one
+/// replacement, and no status behind it: the object the replacement tells
+/// reads pending. The request in flight counts on.
+#[test]
+fn a_told_next_life_of_another_worker_turns_pending_ahead_of_its_replacement() {
+    type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
+    let (leader, watching) = (Replica::new(), Replica::new());
+    let id = leader.upsert(facts(1, "gold")).expect("registered").id();
+    follow(&watching, &leader);
+    leader.objects.connect_row(&leader.store, id, 1);
+    assert!(hand(&watching, 1, told_status(&leader), None));
+    let registry = watching.objects.registry();
+    let before = registry.get_by_url(A).expect("an object");
+    assert_eq!(before.status(), ObjectStatus::Ready, "as its leader told");
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    let mut events = registry.subscribe_events();
+    // Another worker under the key: the role moved.
+    leader.upsert(WorkerFacts {
+        role: Role::Decode,
+        ..facts(2, "gold")
+    });
+    follow(&watching, &leader);
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!((after.status(), after.load()), (ObjectStatus::Pending, 1));
+    let mut told: Vec<Told> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => ("registered", None),
+            WorkerEvent::Removed { .. } => ("removed", None),
+            WorkerEvent::Replaced { .. } => ("replaced", None),
+            WorkerEvent::StatusChanged {
+                old_status,
+                new_status,
+                ..
+            } => ("status", Some((old_status, new_status))),
+        });
+    }
+    let turned = (ObjectStatus::Ready, ObjectStatus::Pending);
+    assert_eq!(told, [("status", Some(turned)), ("replaced", None)]);
     drop(in_flight);
     assert_eq!(after.load(), 0, "its end");
 }

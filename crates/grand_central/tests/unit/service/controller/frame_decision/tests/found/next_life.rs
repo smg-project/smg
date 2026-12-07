@@ -120,10 +120,11 @@ impl Bed {
 /// trial where that life turns ready. The breaker of the model's one
 /// worker opens, and the worker is answered to no frame. The registration
 /// starts another worker's next life, which the store's rule starts
-/// pending. So the registry tells one replacement, then the pending status
-/// the rule hands on, then the turn to ready of the door's connect signal.
-/// The next life's object took the breaker of the one that stood, and the
-/// turn to ready puts it on trial: it reads half open, and the worker is
+/// pending. So the registry tells the pending status first, on the object
+/// that stands, then one replacement, then the turn to ready of the door's
+/// connect signal: the object the replacement tells reads pending. The
+/// next life's object took the breaker of the one that stood, and the turn
+/// to ready puts it on trial: it reads half open, and the worker is
 /// answered again. One failure of the trial opens the breaker again.
 #[test]
 fn an_open_breaker_is_kept_and_goes_on_trial_behind_a_next_life() {
@@ -154,11 +155,11 @@ fn an_open_breaker_is_kept_and_goes_on_trial_behind_a_next_life() {
         .collect();
     let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
     let wanted: [Told; 3] = [
-        ("replaced", None),
         ("status", Some((ready, pending))),
+        ("replaced", None),
         ("status", Some((pending, ready))),
     ];
-    assert_eq!(told, wanted, "another worker's next life starts pending");
+    assert_eq!(told, wanted, "pending ahead of the replacement");
     let laid = bed.object("f0");
     assert!(!Arc::ptr_eq(&stood, &laid), "a new object stands");
     assert_eq!(

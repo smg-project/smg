@@ -1852,6 +1852,9 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 - A next life's circuit breaker passes on with the running state, where its settings are the same.
   A breaker that is open goes on trial when the next life turns ready.
 
+- A next life that starts pending turns pending ahead of the replacement, and its probes are counted anew.
+  Another worker's next life starts so, and one behind a drain.
+
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 
 - A watch tells every row, also one that names another gateway as the one that dials it.

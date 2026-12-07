@@ -177,9 +177,11 @@ enum OldLife {
     /// It stands until the registry's write lays the row's object in its
     /// place, with its running state. A key's next life is laid so, at a
     /// leader's write and at a follower's event: the requests that still
-    /// run on the address count on, and its breaker stands. So is a
-    /// watcher's snapshot: its host counts a request on its worker's
-    /// address by a guard, whatever id its controller gives the row.
+    /// run on the address count on, and its breaker stands. One that
+    /// starts pending starts its admission anew first
+    /// ([`Objects::start_anew`]). So is a watcher's snapshot laid: its
+    /// host counts a request on its worker's address by a guard, whatever
+    /// id its controller gives the row.
     HandsOn,
 }
 
@@ -1683,8 +1685,11 @@ impl<G: Generation> Objects<G> {
     /// then, the object is registered under a new id.
     ///
     /// The object a next life is laid in the place of hands it its status
-    /// with the running state. The writer lays the status the row tells
-    /// behind this put ([`Self::copy_status`]).
+    /// with the running state. So a next life that starts pending starts
+    /// its admission anew ahead of the registry's write
+    /// ([`Self::start_anew`]). The writer lays the status the row tells
+    /// behind this put once more ([`Self::copy_status`]), as the store's
+    /// word.
     ///
     /// A row holds one object. Where the row's own object stands under
     /// another URL, that one is dropped first too. A cut that names an id
@@ -1709,7 +1714,63 @@ impl<G: Generation> Objects<G> {
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        if old == OldLife::HandsOn {
+            self.start_anew(row, &object);
+        }
         self.put_beside(row, object, RowRemainder::of(row), old);
+    }
+
+    /// Start the admission of a key's next life anew on the object that
+    /// stands under its URL, ahead of the put that lays `object`, the next
+    /// life's, in that object's place. The registry's write hands `object`
+    /// the standing one's running state whole, its status and its probe
+    /// counts too. So where `object` was built pending, the status its row
+    /// starts in, the standing object's probes are counted anew and it
+    /// turns pending, under its mutation lock. The replacement the
+    /// registry tells then reads the status its row states, and the next
+    /// life is admitted by probes of its own. The requests that run on
+    /// the address and its breaker stand.
+    ///
+    /// The store's rule starts another worker's next life pending, and one
+    /// behind a drain. The same worker's next life starts in the status
+    /// that stood: where that is not pending nothing is written here, and
+    /// its counts stand, as under a row changed in place.
+    ///
+    /// A drain's mark is not written over: the registry's write clears it
+    /// where the row does not tell it, with no event. The store's table is
+    /// told nothing here: it holds the next life's row already. A row its
+    /// host does not dial lays no object, and nothing is written for it.
+    ///
+    /// The write and the registry's replacement are two holds of the
+    /// standing object's lock, and this write moves no revision. An
+    /// outcome of the old life's probe that lands between the two is
+    /// judged on the standing object: it turns that object ready again
+    /// only under a success threshold of one, since its probes were just
+    /// counted anew. The status copy behind the put ends that. From the
+    /// replacement on, the revision has moved and such an outcome is
+    /// stale.
+    fn start_anew(&self, row: &WorkerRow, object: &Arc<dyn Worker>) {
+        let pending = ObjectStatus::Pending;
+        if object.status() != pending || !self.dials_row(row.facts.reachable_from) {
+            return;
+        }
+        let Some(id) = self.registry.get_id_by_url(&row.facts.key) else {
+            return;
+        };
+        let Some(standing) = self.registry.get(&id) else {
+            return;
+        };
+        let anew = |stands: &Arc<dyn Worker>| {
+            if let Some(state) = stands.runtime_state() {
+                state.consecutive_failures_reset();
+                state.consecutive_successes_reset();
+                state.total_pending_probes_reset();
+            }
+            let marked = stands.status() == ObjectStatus::Draining;
+            ((), (!marked).then_some(pending))
+        };
+        self.registry
+            .apply_if_revision(&id, standing.revision(), anew);
     }
 
     /// [`Self::put`] with what the entry keeps beside the object handed

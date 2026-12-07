@@ -18,6 +18,7 @@ use super::{
     *,
 };
 use crate::{
+    engine::view::Role,
     service::replication::{Event, Log},
     store::{
         identity, HealthPolicy, Journal, LeadWord, MembershipChange, Registrant, WorkerFacts,
@@ -367,6 +368,71 @@ fn a_next_life_of_the_same_worker_keeps_its_status_and_no_status_is_told() {
         });
     }
     assert_eq!(told, ["replaced"]);
+}
+
+/// [`Leader`]'s key registered again as another worker: the role moved.
+/// The store's rule starts that next life pending.
+fn another_worker(leader: &Leader, failure: u32, success: u32) {
+    let another = WorkerFacts {
+        role: Role::Decode,
+        ..stated(2, "gold", failure, success)
+    };
+    let change = leader
+        .objects
+        .upsert(&leader.store, another, Registrant::Control);
+    assert!(matches!(change, Some(MembershipChange::Replaced { .. })));
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+}
+
+/// One probe of the object that stands under [`Leader`]'s address now,
+/// launched at that object's own revision and status.
+fn probe_now(leader: &Leader, passed: bool) -> ProbeAnswer {
+    let registry = leader.objects.registry().as_ref();
+    let laid = registry.get(&leader.id).expect("the address's object");
+    let (revision, launched) = (laid.revision(), laid.status());
+    HealthSink::probe_outcome(registry, &leader.id, passed, revision, launched)
+}
+
+/// Another worker's next life starts its admission anew. A worker turns
+/// ready at its second passing probe, and two more are counted while it
+/// stands ready. Its key's next life is another worker, which starts
+/// pending. A probe launched at the old life is judged stale: the
+/// replacement moved the revision. The next life's first passing probe
+/// leaves it pending, and its second readies it: the passes counted for
+/// the life before it are not its own.
+#[test]
+fn another_workers_next_life_counts_its_probes_anew() {
+    let leader = Leader::with(3, 2);
+    for _ in 0..4 {
+        leader.probe(true);
+    }
+    assert_eq!(leader.statuses().1, Some(ObjectStatus::Ready));
+    another_worker(&leader, 3, 2);
+    assert_eq!(leader.probe(true), ProbeAnswer::Stale, "of the old life");
+    let pending = ObjectStatus::Pending;
+    assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
+    let readied = ProbeAnswer::Moved {
+        old: pending,
+        new: ObjectStatus::Ready,
+    };
+    assert_eq!(probe_now(&leader, true), readied);
+}
+
+/// A next life behind a life that spent its pending probes starts that
+/// budget anew. Under a failure threshold of one a pending worker fails at
+/// its tenth probe. Its key's next life is another worker, which starts
+/// pending: its first failed probe leaves it pending, where the spent
+/// budget of the life before it would fail it at once.
+#[test]
+fn a_next_life_behind_a_spent_budget_of_pending_probes_starts_it_anew() {
+    let leader = Leader::with(1, 2);
+    for _ in 0..10 {
+        leader.probe(false);
+    }
+    assert_eq!(leader.statuses().1, Some(ObjectStatus::Failed));
+    another_worker(&leader, 1, 2);
+    let stood = ProbeAnswer::Stood(ObjectStatus::Pending);
+    assert_eq!(probe_now(&leader, false), stood);
 }
 
 /// Since when the status of [`Leader`]'s object has stood, as a
