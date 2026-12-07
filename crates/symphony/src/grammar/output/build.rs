@@ -122,14 +122,14 @@ impl Parts {
 
 /// A part of a value's schema as it is written: without its annotations and the patterns
 /// xgrammar does not compile; its length; and the definitions it refers to.
-struct Part {
+pub(super) struct Part {
     schema: Value,
     len: usize,
     refs: Refs,
 }
 
 impl Part {
-    fn of(schema: Value) -> Self {
+    pub(super) fn of(schema: Value) -> Self {
         let mut schema = without_annotations(&schema);
         values::drop_uncompiled_patterns(&mut schema);
         let refs = Refs::of(&schema);
@@ -190,7 +190,7 @@ fn definition(pointer: &str) -> Option<(usize, String)> {
 
 /// A tool's groups of definitions, in [`DEFINITIONS`]' order: each definition of a group that
 /// maps names to schemas is a part; any other group is written whole.
-struct Definitions {
+pub(super) struct Definitions {
     groups: Vec<(usize, Group)>,
 }
 
@@ -208,9 +208,6 @@ thread_local! {
     static NAMES_READ: Cell<usize> = const { Cell::new(0) };
     /// The values whose schema a [`Length`] measured on this thread.
     static VALUES_MEASURED: Cell<usize> = const { Cell::new(0) };
-    /// The indices of named definitions [`Definitions::reached`] read on this thread for its
-    /// answers.
-    static DEFINITIONS_READ: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The names this thread read so far to find a definition.
@@ -225,14 +222,8 @@ pub(super) fn values_measured() -> usize {
     VALUES_MEASURED.with(Cell::get)
 }
 
-/// The indices of named definitions this thread read so far for the definitions values reach.
-#[cfg(test)]
-pub(super) fn definitions_read() -> usize {
-    DEFINITIONS_READ.with(Cell::get)
-}
-
 impl Definitions {
-    fn of(root: &Value) -> Self {
+    pub(super) fn of(root: &Value) -> Self {
         let groups = DEFINITIONS
             .iter()
             .enumerate()
@@ -259,7 +250,7 @@ impl Definitions {
     /// the named ones in the group's order (all of them where a reference may reach any). Only
     /// the definitions reached are marked and read, so a value that reaches few of a group's
     /// definitions reads few of them.
-    fn reached(&self, own: &Part) -> Vec<Vec<usize>> {
+    pub(super) fn reached(&self, own: &Part) -> Vec<Vec<usize>> {
         let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.groups.len()];
         let mut any = own.refs.any;
         let mut todo: Vec<&(usize, String)> = own.refs.to.iter().collect();
@@ -291,15 +282,10 @@ impl Definitions {
         self.groups
             .iter()
             .zip(seen)
-            .map(|((_, group), seen)| {
-                let reached: Vec<usize> = match group {
-                    Group::Named(named, _) if any => (0..named.len()).collect(),
-                    Group::Named(..) => seen.into_iter().collect(),
-                    Group::Whole(_) => Vec::new(),
-                };
-                #[cfg(test)]
-                DEFINITIONS_READ.with(|read| read.set(read.get() + reached.len()));
-                reached
+            .map(|((_, group), seen)| match group {
+                Group::Named(named, _) if any => (0..named.len()).collect(),
+                Group::Named(..) => seen.into_iter().collect(),
+                Group::Whole(_) => Vec::new(),
             })
             .collect()
     }
