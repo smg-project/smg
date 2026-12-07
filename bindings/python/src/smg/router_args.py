@@ -524,6 +524,9 @@ class RouterArgs:
     jwt_role_mapping: dict[str, str] = dataclasses.field(default_factory=dict)
     kv_connector_annotation: str = "smg.ai/kv-connector"
     kv_engine_id_annotation: str = "smg.ai/kv-engine-id"
+    # Admit shared external/remote KV cache events into the prefix index
+    kv_events_external_tier: bool = False
+    kv_index_external_max_blocks: int = 262_144
     least_load_default_throughput: float = 2000.0
     least_load_kv_pressure_weight: float = 0.15
     least_load_mean_prefill_tokens: int = 1024
@@ -1050,6 +1053,25 @@ class RouterArgs:
             type=int,
             default=RouterArgs.worker_startup_check_interval,
             help="Interval in seconds between checks for worker startup",
+        )
+        worker_group.add_argument(
+            f"--{prefix}kv-events-external-tier",
+            action="store_true",
+            default=RouterArgs.kv_events_external_tier,
+            help=(
+                "Admit KvCacheTier::External (cache_level >= 3) and"
+                " KvCacheLocality::Remote KV cache events into a bounded shared"
+                " external-tier prefix lane per model (off by default)"
+            ),
+        )
+        worker_group.add_argument(
+            f"--{prefix}kv-index-external-max-blocks",
+            type=_positive_int,
+            default=RouterArgs.kv_index_external_max_blocks,
+            help=(
+                "Maximum distinct blocks retained per model in the shared external-tier"
+                " KV index lane before deterministic LRU eviction"
+            ),
         )
 
         # Routing policy configuration

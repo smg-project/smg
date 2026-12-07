@@ -237,6 +237,16 @@ impl PrefillLoadGuard {
         }
     }
 
+    pub(crate) fn reads_cached(&self) -> bool {
+        match self {
+            Self::Admission { _reservation } => _reservation
+                .load_guard
+                .as_ref()
+                .is_some_and(RequestEnd::reads_cached_of),
+            Self::Unbounded { _guard } => RequestEnd::reads_cached_of(_guard),
+        }
+    }
+
     /// Acquire another guard for the same request.
     ///
     /// This is explicit instead of `Clone` because the unbounded variant

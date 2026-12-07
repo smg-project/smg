@@ -61,6 +61,9 @@
 pub(crate) mod attempt_ledger;
 pub mod body_policy;
 pub(crate) mod decisions;
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/external_invalidation_tests.rs"]
+mod external_invalidation_tests;
 pub use smg_external_router::header_utils;
 pub(crate) mod kv_transfer;
 pub use smg_external_router::{mcp_utils, openai_bridge};

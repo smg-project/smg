@@ -95,14 +95,19 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
     while let Some(response) = stream.next_item().await {
         // A prefill side the engine retires with its rendezvous verdict is
         // counted under the rendezvous family before the failure propagates.
-        let response = response.inspect_err(|status| {
-            account_pd_side_failure(metrics_labels::WORKER_PREFILL, status);
-            if reader.samples(status) {
-                for guard in guards.iter().flatten() {
-                    tell_prefill_failure(guard, status);
+        let response = match response {
+            Ok(response) => response,
+            Err(status) => {
+                account_pd_side_failure(metrics_labels::WORKER_PREFILL, &status);
+                if reader.samples(&status) {
+                    for guard in guards.iter().flatten() {
+                        tell_prefill_failure(guard, &status);
+                    }
                 }
+                stream.release_prefill_end();
+                return Err(status);
             }
-        })?;
+        };
         if let ProtoResponseVariant::Complete(complete) = response.into_response() {
             // Fan-out responses are restamped with their dispatch positions.
             // For a single dispatch, preserve the collector's existing guard
@@ -127,6 +132,7 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
             }
         }
     }
+    stream.release_prefill_end();
     Ok(cached_tokens)
 }
 

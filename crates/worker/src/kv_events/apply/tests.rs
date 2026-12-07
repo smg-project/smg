@@ -1575,3 +1575,690 @@ fn an_emptied_index_hands_its_view_to_a_state_that_holds_one() {
         "no view of another worker is made"
     );
 }
+
+#[derive(Default)]
+struct ExternalMockState {
+    live: HashMap<SequenceHash, ContentHash>,
+    store_calls: Vec<(Option<SequenceHash>, usize)>,
+    removals: Vec<SequenceHash>,
+}
+
+struct ExternalMockIndex {
+    inner: KvIndex,
+    indexes_external: bool,
+    cap_per_store: Option<usize>,
+    external: std::sync::Mutex<ExternalMockState>,
+}
+
+impl ExternalMockIndex {
+    fn new(indexes_external: bool) -> Self {
+        Self {
+            inner: KvIndex::chain(),
+            indexes_external,
+            cap_per_store: None,
+            external: std::sync::Mutex::new(ExternalMockState::default()),
+        }
+    }
+
+    fn with_cap(mut self, cap_per_store: usize) -> Self {
+        self.cap_per_store = Some(cap_per_store);
+        self
+    }
+
+    fn intern_worker(&self, url: &str) -> Result<u32, WorkerIdExhausted> {
+        self.inner.intern_worker(url)
+    }
+
+    fn external_live_count(&self) -> usize {
+        self.external.lock().unwrap().live.len()
+    }
+
+    fn external_contains(&self, seq: i64) -> bool {
+        self.external
+            .lock()
+            .unwrap()
+            .live
+            .contains_key(&SequenceHash::from(seq))
+    }
+
+    fn external_content(&self, seq: i64) -> Option<ContentHash> {
+        self.external
+            .lock()
+            .unwrap()
+            .live
+            .get(&SequenceHash::from(seq))
+            .copied()
+    }
+}
+
+impl BlockIndex for ExternalMockIndex {
+    type Held = ChainBlockMap;
+
+    fn apply_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        self.inner.apply_stored(worker, blocks, parent, held)
+    }
+
+    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+        self.inner.apply_removed(worker, hashes, held);
+    }
+
+    fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+        self.inner.apply_cleared(worker, held);
+    }
+
+    fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+        BlockIndex::groups(&self.inner, worker)
+    }
+
+    fn indexes_external(&self) -> bool {
+        self.indexes_external
+    }
+
+    fn apply_external_stored(
+        &self,
+        _worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &ChainBlockMap,
+    ) -> Result<usize, ApplyError> {
+        let mut state = self.external.lock().unwrap();
+        state.store_calls.push((parent, blocks.len()));
+        if let Some(parent_hash) = parent {
+            if !state.live.contains_key(&parent_hash) && !held.contains_key(parent_hash) {
+                return Err(if state.live.is_empty() && held.is_empty() {
+                    ApplyError::WorkerNotTracked
+                } else {
+                    ApplyError::ParentBlockNotFound
+                });
+            }
+        }
+        let placed = self
+            .cap_per_store
+            .map_or(blocks.len(), |cap| blocks.len().min(cap));
+        for block in blocks.iter().take(placed) {
+            state.live.insert(block.seq_hash, block.content_hash);
+        }
+        if placed < blocks.len() {
+            return Err(ApplyError::ArenaCapReached { placed });
+        }
+        Ok(placed)
+    }
+
+    fn apply_external_removed(&self, _worker: u32, hashes: &[SequenceHash]) {
+        let mut state = self.external.lock().unwrap();
+        for &hash in hashes {
+            state.live.remove(&hash);
+            state.removals.push(hash);
+        }
+    }
+}
+
+#[test]
+fn external_and_remote_events_are_dropped_when_external_indexing_is_off() {
+    let indexer = ExternalMockIndex::new(false);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut ext_tier = stored_event(1, &TOKENS);
+    ext_tier.tier = Some(KvCacheTier::External as i32);
+
+    let mut level3 = stored_event(2, &SECOND);
+    level3.blocks[0].cache_level = Some(3);
+
+    let mut remote_store = stored_event(3, &THIRD);
+    remote_store.locality = Some(KvCacheLocality::Remote as i32);
+
+    let mut ext_removed = removed_event(1);
+    ext_removed.tier = Some(KvCacheTier::External as i32);
+
+    let mut remote_removed = removed_event(3);
+    remote_removed.locality = Some(KvCacheLocality::Remote as i32);
+
+    apply_events(
+        &[
+            store_event(ext_tier),
+            store_event(level3),
+            store_event(remote_store),
+            remove_event(ext_removed),
+            remove_event(remote_removed),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.inner.current_size(), 0);
+    assert_eq!(indexer.external_live_count(), 0);
+    assert_eq!(wb.counters.untracked_tier, 3);
+    assert_eq!(wb.counters.remote, 2);
+    assert_eq!(wb.counters.external_stored_blocks, 0);
+    assert_eq!(wb.counters.external_removed_blocks, 0);
+}
+
+#[test]
+fn opt_in_external_indexing_admits_external_level3_and_remote_while_skipping_disk_and_foreign() {
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut ext_tier = stored_event(1, &TOKENS);
+    ext_tier.tier = Some(KvCacheTier::External as i32);
+
+    let mut level3 = stored_event(2, &SECOND);
+    level3.blocks[0].cache_level = Some(3);
+    level3.parent_block_hash = Some(1);
+
+    let mut remote_store = stored_event(3, &THIRD);
+    remote_store.locality = Some(KvCacheLocality::Remote as i32);
+
+    // Local Disk remains untracked; Remote + Disk remains skipped as remote; kvcr remains foreign.
+    let mut local_disk = stored_event(4, &TOKENS);
+    local_disk.tier = Some(KvCacheTier::Disk as i32);
+
+    let mut remote_disk = stored_event(5, &TOKENS);
+    remote_disk.tier = Some(KvCacheTier::Disk as i32);
+    remote_disk.locality = Some(KvCacheLocality::Remote as i32);
+
+    let mut foreign_ext = stored_event(6, &TOKENS);
+    foreign_ext.tier = Some(KvCacheTier::External as i32);
+    foreign_ext.ownership = Some("kvcr".to_string());
+
+    let mut foreign_ext_rm = removed_event(1);
+    foreign_ext_rm.tier = Some(KvCacheTier::External as i32);
+    foreign_ext_rm.ownership = Some("kvcr".to_string());
+
+    apply_events(
+        &[
+            store_event(ext_tier),
+            store_event(level3),
+            store_event(remote_store),
+            store_event(local_disk),
+            store_event(remote_disk),
+            store_event(foreign_ext),
+            remove_event(foreign_ext_rm),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.inner.current_size(), 0);
+    assert_eq!(indexer.external_live_count(), 3);
+    assert!(indexer.external_contains(1));
+    assert!(indexer.external_contains(2));
+    assert!(indexer.external_contains(3));
+    assert_eq!(wb.counters.external_stored_blocks, 3);
+    assert_eq!(wb.counters.untracked_tier, 1);
+    assert_eq!(wb.counters.remote, 1);
+    assert_eq!(wb.counters.foreign_owner, 2);
+    assert!(wb.copies.is_empty());
+
+    let mut rm_ext = removed_event(1);
+    rm_ext.tier = Some(KvCacheTier::External as i32);
+    let mut rm_level3 = removed_event(2);
+    rm_level3.cache_level = Some(3);
+    let mut rm_remote = removed_event(3);
+    rm_remote.locality = Some(KvCacheLocality::Remote as i32);
+
+    apply_events(
+        &[
+            remove_event(rm_ext),
+            remove_event(rm_level3),
+            remove_event(rm_remote),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.external_live_count(), 0);
+    assert_eq!(wb.counters.external_removed_blocks, 3);
+}
+
+#[test]
+fn external_stores_honor_namespace_seeding_and_chain_through_local_held_blocks() {
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    // Local Device block 10 with LoRA + cache_salt.
+    let mut local_stored = stored_event(10, &TOKENS);
+    local_stored.lora_name = Some("adapter-a".to_string());
+    local_stored.cache_salt = Some("tenant-x".to_string());
+
+    // Decode offload to external tier chained onto local Device block 10.
+    let mut ext_child = stored_event(11, &SECOND);
+    ext_child.parent_block_hash = Some(10);
+    ext_child.tier = Some(KvCacheTier::External as i32);
+    ext_child.lora_name = Some("adapter-a".to_string());
+    ext_child.cache_salt = Some("tenant-x".to_string());
+
+    apply_events(
+        &[store_event(local_stored), store_event(ext_child)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert_eq!(indexer.external_live_count(), 1);
+    assert_eq!(wb.counters.external_parentless_stores, 0);
+
+    let expected_hashes = namespaced_request_content_hashes(
+        &[10, 20, 30, 40, 50, 60, 70, 80],
+        4,
+        Some("adapter-a"),
+        Some("tenant-x"),
+    );
+    assert_eq!(indexer.external_content(11), Some(expected_hashes[1]));
+
+    let plain_hashes = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
+    assert_ne!(indexer.external_content(11), Some(plain_hashes[1]));
+}
+
+#[test]
+fn external_parentless_fallback_and_arena_cap_reached_are_accounted_accurately() {
+    let indexer = ExternalMockIndex::new(true).with_cap(2);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    // 3 blocks with an unknown seeded parent (e.g. engine root sentinel):
+    // fails with WorkerNotTracked -> retries with parent = None -> hits cap at 2 placed.
+    let mut stored = KvBlocksStored {
+        blocks: vec![block(100, &TOKENS), block(101, &SECOND), block(102, &THIRD)],
+        parent_block_hash: Some(999_999),
+        tier: Some(KvCacheTier::External as i32),
+        ..Default::default()
+    };
+    apply_event(&store_event(stored.clone()), w1, &indexer, &mut wb);
+
+    assert_eq!(indexer.external_live_count(), 2);
+    assert_eq!(wb.counters.external_parentless_stores, 1);
+    assert_eq!(wb.counters.external_parentless_blocks, 3);
+    assert_eq!(wb.counters.external_stored_blocks, 2);
+    assert_eq!(wb.counters.external_cap_refused_stores, 1);
+    assert_eq!(wb.counters.external_cap_refused_blocks, 1);
+    assert_eq!(wb.counters.cap_refused_stores, 0);
+    assert_eq!(wb.counters.cap_refused_blocks, 0);
+    assert_eq!(wb.counters.parentless_stores, 0);
+
+    // Direct cap refusal (valid parent 101, 3 blocks -> 2 placed, 1 refused).
+    stored.parent_block_hash = Some(101);
+    stored.blocks = vec![block(103, &TOKENS), block(104, &SECOND), block(105, &THIRD)];
+    apply_event(&store_event(stored), w1, &indexer, &mut wb);
+
+    assert_eq!(indexer.external_live_count(), 4);
+    assert_eq!(wb.counters.external_parentless_stores, 1);
+    assert_eq!(wb.counters.external_stored_blocks, 4);
+    assert_eq!(wb.counters.external_cap_refused_stores, 2);
+    assert_eq!(wb.counters.external_cap_refused_blocks, 2);
+    assert_eq!(wb.counters.cap_refused_stores, 0);
+    assert_eq!(wb.counters.cap_refused_blocks, 0);
+}
+
+#[test]
+fn external_non_main_hybrid_groups_are_skipped_without_mutating_worker_groups() {
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    // Window-only local signal on group 0, followed by an external main store:
+    // show_batch must ignore the external main store so it does not trigger main_group_shown.
+    let mut ext_main = stored_event(2, &SECOND);
+    ext_main.tier = Some(KvCacheTier::External as i32);
+    ext_main.group_idx = Some(1);
+    ext_main.kv_cache_spec_kind = Some("full_attention".to_string());
+
+    let mut ext_window = stored_event(3, &THIRD);
+    ext_window.tier = Some(KvCacheTier::External as i32);
+    ext_window.group_idx = Some(2);
+    ext_window.kv_cache_spec_kind = Some("sliding_window".to_string());
+
+    let mut ext_mamba = stored_event(4, &TOKENS);
+    ext_mamba.locality = Some(KvCacheLocality::Remote as i32);
+    ext_mamba.group_idx = Some(3);
+    ext_mamba.kv_cache_spec_kind = Some("mamba".to_string());
+
+    apply_events(
+        &[
+            window_only_store(0, 1, None, &TOKENS),
+            store_event(ext_main),
+            store_event(ext_window),
+            store_event(ext_mamba),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert!(!wb.shown.main_shown);
+    assert!(wb.groups.is_none());
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert_eq!(wb.counters.main_signal_dropped, 0);
+    assert_eq!(wb.counters.external_stored_blocks, 1);
+    assert_eq!(wb.counters.external_non_main_skipped, 2);
+
+    // Now learn local main group (group 1) + local non-main group (group 2):
+    // a kind-less external removal naming group 2 is skipped, while group 1 is admitted.
+    let mut local_main = stored_event(10, &TOKENS);
+    local_main.group_idx = Some(1);
+    local_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    let local_group = group_store(2, Some("sliding_window"), Some(64), &[10]);
+
+    let mut ext_rm_non_main = removed_event(2);
+    ext_rm_non_main.tier = Some(KvCacheTier::External as i32);
+    ext_rm_non_main.group_idx = Some(2);
+
+    let mut ext_rm_main = removed_event(2);
+    ext_rm_main.tier = Some(KvCacheTier::External as i32);
+    ext_rm_main.group_idx = Some(1);
+
+    apply_events(
+        &[
+            store_event(local_main),
+            local_group,
+            remove_event(ext_rm_non_main),
+            remove_event(ext_rm_main),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(wb.counters.external_non_main_skipped, 3);
+    assert_eq!(wb.counters.external_removed_blocks, 1);
+    assert_eq!(indexer.external_live_count(), 0);
+}
+
+#[test]
+fn local_kv_cache_cleared_preserves_external_blocks_and_isolates_copies() {
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut ext_store = stored_event(1, &TOKENS);
+    ext_store.tier = Some(KvCacheTier::External as i32);
+
+    apply_events(
+        &[
+            store_event(stored_event(1, &TOKENS)),
+            store_event(ext_store),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(
+        wb.copies.is_empty(),
+        "external store does not open local copies"
+    );
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert_eq!(indexer.external_live_count(), 1);
+
+    let cleared = KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+    apply_event(&cleared, w1, &indexer, &mut wb);
+
+    assert_eq!(indexer.inner.current_size(), 0);
+    assert_eq!(
+        indexer.external_live_count(),
+        1,
+        "local worker clear must not wipe shared external blocks"
+    );
+    assert!(indexer.external_contains(1));
+}
+
+#[test]
+fn apply_counted_and_chain_stats_emit_external_metrics() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::writers::{describe_series, KvIndexChainStats};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        describe_series();
+
+        let indexer_on = ExternalMockIndex::new(true);
+        let w1 = indexer_on.intern_worker("http://w1:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+
+        let mut ext_store = stored_event(1, &TOKENS);
+        ext_store.tier = Some(KvCacheTier::External as i32);
+        let mut ext_rm = removed_event(1);
+        ext_rm.tier = Some(KvCacheTier::External as i32);
+
+        let batch = KvEventBatch {
+            events: vec![store_event(ext_store), remove_event(ext_rm)],
+            ..Default::default()
+        };
+        apply_counted(
+            &batch,
+            "grpc://w1",
+            w1,
+            &indexer_on,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+
+        let batch_tokenless = KvEventBatch {
+            events: vec![store_event(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: 99,
+                    token_ids: Vec::new(),
+                    ..KvBlock::default()
+                }],
+                tier: Some(KvCacheTier::External as i32),
+                ..KvBlocksStored::default()
+            })],
+            ..Default::default()
+        };
+        apply_counted(
+            &batch_tokenless,
+            "grpc://w1",
+            w1,
+            &indexer_on,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+
+        let mut ext_parentless = stored_event(10, &SECOND);
+        ext_parentless.tier = Some(KvCacheTier::External as i32);
+        ext_parentless.parent_block_hash = Some(999_999);
+        let batch_parentless = KvEventBatch {
+            events: vec![store_event(ext_parentless)],
+            ..Default::default()
+        };
+        apply_counted(
+            &batch_parentless,
+            "grpc://w1",
+            w1,
+            &indexer_on,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+
+        // When OFF, external blocks and external diagnostics are not recorded.
+        let indexer_off = ExternalMockIndex::new(false);
+        let w2 = indexer_off.intern_worker("http://w2:8000").unwrap();
+        let mut wb2 = WorkerIndexState::default();
+        let mut ext_store_off = stored_event(2, &TOKENS);
+        ext_store_off.tier = Some(KvCacheTier::External as i32);
+        let batch_off = KvEventBatch {
+            events: vec![store_event(ext_store_off)],
+            ..Default::default()
+        };
+        apply_counted(
+            &batch_off,
+            "grpc://w2",
+            w2,
+            &indexer_off,
+            &mut wb2,
+            "stored",
+            "applied",
+        );
+
+        Metrics::set_kv_index_chain_stats(
+            "llama",
+            &KvIndexChainStats {
+                external_blocks_live: 12,
+                external_evictions: 3,
+                external_invalidations: 2,
+                ..KvIndexChainStats::default()
+            },
+        );
+    });
+
+    let rendered = handle.render();
+    for expected in [
+        "smg_kv_event_external_blocks_total{worker=\"grpc://w1\",op=\"stored\"} 2",
+        "smg_kv_event_external_blocks_total{worker=\"grpc://w1\",op=\"removed\"} 1",
+        "smg_kv_event_external_parentless_stores_total{worker=\"grpc://w1\"} 1",
+        "smg_kv_event_external_parentless_blocks_total{worker=\"grpc://w1\"} 1",
+        "smg_kv_event_external_not_indexed_total{worker=\"grpc://w1\",reason=\"tokenless\"} 1",
+        "smg_kv_event_external_not_indexed_blocks_total{worker=\"grpc://w1\",reason=\"tokenless\"} 1",
+        "smg_kv_index_external_blocks{model=\"llama\"} 12",
+        "smg_kv_index_external_evictions{model=\"llama\"} 3",
+        "smg_kv_index_external_invalidations{model=\"llama\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("reason=\"parentless\""),
+        "external parentless retries must not emit under smg_kv_event_external_not_indexed_*:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("smg_kv_event_blocks_total{worker=\"grpc://w1\""),
+        "external events must not double-count into smg_kv_event_blocks_total:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("smg_kv_event_external_blocks_total{worker=\"grpc://w2\""),
+        "default-off must not emit external block metrics:\n{rendered}"
+    );
+}
+
+#[test]
+fn external_stores_enforce_sub_block_and_tokenless_guards_without_poisoning_local_record() {
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    // Wide external super-block (64) must not poison local block_of_record (0).
+    let ext_tokens: Vec<u32> = (0..64).collect();
+    let mut wide_ext = stored_width(1, 64, &ext_tokens, None);
+    wide_ext.tier = Some(KvCacheTier::External as i32);
+    apply_event(&store_event(wide_ext), w1, &indexer, &mut wb);
+    assert_eq!(indexer.external_live_count(), 1);
+    assert_eq!(wb.external_block_of_record, 64);
+    assert_eq!(wb.block_of_record, 0);
+
+    // Subsequent narrower local Device store (16) is admitted without sub_block rejection.
+    let local_tokens: Vec<u32> = (0..16).collect();
+    let local_device = stored_width(10, 16, &local_tokens, None);
+    apply_event(&store_event(local_device), w1, &indexer, &mut wb);
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert_eq!(wb.block_of_record, 16);
+    assert_eq!(wb.counters.sub_block_stores, 0);
+
+    // Narrower external store (4 < 64) is dropped under external_sub_block_* counters.
+    let mut sub = stored_width(2, 4, &TOKENS, Some(1));
+    sub.tier = Some(KvCacheTier::External as i32);
+    apply_event(&store_event(sub), w1, &indexer, &mut wb);
+    assert_eq!(indexer.external_live_count(), 1);
+    assert_eq!(wb.counters.external_sub_block_stores, 1);
+    assert_eq!(wb.counters.external_sub_block_blocks, 1);
+    assert_eq!(wb.counters.sub_block_stores, 0);
+    assert_eq!(wb.counters.sub_block_blocks, 0);
+
+    // Tokenless external store is counted under external_tokenless_stores alone.
+    let mut bare = stored_width(3, 64, &[], Some(1));
+    bare.tier = Some(KvCacheTier::External as i32);
+    apply_event(&store_event(bare), w1, &indexer, &mut wb);
+    assert_eq!(indexer.external_live_count(), 1);
+    assert_eq!(wb.counters.external_tokenless_stores, 1);
+    assert_eq!(wb.counters.tokenless_stores, 0);
+}
+
+#[test]
+fn negative_cache_level_is_rejected_and_unknown_tier_falls_back_to_cache_level() {
+    assert!(!is_external_event(None, Some(-1), None));
+    assert!(!is_external_event(
+        None,
+        Some(-1),
+        Some(KvCacheLocality::Remote as i32)
+    ));
+    assert!(!is_external_event(Some(99), Some(-1), None));
+    assert!(!is_external_event(
+        Some(99),
+        Some(-1),
+        Some(KvCacheLocality::Remote as i32)
+    ));
+    assert!(!is_external_event(Some(99), Some(2), None));
+    assert!(!is_external_event(
+        Some(99),
+        Some(2),
+        Some(KvCacheLocality::Remote as i32)
+    ));
+    assert!(!is_external_event(Some(99), None, None));
+    assert!(is_external_event(
+        Some(99),
+        None,
+        Some(KvCacheLocality::Remote as i32)
+    ));
+    assert_eq!(indexed_tier(None, Some(-1)), None);
+    assert_eq!(indexed_tier(Some(99), Some(1)), Some(IndexedTier::Host));
+    assert_eq!(indexed_tier(Some(99), Some(2)), None);
+    assert_eq!(indexed_tier(Some(99), None), Some(IndexedTier::Device));
+
+    let indexer = ExternalMockIndex::new(true);
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let mut neg_local = stored_event(1, &TOKENS);
+    neg_local.blocks[0].cache_level = Some(-1);
+    let mut neg_remote = stored_event(2, &TOKENS);
+    neg_remote.blocks[0].cache_level = Some(-1);
+    neg_remote.locality = Some(KvCacheLocality::Remote as i32);
+
+    let mut unk_disk_remote = stored_event(3, &TOKENS);
+    unk_disk_remote.tier = Some(99);
+    unk_disk_remote.blocks[0].cache_level = Some(2);
+    unk_disk_remote.locality = Some(KvCacheLocality::Remote as i32);
+
+    let mut unk_host = stored_event(4, &TOKENS);
+    unk_host.tier = Some(99);
+    unk_host.blocks[0].cache_level = Some(1);
+
+    apply_events(
+        &[
+            store_event(neg_local),
+            store_event(neg_remote),
+            store_event(unk_disk_remote),
+            store_event(unk_host),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.external_live_count(), 0);
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert_eq!(wb.counters.external_stored_blocks, 0);
+    assert_eq!(wb.counters.untracked_tier, 1);
+    assert_eq!(wb.counters.remote, 2);
+}

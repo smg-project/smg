@@ -951,24 +951,24 @@ impl ReportedStream {
         let mut end = counted.handle;
         let shared = self.among.take();
         if failure.is_none() {
-            // The cached part is a part of the prompt this end states: it
-            // is held to that prompt, so an end that states no prompt
-            // states none of it. A part of zero is stated by no call:
-            // nobody stated one.
+            // Proto3 `uint32 cached_tokens` cannot distinguish explicit 0 from omitted
+            // (MLX, TokenSpeed, older servers), so gRPC notes only positive counts.
             let cached = counted.tokens_cached.min(counted.tokens_in);
-            match &shared {
-                Some(shared) => {
-                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
-                    if cached != 0 {
+            if cached != 0 {
+                match &shared {
+                    Some(shared) => {
                         shared.add_cached_tokens(cached);
+                        shared.note_cached_tokens(cached);
                     }
-                }
-                None => {
-                    end.add_tokens(counted.tokens_in, counted.tokens_out);
-                    if cached != 0 {
+                    None => {
                         end.add_cached_tokens(cached);
+                        end.note_cached_tokens(cached);
                     }
                 }
+            }
+            match &shared {
+                Some(shared) => shared.add_tokens(counted.tokens_in, counted.tokens_out),
+                None => end.add_tokens(counted.tokens_in, counted.tokens_out),
             }
         }
         if let Some(shared) = shared {
@@ -989,13 +989,18 @@ impl ReportedStream {
     /// side counts the frame's two counts and none of its cached count.
     #[inline(never)]
     fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
-        if self.end.side != Side::Prefill {
-            self.end.count(prompt, output);
-        } else if cached > self.end.tokens_cached {
-            self.end.tokens_cached = cached;
-            if let Some(noted) = &self.noted {
-                noted.store(cached, Ordering::Relaxed);
+        if self.end.side == Side::Prefill {
+            if cached != 0 {
+                self.end.handle.note_cached_tokens(cached);
             }
+            if cached > self.end.tokens_cached {
+                self.end.tokens_cached = cached;
+                if let Some(noted) = &self.noted {
+                    noted.store(cached, Ordering::Relaxed);
+                }
+            }
+        } else {
+            self.end.count(prompt, output);
         }
     }
 
@@ -1010,10 +1015,14 @@ impl ReportedStream {
     #[inline(never)]
     fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
         if self.end.side == Side::Prefill {
+            let _ = std::mem::take(&mut self.end.handle);
             return;
         }
         if let Some(noted) = &self.noted {
-            self.end.tokens_cached = noted.load(Ordering::Relaxed);
+            let value = noted.load(Ordering::Relaxed);
+            if value != 0 {
+                self.end.tokens_cached = value;
+            }
         }
         self.tell(failure);
     }
@@ -1173,6 +1182,12 @@ impl PrefillCachedTokens {
     /// recorded.
     fn greatest(&self) -> u32 {
         self.by_index.values().copied().max().unwrap_or(0)
+    }
+
+    /// The minimum cache hit across prefill completions, or `None` when none
+    /// was recorded. Used for passive external-tier invalidation.
+    pub(crate) fn least(&self) -> Option<u32> {
+        self.by_index.values().copied().min()
     }
 }
 
@@ -1671,36 +1686,59 @@ impl ProtoStream {
         }
     }
 
-    /// [`Self::report_through`] for a pair's two streams: `end` is the
-    /// handle on its decode's end. An empty handle leaves both streams as
-    /// they are, behind the one test a single stream pays. The decode side
-    /// tells the end, as a single stream does. The prefill side notes the
-    /// pair's cached part and nothing else: it is the side that read the
-    /// prompt against its cache, and the decode's engine counts the prefix
-    /// it was handed as cached ([`PrefillCachedTokens`]).
+    /// [`Self::report_through`] for a pair's two streams (test helper without a
+    /// separate `prefill_end` handle).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn report_pair_through(prefill: &mut Self, decode: &mut Self, end: RequestEnd) {
-        if !end.is_empty() {
-            Self::put_pair_layers(prefill, decode, end, None);
+        Self::report_pair_through_with_prefill(prefill, decode, end, RequestEnd::default());
+    }
+
+    /// [`Self::report_through`] for a pair's two streams: `end` is the
+    /// handle on its decode's end, and `prefill_end` notes the prefill stream's
+    /// backend `cached_tokens` observation directly onto the prefill side's
+    /// placement handle while active.
+    #[inline]
+    pub(crate) fn report_pair_through_with_prefill(
+        prefill: &mut Self,
+        decode: &mut Self,
+        end: RequestEnd,
+        prefill_end: RequestEnd,
+    ) {
+        if !end.is_empty() || !prefill_end.is_empty() {
+            Self::put_pair_layers_with_prefill(prefill, decode, end, prefill_end, None);
         }
     }
 
     /// [`Self::report_pair_through`] behind its test of the handle, and for
     /// a pair of a batch, whose decode side takes `among` as any stream of
-    /// a batch does ([`Self::put_report_layer`]). The prefill's layer notes
-    /// the greatest cached count its `Complete` frames state, and tells
-    /// nothing. The decode's layer states what was noted at its clean end:
-    /// a pair's prefill is read ahead of its decode's end. A failed end
-    /// states none of it.
-    ///
-    /// A decode side that comes stamped had its prefill drained: the stamp
-    /// holds the pair's cached part, the decode's layer states it, and the
-    /// prefill's stream takes no layer.
+    /// a batch does ([`Self::put_report_layer`]). Test wrapper without `prefill_end`.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn put_pair_layers(
         prefill: &mut Self,
         decode: &mut Self,
         end: RequestEnd,
+        among: Option<Arc<SharedEnd>>,
+    ) {
+        Self::put_pair_layers_with_prefill(prefill, decode, end, RequestEnd::default(), among);
+    }
+
+    /// [`Self::put_pair_layers`] attaching `prefill_end` to the prefill layer.
+    /// The prefill's layer notes the greatest cached count its `Complete` frames
+    /// state, and tells nothing. The decode's layer states what was noted at its
+    /// clean end: a pair's prefill is read ahead of its decode's end. A failed
+    /// end states none of it.
+    ///
+    /// A decode side that comes stamped had its prefill drained: the stamp
+    /// holds the pair's cached part, the decode's layer states it, and the
+    /// prefill's stream takes no layer.
+    #[inline(never)]
+    pub(crate) fn put_pair_layers_with_prefill(
+        prefill: &mut Self,
+        decode: &mut Self,
+        end: RequestEnd,
+        prefill_end: RequestEnd,
         among: Option<Arc<SharedEnd>>,
     ) {
         let of_decode = CountedEnd {
@@ -1713,6 +1751,7 @@ impl ProtoStream {
             let cell = Arc::new(AtomicU32::new(0));
             noted = Some(Arc::clone(&cell));
             let of_prefill = CountedEnd {
+                handle: prefill_end,
                 side: Side::Prefill,
                 ..CountedEnd::default()
             };
@@ -1878,6 +1917,18 @@ impl ProtoStream {
                 | Self::Zmq(_)
                 | Self::Fanout(_)
         )
+    }
+
+    /// Drops the prefill-side `RequestEnd` reporting handle once prefill draining
+    /// finishes (at `Complete`, EOF, or error), while keeping the underlying
+    /// stream and its abort-on-drop armed until decode completes.
+    #[inline]
+    pub(crate) fn release_prefill_end(&mut self) {
+        if let Some(reported) = self.reported() {
+            if reported.end.side == Side::Prefill {
+                let _ = std::mem::take(&mut reported.end.handle);
+            }
+        }
     }
 
     /// The layer that tells this stream's end, under whatever lies over it.
@@ -2270,6 +2321,10 @@ impl FanoutChild for ProtoStream {
     fn worker(&self) -> Option<&Arc<dyn Worker>> {
         ProtoStream::worker(self)
     }
+
+    fn release_prefill_end(&mut self) {
+        Self::release_prefill_end(self);
+    }
 }
 
 /// What a fan-out needs from a child stream. Implemented by [`ProtoStream`];
@@ -2298,6 +2353,9 @@ pub trait FanoutChild: Send {
     fn worker(&self) -> Option<&Arc<dyn Worker>> {
         None
     }
+
+    /// Release any attached prefill reporting handle once draining ends.
+    fn release_prefill_end(&mut self) {}
 }
 
 /// One child per sample of an n>1 fan-out over rendezvous-room PD pairs.
@@ -2329,6 +2387,12 @@ impl<C: FanoutChild> FanoutChild for FanoutStream<C> {
 
     fn defer_abort_within(self, bound: Duration) -> Self {
         Self::defer_abort_within(self, bound)
+    }
+
+    fn release_prefill_end(&mut self) {
+        for child in self.children.iter_mut().flatten() {
+            child.release_prefill_end();
+        }
     }
 }
 

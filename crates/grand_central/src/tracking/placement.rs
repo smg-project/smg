@@ -73,25 +73,26 @@ use smg_worker::registry::Generation;
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
-    lease::{Outcome, Side},
+    lease::{Outcome, Side, TransportClass},
     rank_credit::{RankSend, SendSize},
-};
-use crate::{
-    engine::{
-        decision::Share,
-        decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
-        in_process::{InProcess, Loaded},
-        records::worker_id,
-        view::{Session, WorkerId},
-        Overlap, PlaceRequest, Unplaced,
-    },
-    store::GatewayId,
 };
 #[cfg(feature = "follower")]
 use crate::{
     engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
     service::client::{wire, Link},
     worker_host::Objects,
+};
+use crate::{
+    engine::{
+        decision::{Decision, Share},
+        decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
+        external_prefix::ExternalPrefixCache,
+        in_process::{overlap::peek_external_overlap, InProcess, Loaded},
+        records::worker_id,
+        view::{Session, WorkerId},
+        Overlap, PlaceRequest, Unplaced,
+    },
+    store::GatewayId,
 };
 
 /// [`Placement::decode_parts`].
@@ -119,20 +120,114 @@ pub(crate) type DecodeParts<'p> = (
 #[derive(Debug, Default)]
 pub struct Encoders(Option<Box<Named>>);
 
+/// Shared external-tier prefix prediction attached to a placement when
+/// `external_blocks > 0`, driving zero-RPC passive lazy invalidation on clean
+/// response completion.
+pub(crate) struct ExternalPrediction {
+    pub(crate) door: &'static InProcess,
+    pub(crate) cache: Arc<dyn ExternalPrefixCache>,
+    pub(crate) block_hashes: Box<[u64]>,
+    pub(crate) block_size: u32,
+    pub(crate) prompt_tokens: u32,
+    pub(crate) external_blocks: u16,
+    /// Minimum explicit `cached_tokens` reported by any answer of this
+    /// placement, distinguishing explicit `0` from unreported `None`.
+    pub(crate) cached_min: Option<u32>,
+}
+
+impl fmt::Debug for ExternalPrediction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalPrediction")
+            .field("external_blocks", &self.external_blocks)
+            .field("block_size", &self.block_size)
+            .field("prompt_tokens", &self.prompt_tokens)
+            .field("hashes_len", &self.block_hashes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExternalPrediction {
+    /// Records an explicit backend `cached_tokens` observation (including `0`),
+    /// retaining the minimum across answers of a batch (`n > 1`).
+    fn note_cached(&mut self, tokens_cached: u32) {
+        self.cached_min = Some(
+            self.cached_min
+                .map_or(tokens_cached, |prev| prev.min(tokens_cached)),
+        );
+    }
+
+    /// Computes the first stale block index (`Some(from_block)`) when an
+    /// explicit backend `reported_cached` count falls below the verifiable
+    /// portion of `external_blocks` (accounting for last-block recomputation),
+    /// or `None` when the prediction is confirmed or unverifiable.
+    #[inline]
+    pub(crate) fn invalidation_block(
+        prompt_tokens: u32,
+        block_size: u32,
+        external_blocks: u16,
+        reported_cached: u32,
+    ) -> Option<usize> {
+        if prompt_tokens == 0 || block_size == 0 || external_blocks == 0 {
+            return None;
+        }
+        let verifiable =
+            u32::from(external_blocks).min(prompt_tokens.saturating_sub(1) / block_size);
+        let reported_blocks = reported_cached / block_size;
+        (reported_blocks < verifiable).then_some(reported_blocks as usize)
+    }
+
+    /// Evaluates passive zero-RPC invalidation on clean completion of the
+    /// single or prefill side, accounting for last-block recomputation and
+    /// isolating user-implementation panics via [`InProcess::word_caught`].
+    fn finish(&self, side: Side, outcome: Option<&Outcome>) {
+        if side == Side::Decode || side == Side::Encode {
+            return;
+        }
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if outcome.class != TransportClass::Ok {
+            return;
+        }
+        let Some(reported_cached) = self.cached_min else {
+            return;
+        };
+        if let Some(from_block) = Self::invalidation_block(
+            self.prompt_tokens,
+            self.block_size,
+            self.external_blocks,
+            reported_cached,
+        ) {
+            let cache = &self.cache;
+            let block_hashes = &self.block_hashes;
+            self.door.word_caught(|| {
+                cache.invalidate_from(block_hashes, from_block);
+            });
+        }
+    }
+}
+
+/// Auxiliary riders stored behind one pointer on [`Named`] so adding external
+/// prefix prediction keeps `size_of::<Named>() <= 88` under all feature flags.
+#[derive(Debug, Default)]
+struct Rider {
+    #[cfg(feature = "follower")]
+    tell: Option<Tell>,
+    external: Option<ExternalPrediction>,
+}
+
 /// What a placement keeps behind its one pointer, in one room: what an
 /// encode request's placement names of its encoders, and the send a
 /// placement owes under no lease ([`Owed`]). A placement that owes
 /// its send allocates this room and no other, as a lease's guard is one
-/// room. The tell of a placement its controller did not place
-/// (`Placement::tells`, under the feature `follower`) rides the pointer
-/// too, in a room of its own.
+/// room. Auxiliary riders (a controller's tell under `follower`, and an
+/// external prefix prediction) share a single boxed pointer behind it.
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
     send: Option<Owed>,
-    #[cfg(feature = "follower")]
-    tell: Option<Box<Tell>>,
+    rider: Option<Box<Rider>>,
 }
 
 /// What the call that placed a request states of a send its placement owes
@@ -318,21 +413,26 @@ impl Encoders {
     }
 
     /// The room behind the pointer: the encoders named, the send owed
-    /// where one is, and no tell yet.
+    /// where one is, and no riders yet.
     fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<Owed>) -> Box<Named> {
         Box::new(Named {
             workers,
             one,
             send,
-            #[cfg(feature = "follower")]
-            tell: None,
+            rider: None,
         })
     }
 
     /// No encoder behind the pointer, and nothing that rides it yet.
-    #[cfg(feature = "follower")]
     fn bare() -> Box<Named> {
         Self::room(Box::default(), false, None)
+    }
+
+    /// Mutable access to the boxed auxiliary rider, allocating both rooms
+    /// lazily only when a tell or external prediction is attached.
+    fn rider_mut(&mut self) -> &mut Rider {
+        let named = self.0.get_or_insert_with(Self::bare);
+        named.rider.get_or_insert_with(Box::default)
     }
 
     /// No encoder, and one send owed under no lease, behind the pointer:
@@ -389,12 +489,11 @@ impl Encoders {
         Self(Some(Self::room(Box::default(), false, Some(pin))))
     }
 
-    /// Whether a send owed or a tell rides the pointer: one test for a
-    /// placement that names nothing here.
-    #[cfg(feature = "follower")]
+    /// Whether a send owed, a tell, or an external prediction rides the
+    /// pointer: one test for a placement that names nothing here.
     #[inline]
     fn rides(&self) -> bool {
-        let rides = |named: &Named| named.send.is_some() || named.tell.is_some();
+        let rides = |named: &Named| named.send.is_some() || named.rider.is_some();
         self.0.as_deref().is_some_and(rides)
     }
 
@@ -429,16 +528,35 @@ impl Encoders {
     /// one call for both: the end of a placement keeps the body it had
     /// beside a tell alone.
     #[inline(never)]
-    fn riders_end(&mut self, side: Side, told: Option<&Outcome>, at: impl FnOnce() -> Instant) {
+    fn riders_end(
+        &mut self,
+        side: Side,
+        is_pair: bool,
+        told: Option<&Outcome>,
+        at: impl FnOnce() -> Instant,
+    ) {
         let Some(named) = self.0.as_deref_mut() else {
             return;
         };
-        #[cfg(feature = "follower")]
-        if let Some(tell) = named.tell.as_deref_mut() {
-            tell.ended(side, told);
+        if let Some(rider) = named.rider.as_deref_mut() {
+            #[cfg(feature = "follower")]
+            if let Some(tell) = rider.tell.as_mut() {
+                tell.ended(side, told);
+            }
+            // For a single placement, the public contract accepts `Side::Decode`
+            // as an alias for its sole side; normalize it to `Side::Single` so
+            // external predictions complete and `owes_events()` clears cleanly.
+            let ext_side = if side == Side::Decode && !is_pair {
+                Side::Single
+            } else {
+                side
+            };
+            if ext_side != Side::Decode && ext_side != Side::Encode {
+                if let Some(ext) = rider.external.take() {
+                    ext.finish(ext_side, told);
+                }
+            }
         }
-        #[cfg(not(feature = "follower"))]
-        let _ = told;
         if side == Side::Encode {
             return;
         }
@@ -450,9 +568,9 @@ impl Encoders {
     }
 
     /// Whether what rides the pointer still owes a word: a send or its
-    /// end ([`SendOwed`], [`PinOwed`]), or a side's end to tell
-    /// ([`Self::owes_tell`]). One test for a placement that names nothing
-    /// here.
+    /// end ([`SendOwed`], [`PinOwed`]), a side's end to tell
+    /// ([`Self::owes_tell`]), or an external prefix prediction. One test for a
+    /// placement that names nothing here.
     #[inline]
     fn owes(&self) -> bool {
         self.0.as_deref().is_some_and(|named| {
@@ -464,9 +582,13 @@ impl Encoders {
             } else {
                 false
             };
-            #[cfg(feature = "follower")]
-            let owes = owes || named.tell.as_deref().is_some_and(Tell::owes);
-            owes
+            owes || named.rider.as_deref().is_some_and(|rider| {
+                #[cfg(feature = "follower")]
+                if rider.tell.as_ref().is_some_and(Tell::owes) {
+                    return true;
+                }
+                rider.external.is_some()
+            })
         })
     }
 
@@ -489,16 +611,66 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     fn tell(&mut self) -> Option<&mut Tell> {
-        self.0.as_deref_mut()?.tell.as_deref_mut()
+        self.0.as_deref_mut()?.rider.as_deref_mut()?.tell.as_mut()
     }
 
-    /// Whether a side's end is still to tell: a row its tell has not taken
-    /// out. One test for a placement that names nothing here.
-    #[cfg(feature = "follower")]
+    /// Whether an external prefix prediction rides this placement awaiting
+    /// completion.
     #[inline]
-    pub(super) fn owes_tell(&self) -> bool {
-        let tell = self.0.as_deref().and_then(|named| named.tell.as_deref());
-        tell.is_some_and(Tell::owes)
+    pub(super) fn owes_external(&self) -> bool {
+        self.0
+            .as_deref()
+            .and_then(|named| named.rider.as_deref())
+            .is_some_and(|rider| rider.external.is_some())
+    }
+
+    /// Whether a side's end is still owed to a controller tell or an external
+    /// prefix prediction.
+    #[inline]
+    pub(super) fn owes_tell_or_external(&self) -> bool {
+        self.0
+            .as_deref()
+            .and_then(|named| named.rider.as_deref())
+            .is_some_and(|rider| {
+                #[cfg(feature = "follower")]
+                if rider.tell.as_ref().is_some_and(Tell::owes) {
+                    return true;
+                }
+                rider.external.is_some()
+            })
+    }
+
+    /// Attaches an external prefix prediction to this placement.
+    pub(crate) fn set_external(&mut self, prediction: ExternalPrediction) {
+        self.rider_mut().external = Some(prediction);
+    }
+
+    /// Records an explicit backend `cached_tokens` observation for passive
+    /// external-tier invalidation.
+    pub(super) fn note_external_cached(&mut self, tokens_cached: u32) {
+        if let Some(ext) = self
+            .0
+            .as_deref_mut()
+            .and_then(|named| named.rider.as_deref_mut())
+            .and_then(|rider| rider.external.as_mut())
+        {
+            ext.note_cached(tokens_cached);
+        }
+    }
+
+    /// Drops any pending external prediction when the side is abandoned
+    /// without a response outcome.
+    pub(super) fn clear_external(&mut self, side: Side) {
+        if side == Side::Decode || side == Side::Encode {
+            return;
+        }
+        if let Some(rider) = self
+            .0
+            .as_deref_mut()
+            .and_then(|named| named.rider.as_deref_mut())
+        {
+            rider.external = None;
+        }
     }
 
     /// Each placed key's encoder, in the keys' order, read at the place
@@ -823,8 +995,20 @@ impl Placement<'_> {
         // later target is another worker and is stated nothing. A pair's
         // targets share their prefill, so each is stated what the first is.
         let first = pick.and_then(|pick| pick.targets.first());
+        let taken_alternate = index != 0
+            && first.is_some_and(|first| target.is_some_and(|target| target.id != first.id));
         let overlap = match (pick, first, target) {
             (Some(pick), Some(first), Some(target)) if target.id == first.id => pick.overlap(),
+            (Some(pick), Some(_), Some(_))
+                if pick.overlap().of > 0 && engine.object.affinity().may_have_external() =>
+            {
+                // When `admits` rejects the first target and accepts an alternate,
+                // do not transfer the rejected worker's local-only overlap, but
+                // still credit any shared external prefix cache hit (which every
+                // worker in the pool can read) when this engine tracks external
+                // caches.
+                peek_external_overlap().unwrap_or(Overlap::NONE)
+            }
             _ => Overlap::NONE,
         };
         // Held ahead of every refusal below: a lease ends at this guard's
@@ -840,8 +1024,14 @@ impl Placement<'_> {
             // decision's own way out of that room. No closure holds the
             // decision ahead of the test: one that stands out of line is
             // handed it as a copy on every road.
+            let mut outcome = decided.copied();
+            if taken_alternate {
+                if let Decision::Pick(ref mut pick) = outcome.decision {
+                    pick.targets.state_taken(overlap);
+                }
+            }
             let room = Box::new_uninit();
-            let guard = DecisionGuard::holding(door, gateway, decided.copied(), later, now);
+            let guard = DecisionGuard::holding(door, gateway, outcome, later, now);
             Some(Box::write(room, guard))
         } else {
             None
@@ -861,7 +1051,11 @@ impl Placement<'_> {
             // placement owes its send. The send states its pick's share by
             // the test a lease's dispatch reads it by.
             None => {
-                let share = pick.map_or_else(Share::default, |pick| pick.share_at(index));
+                let share = if taken_alternate {
+                    overlap.share()
+                } else {
+                    pick.map_or_else(Share::default, |pick| pick.share_at(index))
+                };
                 owes((target.id, target.dp_rank)).stating(share)
             }
         };
@@ -984,11 +1178,34 @@ impl Placement<'_> {
             rows,
             pair: self.decode.is_some(),
         };
-        // Behind the encoders' pointer: a placement that names no encoder
-        // and owes no send allocates the room, and the encoders one names
-        // stay as named. The tell takes a room of its own behind it.
-        let named = self.encoders.0.get_or_insert_with(Encoders::bare);
-        named.tell = Some(Box::new(tell));
+        self.encoders.rider_mut().tell = Some(tell);
+    }
+
+    /// Whether an external prefix prediction is already attached to this
+    /// placement.
+    #[inline]
+    pub(crate) fn owes_external(&self) -> bool {
+        self.encoders.owes_external()
+    }
+
+    /// Attaches a shared external-tier prefix prediction to this placement so
+    /// clean response completion can passively invalidate stale external entries.
+    pub(crate) fn with_external(&mut self, prediction: ExternalPrediction) {
+        self.encoders.set_external(prediction);
+    }
+
+    /// Records an explicit backend `cached_tokens` observation (including `0`)
+    /// for passive external-tier invalidation.
+    #[inline]
+    pub(crate) fn note_external_cached(&mut self, tokens_cached: u32) {
+        self.encoders.note_external_cached(tokens_cached);
+    }
+
+    /// Clears any pending external prediction when the side is released
+    /// without a response outcome.
+    #[inline]
+    pub(super) fn clear_external(&mut self, side: Side) {
+        self.encoders.clear_external(side);
     }
 
     /// The controller's row of the decode a call took again, for the
@@ -1090,13 +1307,7 @@ impl Placement<'_> {
     #[must_use]
     pub fn owes_events(&self) -> bool {
         match self.held.guard() {
-            // Under a lease its guard says it, and a tell beside it. A
-            // send is owed apart where no guard stands, and nowhere else:
-            // the word of a leased placement reads as it did.
-            #[cfg(feature = "follower")]
-            Some(held) => held.owes() || self.encoders.owes_tell(),
-            #[cfg(not(feature = "follower"))]
-            Some(held) => held.owes(),
+            Some(held) => held.owes() || self.encoders.owes_tell_or_external(),
             None => self.encoders.owes(),
         }
     }
@@ -1555,7 +1766,8 @@ impl Placement<'_> {
             // No lease times the side: its controller is told the outcome
             // as the handle's holder wrote it, and a send the placement
             // owes is counted ahead of its end.
-            self.encoders.riders_end(side, Some(&outcome), || at);
+            self.encoders
+                .riders_end(side, self.decode.is_some(), Some(&outcome), || at);
             return;
         };
         let outcome = Outcome {
@@ -1569,28 +1781,18 @@ impl Placement<'_> {
     /// [`Self::reported`] by it. The clock is asked for `at` where the end
     /// is said, and not for an end that says nothing.
     fn end(&mut self, side: Side, outcome: Outcome, at: impl FnOnce() -> Instant + Copy) {
-        // A placement the host's own engine made under a controller tells
-        // that controller the end too, whether or not a lease stands. The
-        // tell reads a copy made behind its test, with no served worker:
-        // it names the controller's row. So the outcome of a placement that
-        // tells nothing is written out once, for its lease's word, as it
-        // was, and what its host wrote as the served worker is read nowhere.
-        // A send the placement owes under no lease rides the same pointer
-        // and hears the end by the same call.
-        #[cfg(feature = "follower")]
+        // Riders (controller tell under `follower`, external prefix prediction,
+        // and unleased send owed) hear the end before releasing any lease.
         if self.encoders.rides() {
             let told = Outcome {
                 side,
                 served: WorkerId(0),
                 ..outcome
             };
-            self.encoders.riders_end(side, Some(&told), at);
+            self.encoders
+                .riders_end(side, self.decode.is_some(), Some(&told), at);
         }
         let Some(held) = self.held.guard_mut() else {
-            // No lease. Where no tell's test stands, the end of a send the
-            // placement owes is said here.
-            #[cfg(not(feature = "follower"))]
-            self.encoders.riders_end(side, None, at);
             return;
         };
         let target = *held.target();

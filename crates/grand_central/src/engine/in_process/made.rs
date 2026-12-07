@@ -635,8 +635,7 @@ impl<'r, 'a> Made<'r, 'a> {
                 WorkerLists::Pair(lists) => lists.prefill.workers.first(),
                 WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
             };
-            let model = listed.map_or(request.model, |worker| worker.model_id());
-            let size = self.engine.affinity.block_size(model);
+            let size = self.engine.affinity.block_size_for(listed, request.model);
             let prompt = request.prompt;
             // A list the lookup alone reads is hashed where it is read, and no
             // stage reads the list of a request its caller's ring places.
@@ -742,14 +741,23 @@ impl<'r, 'a> Made<'r, 'a> {
             let mut facts = matched_of(self.request);
             hashes.write_to(&mut facts);
             facts.now_micros = clock.micros(Instant::now());
-            super::overlap::deepest_held(
+            let estimate = super::overlap::deepest_held(
                 &self.engine.affinity,
                 members.affinity(),
                 spec,
                 members.workers(),
                 members.records(spec, clock).ids(),
                 &facts,
-            )
+            );
+            if let Some(cache) = estimate.cache {
+                super::overlap::note_external_hit(
+                    cache,
+                    &facts,
+                    spec.block_size(),
+                    u32::from(estimate.external_blocks),
+                );
+            }
+            estimate.effective_blocks
         });
         hashes.keep_held_blocks(held);
         held
@@ -1177,6 +1185,7 @@ impl Loaded<'_, '_> {
             let ids = members.records(spec, self.clock()).ids();
             let (pool, workers) = (members.affinity(), members.workers());
             super::overlap::deepest_held(&self.affinity, pool, spec, workers, ids, facts)
+                .effective_blocks
         })
     }
 }

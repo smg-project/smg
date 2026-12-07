@@ -59,7 +59,7 @@ use kv_index::TokenTree;
 use smg_worker::registry::Generation;
 
 use super::{kv_tables::LentIndex, KvTables, Objects, SentTrees};
-use crate::engine::{overlap, CacheIndex, CacheIndexes, Phase};
+use crate::engine::{overlap, CacheIndex, CacheIndexes, ExternalPrefixCache, Phase};
 
 /// A host's indexes of cache events as the engine over worker lists asks
 /// for them: the tables' own, a model each. And its trees of the prompts it
@@ -121,6 +121,10 @@ impl<G: Generation> CacheIndexes for EventIndexes<G> {
 
     fn block_size(&self, model: &str) -> Option<u32> {
         self.tables.block_size(model)
+    }
+
+    fn external_cache(&self, model: &str) -> Option<Arc<dyn ExternalPrefixCache>> {
+        self.tables.lend(model)?.external_cache()
     }
 
     /// The model's tree of the prompts this host sent, for a single

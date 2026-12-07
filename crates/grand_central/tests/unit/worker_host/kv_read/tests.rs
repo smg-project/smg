@@ -37,7 +37,11 @@ struct Bed {
 
 impl Bed {
     fn new() -> Self {
-        let tables = Arc::new(KvTables::default());
+        Self::with_external_capacity(0)
+    }
+
+    fn with_external_capacity(external_capacity: usize) -> Self {
+        let tables = Arc::new(KvTables::with_external_capacity(external_capacity));
         let registry = Arc::new(WorkerRegistry::<Members>::new());
         let trees = Arc::new(SentTrees::default());
         let objects = Objects::new(registry)
@@ -378,4 +382,129 @@ fn a_row_that_leaves_is_taken_out_of_the_trees_at_their_next_pass() {
     bed.trees.due(&spec, now).expect("a worker left").run();
     assert_eq!((sizes(A), sizes(B)), ([0, 0], [4, 4]));
     assert!(bed.trees.due(&spec, now).is_none(), "told once");
+}
+
+#[test]
+fn event_indexes_external_cache_reflects_opt_in_kv_tables_and_batches() {
+    use smg_worker::{
+        common_proto::{
+            kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheCleared, KvCacheEvent,
+            KvCacheTier, KvEventBatch,
+        },
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvEventSink},
+            KvEventHost,
+        },
+    };
+
+    use crate::worker_host::kv::KvHost;
+
+    let make_batch = |events: Vec<Data>| KvEventBatch {
+        events: events
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| KvCacheEvent {
+                event_id: (i + 1) as u64,
+                data: Some(data),
+            })
+            .collect(),
+        ..KvEventBatch::default()
+    };
+    let blocks = vec![
+        KvBlock {
+            block_hash: 100,
+            token_ids: (0..16).collect(),
+            block_size: 16,
+            ..KvBlock::default()
+        },
+        KvBlock {
+            block_hash: 101,
+            token_ids: (16..32).collect(),
+            block_size: 16,
+            ..KvBlock::default()
+        },
+    ];
+    let content_hashes: Vec<u64> = blocks
+        .iter()
+        .map(|b| kv_index::compute_content_hash(&b.token_ids).0)
+        .collect();
+
+    // Default `KvTables` keeps `EventIndexes::external_cache` `None`.
+    let off = Bed::new();
+    let off_row = off.row(A, MODEL);
+    let off_worker = off
+        .objects
+        .registry()
+        .get_by_url(A)
+        .expect("default bed worker");
+    let off_host = KvHost::new(Arc::clone(&off.objects));
+    let off_ticket = off_host.enroll(&off_worker, MODEL);
+    let (off_sink, _) = off_host
+        .open(off_ticket, &off_worker, MODEL)
+        .expect("open default bed feed");
+    assert_eq!(
+        off_sink.admit(
+            off_row,
+            0,
+            BatchFacts {
+                sequence: 1,
+                ..BatchFacts::default()
+            },
+            &make_batch(vec![Data::Stored(KvBlocksStored {
+                blocks: blocks.clone(),
+                tier: Some(KvCacheTier::External as i32),
+                ..KvBlocksStored::default()
+            })]),
+        ),
+        BatchOutcome::Applied
+    );
+    assert!(off.indexes.external_cache(MODEL).is_none());
+
+    // Opt-in `KvTables::with_external_capacity` indexes External batches through
+    // `worker_host::kv::Lane` and exposes them via `EventIndexes::external_cache`.
+    let on = Bed::with_external_capacity(1024);
+    let on_row = on.row(A, MODEL);
+    let on_worker = on
+        .objects
+        .registry()
+        .get_by_url(A)
+        .expect("opt-in bed worker");
+    let on_host = KvHost::new(Arc::clone(&on.objects));
+    let on_ticket = on_host.enroll(&on_worker, MODEL);
+    let (on_sink, _) = on_host
+        .open(on_ticket, &on_worker, MODEL)
+        .expect("open opt-in bed feed");
+    assert_eq!(
+        on_sink.admit(
+            on_row,
+            0,
+            BatchFacts {
+                sequence: 1,
+                ..BatchFacts::default()
+            },
+            &make_batch(vec![
+                Data::Stored(KvBlocksStored {
+                    blocks: blocks.clone(),
+                    tier: Some(KvCacheTier::Device as i32),
+                    ..KvBlocksStored::default()
+                }),
+                Data::Stored(KvBlocksStored {
+                    blocks,
+                    tier: Some(KvCacheTier::External as i32),
+                    ..KvBlocksStored::default()
+                }),
+                Data::Cleared(KvCacheCleared::default()),
+            ]),
+        ),
+        BatchOutcome::Applied
+    );
+    assert!(!on.index().holds_a_block());
+    let cache = on
+        .indexes
+        .external_cache(MODEL)
+        .expect("opt-in external cache exposed");
+    assert!(cache.holds_a_block());
+    assert_eq!(cache.prefix_blocks(&content_hashes, 16), 2);
+    cache.invalidate_from(&content_hashes, 1);
+    assert_eq!(cache.prefix_blocks(&content_hashes, 16), 1);
 }

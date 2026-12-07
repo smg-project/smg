@@ -619,6 +619,8 @@ struct Router {
     job_queue_concurrency: usize,
     kv_connector_annotation: String,
     kv_engine_id_annotation: String,
+    kv_events_external_tier: bool,
+    kv_index_external_max_blocks: usize,
     least_load_default_throughput: f64,
     least_load_kv_pressure_weight: f64,
     least_load_mean_prefill_tokens: u32,
@@ -1643,6 +1645,8 @@ impl Router {
                 self.server_key_path.as_ref(),
             )
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
+            .kv_events_external_tier(self.kv_events_external_tier)
+            .kv_index_external_max_blocks(self.kv_index_external_max_blocks)
             .build()
     }
 }
@@ -1746,6 +1750,8 @@ impl Router {
         job_queue_concurrency = 200,
         kv_connector_annotation = String::from("smg.ai/kv-connector"),
         kv_engine_id_annotation = String::from("smg.ai/kv-engine-id"),
+        kv_events_external_tier = false,
+        kv_index_external_max_blocks = 262_144,
         least_load_default_throughput = 2000.0,
         least_load_kv_pressure_weight = 0.15,
         least_load_mean_prefill_tokens = 1024,
@@ -1994,6 +2000,8 @@ impl Router {
         job_queue_concurrency: usize,
         kv_connector_annotation: String,
         kv_engine_id_annotation: String,
+        kv_events_external_tier: bool,
+        kv_index_external_max_blocks: usize,
         least_load_default_throughput: f64,
         least_load_kv_pressure_weight: f64,
         least_load_mean_prefill_tokens: u32,
@@ -2298,6 +2306,8 @@ impl Router {
             job_queue_concurrency,
             kv_connector_annotation,
             kv_engine_id_annotation,
+            kv_events_external_tier,
+            kv_index_external_max_blocks,
             least_load_default_throughput,
             least_load_kv_pressure_weight,
             least_load_mean_prefill_tokens,

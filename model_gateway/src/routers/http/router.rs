@@ -2412,7 +2412,10 @@ impl Router {
                         // its handle behind the two readers' tests: an
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
-                        if usage.is_some() || callers.limits_tokens() {
+                        if usage.is_some()
+                            || callers.limits_tokens()
+                            || placement::RequestEnd::reads_cached_of(&load_guard)
+                        {
                             let end = placement::RequestEnd::of(&load_guard);
                             let (route, cached) = (source.route(), usage::CachedPart::Stated);
                             let usage = usage.as_ref();

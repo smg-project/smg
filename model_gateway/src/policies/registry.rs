@@ -998,12 +998,12 @@ impl PolicyRegistry {
     /// Set KV event monitor (thread-safe, can be called after initialization).
     /// Propagates to all existing cache-aware policies (including default, prefill, decode).
     pub fn set_kv_event_monitor(&self, monitor: Option<Arc<KvEventMonitor>>) {
-        if !self.classic {
-            return;
-        }
         {
             let mut guard = self.kv_event_monitor.write();
             guard.clone_from(&monitor);
+        }
+        if !self.classic {
+            return;
         }
 
         // Propagate to existing cache-aware policies so they don't miss the monitor.
@@ -1965,6 +1965,12 @@ impl PolicyRegistry {
     /// that another kind of worker runs under opens no stream to this one.
     /// The answer is no before an engine stands.
     pub(crate) fn worker_needs_kv_events(&self, worker: &dyn Worker) -> bool {
+        let indexes_external = self
+            .kv_event_monitor
+            .read()
+            .as_ref()
+            .is_some_and(|monitor| monitor.indexes_external());
+        let external_decode = *worker.worker_type() == WorkerType::Decode && indexes_external;
         if !self.classic {
             let phase = match worker.worker_type() {
                 WorkerType::Regular => Phase::Single,
@@ -1973,11 +1979,31 @@ impl PolicyRegistry {
                 WorkerType::Encode => Phase::Encode,
             };
             return self.engine().is_some_and(|engine| {
-                let reads = engine.spec().engine().needs_for(worker.model_id(), phase);
-                reads.events
+                let spec = engine.spec();
+                let spec_engine = spec.engine();
+                if !indexes_external {
+                    return spec_engine.needs_for(worker.model_id(), phase).events;
+                }
+                match phase {
+                    Phase::Single | Phase::Prefill => {
+                        let needs = spec_engine.needs_for(worker.model_id(), phase);
+                        needs.events || needs.token_hashes
+                    }
+                    Phase::Decode => {
+                        let d = spec_engine.needs_for(worker.model_id(), Phase::Decode);
+                        let p = spec_engine.needs_for(worker.model_id(), Phase::Prefill);
+                        d.events || p.events || p.token_hashes
+                    }
+                    Phase::Encode => {
+                        spec_engine
+                            .needs_for(worker.model_id(), Phase::Encode)
+                            .events
+                    }
+                }
             });
         }
         self.policy_for_worker(worker).needs_kv_events()
+            || (external_decode && self.get_prefill_policy().needs_kv_events())
     }
 
     /// Initialize cache-aware policy with workers if applicable

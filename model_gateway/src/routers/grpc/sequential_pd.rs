@@ -1224,7 +1224,13 @@ pub(crate) async fn sequential_prefill_side(
     prefill_stream.mark_completed();
     // Prefill is drained: it is told its good answer through its load, and
     // its admission slot is free while decode runs.
-    prefill_guard.end().report(200, || true);
+    let prefill_end = prefill_guard.end();
+    if prefill_end.reads_cached_tokens() {
+        if let Some(cached) = cached_tokens.least().filter(|&cached| cached != 0) {
+            prefill_end.note_cached_tokens(cached);
+        }
+    }
+    prefill_end.report(200, || true);
     drop(prefill_guard);
     workers.record_outcome_prefill(sides.ledger, 200);
     // The prefill phase ends at the drain; recorded by the executor only once

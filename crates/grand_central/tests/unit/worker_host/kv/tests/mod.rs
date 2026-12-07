@@ -57,10 +57,24 @@ impl Fixture {
 
     /// A worker of one rank: the row a host gives a feed.
     fn single(kv_block_size: Option<u32>) -> Self {
-        Self::at(0, 1, kv_block_size)
+        Self::at_with_external(0, 1, kv_block_size, 0)
+    }
+
+    /// A fixture with shared external-tier indexing enabled.
+    fn with_external_capacity(external_capacity: usize) -> Self {
+        Self::at_with_external(RANK, RANK + 1, Some(BLOCK_SIZE), external_capacity)
     }
 
     fn at(dp_rank: u16, dp_size: u16, kv_block_size: Option<u32>) -> Self {
+        Self::at_with_external(dp_rank, dp_size, kv_block_size, 0)
+    }
+
+    fn at_with_external(
+        dp_rank: u16,
+        dp_size: u16,
+        kv_block_size: Option<u32>,
+        external_capacity: usize,
+    ) -> Self {
         let store = Arc::new(MemoryStore::new());
         let row = store
             .upsert(WorkerFacts {
@@ -78,7 +92,7 @@ impl Fixture {
                 ..WorkerFacts::default()
             })
             .id();
-        let tables = Arc::new(KvTables::default());
+        let tables = Arc::new(KvTables::with_external_capacity(external_capacity));
         let sink = Arc::new(KvAdapter::new(Arc::clone(&tables)));
         let fixture = Self {
             store,

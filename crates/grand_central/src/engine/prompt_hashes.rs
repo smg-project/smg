@@ -88,6 +88,27 @@ pub struct PromptHashes {
 }
 
 impl PromptHashes {
+    /// Hashes whole blocks of `block_size` tokens from `tokens` into per-block
+    /// content hashes under `event_seed` (matching the whole-block hashes
+    /// passed to [`crate::engine::ExternalPrefixCache::prefix_blocks`]).
+    ///
+    /// Trailing tokens forming a partial block — and any input shorter than
+    /// `block_size` — are dropped so external prefix mirrors never store
+    /// sub-block keys that cannot be verified or self-healed. Pass
+    /// [`HashSeeds::PLAIN`]'s `event` field (`HashSeeds::PLAIN.event`) when the
+    /// prompt uses no cache partition.
+    #[must_use]
+    pub fn hash_token_blocks(tokens: &[u32], block_size: u32, event_seed: u64) -> Vec<u64> {
+        if tokens.is_empty() || block_size == 0 {
+            return Vec::new();
+        }
+        let size = block_size as usize;
+        request_content_hashes_with_seed(tokens, size, event_seed)
+            .into_iter()
+            .map(|hash| hash.0)
+            .collect()
+    }
+
     /// The hashes of a prompt's token ids: one for each whole block of
     /// `block_size` tokens, `depth` blocks at most, under
     /// [`HashSeeds::event`]. A prompt that holds no whole block is one

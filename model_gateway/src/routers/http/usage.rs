@@ -98,7 +98,7 @@ fn reads_usage(route: &str) -> bool {
 /// nothing in. Laid by force into its routes.
 #[inline(always)]
 pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
-    !end.is_empty() && callers.limits_tokens()
+    !end.is_empty() && (callers.limits_tokens() || end.reads_cached_tokens())
 }
 
 /// Whether the worker of a stream to `route` is asked for its usage frame:
@@ -107,6 +107,12 @@ pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
 /// route tests this for a request that streams, where it writes the body.
 /// The callers' word is asked first: a spec that limits no tokens pays one
 /// load and no compare of the route.
+///
+/// Intentionally does not enable `include_usage` solely for external-tier
+/// lazy invalidation: SSE invalidation remains strictly passive on streams
+/// where usage frames are already present (caller `stream_options`,
+/// `/v1/responses`, `/v1/messages`) to avoid mutating request payloads or
+/// buffering trailing SSE events per stream when `limits_tokens()` is false.
 #[inline]
 pub(crate) fn asks_frame(route: &str, callers: &Callers) -> bool {
     callers.limits_tokens() && matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE)
@@ -119,6 +125,35 @@ pub(crate) fn asks_frame(route: &str, callers: &Callers) -> bool {
 #[inline(always)]
 fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
     end_takes(end, callers) && (reads_usage(route) || route == GENERATE_ROUTE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EndReport {
+    counts_tokens: bool,
+    cached: CachedPart,
+}
+
+/// Builds a stream observer's completion report. When `counts_tokens` is
+/// false and `end.reads_cached_tokens()` is true, SSE cached-token reading
+/// is passive (relies on usage frames already emitted by the stream rather
+/// than injecting `stream_options.include_usage` via [`asks_frame`]).
+#[inline(always)]
+fn end_report(
+    route: &str,
+    end: &RequestEnd,
+    callers: &Callers,
+    cached: CachedPart,
+) -> Option<EndReport> {
+    if !end_reads(route, end, callers) {
+        return None;
+    }
+    let counts_tokens = callers.limits_tokens();
+    let notes_cached =
+        cached == CachedPart::Stated && reads_usage(route) && end.reads_cached_tokens();
+    (counts_tokens || notes_cached).then_some(EndReport {
+        counts_tokens,
+        cached,
+    })
 }
 
 /// Normalized worker-reported token counts for a single response.
@@ -153,11 +188,16 @@ impl ReportedUsage {
     /// they are stated beside the two where `cached` takes them and the
     /// answer states a count over zero. A count of zero is stated by no
     /// call, and the tokens an answer wrote to a cache are no cached part.
-    fn state(&self, end: &RequestEnd, cached: CachedPart) {
+    fn state(&self, end: &RequestEnd, report: EndReport) {
         let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
-        end.add_tokens(count(self.input_tokens), count(self.output_tokens));
-        if let (CachedPart::Stated, Some(part @ 1..)) = (cached, self.cached_tokens) {
-            end.add_cached_tokens(count(part));
+        if report.counts_tokens {
+            end.add_tokens(count(self.input_tokens), count(self.output_tokens));
+            if let (CachedPart::Stated, Some(part @ 1..)) = (report.cached, self.cached_tokens) {
+                end.add_cached_tokens(count(part));
+            }
+        }
+        if let (CachedPart::Stated, Some(part)) = (report.cached, self.cached_tokens) {
+            end.note_cached_tokens(count(part));
         }
     }
 }
@@ -274,23 +314,40 @@ pub(crate) fn read_whole(
     samples: Option<u32>,
     cached: CachedPart,
 ) {
-    let stated = end_reads(route, end, callers);
-    if target.is_some() || stated {
-        read_for(route, body, target, end, stated.then_some(cached), samples);
+    let report = end_report(route, end, callers, cached);
+    if target.is_some() || report.is_some() {
+        read_for(route, body, target, end, report, samples);
+    }
+}
+
+/// Extract worker-reported `cached_tokens` from a buffered prefill JSON or
+/// SSE response and note it (including explicit `0`) on `end` for passive
+/// external-tier invalidation, leaving token-limit accounting unchanged.
+pub(crate) fn note_prefill_cached(route: &'static str, body: &[u8], end: &RequestEnd) {
+    if !reads_usage(route) || !end.reads_cached_tokens() {
+        return;
+    }
+    let reported = extract_buffered_usage(route, body).or_else(|| {
+        let mut tracker = SseUsageTracker::new(route);
+        tracker.feed(body);
+        tracker.reported()
+    });
+    if let Some(part) = reported.and_then(|u| u.cached_tokens) {
+        end.note_cached_tokens(u32::try_from(part).unwrap_or(u32::MAX));
     }
 }
 
 /// [`read_whole`]'s reading: for a `target`, for an `end` that is `stated`
 /// the answer's tokens, or for both. `stated` is `None` where the end takes
-/// none, and else whether it takes the cached part. Out of line: an answer
-/// nobody reads never comes here.
+/// none, and else how it reports tokens and cached counts. Out of line: an
+/// answer nobody reads never comes here.
 #[inline(never)]
 fn read_for(
     route: &str,
     body: &[u8],
     target: Option<&TenantUsageTarget>,
     end: &RequestEnd,
-    stated: Option<CachedPart>,
+    stated: Option<EndReport>,
     samples: Option<u32>,
 ) {
     let reported = match target {
@@ -299,8 +356,8 @@ fn read_for(
         None if route == GENERATE_ROUTE => generate_usage(samples, body),
         None => extract_buffered_usage(route, body),
     };
-    if let (Some(cached), Some(usage)) = (stated, reported) {
-        usage.state(end, cached);
+    if let (Some(report), Some(usage)) = (stated, reported) {
+        usage.state(end, report);
     }
     if let Some(target) = target {
         target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
@@ -1244,9 +1301,9 @@ impl SseUsageTracker {
 pub(crate) struct StreamUsageObserver {
     target: Option<TenantUsageTarget>,
     tracker: SseUsageTracker,
-    /// Whether the request's end takes the stream's tokens ([`end_reads`]),
-    /// and with them the cached part or not. `None` where it takes none.
-    states: Option<CachedPart>,
+    /// Whether the request's end takes the stream's tokens or external-tier
+    /// cached counts ([`end_report`]). `None` where it takes neither.
+    states: Option<EndReport>,
     /// `Some` where the gateway asked the stream's worker for its usage
     /// frame, which is then kept from the client ([`Self::read`]): the bytes
     /// of the event the stream has open, which wait for its end.
@@ -1285,7 +1342,7 @@ impl StreamUsageObserver {
         callers: &Callers,
         cached: CachedPart,
     ) -> Option<Self> {
-        let states = end_reads(route, end, callers).then_some(cached);
+        let states = end_report(route, end, callers, cached);
         if target.is_none() && states.is_none() {
             return None;
         }
@@ -1299,7 +1356,7 @@ impl StreamUsageObserver {
     fn reading(
         target: Option<TenantUsageTarget>,
         route: &'static str,
-        states: Option<CachedPart>,
+        states: Option<EndReport>,
     ) -> Self {
         match target {
             Some(target) => Self {
@@ -1332,7 +1389,7 @@ impl StreamUsageObserver {
         if !asked {
             return Self::for_readers(target, route, end, callers, cached);
         }
-        let states = end_reads(route, end, callers).then_some(cached);
+        let states = end_report(route, end, callers, cached);
         let mut observer = Self::reading(target, route, states);
         observer.held = Some(Vec::new());
         Some(observer)
@@ -1421,11 +1478,11 @@ impl StreamUsageObserver {
     /// none, and nothing for a stream that reported no usage: zero stays
     /// the word for a count nobody stated.
     pub(crate) fn state(&self, end: &RequestEnd) {
-        let Some(cached) = self.states else {
+        let Some(report) = self.states else {
             return;
         };
         if let Some(usage) = self.tracker.reported() {
-            usage.state(end, cached);
+            usage.state(end, report);
         }
     }
 

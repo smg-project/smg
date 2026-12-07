@@ -120,6 +120,7 @@ async fn a_started_engine_reads_the_load_channel_it_was_handed() {
         registry: handed(&registry),
         loads: Some(channel),
         cache_indexes: Some(indexes(&Arc::new(ChainIndex::new()))),
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     settle().await;
@@ -157,6 +158,7 @@ async fn a_started_engine_follows_the_registry_it_was_handed() {
         registry: handed(&registry),
         loads: None,
         cache_indexes: None,
+        external_caches: None,
     };
     let (_engine, task) = InProcess::start(spec, data);
     settle().await;
@@ -187,6 +189,7 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
         registry: handed(&program.registry),
         loads: None,
         cache_indexes: None,
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
@@ -224,6 +227,7 @@ async fn a_started_engine_reads_the_cache_indexes_it_was_handed() {
         registry: handed(&registry),
         loads: None,
         cache_indexes: Some(indexes(&index)),
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(preset("cache_aware"), data);
     let task = spawned(task).await;
@@ -267,6 +271,7 @@ async fn a_started_engine_places_a_text_by_the_prefix_it_sent_beside_the_index()
         registry: handed(&registry),
         loads: None,
         cache_indexes: Some(indexes(&index)),
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(whole_cache_aware(1), data);
     let task = spawned(task).await;
@@ -316,6 +321,7 @@ async fn placed_beside_blocks(spec: AppliedSpec) -> Vec<u32> {
         registry: handed(&registry),
         loads: None,
         cache_indexes: Some(indexes(&index)),
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(spec, data);
     let task = spawned(task).await;
@@ -380,6 +386,7 @@ async fn an_engine_started_with_no_channel_and_no_index_decides_without_them() {
         registry: handed(&registry),
         loads: None,
         cache_indexes: None,
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     let task = spawned(task).await;
@@ -403,6 +410,7 @@ async fn a_started_engine_outlives_the_frame_that_started_it() {
             registry: handed(&registry),
             loads: None,
             cache_indexes: None,
+            external_caches: None,
         };
         let (engine, task) = InProcess::start(spec, data);
         (engine, heard, task)
@@ -454,6 +462,7 @@ fn a_task_spawned_on_a_runtime_with_no_timer_ends_with_a_panic() {
         registry: handed(&registry),
         loads: None,
         cache_indexes: None,
+        external_caches: None,
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     let untimed = Builder::new_current_thread().build();

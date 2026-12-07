@@ -16,7 +16,9 @@ use smg_data_connector::{
 use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
-    engine::{CacheIndexes, InProcess, Members, WorkerData},
+    engine::{
+        CacheIndexes, ExternalPrefixCache, ExternalPrefixCaches, InProcess, Members, WorkerData,
+    },
     service::worker_follower::{LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
@@ -304,8 +306,32 @@ pub struct AppContextBuilder {
     mcp_format_registry: Option<FormatRegistry>,
     wasm_manager: Option<Arc<WasmModuleManager>>,
     kv_event_monitor: Option<Arc<KvEventMonitor>>,
+    external_prefix_caches: Option<AttachedExternalCaches>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
     webrtc_stun_server: Option<String>,
+}
+
+/// Optional external prefix cache attachment before or after Grand Central
+/// engine creation, delegating to `smg_grand_central`'s own adapters.
+pub(crate) enum AttachedExternalCaches {
+    PerModel(Arc<dyn ExternalPrefixCaches>),
+    Shared(Arc<dyn ExternalPrefixCache>),
+}
+
+impl AttachedExternalCaches {
+    fn apply_to_data(&self, data: WorkerData) -> WorkerData {
+        match self {
+            Self::PerModel(caches) => data.with_external_caches(Arc::clone(caches)),
+            Self::Shared(cache) => data.with_external_cache(Arc::clone(cache)),
+        }
+    }
+
+    fn apply_to_engine(&self, engine: &InProcess) {
+        match self {
+            Self::PerModel(caches) => engine.affinity().set_external_caches(Arc::clone(caches)),
+            Self::Shared(cache) => engine.affinity().set_external_cache(Arc::clone(cache)),
+        }
+    }
 }
 
 /// The context hosts the worker crate's workflow steps: they read the
@@ -515,6 +541,7 @@ impl AppContextBuilder {
             mcp_format_registry: None,
             wasm_manager: None,
             kv_event_monitor: None,
+            external_prefix_caches: None,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
         }
@@ -643,6 +670,30 @@ impl AppContextBuilder {
 
     pub fn kv_event_monitor(mut self, kv_event_monitor: Option<Arc<KvEventMonitor>>) -> Self {
         self.kv_event_monitor = kv_event_monitor;
+        self
+    }
+
+    /// Attaches a per-model [`ExternalPrefixCaches`] provider to this gateway's
+    /// Grand Central engine. Implementations must answer from in-process memory
+    /// in sub-millisecond time without blocking or network I/O on the decision
+    /// path.
+    pub fn with_external_prefix_caches(mut self, caches: Arc<dyn ExternalPrefixCaches>) -> Self {
+        let attached = AttachedExternalCaches::PerModel(caches);
+        if let Some(engine) = self.policy_registry.as_ref().and_then(|p| p.engine()) {
+            attached.apply_to_engine(engine);
+        }
+        self.external_prefix_caches = Some(attached);
+        self
+    }
+
+    /// Attaches a single [`ExternalPrefixCache`] serving every model to this
+    /// gateway's Grand Central engine.
+    pub fn with_external_prefix_cache(mut self, cache: Arc<dyn ExternalPrefixCache>) -> Self {
+        let attached = AttachedExternalCaches::Shared(cache);
+        if let Some(engine) = self.policy_registry.as_ref().and_then(|p| p.engine()) {
+            attached.apply_to_engine(engine);
+        }
+        self.external_prefix_caches = Some(attached);
         self
     }
 
@@ -778,6 +829,11 @@ impl AppContextBuilder {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             policy_registry.keep_rings_warm(&worker_registry, &runtime);
         }
+        if let Some(caches) = self.external_prefix_caches {
+            if let Some(engine) = policy_registry.engine() {
+                caches.apply_to_engine(engine);
+            }
+        }
 
         // Create WorkerService from the already-built components
         let worker_service = Arc::new(WorkerService::new(
@@ -873,7 +929,7 @@ impl AppContextBuilder {
         .await
     }
 
-    async fn from_config_with_extensions(
+    pub(crate) async fn from_config_with_extensions(
         router_config: RouterConfig,
         request_timeout_secs: u64,
         webrtc_bind_addr: Option<std::net::IpAddr>,
@@ -928,7 +984,7 @@ impl AppContextBuilder {
             .with_mcp_orchestrator(&router_config)
             .await?
             .with_wasm_manager(&router_config)
-            .with_kv_event_monitor()
+            .with_kv_event_monitor(&router_config)
             .with_engine(policy, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages)?
             .webrtc_bind_addr(
@@ -1382,11 +1438,14 @@ impl AppContextBuilder {
             .ok_or_else(|| unset("kv_event_monitor"))?;
         let events = Some(cache_events);
         let later = respec.is_some() || pushed;
-        let data = WorkerData::of(
+        let mut data = WorkerData::of(
             Arc::clone(registry) as Arc<dyn Members>,
             Some(monitor.subscribe()),
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
+        if let Some(caches) = &self.external_prefix_caches {
+            data = caches.apply_to_data(data);
+        }
         Self::start_engine(spec, data, policies, registry, respec)?;
         Ok(self)
     }
@@ -1725,8 +1784,13 @@ impl AppContextBuilder {
     /// is cheap (empty maps) and stays dormant until workers are added; a
     /// model without an events subscription has no index and no index
     /// gauges.
-    fn with_kv_event_monitor(mut self) -> Self {
-        let monitor = Arc::new(KvEventMonitor::new());
+    fn with_kv_event_monitor(mut self, config: &RouterConfig) -> Self {
+        let external_capacity = if config.kv_events_external_tier {
+            config.kv_index_external_max_blocks
+        } else {
+            0
+        };
+        let monitor = Arc::new(KvEventMonitor::with_external_tier(external_capacity));
         debug!("Created KV event monitor for the workers' KV-event and load streams");
         // The load records on the streams are polls of the worker.
         if let Some(worker_monitor) = &self.worker_monitor {
@@ -1990,7 +2054,7 @@ mod tests {
         let config = config_with_policy(policy);
         AppContextBuilder::new()
             .with_policy_registry(&config)
-            .with_kv_event_monitor()
+            .with_kv_event_monitor(&config)
             .kv_event_monitor
             .is_some()
     }
@@ -2103,7 +2167,7 @@ mod tests {
         let config = config_with_policy(PolicyConfig::Random);
         let builder = AppContextBuilder::new()
             .with_policy_registry(&config)
-            .with_kv_event_monitor();
+            .with_kv_event_monitor(&config);
         assert!(builder.kv_event_monitor.is_some());
         let registry = builder
             .policy_registry
@@ -2113,6 +2177,31 @@ mod tests {
         let cache_aware =
             as_cache_aware(policy.as_ref()).expect("the label's policy is cache-aware");
         assert!(cache_aware.kv_event_monitor_is_set_for_test());
+    }
+
+    #[test]
+    fn kv_event_monitor_respects_external_tier_router_config() {
+        let off_config = RouterConfig::default();
+        let off_builder = AppContextBuilder::new().with_kv_event_monitor(&off_config);
+        let off_monitor = off_builder
+            .kv_event_monitor
+            .as_ref()
+            .expect("kv_event_monitor built");
+        assert!(!off_monitor.indexes_external());
+        assert_eq!(off_monitor.external_capacity(), 0);
+
+        let on_config = RouterConfig {
+            kv_events_external_tier: true,
+            kv_index_external_max_blocks: 8192,
+            ..RouterConfig::default()
+        };
+        let on_builder = AppContextBuilder::new().with_kv_event_monitor(&on_config);
+        let on_monitor = on_builder
+            .kv_event_monitor
+            .as_ref()
+            .expect("kv_event_monitor built");
+        assert!(on_monitor.indexes_external());
+        assert_eq!(on_monitor.external_capacity(), 8192);
     }
 
     /// A dropped context lets its worker monitor go: the monitor holds the
@@ -3319,7 +3408,7 @@ policy:
         let builder = AppContextBuilder::new()
             .with_worker_registry()
             .with_policy_registry(&config)
-            .with_kv_event_monitor();
+            .with_kv_event_monitor(&config);
         let monitor = builder
             .kv_event_monitor
             .as_ref()
