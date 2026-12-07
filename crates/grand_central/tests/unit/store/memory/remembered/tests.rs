@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Key, Remembered, AGED_AN_END};
+use super::{Key, Remembered, Tables, AGED_AN_END};
 use crate::{
     engine::view::WorkerId,
     store::{
@@ -12,6 +12,21 @@ use crate::{
     },
     tracking::lease::{Lease, LeaseId, REMEMBERED, REMEMBERED_FOR},
 };
+
+/// What the store's cases read of what a file remembers.
+impl Remembered {
+    /// How many leases the file remembers, and how many places stand.
+    pub(in crate::store::memory) fn held(&self) -> (usize, usize) {
+        let held = |tables: &Tables| (tables.leases.len(), tables.order.len());
+        self.0.as_deref().map_or((0, 0), held)
+    }
+
+    /// The room each of the two tables holds, in leases and in places.
+    fn room(&self) -> (usize, usize) {
+        let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
+        self.0.as_deref().map_or((0, 0), room)
+    }
+}
 
 /// The key of `gateway`'s lease `id`.
 fn key(gateway: u64, id: u64) -> Key {

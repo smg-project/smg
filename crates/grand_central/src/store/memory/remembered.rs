@@ -313,20 +313,6 @@ impl Remembered {
             self.clear();
         }
     }
-
-    /// How many leases the file remembers, and how many places stand.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> (usize, usize) {
-        let held = |tables: &Tables| (tables.leases.len(), tables.order.len());
-        self.0.as_deref().map_or((0, 0), held)
-    }
-
-    /// The room each of the two tables holds, in leases and in places.
-    #[cfg(test)]
-    fn room(&self) -> (usize, usize) {
-        let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
-        self.0.as_deref().map_or((0, 0), room)
-    }
 }
 
 /// Whether a lease ended at `ended` stands at its age at `now`.
