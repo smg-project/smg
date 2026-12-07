@@ -1043,6 +1043,31 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
     }
 }
 
+/// The parser's depth limit holds across the text of a raw value token: the
+/// arrays and objects around the token count with those inside its text, so
+/// arguments that reach the limit that way count their runs, as arguments
+/// the parser refuses do.
+#[test]
+fn a_raw_value_token_s_text_counts_toward_the_depth_limit() {
+    // `outer` arrays around the token's object, whose text is `inner` arrays
+    // around one word.
+    let nested = |outer: usize, inner: usize| {
+        let text = format!(r#"{}"word"{}"#, "[".repeat(inner), "]".repeat(inner));
+        format!(
+            r#"{}{{"$serde_json::private::RawValue":{}}}{}"#,
+            "[".repeat(outer),
+            serde_json::to_string(&text).unwrap(),
+            "]".repeat(outer),
+        )
+    };
+    // 100 arrays, the object and 26 arrays: 127 deep, the most the parser
+    // reads in one text. The word counts.
+    assert_eq!(argument_words(&nested(100, 26)), 1);
+    // One array more is the parser's limit: the runs count (`$serde_json`,
+    // `private`, `RawValue`, `\` and `word\`).
+    assert_eq!(argument_words(&nested(100, 27)), 5);
+}
+
 /// The words of a call's arguments are counted as the parser reads them,
 /// without the strings, lists and maps of a parsed value.
 #[cfg(all(

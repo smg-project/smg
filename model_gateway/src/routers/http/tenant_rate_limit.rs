@@ -346,7 +346,7 @@ fn json_words(value: &Value) -> usize {
 /// between spaces and JSON punctuation, so a cut-off compact object still
 /// counts its keys and values.
 fn argument_words(arguments: &str) -> usize {
-    json_text_words(arguments).unwrap_or_else(|_| {
+    json_text_words(arguments, 0).unwrap_or_else(|_| {
         arguments
             .split(|c: char| c.is_whitespace() || "{}[]:,\"".contains(c))
             .filter(|word| !word.is_empty())
@@ -356,11 +356,12 @@ fn argument_words(arguments: &str) -> usize {
 
 /// The [`json_words`] of a JSON text, counted as the parser reads it: no
 /// value is built, and a string or key with no escape in it is lent by the
-/// text.
-fn json_text_words(text: &str) -> serde_json::Result<usize> {
+/// text. `depth` is the number of arrays and objects around the text.
+fn json_text_words(text: &str, depth: usize) -> serde_json::Result<usize> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let words = JsonWords {
         keys: &mut Vec::new(),
+        depth,
     }
     .deserialize(&mut deserializer)?;
     deserializer.end()?;
@@ -372,11 +373,31 @@ fn json_text_words(text: &str) -> serde_json::Result<usize> {
 /// `{"$serde_json::private::RawValue": "[1, 2]"}` as `[1, 2]`.
 const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
+/// The nesting the parser refuses in one text: its 128th array or object
+/// one inside another. The parser starts that count again in the text of a
+/// [`RAW_VALUE_TOKEN`], so [`JsonWords`] holds it across such texts.
+const DEPTH_LIMIT: usize = 128;
+
 /// The words of the value the parser reads next. `keys` holds the keys of
 /// the objects the parser is inside, each with the words of its value, the
-/// innermost object's last.
+/// innermost object's last. `depth` is the number of arrays and objects
+/// around the value, those around a raw value token's text included.
 struct JsonWords<'a, 'de> {
     keys: &'a mut Vec<(Cow<'de, str>, usize)>,
+    depth: usize,
+}
+
+impl JsonWords<'_, '_> {
+    /// The depth of the values of the array or object the parser enters, or
+    /// an error where that array or object would be the parser's limit.
+    fn inner_depth<E: de::Error>(&self) -> Result<usize, E> {
+        let depth = self.depth + 1;
+        if depth < DEPTH_LIMIT {
+            Ok(depth)
+        } else {
+            Err(E::custom("recursion limit exceeded"))
+        }
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for JsonWords<'_, 'de> {
@@ -419,9 +440,11 @@ impl<'de> Visitor<'de> for JsonWords<'_, 'de> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<usize, A::Error> {
+        let depth = self.inner_depth()?;
         let mut words = 0;
         while let Some(item) = items.next_element_seed(JsonWords {
             keys: &mut *self.keys,
+            depth,
         })? {
             words += item;
         }
@@ -431,13 +454,15 @@ impl<'de> Visitor<'de> for JsonWords<'_, 'de> {
     /// A key the object repeats counts once, with its last value, as a
     /// parsed map keeps it.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let depth = self.inner_depth()?;
         let start = self.keys.len();
         while let Some(key) = map.next_key_seed(Key)? {
             if self.keys.len() == start && key == RAW_VALUE_TOKEN {
-                return map.next_value_seed(RawText);
+                return map.next_value_seed(RawText { depth });
             }
             let words = map.next_value_seed(JsonWords {
                 keys: &mut *self.keys,
+                depth,
             })?;
             self.keys.push((key, words));
         }
@@ -482,8 +507,11 @@ impl<'de> Visitor<'de> for Key {
 }
 
 /// The value of an object keyed by [`RAW_VALUE_TOKEN`]: a string whose JSON
-/// text counts as the object.
-struct RawText;
+/// text counts as the object. `depth` is the number of arrays and objects
+/// around the text, the object included.
+struct RawText {
+    depth: usize,
+}
 
 impl<'de> DeserializeSeed<'de> for RawText {
     type Value = usize;
@@ -501,7 +529,7 @@ impl Visitor<'_> for RawText {
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
-        json_text_words(text).map_err(E::custom)
+        json_text_words(text, self.depth).map_err(E::custom)
     }
 }
 
