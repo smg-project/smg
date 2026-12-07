@@ -40,6 +40,35 @@ fn the_host_lists_the_objects_of_the_rows_that_stand() {
     assert_eq!(actual, [(id.expect("the laid row"), URL.to_owned())]);
 }
 
+/// A worker owed a registration again is left out of one list, and stands
+/// in the next: the pass that does not see it registers it anew. While a
+/// job holds the worker's address, the refresh that owes it among them,
+/// the worker is listed and stays owed: a pass asks no registration of
+/// such an address, and would spend what is owed on nothing.
+#[test]
+fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_address() {
+    let (workers, id) = a_laid_row();
+    let host = Host::new(Arc::clone(workers.objects().registry()), None);
+    let listed = |host: &Host| -> Vec<_> { host.workers().into_iter().map(|(id, _)| id).collect() };
+    let id = id.expect("the laid row");
+    let standing = std::slice::from_ref(&id);
+    // With no queue a pass asks nothing, and nothing owed is spent.
+    assert!(host.owed().owe(URL));
+    assert_eq!(listed(&host), standing, "no queue stands");
+    let jobs = Arc::new(RecordedJobs::default());
+    assert!(host.set_jobs(jobs.clone()));
+    jobs.hold_for_another_job(URL);
+    assert_eq!(listed(&host), standing, "a job holds the address");
+    assert_eq!(listed(&host), standing, "and holds it still");
+    assert!(!host.owed().answer(URL), "no pass left the worker out");
+    jobs.release(URL);
+    assert!(listed(&host).is_empty(), "the owed worker is left out");
+    assert_eq!(listed(&host), standing, "it stands again");
+    assert!(host.owed().answer(URL), "that pass asks its registration");
+    assert!(!host.owed().answer(URL), "and one registration answers it");
+    assert!(!host.owed().owe(""), "an address the parser refuses");
+}
+
 #[test]
 fn a_laid_object_has_its_origin_and_an_unknown_id_has_none() {
     let (workers, id) = a_laid_row();

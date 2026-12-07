@@ -751,6 +751,14 @@ impl Controller {
                 .map(Box::new)
             })
             .transpose()?;
+        // A worker that comes into service is asked of the discovery's
+        // queue, which has the worker's source register it again. A
+        // replica with no discovery found no worker, and asks nothing.
+        #[cfg(feature = "discovery")]
+        let prober = match discovery.as_ref().and_then(|discovery| discovery.queue()) {
+            Some(queue) => prober.asking(queue),
+            None => prober,
+        };
         Ok(Self {
             config,
             catalog,

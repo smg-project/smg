@@ -26,7 +26,7 @@ use smg_service_discovery::{
     start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-use smg_worker::{health::overload::OverloadThresholds, worker::HttpPoolConfig};
+use smg_worker::{health::overload::OverloadThresholds, jobs::WorkerJobs, worker::HttpPoolConfig};
 use tokio::{sync::watch, task::JoinHandle, time};
 use tracing::error;
 
@@ -217,12 +217,13 @@ impl Discovery {
         }
         let signals = EventSignals::new(objects, store, Arc::clone(&door));
         let timing = settings.timing();
-        let jobs = Jobs::new(objects, door, overload, timing, dial).map_err(|error| {
-            refuse(
-                "--discovery-provider",
-                format!("the jobs of a pass do not run: {error}"),
-            )
-        })?;
+        let jobs =
+            Jobs::new(objects, door, overload, timing, dial, host.owed()).map_err(|error| {
+                refuse(
+                    "--discovery-provider",
+                    format!("the jobs of a pass do not run: {error}"),
+                )
+            })?;
         // A host made here has no queue yet: it takes this one.
         let _first = host.set_jobs(jobs.queue());
         Ok(Self {
@@ -232,6 +233,13 @@ impl Discovery {
             _jobs: Some(jobs),
             signals: Some((signals, entered)),
         })
+    }
+
+    /// The queue the provider's passes ask, for the replica's probe loop:
+    /// a worker that comes into service is asked of it
+    /// ([`Prober::asking`](super::worker_objects::Prober::asking)).
+    pub(crate) fn queue(&self) -> Option<Arc<dyn WorkerJobs>> {
+        self.host.queue()
     }
 
     /// States the event signal of this discovery's rows again, for as long

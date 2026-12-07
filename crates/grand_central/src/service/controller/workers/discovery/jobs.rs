@@ -10,6 +10,18 @@
 //! settle and takes the rows out. The replica's worker objects follow the
 //! rows: no step here writes the registry.
 //!
+//! The replica's probe loop asks the queue for a label refresh where a
+//! worker comes back into service. The queue owes the address of a row
+//! this replica's discovery made ([`Owed`]), and the source's next pass
+//! registers the worker again.
+//!
+//! A step of this host confirms the read of such a registration
+//! ([`ConfirmEngineRead`]). The line's own read is lenient, so that a
+//! starting engine registers. Over a row in service a gap of that read
+//! would be written as facts the engine dropped. The step reads the engine
+//! again in the strict form, and a run whose reads do not agree ends with
+//! the row as it stood.
+//!
 //! The door reads the term this replica leads under at each write, so a job
 //! that ends behind a lost lead writes nothing.
 //!
@@ -47,16 +59,27 @@ use smg_worker::{
     },
     worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
     workflow::{
-        find_workers_by_url, RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData,
-        WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost,
-        WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
+        discover_engine_labels, find_workers_by_url, require_host, RegistrationGates, WorkerKind,
+        WorkerRegistrationWorkflowData, WorkerRemovalRequest, WorkerRemovalWorkflowData,
+        WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
     },
 };
-use wfaas::{ValidationError, WorkflowDefinition, WorkflowEngine, WorkflowId};
+use wfaas::{
+    BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
+    ValidationError, WorkflowContext, WorkflowDefinition, WorkflowEngine, WorkflowError,
+    WorkflowId, WorkflowResult,
+};
 
-use super::flags::{ClientTls, StartTiming};
-use crate::worker_host::{
-    registrant_of, registration_into_store, removal_from_store, Members, MembershipWriter, Objects,
+use super::{
+    flags::{ClientTls, StartTiming},
+    host::Owed,
+};
+use crate::{
+    store::Registrant,
+    worker_host::{
+        registrant_of, registration_into_store, removal_from_store, Members, MembershipWriter,
+        Objects, DISCOVERY,
+    },
 };
 
 /// The timeout of a request a registration sends its worker, in seconds.
@@ -69,8 +92,93 @@ const ENDED_RUN_KEPT: Duration = Duration::from_secs(300);
 /// The pause between two sweeps of such states: a gateway's value.
 const ENDED_RUN_SWEEP: Duration = Duration::from_secs(60);
 
+/// The step of a controller's registration that confirms what the line
+/// read of its engine ([`ConfirmEngineRead`]).
+const CONFIRM_ENGINE_READ_STEP: &str = "confirm_engine_read";
+/// How the sentence of a run begins that the step ends.
+const ROW_KEPT: &str = "the standing row is kept";
+/// What that sentence says where the strict read itself failed: the step
+/// is tried again there.
+const UNREAD: &str = "the engine's cards were not read";
+
 type Registration = WorkerRegistrationWorkflowData<Jobs>;
 type Removal = WorkerRemovalWorkflowData<Jobs>;
+
+/// What a controller's registration notes for its own step.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Notes {
+    /// Whether a pass asked the registration behind its worker's return
+    /// into service ([`Owed::answer`]).
+    behind_a_return: bool,
+}
+
+/// Confirms what a registration read of its engine, where a pass asked it
+/// for an owed address and a row this replica's discovery made stands
+/// there. Such a registration is the read behind the worker's return into
+/// service ([`Owed::answer`]).
+///
+/// The line's own read is lenient: a call of it that fails leaves a gap,
+/// and a first registration takes a starting engine so. Over a standing
+/// row the gap would be written as facts the engine dropped: its model's
+/// name, its context window, its labels. So the step reads the engine
+/// again by the worker crate's one reader in its strict form, as a
+/// gateway's label refresh reads it. Where that read fails or differs
+/// from the line's, the run ends here: no row is written, and the worker's
+/// next return into service asks again.
+///
+/// Every other registration is read once, as before: a worker's first
+/// one, and the one a source's changed spec asks over a standing row. An
+/// engine on the ZMQ wire reports at its handshake, and no step reads it
+/// here.
+struct ConfirmEngineRead;
+
+#[async_trait]
+impl StepExecutor<Registration> for ConfirmEngineRead {
+    async fn execute(
+        &self,
+        context: &mut WorkflowContext<Registration>,
+    ) -> WorkflowResult<StepResult> {
+        let data = &context.data;
+        let host = require_host(data.host.as_ref())?;
+        let url = &data.config.url;
+        let mode = match data.connection_mode {
+            Some(mode @ (ConnectionMode::Http | ConnectionMode::Grpc)) => mode,
+            Some(ConnectionMode::Zmq) | None => return Ok(StepResult::Skip),
+        };
+        if !(data.host_notes.behind_a_return && host.found_here(url)) {
+            return Ok(StepResult::Skip);
+        }
+        let kept = |why: String| WorkflowError::StepFailed {
+            step_id: StepId::new(CONFIRM_ENGINE_READ_STEP),
+            message: format!("{ROW_KEPT}: {why}"),
+        };
+        let detected = data.detected_runtime_type.clone();
+        let runtime = detected.unwrap_or_else(|| data.config.runtime_type.to_string());
+        let client = data.http_client(CONFIRM_ENGINE_READ_STEP)?;
+        let connector = host.engine_connector();
+        let key = data.config.api_key.as_deref();
+        let read =
+            discover_engine_labels(&client, connector.as_ref(), url, mode, &runtime, key, true);
+        let (strict, _) = read
+            .await
+            .map_err(|error| kept(format!("{UNREAD}: {error}")))?;
+        if strict != data.discovered_labels {
+            return Err(kept(
+                "the registration's read of the engine differs from the strict read".to_owned(),
+            ));
+        }
+        Ok(StepResult::Success)
+    }
+
+    /// A strict read that failed is tried again. Two reads that differ end
+    /// the run at once.
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message.contains(UNREAD)
+        )
+    }
+}
 
 /// What a controller states for every registration it runs. Two things
 /// are its start's. One is `overload`, the default overload thresholds.
@@ -160,22 +268,27 @@ pub(crate) struct Jobs {
     /// there who made the rows that stand at its address, ahead of its
     /// dial ([`Self::held_by_another`]).
     objects: Arc<Objects<Members>>,
+    /// The addresses a label refresh owes a registration again: the
+    /// discovery's host reads them at a pass.
+    owed: Arc<Owed>,
 }
 
 impl Jobs {
     /// The host of a queue whose jobs write at `door`, over the worker
     /// objects of `objects`, each registration under the start's default
     /// thresholds `overload`, waiting for a starting worker as `timing`
-    /// says and dialing its worker with `dial`. A definition that does not
-    /// validate is a fault of this file and is answered as it is.
+    /// says and dialing its worker with `dial`. A label refresh owes its
+    /// address in `owed`. A definition that does not validate is a fault of
+    /// this file and is answered as it is.
     pub(crate) fn new(
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         overload: OverloadThresholds,
         timing: StartTiming,
         dial: &ClientTls,
+        owed: Arc<Owed>,
     ) -> Result<Arc<Self>, ValidationError> {
-        Self::swept(objects, door, overload, timing, dial, ENDED_RUN_KEPT)
+        Self::swept(objects, door, overload, timing, dial, owed, ENDED_RUN_KEPT)
     }
 
     /// [`Self::new`] with `kept`, how long an ended run's state stands
@@ -193,6 +306,7 @@ impl Jobs {
         overload: OverloadThresholds,
         timing: StartTiming,
         dial: &ClientTls,
+        owed: Arc<Owed>,
         kept: Duration,
     ) -> Result<Arc<Self>, ValidationError> {
         let settings = settings(overload, timing);
@@ -220,6 +334,7 @@ impl Jobs {
             removal,
             removal_wait,
             objects: Arc::clone(objects),
+            owed,
         }))
     }
 
@@ -227,14 +342,32 @@ impl Jobs {
     /// line, with the write of the created workers' rows at `door` behind
     /// it. No step of the host stands ahead of the line's first, the dial
     /// that reads how the worker speaks. So that step opens the run, and is
-    /// left for the settings' startup delay.
+    /// left for the settings' startup delay. One step of the host stands
+    /// ahead of the creation: the confirmation of the line's read
+    /// ([`ConfirmEngineRead`]), tried as the line's read is.
     fn registration_line(
         settings: &RegistrationSettings,
         door: Arc<dyn MembershipWriter>,
         objects: &Arc<Objects<Members>>,
     ) -> WorkflowDefinition<Registration> {
-        let gates = RegistrationGates::default();
+        let gates = RegistrationGates {
+            creation: Some(CONFIRM_ENGINE_READ_STEP),
+            ..RegistrationGates::default()
+        };
+        let confirm = StepDefinition::new(
+            CONFIRM_ENGINE_READ_STEP,
+            "Confirm the engine's read",
+            Arc::new(ConfirmEngineRead),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::from_secs(1)),
+        })
+        .with_timeout(Duration::from_secs(10))
+        .with_failure_action(FailureAction::FailWorkflow)
+        .depends_on(&[DISCOVER_DP_STEP]);
         registration_into_store::<Self>(settings, gates, door, Arc::clone(objects), &[])
+            .add_step(confirm)
     }
 
     /// The worker crate's queue over this host. The queue holds its host
@@ -272,6 +405,22 @@ impl Jobs {
             })
     }
 
+    /// Whether a row this replica's discovery made stands at `url`, the
+    /// worker's own or a rank's ([`find_workers_by_url`]). A row another
+    /// maker stated over the membership door is that maker's to state
+    /// again.
+    fn found_here(&self, url: &str) -> bool {
+        find_workers_by_url(&self.registry, url)
+            .iter()
+            .any(|standing| {
+                let object = self.registry.get_id_by_url(standing.url());
+                let row = object.and_then(|object| self.objects.row_of(&object));
+                row.is_some_and(|row| {
+                    matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+                })
+            })
+    }
+
     /// How long a registration's job waits for its run: the worker's whole
     /// start, as a gateway's job waits. The start states the two numbers,
     /// so their sum stops at the most a wait holds.
@@ -286,7 +435,7 @@ impl Jobs {
 
 impl WorkflowHost for Jobs {
     type Generation = Members;
-    type RegistrationNotes = ();
+    type RegistrationNotes = Notes;
 
     fn worker_registry(&self) -> &Arc<WorkerRegistry<Members>> {
         &self.registry
@@ -314,6 +463,9 @@ impl JobHost for Jobs {
     async fn execute(self: &Arc<Self>, job: &WorkerJob, _: &JobRun<'_>) -> Result<String, String> {
         match job {
             WorkerJob::Add { spec, mode, asker } => {
+                // What a pass asked for the address is answered by this job,
+                // however it ends.
+                let behind_a_return = self.owed.answer(&spec.url);
                 // A row another maker holds stands at the address: the job
                 // ends here, with the store's sentence, and its worker gets
                 // no call of it. The door refuses the write over such a row
@@ -331,6 +483,7 @@ impl JobHost for Jobs {
                 // skips a registration of another kind. A controller's
                 // discovery finds the engines its deployment runs.
                 data.worker_kind = Some(WorkerKind::Local);
+                data.host_notes = Notes { behind_a_return };
                 let run = self
                     .registration
                     .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
@@ -370,9 +523,22 @@ impl JobHost for Jobs {
                     .wait_for_completion(run, &label, self.removal_wait)
                     .await
             }
-            // A discovery pass asks neither, and the health loop of a
-            // controller is started with no queue.
-            WorkerJob::Update { .. } | WorkerJob::RefreshLabels { .. } => Err(format!(
+            // The probe loop asks it where a worker comes into service:
+            // its engine may be another process at the address. The source
+            // of a row this replica's discovery made registers the worker
+            // again at its next pass ([`Owed`]): the registration's read of
+            // the engine's cards and labels, and its write in place. No
+            // engine is read here, and a row another maker stated is left
+            // as stated.
+            WorkerJob::RefreshLabels { url, .. } => {
+                if self.found_here(url) && self.owed.owe(url) {
+                    Ok("the worker's source registers it again at its next pass".to_owned())
+                } else {
+                    Ok("no row of this replica's discovery stands at the address".to_owned())
+                }
+            }
+            // No asker of a controller sends an update.
+            WorkerJob::Update { .. } => Err(format!(
                 "a controller's queue runs no {} job",
                 job.job_type()
             )),
