@@ -778,6 +778,13 @@ impl DocumentManager {
         }
     }
 
+    /// The catalog a document is validated over, the host's own stages and
+    /// plugins among its rows.
+    #[cfg(feature = "controller")]
+    pub(crate) fn catalog(&self) -> &StageRegistry {
+        &self.catalog
+    }
+
     /// Whether a document is held: a source applied one, or a leader's
     /// generation was followed.
     #[cfg(feature = "controller")]

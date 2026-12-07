@@ -845,7 +845,7 @@ There is no bundled operator CLI.
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC` and `SLICE_KV_INDEX`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
@@ -1166,8 +1166,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A decision made behind an acknowledged registration, drain or removal reads the fleet that call left.
 
 **`GetSnapshot`.**
-Name the slices explicitly.
-Empty requests ask for all nine and are refused.
+Name the slices, or name none for all nine.
+A request that names none is told the session keys it states, and no session row where it states none.
+A controller with no spec source refuses such a request for its spec slice, and a standby for its leader's own slices.
 The spec slice includes retained generations with a store.
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
@@ -1235,14 +1236,16 @@ The spec slice includes retained generations with a store.
 
 - The health, the loads, the sessions' pins, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
 
-- A standby answers three slices while its `Leader` answer says `synced`: the worker rows, the spec's status and the cache index's summary.
+- A standby answers four slices while its `Leader` answer says `synced`: the worker rows, the spec's status, the plugins and the cache index's summary.
   The header names the standby, and its term is the one the standby's log follows.
 
 - A standby's rows and spec status are its leader's, as the log told them: they trail the leader's by the events the standby has not applied yet.
-  Its summary is of its own index.
+  Its plugins are the ones it was handed itself, and its summary is of its own index.
 
-- A standby refuses a request that names the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
+- A standby refuses a request that asks the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
   It answers no slice beside a refused one: ask the leader for the slices it refuses.
+
+- A request that names no slice asks those slices too, so a standby refuses it: name the four it answers.
 
 - A standby that is not synced refuses every snapshot as it refuses a watch: `UNAVAILABLE`, with the leader it knows.
 
@@ -1252,8 +1255,9 @@ The spec slice includes retained generations with a store.
 - A session's value is made of the key, the model's name and the phase.
   The plugin contract states the formula above its `Identity` message.
 
-- The slice asked with no key is refused by `session_keys`, and so are keys stated with the slice not asked.
+- The slice named with no key is refused by `session_keys`, and so are keys stated beside other slices' names.
   A key of 0 and a 129th key are refused too.
+  With no slice named, the keys stated ask the slice.
 
 - A key tells one row for each pin a decision at the call finds: its preferred worker first, its failover behind it.
   A key the controller does not hold tells none, and neither does one past its end.
@@ -1272,6 +1276,24 @@ The spec slice includes retained generations with a store.
   The read renews no key's idle time and makes no key.
 
 - The pins are the ones this replica's own decisions made, and the ones it restored from a gateway's pages: no entry of the log carries a pin.
+
+- The plugins slice tells a row for each plugin the replica's catalog was handed.
+  The rows come in the order the host handed the plugins over, and a cut keeps the first: `limit` rows, and 128 KiB whatever is asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A WebAssembly plugin's `instances` are the ones that stand now, and a gRPC plugin's are the streams its threads hold, open or not.
+  A gRPC plugin's `digest` is empty and its `traps` are 0: the replica holds no bytes of it, and no call of it traps.
+
+- `budget_hits` are the ones the plugin's breaker counts: a decision whose budget was gone on arrival, and a call or a frame that ran out under the plugin's own bound.
+  A gRPC plugin's Busy counts among `declines`, by the stages it declines.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- The plugins are each replica's own, a standby's too, and the counts are of the decisions that replica made.
+  Reading them takes no lock and holds no decision.
+  Models name no plugin: the slice tells every plugin whatever models are asked.
 
 - The cache index's summary is five counts and no row.
   It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.

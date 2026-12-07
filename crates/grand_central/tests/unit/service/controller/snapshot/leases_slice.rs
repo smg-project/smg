@@ -175,7 +175,9 @@ fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
 /// holds that many under the leases' bytes. Every served slice asked
 /// together stays under a frame, and so does a page of worker rows alone
 /// beside the leases. The leases are as wide as a file holds them, and
-/// the table of gateways is at its ceiling, each row at its largest.
+/// the table of gateways is at its ceiling, each row at its largest. The
+/// plugins are asked of a catalog that holds none: the answer stays under
+/// a frame with the whole of their bytes' bound added.
 #[test]
 fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     const FRAME: usize = 4 * 1024 * 1024;
@@ -255,6 +257,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             loads: with_health,
             leases: true,
             spec: true,
+            plugins: true,
             gateways: true,
             kv_index: false,
             sessions: Vec::new(),
@@ -310,7 +313,8 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             told > GATEWAYS_BYTES * 9 / 10 && told <= GATEWAYS_BYTES,
             "the gateways' share: {told}"
         );
-        let measure = answer.encoded_len();
+        assert!(answer.plugins.is_empty(), "the stock catalog's slice");
+        let measure = answer.encoded_len() + PLUGINS_BYTES;
         assert!(measure < FRAME, "{with_health}: {measure}");
     }
     assert_eq!(seats.len(), 1_023);
