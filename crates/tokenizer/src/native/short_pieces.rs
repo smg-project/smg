@@ -557,7 +557,7 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
-            || !run_fits(&self.tags, self.mask, slot)
+            || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
         }
@@ -599,7 +599,7 @@ impl ShortPieceTable {
             }
             slot = (slot + 1) & self.mask;
         }
-        if !run_fits(&self.tags, self.mask, slot) {
+        if !run_fits(&self.tags, self.mask, slot, self.len) {
             return false;
         }
         self.store(slot, tag, key, ids);
@@ -621,7 +621,7 @@ impl ShortPieceTable {
             && !ids.is_empty()
             && ids.len() <= MAX_IDS
         {
-            if !run_fits(&self.tags, self.mask, slot) {
+            if !run_fits(&self.tags, self.mask, slot, self.len) {
                 return false;
             }
             debug_assert!(

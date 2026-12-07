@@ -250,33 +250,70 @@ const FULL_SHARE_PACKED: usize = ShortPieceTable::slots_for(PIECE_CACHE_CAPACITY
 const PROBE_SLOTS: usize = 1_024;
 
 /// Whether a store at the empty `slot` of a table of these `tags` (zero is
-/// an empty slot's tag in both tables) and `mask` leaves the run of taken
-/// slots it makes shorter than [`PROBE_SLOTS`]. A walk out of the slot
-/// both ways, which ends at the count.
-fn run_fits(tags: &[u8], mask: usize, slot: usize) -> bool {
-    let mut taken = 1;
-    let mut at = slot;
-    loop {
-        at = at.wrapping_sub(1) & mask;
-        if tags[at] == 0 {
-            break;
-        }
-        taken += 1;
-        if taken == PROBE_SLOTS {
-            return false;
+/// an empty slot's tag in both tables) and `mask`, which holds `len`
+/// entries, leaves the run of taken slots it makes shorter than
+/// [`PROBE_SLOTS`]. Every taken slot holds an entry, so a table of fewer
+/// than `PROBE_SLOTS - 1` entries fits with no walk; else a walk out of the
+/// slot both ways, eight tags a step, which ends at the count.
+fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
+    if len + 1 < PROBE_SLOTS {
+        return true;
+    }
+    let behind = taken_behind(tags, mask, slot, PROBE_SLOTS - 1);
+    behind + 1 < PROBE_SLOTS
+        && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
+}
+
+/// The high bit of each zero byte of `word`, and no other bit.
+const fn zero_bytes(word: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((word & LOW) + LOW) | word | LOW)
+}
+
+/// The taken slots in a row before `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_behind(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = slot.wrapping_sub(1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[..=at].last_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.leading_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = at.wrapping_sub(8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = at.wrapping_sub(1) & mask;
         }
     }
-    at = slot;
-    loop {
-        at = (at + 1) & mask;
-        if tags[at] == 0 {
-            return true;
-        }
-        taken += 1;
-        if taken == PROBE_SLOTS {
-            return false;
+    taken
+}
+
+/// The taken slots in a row after `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = (slot + 1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[at..].first_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.trailing_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = (at + 8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = (at + 1) & mask;
         }
     }
+    taken
 }
 /// Entries all threads together hold for one encoder once more than sixteen
 /// have encoded with it: a thread's own cap is
