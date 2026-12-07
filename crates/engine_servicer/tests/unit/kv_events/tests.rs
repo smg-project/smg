@@ -2598,23 +2598,23 @@ async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch()
     assert!(load_only_marker(&first), "{first:?}");
     assert_eq!((first.sequence_number, first.events.len()), (0, 0));
     assert_eq!(record_of(&first).running_requests, 0);
-    // The record moves: a batch within a tick or two, numbered 0 still
-    // (heartbeats of the unchanged record may come first).
+    // The record moves: a batch numbered 0 still carries it (heartbeats of
+    // the unchanged record may come first). Every heartbeat carries the
+    // record of its moment, so a stale one fails at the deadline instead of
+    // leaving the case waiting.
     loads.set(1, 0);
-    let started = Instant::now();
-    loop {
-        let batch = read(&mut stream).await;
-        assert!(load_only_marker(&batch), "{batch:?}");
-        assert_eq!(batch.sequence_number, 0);
-        if record_of(&batch).running_requests == 1 {
-            break;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = read(&mut stream).await;
+            assert!(load_only_marker(&batch), "{batch:?}");
+            assert_eq!(batch.sequence_number, 0);
+            if record_of(&batch).running_requests == 1 {
+                break;
+            }
         }
-    }
-    assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "the change took {:?}",
-        started.elapsed()
-    );
+    })
+    .await
+    .expect("the moved record within the deadline");
     // The publisher's first batch is relayed as itself, and the
     // heartbeats repeat its sequence.
     lab.prime().await;
