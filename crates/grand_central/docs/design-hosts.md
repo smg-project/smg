@@ -33,7 +33,7 @@ A host's start has these steps.
      The same hand-over also lends the host's two trees, where it keeps them (`CacheIndexes::token_tree`, `CacheIndexes::string_tree`), and under a hash index its placement map (`CacheIndexes::placement_map`).
 
    A host with no load monitor or no index says `None`.
-   The call answers the engine, which lives as long as the process, and the engine's own task.
+   The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
    The task does five things:
 
@@ -55,7 +55,7 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell behind the registry's word of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -122,7 +122,7 @@ A host of `InProcess` lends its worker lists by a second trait, `LendsLists`, wh
 pub trait RequestMaker {
     fn model(&self) -> &str;                          // the request's model
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w>; // builds the request
-    fn shadow_ring<'w>(&'w self, spec: &'w AppliedSpec, shadow: u16) -> Option<(&'w dyn LentRing, &'w [u64])>; // the ring it lends its binding's shadow profile and its places on it, by that profile's word
+    fn shadow_ring<'w>(&'w self, spec: &'w AppliedSpec, shadow: u16) -> Option<(&'w dyn LentRing, &'w [u64])>; // the ring it lends its binding's shadow profile and its places on it, by that profile's own rule
     fn plain(&self) -> Option<Plain>;                 // what a plain request states, if it is plain
     fn states_session_key(&self, spec: &AppliedSpec) -> bool; // whether it states a value for its sessions rule's key, asked ahead of its making; `true` from a maker that does not say
     fn states_client_key(&self, spec: &AppliedSpec) -> bool; // whether it states a client's value, which a hash ring places it by where it states no session's key; `true` from a maker that does not say
@@ -297,7 +297,7 @@ A report that is not the whole of its worker object states none, as a list's cel
 The fifth job fills a model's cells ahead of its requests, for a host that handed its lists (`InProcess::set_lists`).
 The task asks the host for lists (`ModelLists::lists_of`):
 
-- behind a word of a registration, a replacement or a removal, for the lists of each model the word's worker serves;
+- after an event of a registration, a replacement or a removal, for the lists of each model the event's worker serves;
 
 - behind a whole read of the registry, for the lists of each model a standing worker serves.
 
@@ -329,7 +329,7 @@ These faults are held and counted with the task's faults (`InProcess::upkeep_fau
 
 - a panic of the host's own code where it hands a model's lists, which costs the lists of that model not yet handed.
 
-The policies are told the word all the same.
+The policies are told the event all the same.
 
 The host keeps one empty cell beside each worker list it publishes.
 That is one field in the host's `Generation` type.
@@ -401,8 +401,8 @@ pub enum Unplaced {
 }
 
 impl Unplaced {
-    pub fn refusal(&self) -> Option<Refusal>;   // built: the typed word of a limit's, a full hold's or a closed step's refusal
-    pub fn declined(&self) -> Option<Declined>; // built: a decline by name, read once for a host; `None` for a shed the typed word of a refusal reads
+    pub fn refusal(&self) -> Option<Refusal>;   // built: a typed refusal: a limit's, a full hold's, or that of the admission step a shutdown closed
+    pub fn declined(&self) -> Option<Declined>; // built: a decline by name, read once for a host; `None` for a shed that `refusal` reads
 }
 
 pub enum Declined {
@@ -421,7 +421,7 @@ Each name is parsed once, where the document is applied, and the request's reade
 An HTTP server's map of headers answers by it and parses no name at a request.
 A reader that provides `header` alone is asked by the name's text, as the document writes it.
 The header a routing key came from is read once a request: where the view lists it, the key's own text states that header to a stage.
-Where a lineage suffix left the key, the header is read for the view.
+Where `strip_lineage` took a turn or retry suffix off the key, the header is read for the view.
 
 Built so far, for a single request, a pair over its two lists and an encode request over its three: the key, the hashes, the decision, and its targets tried best first by health, circuit breaker and the route's rule.
 Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most, and one more behind a first decision of the call's own first ask that named fewer than four workers: its ring's first, those a rank left in front, or every worker a list of fewer than four has; then the request has no worker (`NoWorkers`).
@@ -514,7 +514,7 @@ The count asks each row the health stage's own test, with no doubt on the row, a
 
 A picker that declines keeps its own reason.
 Every other shed there has no endpoint, under the stage that left a pass nobody.
-Where that stage is the overload veto, whose name is the word for saturation, one rule names the shed.
+Where that stage is the overload veto, whose name stands for saturation, one rule names the shed.
 The shed takes the name of the stage that refused a worker with room of the list judged.
 That is `healthy` for a worker under a liveness doubt, and `partnered` for one that stands and pairs with nobody that stands.
 
@@ -659,9 +659,9 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   So the kind differs where one of the two sheds for overload and the other does not, and the side where the engine named the decodes.
 
   Each is a defect with its cure owed.
-  The answer ends where the call holds the rule's workers to the part and reads the word of a list that was whole or that a demand alone cut.
-  The shed behind a hard demand ends where the decision judges the list that selection judges there.
-  An encode request's two shapes end where the engine is told which workers that selection's encode filter leaves out.
+  The answer's defect is cured where the call holds the rule's workers to the part and reads the word of a list that was whole or that a demand alone cut.
+  The defect of the shed behind a hard demand is cured where the decision judges the list that selection judges there.
+  That of an encode request's two shapes is cured where the engine is told which workers that selection's encode filter leaves out.
 
   The refusal ends where the pairing of the lists whole is asked ahead of the demand's cut.
   The last ends where the engine judges the prefills a demand left out as that selection does.
@@ -685,7 +685,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   Where some worker of the list can be sent to, the request is shed with no endpoint, under `target-worker`, in each of these cases: the text is no number, the number reaches no worker, or the worker it reaches cannot take the request after all.
 
 - **What it costs under a document that names none.**
-  Whether a binding names a target source is decided when the document is applied: a request under a document that names none pays one test of that word, and no header of it is read for a target.
+  Whether a binding names a target source is decided when the document is applied: a request under a document that names none pays one test of that answer, and no header of it is read for a target.
 
 Where no worker of the list can be sent to, there is none to count.
 Classic answers such a request by its default for workers that are all vetoed, as it answers any request, and lifts no veto for its routing value (`overload_fallback` in `placement.rs`; `routes_by_session_key` in `consistent_hashing.rs`).
