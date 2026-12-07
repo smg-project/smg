@@ -487,6 +487,30 @@ fn in_force(app: &AppContext) -> (u64, impl PartialEq + std::fmt::Debug) {
     (spec.generation(), spec.digest())
 }
 
+/// What the page of a gateway's own engine shows of its spec: the number
+/// the engine runs it under, the specs it put in force and the specs
+/// refused.
+fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let read = |row: &str| {
+        let shown = page
+            .lines()
+            .find_map(|line| line.strip_prefix(row)?.strip_prefix(' '));
+        let shown = shown.unwrap_or_else(|| panic!("no row {row}: {page}"));
+        shown.parse::<u64>().expect("a count")
+    };
+    (
+        read("smg_policy_spec_generation"),
+        read(r#"smg_policy_spec_apply_total{result="applied"}"#),
+        read(r#"smg_policy_spec_apply_total{result="rejected"}"#),
+    )
+}
+
 /// A spec that binds the requests of another model alone: a request of
 /// [`MODEL`] is declined under it.
 const BINDS_ANOTHER_MODEL: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {model: another-model}\n  profile: default\n";
@@ -934,6 +958,11 @@ async fn a_decision_kept_behind_a_push_is_found_by_the_id_the_response_shows() {
 /// gateway's own check refuses is answered refused, in the check's words,
 /// and the spec before stands by its number and its digest. The reader
 /// reads on behind that refusal: the file's next spec is put in force.
+///
+/// The gateway's page follows each push. Its gauge reads its own engine's
+/// number, which is none of the controller's. Its count of the specs put
+/// in force stands at one for its start's spec and rises by one at each
+/// push it takes, and the push it refuses counts one refusal alone.
 #[tokio::test]
 async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushes() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -976,6 +1005,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
             .expect("a gateway of its own flags starts");
         let (own_number, own) = in_force(&alone);
         assert!(!alone.policy_registry.runs_supplied_document());
+        assert_eq!(spec_counted(&alone), (own_number, 1, 0));
 
         let config = RouterConfig {
             grand_central_address: Some(address.to_string()),
@@ -992,6 +1022,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         .await;
         let first = in_force(&app).1;
         assert_ne!(first, own);
+        until("the first push counted", || {
+            spec_counted(&app) == (own_number + 1, 2, 0)
+        })
+        .await;
 
         // A worker the controller alone is told, and a request placed on it
         // under the pushed spec.
@@ -1032,6 +1066,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         })
         .await;
         assert_ne!(in_force(&app).1, first);
+        until("the second push counted", || {
+            spec_counted(&app) == (own_number + 2, 3, 0)
+        })
+        .await;
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
 
@@ -1054,6 +1092,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         let refusal = refusal_the_controller_holds(control).await;
         assert!(refusal.contains("x-smg-tenant-id"), "{refusal}");
         assert_eq!(in_force(&app), standing);
+        assert_eq!(spec_counted(&app), (own_number + 3, 4, 1));
 
         // The reader reads on behind a refusal: the file's next spec is in
         // force under the gateway's next number, and the request is served.
@@ -1064,6 +1103,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         .await;
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 3);
+        until("the push behind the refused one counted", || {
+            spec_counted(&app) == (own_number + 4, 5, 1)
+        })
+        .await;
 
         stop.send(()).expect("the controller still serves");
     };
