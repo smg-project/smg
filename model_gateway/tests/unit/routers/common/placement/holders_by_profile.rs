@@ -4,7 +4,9 @@
 //! profile: the gateway's check takes such a spec, and each request is
 //! placed by the rows of the profile that decides it. A request that a
 //! ring's walk places beside such a profile is named no holder, and
-//! nothing takes its prompt.
+//! nothing takes its prompt. Under such a profile a rate limit charges a
+//! request's prompt by the part that a worker holds of it: the cases of
+//! that charge stand in a file of their own ([`charged_by_estimate`]).
 
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
@@ -15,6 +17,8 @@ use super::{
     *,
 };
 use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuilder};
+
+mod charged_by_estimate;
 
 /// The `cache_aware` preset's spec under a hash index, as a gateway is
 /// supplied one, with two bindings for every model: prompts of 200 tokens
@@ -151,30 +155,16 @@ fn keyed_beside_a_reader() -> RouterConfig {
     }
 }
 
-/// A request that its ring's walk places is named no holder, and nothing
-/// takes its prompt: the model's other profile, which reads who holds a
-/// prompt, is named nobody for it. A prompt of 200 tokens goes by its
-/// routing key on the ring, and stays in flight on the key's worker. One
-/// token short, the prompt is the other binding's. Had the walk's answer
-/// taken the prompt, the engine's record would name the key's worker for
-/// it, and the request would go there. It goes elsewhere, to a worker
-/// with no request in flight.
-///
-/// The reader does follow a holder that it is named. The same short
-/// prompt goes back to the worker it went to, by the engine's record of
-/// the prompts that this profile sent, past two workers with nothing in
-/// flight.
-#[test]
-fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
-    let config = keyed_beside_a_reader();
+/// A gateway of four gRPC workers whose engine runs the spec that `config`
+/// supplies, checked as the gateway's start checks one. `taken` says what
+/// that check takes.
+fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegistry) {
     let in_force = config.policy_document_in_force();
     let in_force = in_force.expect("a document in force");
-    let spec = config
-        .hosted_policy(&in_force, &config.stage_table(None))
-        .expect("the gateway's check takes a ring beside a reader");
-    let policies = PolicyRegistry::of_config(&config);
+    let spec = config.hosted_policy(&in_force, &config.stage_table(None));
+    let policies = PolicyRegistry::of_config(config);
     assert!(policies.runs_supplied_document());
-    engine_on(&policies, spec);
+    engine_on(&policies, spec.expect(taken));
 
     let registry = WorkerRegistry::new();
     for url in ["grpc://h:1", "grpc://h:2", "grpc://h:3", "grpc://h:4"] {
@@ -192,6 +182,27 @@ fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
             .register(Arc::new(worker))
             .expect("worker registers");
     }
+    (registry, policies)
+}
+
+/// A request that its ring's walk places is named no holder, and nothing
+/// takes its prompt: the model's other profile, which reads who holds a
+/// prompt, is named nobody for it. A prompt of 200 tokens goes by its
+/// routing key on the ring, and stays in flight on the key's worker. One
+/// token short, the prompt is the other binding's. Had the walk's answer
+/// taken the prompt, the engine's record would name the key's worker for
+/// it, and the request would go there. It goes elsewhere, to a worker
+/// with no request in flight.
+///
+/// The reader does follow a holder that it is named. The same short
+/// prompt goes back to the worker it went to, by the engine's record of
+/// the prompts that this profile sent, past two workers with nothing in
+/// flight.
+#[test]
+fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
+    let config = keyed_beside_a_reader();
+    let taken = "the gateway's check takes a ring beside a reader";
+    let (registry, policies) = gateway_of(&config, taken);
     let mut keyed = HeaderMap::new();
     let key = "conversation-1".parse().expect("a header value");
     keyed.insert("x-smg-routing-key", key);

@@ -32,14 +32,16 @@
 //! The key `"*"` bounds a request of no tenant too, and a pair's band is
 //! cut as a single request's is.
 //!
-//! Ten helpers serve the cases of other modules too. [`holding_spec`]
+//! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
 //! one band of such a spec its own words, [`tenant_bound_spec`] holds one
 //! tenant of it to the band zero, and [`limited_spec`] puts an admission's
 //! limits into a spec. [`holding_engine`] starts an engine under a spec
 //! that holds, and [`engine_under`] starts one under a case's own spec.
 //! [`lending_engine_under`] starts that one with the trees of the prompts
-//! its gateway sent. [`read`] reads a refusal, and [`until`] waits for a
+//! its gateway sent. [`read`] reads a refusal, [`placed_or_limited`] asks
+//! a single route's placement step under a limit, [`amount_with_no_room`]
+//! reads the amount that a limit's 429 names, and [`until`] waits for a
 //! step of another task.
 
 use axum::http::StatusCode;
@@ -54,7 +56,7 @@ use super::{
 };
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
-    middleware::shutdown_notice::SERVER_SHUTTING_DOWN_CODE,
+    middleware::{shutdown_notice::SERVER_SHUTTING_DOWN_CODE, test_support::json_of},
     policies::EngineCaches,
     routers::common::retry::is_retryable_response,
 };
@@ -269,6 +271,39 @@ fn judged(registry: &WorkerRegistry, miss: SingleMiss) -> Response {
         PlacementFailure::Refused(answer) => answer,
         other => panic!("{other:?}"),
     }
+}
+
+/// What a single route's placement step makes of one request over the
+/// regular gRPC pool of `registry`, under a spec whose admission states a
+/// rate limit in `enforce`: its placement, or the limit's own 429. That
+/// answer is read once here ([`read`]): its status, the limit's code, and
+/// the end of the gateway's own retries.
+pub(crate) fn placed_or_limited(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+) -> Result<Placed, Box<Response>> {
+    match select_single(registry, policies, MODEL, POOL, None, inputs, stated) {
+        Ok(placed) => Ok(placed),
+        Err(miss) => {
+            let answer = judged(registry, miss);
+            let (status, code, _) = read(&answer);
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+            Err(Box::new(answer))
+        }
+    }
+}
+
+/// The amount that a limit's 429 names as the one with no room, by the
+/// word that the limit's series labels it by.
+pub(crate) async fn amount_with_no_room(refusal: Response) -> String {
+    let body = json_of(refusal).await;
+    let said = body["error"]["message"].as_str();
+    let named = said.and_then(|said| said.rsplit_once("no room in its "));
+    let (_, amount) = named.expect("the amount with no room");
+    amount.to_owned()
 }
 
 /// A request that finds no room takes a ticket, and its route's hold keeps
