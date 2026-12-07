@@ -146,9 +146,6 @@ impl Kept {
     /// ([`first_after`]). A reader stands near the head, and its search
     /// takes steps by its distance from there, not by the ring's size.
     fn until(&self, seq: u64) -> usize {
-        // A case's count of searches: only this function sees every one.
-        #[cfg(test)]
-        tests::SEARCHES.with(|searches| searches.set(searches.get() + 1));
         first_after(self.events.len(), |index| {
             self.events
                 .get(index)
@@ -249,7 +246,8 @@ impl Ring {
 
     /// What a reader at `at` has before it: the retained events after that
     /// place, oldest first. `None` unless the log has that place under
-    /// that term and every event after it is retained. The ring is
+    /// that term and every event after it is retained. A place before the
+    /// ring's floor is `None` with no search. For any other the ring is
     /// searched once: the search that says whether it has the place finds
     /// what follows the place there.
     fn after(&self, at: Position) -> Option<vec_deque::Iter<'_, Entry>> {

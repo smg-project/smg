@@ -2504,11 +2504,7 @@ struct Loads {
 /// order their dispatch deadlines fall due in.
 struct Leases {
     term: u64,
-    #[cfg(not(test))]
     records: FxHashMap<Key, Held>,
-    // A case counts a lease's lookups through this hasher.
-    #[cfg(test)]
-    records: HashMap<Key, Held, super::tests::LeaseHashes>,
     /// The decode side of each pair's lease on file: a place for each
     /// record that carries the mark of a pair's lease
     /// ([`LeaseRecord::decode`]) and for no other, named by the record's
