@@ -1112,9 +1112,34 @@ impl InProcess {
     /// asked what it takes: the placement owes its send so only where a
     /// count alone took a lease's word when it was decided
     /// ([`lease_events::sent_of_host`]).
-    pub(crate) fn sent(&self, sent: RankSend) {
+    ///
+    /// `send` states the send. It is handed first what the send's end
+    /// states of that document ([`InForce::ends_unleased`]), which the
+    /// placement keeps for its end ([`Self::sent_ended`]): the document is
+    /// read once for both words.
+    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) {
         let document = self.in_force();
+        let sent = send(document.ends_unleased);
         self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
+    }
+
+    /// The end of a send that no lease states: the request of a placement
+    /// that owed its send ended, by its end's word or with its placement
+    /// ([`Placement::ended`](crate::tracking::Placement::ended)). `ends` is
+    /// what the placement's send took of the document that counted it
+    /// ([`Self::sent`]). Where that document still stands, each of its
+    /// counts of sends is told the end, as each is told the end of a
+    /// lease's send ([`lease_events::sent_ended_of_host`]), under the
+    /// catch of a word ([`Self::word_caught`]). A send that an earlier
+    /// document counted ends nothing, and counts to its worker's next
+    /// report: a count reckons an end by a generation, and such a
+    /// placement keeps none.
+    pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
+        let document = self.in_force();
+        if document.ends_unleased != ends {
+            return;
+        }
+        self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
     }
 
     /// A dispatch that no lease states: the send of a placement that

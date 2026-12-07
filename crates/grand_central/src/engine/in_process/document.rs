@@ -418,6 +418,15 @@ pub(in crate::engine) struct InForce {
     /// number of the document it is held beside. So a thread that takes
     /// plain and named requests in turn starts neither over.
     pub(super) thread_keeps_under: u64,
+    /// What a placement that owes its send under no lease takes of the
+    /// document that counts the send, at the send's word
+    /// ([`InProcess::sent`]), so that the send's end is told where that
+    /// document still stands ([`InProcess::sent_ended`]): the document's
+    /// number ([`Self::applied`]) plus one, where an admission of the
+    /// document states a load limit, and zero where none does. Read once,
+    /// here. The number is kept in 32 bits: behind 4,294,967,294
+    /// documents of one process a placement states zero, and owes no end.
+    pub(super) ends_unleased: u32,
 }
 
 /// One profile a request may name under a binding that says
@@ -660,6 +669,12 @@ impl InForce {
         // maker is handed the generation alone, and finds a list's value
         // by it ([`InProcess::members_under`]).
         spec.hold_under(applied);
+        // What a send under no lease takes of this document where it is
+        // counted: its end is told while the document stands.
+        let ends_unleased = match u32::try_from(applied) {
+            Ok(number) if spec.engine().ends_sends() => number.checked_add(1).unwrap_or(0),
+            _ => 0,
+        };
         // A named profile's document is held as any document is, under a
         // number of its own: a list's value is made under each. What a
         // thread keeps of its own, it keeps under this document's number.
@@ -753,6 +768,7 @@ impl InForce {
             shadow_tables: OnceLock::new(),
             named,
             thread_keeps_under: applied,
+            ends_unleased,
         }
     }
 

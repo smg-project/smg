@@ -917,6 +917,8 @@ What a placement holds, and so what these calls do, depends on the request:
   Its placement holds a lease only where its pick has one (section 6).
   With no lease, `sent` and `ended` tell the engine nothing, but for a placement that owes its send (section 6): its `sent` says the send once, an `ended` with no send before it says it first, and `owes_events` answers yes until its end is said, as under a lease.
   The send is counted by every count of sends in force, or told to the session table where the request followed its key's settled pin (section 5.6).
+  Under a spec that states a load limit, its end tells those counts that the send ended, and so does a placement let go behind its send.
+  It tells them only while the spec in force at its send stands: the placement names that spec, and no generation.
   `decode_again` refuses a single request with a lease or without one: it has no decode side.
 
 - **A pair.**
