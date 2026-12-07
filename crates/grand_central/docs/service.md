@@ -470,6 +470,14 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A registration whose label moves either word writes the row in place too.
 
+- A found encoder's row and a found prefill's row state the worker's end of the encode handoff.
+  The controller reads it of the worker's runtime and its labels, as a gateway's own selection reads them.
+
+- The runtime states the form, and the `supports_ec_transfer`, `ec_role` and `ec_connector` labels state a role on a connector.
+  So an encode request over found workers is handed to the encoders that serve its prefill.
+
+- A registration whose labels move the end writes the row in place too.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.

@@ -185,6 +185,11 @@ fn a_found_workers_words_on_references_hold_at_the_hosted_door() {
 }
 
 #[test]
+fn a_found_encoders_end_of_the_encode_handoff_holds_at_the_hosted_door() {
+    check_encode(hosted_door).expect("a moved end, an add again, the bound");
+}
+
+#[test]
 fn the_hosts_own_source_removes_its_rows_under_any_key() {
     check_provider(hosted_door).expect("the makers and their rows");
 }
