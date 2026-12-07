@@ -38,7 +38,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::{runtime, takes_images, wire_number},
+    worker_host::{runtime, takes_images, unstated_end, wire_number},
 };
 
 /// What a new row names itself: its wire, and its role.
@@ -777,10 +777,12 @@ pub(crate) fn rank_registration(
 /// unsaid) or over the store's defaults, where a new row names its wire and
 /// its role itself. Two facts are the registration's,
 /// whole, whatever stood: the labels, and the health policy, so nobody's
-/// "do not check" outlives the registration that said it. One fact of a
-/// new row is read off those labels where the registration states none:
-/// whether the worker takes images ([`takes_images`]), as a found worker's
-/// row is read. The incarnation is the caller's to number.
+/// "do not check" outlives the registration that said it. Two facts of a
+/// new row are read off the registration's own words where it states
+/// neither, as a found worker's row is read: whether the worker takes
+/// images, off those labels ([`takes_images`]), and its end of the encode
+/// handoff, off its runtime, its role and those labels ([`unstated_end`]).
+/// The incarnation is the caller's to number.
 ///
 /// A name is taken as written, so one that holds a blank or a control
 /// character is refused, never mended: the URL, the runtime and each model
@@ -933,11 +935,19 @@ fn over(
         None => {}
     }
     // The worker's end of the encode handoff is the block's, whole: an
-    // empty one states nothing, and one left out keeps the row's. Its
-    // connector is read as the store holds it, past the blanks around it,
-    // so a registration that states the row's offer again finds it unmoved.
-    if let Some(block) = &spec.encode {
-        facts.encode = offer(block, "spec.encode.handoff")?.normalized();
+    // empty one states nothing. Its connector is read as the store holds
+    // it, past the blanks around it, so a registration that states the
+    // row's offer again finds it unmoved. A block left out keeps the row's,
+    // and a new row then takes its end as a found worker's row does: by the
+    // registration's own runtime, its role and its labels. A new row that
+    // names no role is refused below, and takes no end here.
+    match (&spec.encode, role) {
+        (Some(block), _) => facts.encode = offer(block, "spec.encode.handoff")?.normalized(),
+        (None, Some(role)) if standing.is_none() => {
+            let references = facts.demand_facts.references;
+            facts.encode = unstated_end(&facts.engine_kind, role, &spec.labels, references);
+        }
+        (None, _) => {}
     }
     // A priority and a drain window are the registration's where it states
     // them: one that states none keeps the row's.

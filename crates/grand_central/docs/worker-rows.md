@@ -93,7 +93,13 @@ A host's registration and removal steps write rows at a membership door, `worker
   The end takes an item's references where the worker processes them and its form is a push or a prepared input.
 
 - A registration by the `RegisterWorker` call states its end itself (`WorkerSpec.encode`).
-  A block it states is the row's, whole, and one it leaves out keeps the row's.
+  A block it states is the row's, whole, and an empty one states no end.
+
+- A new row whose registration states no block is read as a found encoder or prefill is, by the registration's own runtime and labels.
+  A registration that states none over a standing row keeps the row's end, whatever its runtime and labels say.
+
+- Such a new row states no contract: a registration carries no prepared-input capability.
+  So under a prepared input it has no end until a registration states the block.
 
 - A patch of a row's labels moves no part of the end.
   The row keeps it under labels that say another, until the worker's next registration.
