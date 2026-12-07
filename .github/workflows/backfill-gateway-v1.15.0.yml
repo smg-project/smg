@@ -1,0 +1,41 @@
+name: Backfill the v1.15.0 gateway
+
+# Adding this file in #10746 triggers a single check on the new main commit.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/backfill-gateway-v1.15.0.yml]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.repository == 'smg-project/smg' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Dispatch the gateway release after the maintainer's merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/${GITHUB_REPOSITORY}/pulls/10746"
+          pr=$(gh api "$endpoint")
+          if jq -e '.state == "open" or (.merged and .merged_by == null)' <<< "$pr" > /dev/null; then
+            # A push can arrive before the merge metadata is visible to the API.
+            sleep 15
+            pr=$(gh api "$endpoint")
+          fi
+          authorized=$(jq -r --slurpfile push "$GITHUB_EVENT_PATH" '
+            .merge_commit_sha as $merge |
+            .merged == true and .merged_by.login == "slin1237" and .base.ref == "main" and
+            $merge != null and ([$push[0].after, $push[0].commits[]?.id] | index($merge) != null)
+          ' <<< "$pr")
+          if [[ "$authorized" == true ]]; then
+            gh workflow run release-docker.yml --repo "$GITHUB_REPOSITORY" --ref main -f gateway_release_tag=v1.15.0
+          else
+            echo "This push does not contain the authorized merge of #10746."
+          fi
