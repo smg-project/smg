@@ -2633,6 +2633,48 @@ async fn a_listing_counts_its_bytes_once_it_names_a_second_page() {
     assert!(error.contains("bytes"), "{error}");
 }
 
+/// A listing whose items fill the byte bound to its last byte is taken: the
+/// bound is the most bytes the items of a listing hold.
+#[tokio::test]
+async fn a_listing_whose_items_fill_the_byte_bound_is_taken() {
+    // A text serializes to its letters and two quotes.
+    let first = "x".repeat(MAX_LISTING_BYTES / 2 - 2);
+    let second = "x".repeat(MAX_LISTING_BYTES - MAX_LISTING_BYTES / 2 - 2);
+    let listed = walk_pages(|cursor| {
+        let (item, next) = match cursor {
+            None => (first.clone(), Some("page-2".to_string())),
+            Some(_) => (second.clone(), None),
+        };
+        async move { Ok::<_, ServiceError>((vec![item], next)) }
+    })
+    .await;
+
+    assert_eq!(listed.map(|items| items.len()), Ok(2));
+}
+
+/// An item that cannot be serialized counts past the byte bound, so a
+/// listing that names a second page fails on it.
+#[tokio::test]
+async fn a_listing_fails_on_an_item_that_cannot_be_serialized() {
+    struct Unserializable;
+    impl serde::Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no serialized form"))
+        }
+    }
+
+    let listed = walk_pages(|cursor| async move {
+        let next = cursor.is_none().then(|| "page-2".to_string());
+        Ok::<_, ServiceError>((vec![Unserializable], next))
+    })
+    .await;
+
+    let error = listed
+        .map(|items| items.len())
+        .expect_err("an item with no serialized form");
+    assert!(error.contains("bytes"), "{error}");
+}
+
 /// The refresh of a configured server whose tool listing never ends gives
 /// way, at the attempt bound, to the refresh asked behind it.
 #[tokio::test]
