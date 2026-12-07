@@ -2,7 +2,7 @@
 //! deserialize→serialize round trip, and tool_choice validation must
 //! accept "auto"/"none" without tools.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage},
@@ -1347,6 +1347,105 @@ fn non_kimi_models_get_no_sampling_defaults() {
         assert_eq!(req.temperature, None, "{model}");
         assert_eq!(req.top_p, None, "{model}");
     }
+}
+
+/// The parameters of the one tool of a request once normalized, and whether
+/// the request still holds the tool list it was sent with (no copy).
+#[expect(clippy::expect_used, reason = "test helper")]
+fn normalized_parameters(model: &str, strict: bool, parameters: Value) -> (Value, bool) {
+    let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {
+            "name": "plan", "strict": strict, "parameters": parameters}}]
+    }))
+    .expect("request deserializes");
+    let sent = req.tools.clone().expect("tools sent");
+    req.normalize();
+    let tools = req.tools.expect("tools stay");
+    let parameters = tools[0]
+        .function
+        .parameters
+        .clone()
+        .expect("parameters stay");
+    (parameters, Arc::ptr_eq(&tools, &sent))
+}
+
+/// A strict tool schema whose one property carries `bounds` beside a type.
+fn bounded(bounds: Value) -> Value {
+    let mut property = json!({"type": "number", "description": "a value"});
+    if let (Some(property), Some(bounds)) = (property.as_object_mut(), bounds.as_object()) {
+        property.extend(bounds.clone());
+    }
+    json!({"type": "object", "properties": {"value": property}, "required": ["value"]})
+}
+
+#[test]
+fn k3_drops_from_a_strict_tool_a_bound_pair_no_value_lies_within() {
+    let kept = [
+        json!({"minimum": 5, "maximum": 1}),
+        json!({"exclusiveMinimum": 3, "maximum": 3}),
+        json!({"minimum": 3, "exclusiveMaximum": 3}),
+        json!({"exclusiveMinimum": 4, "exclusiveMaximum": 2.5}),
+        json!({"minItems": 4, "maxItems": 2}),
+        json!({"minLength": 9, "maxLength": 1}),
+        json!({"minProperties": 3, "maxProperties": 0}),
+    ]
+    .into_iter()
+    .filter(|bounds| {
+        normalized_parameters("kimi-k3", true, bounded(bounds.clone())).0 != bounded(json!({}))
+    })
+    .map(|bounds| bounds.to_string())
+    .collect::<Vec<_>>();
+    assert!(kept.is_empty(), "pairs no value lies within kept: {kept:?}");
+    // In a definition and an alternative as well, and the order of the rest kept.
+    let nested = json!({"type": "object", "properties": {"n": {"$ref": "#/$defs/N"}},
+        "$defs": {"N": {"anyOf": [{"type": "array", "minItems": 2, "maxItems": 1, "items": {}}]}}});
+    let kept = json!({"type": "object", "properties": {"n": {"$ref": "#/$defs/N"}},
+        "$defs": {"N": {"anyOf": [{"type": "array", "items": {}}]}}});
+    let (normalized, _) = normalized_parameters("kimi-k3", true, nested);
+    assert_eq!(normalized, kept);
+    assert_eq!(
+        serde_json::to_string(&normalized).ok(),
+        serde_json::to_string(&kept).ok()
+    );
+}
+
+#[test]
+fn bound_pairs_that_leave_a_value_and_other_tools_stay_whole() {
+    // Each request keeps the tool list it was sent with (`true`): no copy.
+    for bounds in [
+        json!({"minimum": 1, "maximum": 1}),
+        json!({"exclusiveMinimum": 1, "maximum": 2}),
+        json!({"minItems": 2, "maxItems": 2}),
+        json!({"minLength": 0}),
+    ] {
+        let parameters = bounded(bounds.clone());
+        assert_eq!(
+            normalized_parameters("kimi-k3", true, parameters.clone()),
+            (parameters, true),
+            "{bounds}"
+        );
+    }
+    let empty = bounded(json!({"minimum": 5, "maximum": 1}));
+    assert_eq!(
+        normalized_parameters("kimi-k3", false, empty.clone()),
+        (empty.clone(), true),
+        "not strict"
+    );
+    for model in ["kimi-k2.5", "moonshot-v1-8k"] {
+        assert_eq!(
+            normalized_parameters(model, true, empty.clone()),
+            (empty.clone(), true),
+            "{model}"
+        );
+    }
+    // A value held as data is not a schema: its keys stay.
+    let data = json!({"type": "object", "default": {"minimum": 5, "maximum": 1}});
+    assert_eq!(
+        normalized_parameters("kimi-k3", true, data.clone()),
+        (data, true)
+    );
 }
 
 fn include_usage(req: &ChatCompletionRequest) -> Option<bool> {

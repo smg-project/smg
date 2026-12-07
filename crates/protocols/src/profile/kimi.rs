@@ -49,6 +49,7 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.presence_penalty.get_or_insert(0.0);
     req.frequency_penalty.get_or_insert(0.0);
     req.n.get_or_insert(1);
+    bound_pairs::drop_empty(req);
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
@@ -268,4 +269,204 @@ fn pinned(code: &'static str, field: &str, allowed: &str) -> validator::Validati
         code,
         format!("invalid {field}: only {allowed} is allowed for this model"),
     )
+}
+
+/// Pairs of bounds no value lies within (`minimum` above `maximum`,
+/// `minItems` above `maxItems`, and the like), taken out of a strict tool's
+/// parameters: the engine compiles the schema into the call's constraint and
+/// fails on such a pair, so the call is served without it, and the prompt
+/// reads the schema without it too. Values a schema holds as data (`enum`,
+/// `const`, `default`, `examples`) are not read.
+mod bound_pairs {
+    use std::sync::Arc;
+
+    use serde_json::{Map, Value};
+
+    use crate::{chat::ChatCompletionRequest, common::Tool};
+
+    /// The bound keywords a schema may hold, each at its slot.
+    pub(super) const BOUNDS: [&str; 10] = [
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    ];
+
+    /// The pairs a schema may hold, by slot: low bound, high bound, and
+    /// whether either is exclusive.
+    const PAIRS: [(usize, usize, bool); 7] = [
+        (0, 1, false),
+        (2, 3, false),
+        (4, 5, false),
+        (6, 7, false),
+        (8, 7, true),
+        (6, 9, true),
+        (8, 9, true),
+    ];
+
+    /// The value of each bound keyword a schema gives, by slot.
+    type Slots = [Option<f64>; BOUNDS.len()];
+
+    /// Drops every such pair from the strict tools of `req`. The list is read
+    /// first; where a tool holds a pair, the list is edited in place when the
+    /// request holds it alone, as a parsed body does, and copied only when it
+    /// is shared; the tools from the first that holds a pair are walked again.
+    /// The other keywords keep their order.
+    pub(super) fn drop_empty(req: &mut ChatCompletionRequest) {
+        let Some(list) = req.tools.as_mut() else {
+            return;
+        };
+        let Some(first) = first_holding(list) else {
+            return;
+        };
+        if Arc::get_mut(list).is_none() {
+            *list = list.to_vec().into();
+        }
+        let Some(tools) = Arc::get_mut(list) else {
+            return;
+        };
+        for tool in &mut tools[first..] {
+            if tool.function.strict != Some(true) {
+                continue;
+            }
+            if let Some(root) = tool.function.parameters.as_mut() {
+                drop_in(root);
+            }
+        }
+    }
+
+    /// The index of the first strict tool whose parameters hold such a pair.
+    /// One stack serves the whole list, and only objects and arrays go on it.
+    fn first_holding(tools: &[Tool]) -> Option<usize> {
+        let mut pending: Vec<&Value> = Vec::new();
+        tools.iter().position(|tool| {
+            if tool.function.strict != Some(true) {
+                return false;
+            }
+            let Some(root) = tool.function.parameters.as_ref() else {
+                return false;
+            };
+            pending.clear();
+            pending.push(root);
+            while let Some(value) = pending.pop() {
+                match value {
+                    Value::Object(schema) => {
+                        let mut slots: Slots = [None; BOUNDS.len()];
+                        let mut named = false;
+                        for (key, child) in schema {
+                            if let Some(slot) = slot(key) {
+                                slots[slot] = child.as_f64();
+                                named = true;
+                            }
+                            if is_schema(key, child) {
+                                pending.push(child);
+                            }
+                        }
+                        if named && PAIRS.into_iter().any(|pair| leaves_no_value(&slots, pair)) {
+                            return true;
+                        }
+                    }
+                    Value::Array(items) => pending.extend(items.iter().filter(|item| nests(item))),
+                    _ => {}
+                }
+            }
+            false
+        })
+    }
+
+    /// Drops every such pair under `root`.
+    fn drop_in(root: &mut Value) {
+        let mut pending: Vec<&mut Value> = vec![root];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(schema) => {
+                    let mut slots = slots(schema);
+                    for pair @ (low, high, _) in PAIRS {
+                        if leaves_no_value(&slots, pair) {
+                            schema.shift_remove(BOUNDS[low]);
+                            schema.shift_remove(BOUNDS[high]);
+                            slots[low] = None;
+                            slots[high] = None;
+                        }
+                    }
+                    pending.extend(
+                        schema
+                            .iter_mut()
+                            .filter(|(key, child)| is_schema(key, child))
+                            .map(|(_, child)| child),
+                    );
+                }
+                Value::Array(items) => pending.extend(items.iter_mut().filter(|item| nests(item))),
+                _ => {}
+            }
+        }
+    }
+
+    /// The bounds `schema` gives, read in one pass over its entries.
+    fn slots(schema: &Map<String, Value>) -> Slots {
+        let mut slots: Slots = [None; BOUNDS.len()];
+        for (key, value) in schema {
+            if let Some(slot) = slot(key) {
+                slots[slot] = value.as_f64();
+            }
+        }
+        slots
+    }
+
+    /// The slot of a bound keyword in [`BOUNDS`].
+    pub(super) fn slot(key: &str) -> Option<usize> {
+        match key {
+            "minItems" => Some(0),
+            "maxItems" => Some(1),
+            "minLength" => Some(2),
+            "maxLength" => Some(3),
+            "minProperties" => Some(4),
+            "maxProperties" => Some(5),
+            "minimum" => Some(6),
+            "maximum" => Some(7),
+            "exclusiveMinimum" => Some(8),
+            "exclusiveMaximum" => Some(9),
+            _ => None,
+        }
+    }
+
+    /// Whether the slots hold both bounds of `pair` with no value between them.
+    fn leaves_no_value(slots: &Slots, (low, high, exclusive): (usize, usize, bool)) -> bool {
+        match (slots[low], slots[high]) {
+            (Some(low), Some(high)) if exclusive => low >= high,
+            (Some(low), Some(high)) => low > high,
+            _ => false,
+        }
+    }
+
+    /// Whether `child`, under `key`, is a schema or holds schemas: data
+    /// (`enum`, `const`, `default`, `examples`) is not read, and a value that
+    /// is neither an object nor an array holds none.
+    fn is_schema(key: &str, child: &Value) -> bool {
+        !matches!(key, "enum" | "const" | "default" | "examples") && nests(child)
+    }
+
+    /// Whether `value` is an object or an array.
+    fn nests(value: &Value) -> bool {
+        value.is_object() || value.is_array()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_bound_keyword_reads_at_its_own_slot() {
+        for (index, bound) in bound_pairs::BOUNDS.into_iter().enumerate() {
+            assert_eq!(bound_pairs::slot(bound), Some(index), "{bound}");
+        }
+        assert_eq!(bound_pairs::slot("type"), None);
+    }
 }
