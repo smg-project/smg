@@ -1437,8 +1437,8 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 /// under a host that keys a request by the request's own binding: on the
 /// pair's binding that asks, and on one that asks nothing. Over the stock
 /// catalog it stays refused, by its path and in the words of every plan.
-/// A target source in a key that stands is refused by the source's own
-/// path, as on a binding of one profile.
+/// A target source in a key that stands is taken with it, as on a binding
+/// of one profile, and the key's refusal stands ahead of the source's.
 ///
 /// A shadow on a pair's binding stands there by side, over both catalogs:
 /// on the pair's binding that asks, and on one that asks nothing. Two
@@ -1449,7 +1449,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 #[test]
 fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
     const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
-    const TARGET: &str = "a target source in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
@@ -1478,13 +1477,15 @@ fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side(
             "{bindings}"
         );
     }
-    // A key that stands names no target: the source is refused by its own
-    // path.
+    // A key that stands names its target too. Over the stock catalog the
+    // key's own refusal stands ahead of the source's.
     for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
-        let path = format!("bindings[{at}].routing_key.sources[1].target");
+        let validated = document(bindings).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        let path = format!("bindings[{at}].routing_key");
         assert_eq!(
-            lacks(refusal(bindings, &by_binding)),
-            (path, TARGET),
+            lacks(refusal(bindings, &stock)),
+            (path, EVERY_PLAN),
             "{bindings}"
         );
     }

@@ -116,7 +116,7 @@ fn a_key_of_the_matched_header_leaves_its_lineage() {
 /// the catalog that keys by the binding too, and is read as before: a
 /// request that names a worker by its number goes to that worker, and one
 /// that names none takes the list's turns. A document that matches by a
-/// fact of the request refuses the source by its path.
+/// fact of the request has cases of its own (`targets`).
 #[test]
 fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -145,19 +145,4 @@ fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
     }
     let turns: BTreeSet<usize> = (0..4).map(|_| placed(&())).collect();
     assert_eq!(turns.len(), 4);
-
-    let mut matching = document.clone();
-    let mut asking = matching.bindings[0].clone();
-    asking.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
-    asking.routing_key = None;
-    matching.bindings.insert(0, asking);
-    let catalog = StageRegistry::builtin().keying_by_binding();
-    let refused = AppliedSpec::validate_in(&matching, &catalog, &[]).err();
-    assert_eq!(
-        refused.map(|refusal| refusal.to_string()).as_deref(),
-        Some(concat!(
-            "bindings[1].routing_key.sources[1].target: a target source in a document that ",
-            "matches by a fact of the request is not in this build"
-        ))
-    );
 }

@@ -17,6 +17,7 @@ mod rings;
 mod second_ring;
 mod sessions;
 mod shadows;
+mod targets;
 
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.

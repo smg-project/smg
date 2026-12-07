@@ -153,7 +153,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
-  A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
+  A document that states one is refused where a binding of it states a shadow whose profile reads who holds a prompt.
+  A target source in a routing key is taken where the key is.
+  It stays refused in a document a binding of which matches by `match.uncached_tokens`, under a host that states the estimate for that binding's plan.
   Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
   That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
@@ -204,8 +206,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
   Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
-- A target source in a routing key of such a document, in any host.
-  A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
+- A target source in a routing key of such a document, under a host that reads a key's sources by the model.
+  The engine takes the source where it takes the key: from a host whose stage catalog says `StageRegistry::keying_by_binding`.
+  A request's number is then read off the key of the binding that takes the request, and off no other binding's.
+  A request whose own binding names no target source is placed as one that names no worker, also where another binding of its model names one.
+  Over any other catalog the validator refuses the key by its path, and the source by its own (`bindings[N].routing_key.sources[M].target`).
+
+- A target source in a document a binding of which matches by `match.uncached_tokens`, under a host that states the estimate for that binding's plan.
+  The validator refuses the source by its path, on every binding of the document, in words that name the estimate.
+  A call keeps one estimate for its decisions, and no call states it yet where the number is read, ahead of them.
 
 - A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.

@@ -1183,7 +1183,8 @@ In this build a spec that states one of the five is refused where it also holds 
 | Beside the field | The refusal names |
 |---|---|
 | A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
-| A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
+| A `routing_key` with a target entry, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key.sources[M].target`, behind the key's own refusal |
+| A `routing_key` with a target entry, where a binding matches by `match.uncached_tokens` and the host states the estimate. | `bindings[N].routing_key.sources[M].target` |
 | Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
@@ -1997,6 +1998,9 @@ bindings:
   A later call that states the number is refused where the decode's side reads it, and the host sends the decode first named.
   One that leaves the number out is decided again.
 
+- A request that names a profile is judged by that profile.
+  Its sides say which workers the number holds, at a pair's first frame and at its later call.
+
 - A frame that states a later decode and whose decode must take images is declined, with a number that reaches a pair as with none.
 
 **What a source may be.**
@@ -2032,8 +2036,17 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - Over any other catalog the validator refuses the block by its path, `bindings[N].routing_key`.
   Such a host reads one key by the model, and this build holds its bindings to that key by their `sessions` rules alone.
 
-- A target entry is refused there in every host, by its path, `bindings[N].routing_key.sources[M].target`.
-  The number is read by the model alone, ahead of the request's facts.
+- A target entry is taken with the block.
+  The number is read off the key of the binding that takes the request, and off no other binding's.
+
+- A request whose own binding names no target entry is placed as one that names no worker, also where another binding of its model names one.
+
+- Under a controller a later decode call is a request of its own.
+  It is held to the number only where the binding that its own facts find names a target entry.
+
+- A target entry stays refused where a binding of the spec matches by `match.uncached_tokens`, under a host that states the estimate.
+  The refusal names its path, `bindings[N].routing_key.sources[M].target`.
+  A call keeps one estimate, and none is stated yet where the number is read.
 
 - A binding under `pd-pair` or `epd` can name the block there too.
   Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.

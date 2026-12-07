@@ -10652,13 +10652,62 @@ impl Engine {
     /// under a document that names a target source.
     #[cfg(feature = "in-process")]
     pub(crate) fn names_worker_on(&self, model: &str) -> [bool; 2] {
-        let (prefill, decode) = self.ring_profiles(model, Phase::Prefill);
+        self.plain_sides(self.ring_profiles(model, Phase::Prefill))
+    }
+
+    /// [`Self::names_worker_on`] of the two profiles of a pair's binding:
+    /// which of them is the hash ring keyed by no prefix.
+    #[cfg(feature = "in-process")]
+    fn plain_sides(&self, (prefill, decode): RingProfiles) -> [bool; 2] {
         let plain = |at: Option<usize>| {
             let marks = at.and_then(|at| self.marks.get(at));
             marks.is_some_and(|marks| marks.key_place())
         };
         // A binding that pairs names a decode profile: no other has sides.
         [decode.is_some() && plain(prefill), plain(decode)]
+    }
+
+    /// [`Self::resolve`] at a pair's prefill for a request that found its
+    /// own binding by what a binding's match reads of it
+    /// ([`Self::binding_position_of`]): the binding at `at` in this
+    /// generation, with its prefill profile. A pair's call that names its
+    /// worker asks it what it asks a model's one binding, where the model's
+    /// first binding asks a fact of the request and no one binding answers
+    /// for the model.
+    #[cfg(feature = "in-process")]
+    fn prefill_at(&self, at: u32) -> Option<(&Entry, u16)> {
+        let entry = self.bindings.get(at as usize)?;
+        Some((entry, profile_index(&entry.binding, Phase::Prefill)?))
+    }
+
+    /// [`Self::names_worker_on`] for a request whose own binding stands
+    /// at `at` ([`Self::prefill_at`]): that binding's two profiles answer,
+    /// as they answer for a model the binding takes whole
+    /// ([`Self::ring_profiles`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn names_worker_at(&self, at: u32) -> [bool; 2] {
+        let Some((entry, prefill)) = self.prefill_at(at) else {
+            return [false; 2];
+        };
+        let pair = paired(entry);
+        let decode = pair.and_then(|pair| profile_index(&pair.binding, Phase::Decode));
+        self.plain_sides((Some(usize::from(prefill)), decode.map(usize::from)))
+    }
+
+    /// [`Self::steers_all_vetoed`] for a request whose own binding stands
+    /// at `at` ([`Self::prefill_at`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn steers_all_vetoed_at(&self, at: u32) -> bool {
+        let entry = self.prefill_at(at);
+        entry.is_some_and(|(entry, _)| entry.vetoed == AllVetoed::Steer)
+    }
+
+    /// [`Self::lifts_prefills`] for a request whose own binding stands at
+    /// `at` ([`Self::prefill_at`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lifts_prefills_at(&self, at: u32) -> bool {
+        let entry = self.prefill_at(at);
+        entry.is_some_and(|(entry, index)| entry.vetoed == AllVetoed::Steer && self.weighs(index))
     }
 
     /// Whether the binding of `model`'s pair steers a pool the overload

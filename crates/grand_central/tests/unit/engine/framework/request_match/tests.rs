@@ -1135,6 +1135,10 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
 /// holds such a host's bindings to one key by their rules alone. So the
 /// stock catalog refuses the key, by the path of the binding that states
 /// it. It takes the key in a document that states no request field.
+///
+/// A target source of a key that is taken is taken with it. It stays
+/// refused, by its own path, in a document a binding of which matches by a
+/// request's estimated uncached tokens.
 #[test]
 fn a_routing_key_beside_a_request_match_is_taken_where_its_host_keys_by_the_binding() {
     const KEY: &str = "a routing key in a document that matches by a fact of the request";
@@ -1169,24 +1173,46 @@ fn a_routing_key_beside_a_request_match_is_taken_where_its_host_keys_by_the_bind
         let over = document(asking).validate_in(&placing, &[]);
         assert!(over.is_ok(), "{:?}", over.err());
     }
-    // A target source stays refused in a key that is taken, by its own
-    // path: the number a request names its worker by is read of the model
-    // alone. The same key validates under a match by the model alone.
+    // A target source is taken with a key that is taken: the number a
+    // request names its worker by is read off the binding that takes the
+    // request. Where the key is refused, its refusal stands ahead of the
+    // source's. The same key validates under a match by the model alone.
     let named = concat!(
         r#"{"profile":"second","routing_key":{"sources":["#,
         r#"{"header":"x-routing-key"},{"header":"x-target","target":true}]}}"#
     );
-    let beside = document(&format!("{sized},{named}")).validate_in(&by_binding, &[]);
+    let beside = format!("{sized},{named}");
+    let over = document(&beside).validate_in(&by_binding, &[]);
+    assert!(over.is_ok(), "{beside}: {:?}", over.err());
     assert_eq!(
-        beside.err(),
+        document(&beside).validate().err(),
         Some(SpecError::NotInBuild {
-            path: "bindings[1].routing_key.sources[1].target".to_owned(),
-            what: "a target source in a document that matches by a fact of the request",
+            path: "bindings[1].routing_key".to_owned(),
+            what: KEY,
         })
     );
     for catalog in [&by_binding, &StageRegistry::builtin()] {
         let alone = document(named).validate_in(catalog, &[]);
         assert!(alone.is_ok(), "{:?}", alone.err());
+    }
+    // In a document a binding of which matches by the estimated uncached
+    // tokens the source stays refused, by its own path and in words of its
+    // own, over a catalog whose host takes the estimate. A catalog whose
+    // host takes none refuses the match's own field first.
+    #[cfg(feature = "in-process")]
+    {
+        let placing = StageRegistry::builtin().asking_by_placing_calls();
+        let cold = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
+        let estimated = document(&format!("{cold},{named}")).validate_in(&placing, &[]);
+        assert_eq!(
+            estimated.err(),
+            Some(SpecError::NotInBuild {
+                path: "bindings[1].routing_key.sources[1].target".to_owned(),
+                what: "a target source in a document that matches by the estimated uncached tokens",
+            })
+        );
+        let sized = document(&beside).validate_in(&placing, &[]);
+        assert!(sized.is_ok(), "{beside}: {:?}", sized.err());
     }
 }
 

@@ -595,6 +595,9 @@ struct BindingContext<'a> {
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
+    /// Whether a binding of the document matches by a request's estimated
+    /// uncached tokens ([`matches_estimate`]).
+    matches_estimates: bool,
     /// Whether the host keys a request by the request's own binding
     /// ([`StageRegistry::keying_by_binding`]). One that does not say so
     /// may key it by its model alone.
@@ -905,10 +908,18 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
         let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        let plan = binding.plan.unwrap_or_default();
-        let estimate = stated.estimates_under(plan) && m.uncached_tokens.is_some();
+        let estimate = matches_estimate(binding, stated);
         m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
+}
+
+/// Whether `binding` matches by a request's estimated uncached tokens
+/// (`match.uncached_tokens`), under a host that states the estimate for the
+/// binding's plan ([`Stated::estimates_under`]): the one fact of
+/// [`matches_requests`] that a request's decision takes for itself.
+fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
+    let plan = binding.plan.unwrap_or_default();
+    stated.estimates_under(plan) && binding.matcher.uncached_tokens.is_some()
 }
 
 /// What this build lacks beside a binding that matches by a fact of the
@@ -919,6 +930,8 @@ const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
     "a routing key in a document that matches by a fact of the request";
 const TARGET_BESIDE_A_REQUEST_MATCH: &str =
     "a target source in a document that matches by a fact of the request";
+const TARGET_BESIDE_AN_ESTIMATE: &str =
+    "a target source in a document that matches by the estimated uncached tokens";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
 const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
@@ -1030,11 +1043,16 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// does not say it the key stays refused, by its own path: the check of
 /// one key reads the bindings' rules, and counts on that refusal.
 ///
-/// A target source in a key that is taken stays refused, by the source's
-/// own path, on every binding of the document. The number a request names
-/// its worker by is read of the model alone, ahead of the request's facts.
-/// Under a model whose first binding asks a fact it would not be read,
-/// and the request would be placed as one that names no worker.
+/// A target source in a key that is taken is taken with it. The number a
+/// request names its worker by is read off the key of the binding that
+/// takes the request, and off no other binding: under a model whose first
+/// binding asks a fact, the engine finds that binding by the request
+/// ahead of its count. Where the key is refused, the source is noted
+/// behind it, by its own path. In a document a binding of which matches
+/// by a request's estimated uncached tokens ([`matches_estimate`]) the
+/// source stays refused by that path, on every binding and in words of
+/// its own: a call keeps one estimate for its decisions, and no call
+/// states it yet where the number is read, ahead of them.
 ///
 /// The shadow of a binding of one profile is taken: the engine asks it of
 /// a request behind the decision that finds the request's binding. One
@@ -1149,13 +1167,21 @@ fn note_beside_request_match(
             deferred.note(at.field(field), what);
         }
     }
-    // A key names no target beside its sources. Where the key itself is
-    // refused, its own note stands ahead of this one.
+    // A key that is taken names its target too: the number is read off
+    // the key of the binding that takes the request. Where the key itself
+    // is refused, its own note stands ahead of the target's, as it did. A
+    // document that matches by the estimate keeps the target refused.
+    let target_lacks = if unkeyed {
+        Some(TARGET_BESIDE_A_REQUEST_MATCH)
+    } else {
+        cx.matches_estimates.then_some(TARGET_BESIDE_AN_ESTIMATE)
+    };
     let key = b.routing_key.as_ref();
     let sources = key.map_or(&[][..], |block| &block.sources[..]);
-    if let Some(target) = sources.iter().position(|source| source.target) {
+    let target = sources.iter().position(|source| source.target);
+    if let (Some(what), Some(target)) = (target_lacks, target) {
         let source = At::new(format!("{}.routing_key.sources[{target}]", at.0));
-        deferred.note(source.field("target"), TARGET_BESIDE_A_REQUEST_MATCH);
+        deferred.note(source.field("target"), what);
     }
     let Some(under) = under else {
         return;
@@ -2641,6 +2667,8 @@ impl PolicySpec {
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
+        let estimates = |binding: &BindingSpec| matches_estimate(binding, stated);
+        let matches_estimates = matches_requests && self.bindings.iter().any(estimates);
         // Noted by name: the built vector lines up with the document's
         // positions only once nothing is deferred.
         let mut by_assignment = Vec::new();
@@ -2808,6 +2836,7 @@ impl PolicySpec {
                 by_assignment: &by_assignment,
                 stated,
                 matches_requests,
+                matches_estimates,
                 keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 issues_session_ids: catalog.issues_session_ids(),
