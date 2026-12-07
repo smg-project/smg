@@ -1200,8 +1200,10 @@ impl Engine {
         targets.pair_under(prefill_target, *session_verdict, placed, false);
         let lifted = trace.lifted;
         *trace = prefill_pick.trace;
-        // The whole pass counts the prefills it keeps, and a pair that
-        // draws is asked only where it keeps every one of them.
+        // The whole pass counts the prefills it keeps. A pair that draws
+        // asked its host of the prefills it drew alone, and counts every
+        // row of the list: one its host would refuse is counted too where
+        // no draw named it.
         trace.survivors = Survivors::counted(prefill_rows as u32);
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
