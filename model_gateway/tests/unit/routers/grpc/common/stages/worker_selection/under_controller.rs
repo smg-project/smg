@@ -105,6 +105,7 @@ use crate::{
     tenant::TenantKey,
 };
 
+mod canary_by_request;
 mod count_only_by_tenant;
 mod tenant_band;
 mod ticket_order;
