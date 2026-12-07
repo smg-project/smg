@@ -162,10 +162,9 @@ impl GossipController {
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
             self.reap_finished_streams().await;
-            let targets = self.probe_targets();
-            let peer = self.peer_to_dial(&targets, round);
+            let probe_round = round;
             round += 1;
-            self.periodic_gc(round, &targets, &mut retry_managers);
+            self.periodic_gc(round, &mut retry_managers);
             self.collect_stream_batch();
 
             tokio::select! {
@@ -175,7 +174,10 @@ impl GossipController {
                 }
 
                 () = tokio::time::sleep(ROUND_PERIOD) => {
-                    let Some(peer) = peer else {
+                    // Pick the peer after the round wait so a member marked
+                    // Down or Leaving during the sleep is not probed.
+                    let targets = self.probe_targets();
+                    let Some(peer) = self.peer_to_dial(&targets, probe_round) else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -283,18 +285,14 @@ impl GossipController {
     /// must not restart every minute. The dialer's channels to addresses the
     /// table no longer names go with them (the join peers' addresses stay
     /// too).
-    fn periodic_gc(
-        &self,
-        round: u64,
-        targets: &BTreeMap<String, NodeState>,
-        retry_managers: &mut HashMap<String, RetryManager>,
-    ) {
+    fn periodic_gc(&self, round: u64, retry_managers: &mut HashMap<String, RetryManager>) {
         if round.is_multiple_of(5) {
             if let Some(mesh_kv) = &self.mesh_kv {
                 mesh_kv.chunk_assembler().gc(Duration::from_secs(30));
             }
         }
         if round.is_multiple_of(60) {
+            let targets = self.probe_targets();
             retry_managers
                 .retain(|peer_name, _| targets.contains_key(peer_name) || is_join_peer(peer_name));
             let members: Vec<SocketAddr> = self
@@ -549,14 +547,10 @@ impl GossipController {
                     let mut target = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
-                    if let Some(mut unreachable_node) = target.remove(&peer_name) {
-                        if unreachable_node.status == NodeStatus::Suspected as i32 {
-                            unreachable_node.status = NodeStatus::Down as i32;
-                        } else {
-                            unreachable_node.status = NodeStatus::Suspected as i32;
-                        }
-                        unreachable_node.version += 1;
-
+                    if let Some(unreachable_node) = target
+                        .remove(&peer_name)
+                        .and_then(|node| Self::unreachable_verdict(&node))
+                    {
                         // Broadcast target nodes should include self.
                         let target_nodes: Vec<NodeState> = target
                             .values()
@@ -598,6 +592,23 @@ impl GossipController {
         log::debug!("Successfully connected to peer {}", peer_addr);
 
         Ok(())
+    }
+
+    /// The failure verdict for an unreachable member: `Alive` (or `Init`)
+    /// becomes `Suspected`, `Suspected` becomes `Down`, each one version up.
+    /// A member already held `Down` or `Leaving` gets no verdict, so a probe
+    /// that failed while a leave or another peer's `Down` verdict landed does
+    /// not turn `Leaving` or `Down` back into `Suspected`.
+    pub(crate) fn unreachable_verdict(node: &NodeState) -> Option<NodeState> {
+        let next_status = match status_of(node) {
+            NodeStatus::Init | NodeStatus::Alive => NodeStatus::Suspected,
+            NodeStatus::Suspected => NodeStatus::Down,
+            NodeStatus::Down | NodeStatus::Leaving => return None,
+        };
+        let mut verdict = node.clone();
+        verdict.status = next_status as i32;
+        verdict.version = verdict.version.saturating_add(1);
+        Some(verdict)
     }
 
     /// Whether `node` is one to probe: another node, neither `Down` nor
