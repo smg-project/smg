@@ -467,7 +467,7 @@ Ensure SMG server is running and check `SGL_GRPC_ENDPOINT`.
 
 Set `SGL_TOKENIZER_PATH` environment variable.
 2. Verify path contains required files: `ls $SGL_TOKENIZER_PATH`
-3. Files should include: `tokenizer.json`, `vocab.json`, `config.json`
+3. Files should include one layout the loader knows: `tokenizer.json`, `tekken.json`, `tiktoken.model` (or `*.tiktoken`), or `vocab.json` with `merges.txt` and a `tokenizer_config.json` whose `tokenizer_class` is `Qwen2Tokenizer` or `Qwen2TokenizerFast`
 
 ### Build Failures
 
