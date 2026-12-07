@@ -15,7 +15,7 @@
 //! [`Link`]: super::Link
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
     pin::pin,
@@ -167,6 +167,7 @@ impl Shared {
                 unfiled_until: None,
                 turned: Vec::new(),
                 gone: VecDeque::new(),
+                roomless: BTreeSet::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -902,6 +903,9 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
+                // The link has room: a request that waits for it asks
+                // again.
+                state.has_room();
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {

@@ -1071,8 +1071,15 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
   It asks when its next session stands, and behind a `Busy` answer's retry time.
 
-- Where a session stands and no time is named, it asks once a second.
+- Where a session stands and no time is named, it asks once a second, or sooner by the rule below.
   That is the pace under the library's controller, whose `Busy` names no time yet.
+
+- A request that waits on the gateway's own ticket asks sooner where its ask could not be sent: the link had no credit.
+  It asks again as soon as the link has room, and a second on at the latest.
+
+- At each grant of credit the link tells one such request for each credit it then holds, the lowest ticket number first.
+  A request past that room waits for the next grant.
+  A ticket that a controller issued keeps the second: its controller tells its turn.
 
 - An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   A first ask that cannot leave takes no ticket, and that engine decides it too.

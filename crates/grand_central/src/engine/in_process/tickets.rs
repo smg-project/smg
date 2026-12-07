@@ -89,6 +89,8 @@ use crate::{
 
 #[cfg(feature = "follower")]
 mod asked;
+#[cfg(feature = "follower")]
+pub(in crate::engine::in_process) use asked::Again;
 
 /// One admission's load limits over one model's pools, as the document in force
 /// keeps them, and what that document says of the admission's tickets.
