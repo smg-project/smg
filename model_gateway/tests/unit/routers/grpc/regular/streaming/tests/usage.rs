@@ -2983,13 +2983,13 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
     let mut output = vec!["<|close|>response<|sep|>", "<|open|>tools<|sep|>"];
     output.extend_from_slice(CALL);
     output.extend(["<|close|>tools<|sep|>", "<|close|>message<|sep|>"]);
-    for enabled in [false, true] {
+    for (enabled, declared_name) in [(false, "lookup"), (true, "lookup"), (true, "other")] {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "kimi-k3.1-pro", "messages": [], "stream": true,
             "stream_options": {"include_usage": true, "include_internal_content": enabled},
             "tools": [{
                 "type": "function", "function": {
-                    "name": "lookup",
+                    "name": declared_name,
                     "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
                 }
             }]
@@ -3062,6 +3062,7 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
                 }
             }
             if let Some(internal) = choice["internal_content"].as_array() {
+                assert!(choice["delta"]["tool_calls"].is_array());
                 let token_ids: Vec<u32> =
                     serde_json::from_value(internal[0]["token_ids"].clone()).unwrap();
                 let logprobs: Vec<f32> =

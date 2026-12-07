@@ -100,7 +100,7 @@ impl Provenance {
         }
         let (source, publish) = match event {
             Event::Content(text) | Event::Reasoning(text) | Event::Malformed { text, .. } => {
-                (text, true)
+                (!text.text.is_empty()).then_some((text, true))?
             }
             Event::ToolCallStart { source, .. } | Event::ToolCallArguments { source, .. } => {
                 (source, true)
