@@ -6530,7 +6530,7 @@ fn eight_bit_into_pool(
     let mut pixels = if zeroed {
         buffer_pool::take_zeroed(len)
     } else {
-        buffer_pool::take(len)
+        buffer_pool::take_kept(len)
     };
     if let Err(error) = decoder.read_image(&mut pixels) {
         // A refused decode hands its buffer back; the next take is warm.

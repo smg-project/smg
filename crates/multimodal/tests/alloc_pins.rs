@@ -443,9 +443,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 26,
-            avx2: 30,
-            avx512: 29,
+            portable: 25,
+            avx2: 29,
+            avx512: 28,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -483,9 +483,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 26,
-            avx2: 30,
-            avx512: 29,
+            portable: 25,
+            avx2: 29,
+            avx512: 28,
         },
         preprocess_large: Large {
             x86_64: 0,
