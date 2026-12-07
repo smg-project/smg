@@ -1282,7 +1282,8 @@ impl JsonSeparators {
     }
 }
 
-/// Formatter matching Python's `json.dumps` separator and ASCII escaping rules.
+/// Formatter matching Python's `json.dumps` separator, ASCII escaping and
+/// float spelling rules.
 #[derive(Debug, Clone)]
 struct PythonJsonFormatter<'a> {
     current_indent: usize,
@@ -1378,6 +1379,19 @@ impl Formatter for PythonJsonFormatter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A float as `json.dumps` writes it, by Python's `repr`
+    /// (`write_python_float`): `1e+16` and `1e-05` where serde_json writes
+    /// `1e16` and `0.00001`. serde_json hands a formatter finite floats alone.
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let mut text = String::new();
+        // Writing into a String cannot fail.
+        let _ = write_python_float(&mut text, value);
+        writer.write_all(text.as_bytes())
     }
 
     fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
