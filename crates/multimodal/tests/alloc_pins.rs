@@ -1437,7 +1437,6 @@ fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
 
 /// Empties the float pool's shelf by the call a host makes on a period: the second call
 /// in a row frees what the first set aside (the buffer pool's idle buffers with it).
-#[cfg(target_endian = "little")]
 fn empty_the_float_shelf() -> usize {
     buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
 }
