@@ -26,7 +26,7 @@ use engine_zmq_client::{
     },
 };
 use futures::Stream;
-use smg_grpc_client::vllm_proto as vllm;
+use smg_grpc_client::{constraint_failed_status, vllm_proto as vllm};
 
 use crate::{
     context_window::admit_prompt,
@@ -37,6 +37,11 @@ use crate::{
     structured_outputs::{ConstraintRef, StructuredOutputsBackendConfig, StructuredOutputsSupport},
     vllm_cache_salt::engine_cache_salt,
 };
+
+/// The cause code a vLLM engine (0.33 on) names on the `Error` finish of a
+/// request it refused in validation: a constraint whose grammar did not
+/// compile, or whose backend is not the one the engine runs.
+const VALIDATION_ERROR_CODE: &str = "validation_error";
 
 /// Ranked candidates to emit per position for a requested logprob count:
 /// unset/`0` means the sampled (or prompt) token's own logprob only, and `-1`
@@ -95,6 +100,8 @@ pub struct VllmGenerateStream {
     /// First prompt token id; reported with a `null` logprob per the API
     /// contract (nothing precedes it to condition on).
     first_prompt_token: Option<u32>,
+    /// Whether the request carries a constraint (structured outputs).
+    constrained: bool,
     /// Prompt logprobs are attached to the first emitted chunk exactly once.
     input_logprobs_emitted: bool,
     /// Terminal `Complete` held back when the finish tick also carried new
@@ -120,6 +127,7 @@ impl VllmGenerateStream {
         prompt_top_logprobs: usize,
         first_prompt_token: Option<u32>,
         prompt_tokens: u32,
+        constrained: bool,
     ) -> Self {
         Self {
             inner,
@@ -131,6 +139,7 @@ impl VllmGenerateStream {
             top_logprobs,
             prompt_top_logprobs,
             first_prompt_token,
+            constrained,
             input_logprobs_emitted: false,
             pending: None,
             scheduled_at: None,
@@ -306,19 +315,27 @@ impl MappedGenerateStream for VllmGenerateStream {
 
         // An engine-side request failure (e.g. grammar compilation) must
         // surface as an error, not as a normal completion with empty output —
-        // that would produce a 200 with no content. The status names no cause:
-        // the same `Error` ends a request whose grammar rejected
-        // a token, a decode side whose KV load failed, an encoder-cache miss
+        // that would produce a 200 with no content. A bare `Error` names no
+        // cause: the same finish ends a request whose grammar rejected a
+        // token, a decode side whose KV load failed, an encoder-cache miss
         // and a pre-processing fault, and an `Abort` the frontend did not ask
-        // for is a pause or a shutdown aborting every request; so a
-        // constrained request's `Error` stays the engine's own report (the
-        // router retries, charges and probes it as such) and its `Abort` keeps
-        // its shape. The constraint-failure status is raised only by a wire
-        // whose engine attributes the failure (see the SGLang stream).
-        // A vLLM release from 0.33 on names its cause in a column of the
-        // output, which the reader logs. The gateway tells the engine's own
-        // report by the words of this status, so they stay.
+        // for is a pause or a shutdown aborting every request; so such an
+        // `Error` stays the engine's own report (the router retries, charges
+        // and probes it as such, and tells it by the words of this status, so
+        // they stay) and an `Abort` keeps its shape. A vLLM release from 0.33
+        // on names the cause: `validation_error` on a constrained request is
+        // the engine refusing the request's constraint, which ends it with
+        // the constraint-failure status, as the SGLang stream ends the abort
+        // its scheduler attributes to the grammar. Any other cause keeps the
+        // engine's own report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
+            if let Some(cause) = output
+                .error
+                .as_deref()
+                .filter(|cause| self.constrained && cause.code() == VALIDATION_ERROR_CODE)
+            {
+                return Err(constraint_failed_status(cause.message()));
+            }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
             ));

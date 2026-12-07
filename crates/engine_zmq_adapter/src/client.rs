@@ -1263,6 +1263,7 @@ impl ZmqEngineClient {
             let top_logprobs = ranked_candidate_count(sampling.and_then(|sp| sp.logprobs));
             let prompt_top_logprobs =
                 ranked_candidate_count(sampling.and_then(|sp| sp.prompt_logprobs));
+            let constrained = sampling.is_some_and(|sp| sp.structured_outputs.is_some());
             let prompt_token_ids = request.prompt_token_ids.as_deref().unwrap_or_default();
             let first_prompt_token = prompt_token_ids.first().copied();
             // The usage's prompt count until the engine's prefill stats
@@ -1281,6 +1282,7 @@ impl ZmqEngineClient {
                 prompt_top_logprobs,
                 first_prompt_token,
                 prompt_tokens,
+                constrained,
             ));
         }
         Ok(streams)
