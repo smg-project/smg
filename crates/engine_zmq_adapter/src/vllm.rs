@@ -38,6 +38,12 @@ use crate::{
     vllm_cache_salt::engine_cache_salt,
 };
 
+/// The cause code a vLLM engine (0.33 on) names on the `Error` finish of a
+/// request its own validation refused: a constraint whose grammar did not
+/// compile, a constraint whose backend is not the one the engine runs, or any
+/// other refusal of that validation.
+const VALIDATION_ERROR_CODE: &str = "validation_error";
+
 /// Ranked candidates to emit per position for a requested logprob count:
 /// unset/`0` means the sampled (or prompt) token's own logprob only, and `-1`
 /// means every candidate the engine returned.
@@ -306,19 +312,28 @@ impl MappedGenerateStream for VllmGenerateStream {
 
         // An engine-side request failure (e.g. grammar compilation) must
         // surface as an error, not as a normal completion with empty output —
-        // that would produce a 200 with no content. The status names no cause:
-        // the same `Error` ends a request whose grammar rejected
-        // a token, a decode side whose KV load failed, an encoder-cache miss
+        // that would produce a 200 with no content. A bare `Error` names no
+        // cause: the same finish ends a request whose grammar rejected a
+        // token, a decode side whose KV load failed, an encoder-cache miss
         // and a pre-processing fault, and an `Abort` the frontend did not ask
-        // for is a pause or a shutdown aborting every request; so a
-        // constrained request's `Error` stays the engine's own report (the
-        // router retries, charges and probes it as such) and its `Abort` keeps
-        // its shape. The constraint-failure status is raised only by a wire
-        // whose engine attributes the failure (see the SGLang stream).
-        // A vLLM release from 0.33 on names its cause in a column of the
-        // output, which the reader logs. The gateway tells the engine's own
-        // report by the words of this status, so they stay.
+        // for is a pause or a shutdown aborting every request; so such an
+        // `Error` stays the engine's own report (the router retries, charges
+        // and probes it as such, and tells it by the words of this status, so
+        // they stay) and an `Abort` keeps its shape. A vLLM release from 0.33
+        // on names the cause: `validation_error` is the engine's own
+        // validation refusing the request (a grammar that does not compile, a
+        // backend that is not the one it runs, or another check of that
+        // validation), which every worker would refuse alike, so it ends as
+        // the caller's error with the engine's words. Any other cause keeps
+        // the engine's own report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
+            if let Some(cause) = output
+                .error
+                .as_deref()
+                .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
+            {
+                return Err(tonic::Status::invalid_argument(cause.message()));
+            }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
             ));
