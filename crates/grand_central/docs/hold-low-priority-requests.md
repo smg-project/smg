@@ -240,6 +240,11 @@ An unmarked request is of band 0, which no entry names: it waits the admission's
 With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
 The admission's `queue_size`, 500, still bounds every band together.
 
+An entry may also state `reserved_share`, a share of every load limit that the held bands under the entry leave free.
+A request of such a band waits at its own part of a load limit, while the entry's bands and those above them are still placed.
+A starved request is the exception: it is tried against the load limit's whole ceiling.
+An entry reserves only where a held band lies under it: the entry above runs to the lowest band, so it may not.
+
 ## Load limits
 
 A *load limit* compares how busy a *pool* is with a capacity that you write.
@@ -442,6 +447,8 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice `queue_size`: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
+
+Under an entry's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
 
 The values of `result`:
 

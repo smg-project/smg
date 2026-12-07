@@ -180,7 +180,7 @@ Every word here is one the crate's own pages use.
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
 | hold | A queue in which low-priority requests wait while workers are busy. | |
 | held band | A priority band that an admission may hold; by default, the bands below 0. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
-| `bands` | A list in an admission: each entry sets a longest wait and a cap of its own for a range of the held bands. | |
+| `bands` | A list in an admission. An entry gives a range of the held bands its own longest wait and cap, and may reserve a share of every load limit. | |
 | load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
