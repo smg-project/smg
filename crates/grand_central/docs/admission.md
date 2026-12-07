@@ -1392,6 +1392,13 @@ Log lines come at an edge, and none at a request:
   Of the six `in_process` cells, `least_load` pays 3.0 instructions more a decision and `bucket` 6.0, by the placing call.
   The table under this list names every cell that pays, and a later change takes them back.
 
+- **With an admission on**, the bar is time, with one caller.
+  Under `enforce` a held band's request with room pays under 1 microsecond for the admission.
+  One that takes a ticket pays under 5 microseconds for its ticket and its turn together.
+
+- **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.
+  The `in_process` bench times each by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
+
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
 
@@ -1409,7 +1416,8 @@ Log lines come at an edge, and none at a request:
   Such a spec turns on an admission under `enforce`, or one under `count-only` at a `share` under 1.
 
 - **That road's price.**
-  A single request outside the held bands pays 57.7 to 67.0 instructions more than under `count-only` at the whole `share`, and a pair 207.9 to 233.6.
+  Under `count-only` at a `share` under 1, a single request outside the held bands pays 110.8 to 112.0 instructions more than at the whole `share`.
+  A pair pays 194.2 to 209.1.
 
 - **A model with no admission** in such a spec pays that too where its request holds a lease: the test is the spec's.
   A later change takes it back for a lease whose request booked nothing.
@@ -1431,8 +1439,12 @@ Log lines come at an edge, and none at a request:
   Under `count-only` at the whole `share` it books nothing: [Count-only](#count-only) says what follows from that.
 
 - **What a held band's request pays**, counted.
-  Under `count-only` at the whole `share`: 101.4 to 111.8 instructions more than a request outside the held bands, and a pair 158.5 to 177.8.
-  With its booking kept: 549.7 to 563.4 more than that, and a pair 1096.9 to 1153.9.
+  Under `count-only` at the whole `share`: 110.7 to 111.8 instructions more than a request outside the held bands, and a pair 158.1 to 173.0.
+  With its booking kept under `enforce`: 677.3 to 681.3 more than that, and a pair 1058.5 to 1061.0.
+
+- **At a `share` under 1 a booking reads the host's own sends in what the workers hold**: about seven instructions a booking.
+  Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
+  At the whole `share` it reads none.
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
@@ -1486,13 +1498,13 @@ Log lines come at an edge, and none at a request:
 - **With no admission on, none of this costs**: 27 of the 28 cells read level by their ranges, and the other stands within 0.1 of main.
 
 - **A band's own queue, as built.**
-  A request under an entry pays 76.4 instructions more at its ticket's issue than one under none, and 152.7 across its turn.
+  A request under an entry pays 76.4 instructions more at its ticket's issue than one under none, and 155.9 across its turn.
   It walks its entry's waiting tickets, `queue_size` of them at most, once the admission holds that many.
   No cell counts that walk.
 
 - **A band's reserve, as built.**
   Under a spec that states `reserved_share`, a held band's request pays 52.0 to 69.6 instructions more where it passes.
-  It pays 99.9 to 104.0 more at a ticket's issue, and 271.1 to 278.5 across its turn.
+  It pays 99.9 to 104.0 more at a ticket's issue, and 308.0 across its turn by `round_robin` at 64 workers.
 
 - **A band above every reserve pays it too**: the price is the judge out of line and the band's level.
   The multiply of a band under a reserve adds 1.8 to 2.6 where it passes, 4.0 to 4.1 at a ticket's issue and 5.0 to 7.4 across its turn.
@@ -1511,12 +1523,12 @@ Log lines come at an edge, and none at a request:
 - **A spec whose entries do not age pays on a held request's road alone**: 35.0 instructions more across a turn with no entry, and 36.2 with one.
   An open gate and main's six cells read level.
 
-- Under such a spec a ticket's issue reads 21.0 more, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
+- **Under such a spec a ticket's issue reads 21.0 more**, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
 
 - **`first-fit`, as built.**
-  A look reads 115 instructions.
-  Under an entry that says the word, a ticket's issue pays 189 instructions more than under one that ages, and its turn 531.
-  An order that stops at a full load limit pays 1,520 more: three looks, and the pass's own 460.
+  A look reads 114 instructions.
+  Under the word, a ticket's issue pays 193.5 instructions more than under an entry that ages, and its turn 532.
+  An order that stops at a full load limit pays 1,536 more: three looks, and the pass's own 466.
 
 - **A spec without the word reads level**: between 2.3 instructions fewer and 2.0 more.
   A turn under an entry that ages pays 3 in the pass of the starved tickets, and a filing reads 1 fewer.

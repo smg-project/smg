@@ -10,7 +10,7 @@ The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gatewa
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
 [Rate limit tenants](rate-limit-tenants.md) is the operator's page: how to write a limit, try it and watch it.
 
-Three kinds of tokens, each with a budget of its own, are built in a host's own process: [Three kinds of tokens](#three-kinds-of-tokens) defines them.
+Three kinds of tokens, each with a budget of its own, are built in a host's own process and under a controller: [Three kinds of tokens](#three-kinds-of-tokens) defines them.
 
 The problem is one caller that takes more than its part.
 A load limit guards a pool and cannot tell callers apart.
@@ -91,6 +91,7 @@ The three cost a fleet differently, so one number for all of them fits none.
 Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
 A host's own process builds the three budgets, their charge by a single request's estimate and their correction; a controller builds them for each plan's requests with no estimate.
 The gateway's cases run each kind's budget under a controller on a `single` binding, by tenant in `enforce`: a gRPC generation and an HTTP chat.
+A gRPC generation runs the budget of uncached input by admission and under `count-only` too.
 
 | Kind | What it is |
 |---|---|
@@ -701,6 +702,10 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **With no limit written**, no instruction more at a request's first decision: that is the bar.
   A model under a limit takes the engine's whole decision for every request, as under a hold, but for two kinds of place.
 
+- **With a limit written**, the bar is time: with one caller, a rate limit adds under 1 microsecond to a decision.
+  At 96 callers, at least 500,000 decisions a second go through one tenant's limit.
+  The `in_process` bench times both by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
+
 - Where one pick decides a place but for a rate limit with no load limit, a plain request of that place is charged and then picked.
   That holds beside places of other kinds too, where the spec keeps no sample.
 
@@ -775,10 +780,13 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **Its request** pays the refill, a compare and an addition for each of its counter's five numbers, whatever the limit states.
   Its end pays one lookup of its counter for each limit that charged it, the refill and an addition for each of the four numbers of tokens.
 
-- **By count**, under `round_robin`, a count-only limit by admission that states a kind reads 146.9 to 147.1 instructions a request more than the same limit with no kind, and 213.0 to 213.1 under `enforce`.
-  A limit by tenant reads 150.9 to 151.1 more, and 217.8 to 218.2 under `enforce`.
-  Those are the counts at 8 and at 64 workers.
-  A limit that states no kind pays a test for the other's slot, at its decision and at its end.
+- **By count**, under `round_robin`, a count-only limit by admission that states a kind reads 146.9 to 147.1 instructions a request more than the same limit with no kind.
+  Under `enforce` it reads 213.0 to 213.1 more.
+
+- **A limit by tenant that states a kind** reads 150.9 to 151.1 more than one that states none, and 217.8 to 218.2 under `enforce`.
+  Those are the counts at 8 and at 64 workers, for either limit.
+
+- **A limit that states no kind** pays a test for the other's slot, at its decision and at its end.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
   None is taken under a profile that names no holders, nor for a request that states no size.
@@ -797,11 +805,16 @@ The table stays for the decisions that cite it, and the rows under it are the de
   Their host lends no tree.
 
 - **On a host that lends a token tree** the naming is that tree's match of the prompt, and such a request's estimate reads it.
-  By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, at 8 and at 64 workers, and 3.7 allocations a request at 8.
-  The cell is `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`: its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
+  By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, at 8 and at 64 workers.
 
-- **Where none is taken**, a request with no size stated, under `cache_aware` and a count-only limit by admission that states a kind, reads 146.8 to 167.8 instructions more than under the same limit with no kind.
-  Under `round_robin` that limit reads the 146.9 to 147.1 above; the wider band is the spread of `cache_aware`'s own takes.
+- **The same reading is 3.7 allocations a request at 8 workers.**
+  Both figures are of the cell `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`.
+  Each is its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
+
+- **Where none is taken**, a request with no size stated reads 146.8 to 167.8 instructions more than under the same limit with no kind.
+  That is under `cache_aware` and a count-only limit by admission that states a kind.
+
+- **Under `round_robin`** that limit reads the 146.9 to 147.1 above; the wider band is the spread of `cache_aware`'s own takes.
 
 - **A limit of tokens that states no input kind pays for no estimate.**
   A request that it charges moves between 28.1 instructions fewer and 16.9 more, and one that it refuses pays 2.9 to 3.1 more.
@@ -849,7 +862,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A decode call's cell, which tells three words, reads 11 fewer.
 
 - **Under a controller a charged pair pays 702 instructions for its true-up**, by `decide_stream`'s `pair-limited` cell under one limit of tokens in `enforce`.
-  That is a sum by function at 64 members, read against the `pair` cell's own move.
+  That is the count of the crate's own functions together at 64 members, read against the `pair` cell's own move.
 
 - **Under a limit of tokens** the new cells show a charge with its end, at one thread and at many.
 
