@@ -776,7 +776,9 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **Its request** pays the refill, a compare and an addition for each of its counter's five numbers, whatever the limit states.
   Its end pays one lookup of its counter for each limit that charged it, the refill and an addition for each of the four numbers of tokens.
 
-- **By count** that is 147 to 151 instructions a request more than under the same limit with no kind, and 213 to 218 under `enforce`.
+- **By count**, under `round_robin`, a count-only limit by admission that states a kind reads 146.9 to 147.1 instructions a request more than the same limit with no kind, and 213.0 to 213.1 under `enforce`.
+  A limit by tenant reads 150.9 to 151.1 more, and 217.8 to 218.2 under `enforce`.
+  Those are the counts at 8 and at 64 workers.
   A limit that states no kind pays a test for the other's slot, at its decision and at its end.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
@@ -796,11 +798,11 @@ The table stays for the decisions that cite it, and the rows under it are the de
   Their host lends no tree.
 
 - **On a host that lends a token tree** the naming is that tree's match of the prompt, and such a request's estimate reads it.
-  By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, and 3.7 allocations a request.
-  The cell is `cache_aware_sessions_lent`, by the same switches.
+  By the bench's tree that is 2,347.5 to 2,379.0 instructions more than on a host that lends none, at 8 and at 64 workers, and 3.7 allocations a request at 8.
+  The cell is `cache_aware_sessions_lent` by `--entry place_keyed --key-body 1`: its count under `--limit admission --limit-kinds 1` less its count under `--limit admission`, less the same of `cache_aware_sessions`.
 
-- **Where none is taken**, a request with no size stated reads 146.8 to 167.8 instructions more under `cache_aware` than under the same limit with no kind, and 146.9 to 147.1 under `round_robin`.
-  That is the count of a limit that states a kind, above; the wider band is the spread of `cache_aware`'s own takes.
+- **Where none is taken**, a request with no size stated, under `cache_aware` and a count-only limit by admission that states a kind, reads 146.8 to 167.8 instructions more than under the same limit with no kind.
+  Under `round_robin` that limit reads the 146.9 to 147.1 above; the wider band is the spread of `cache_aware`'s own takes.
 
 - **A limit of tokens that states no input kind pays for no estimate.**
   A request that it charges moves between 28.1 instructions fewer and 16.9 more, and one that it refuses pays 2.9 to 3.1 more.
