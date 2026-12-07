@@ -52,7 +52,7 @@ mod hello_pages;
 mod lease_words;
 mod lifecycle;
 pub(crate) mod metrics;
-mod policy;
+pub(crate) mod policy;
 mod principal;
 pub(crate) mod readiness;
 mod replication;
@@ -94,7 +94,6 @@ pub use self::{
     tls::TlsError,
 };
 use self::{
-    policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
     replication::{
@@ -112,6 +111,7 @@ use self::{
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
+    document::operator::spec_file::SpecFile,
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
     store::MemoryStore,

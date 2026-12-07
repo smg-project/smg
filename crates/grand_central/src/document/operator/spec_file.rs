@@ -1,9 +1,16 @@
 //! The policy spec's file source (design 10.1): the document is a file, read
 //! at the start and watched from then on.
 //!
+//! One watch serves two hosts, each through its door ([`Door`]). A
+//! controller's door is the one of its generations, under its lease: the
+//! rest of this page says what the watch does there. A host that runs its
+//! own engine, and read its file at its own start, watches the file through
+//! a door that leads alone ([`SpecFileWatch`]): each state of the file that
+//! stood still is handed to the host's own check, whole.
+//!
 //! The start reads the file as it stands, through every link on its path (a
 //! mounted ConfigMap's file is a link), and applies its document as the
-//! source's first ([`Generations`]). A file that cannot be read, a file over
+//! source's first ([`Door`]). A file that cannot be read, a file over
 //! the bound (refused by its size, unread) and a document that does not run
 //! each refuse the start. So does a pipe, a device or a directory: the look
 //! refuses it by its kind, unopened. A name may turn between a look and its
@@ -26,7 +33,7 @@
 //! Under a shared lease the watch looks whether its replica leads or
 //! follows. A leader's look hands the document to the door, which applies
 //! it. The look of a replica that follows shows the door the document
-//! ([`Generations::shown`]): the door passes it and keeps none of its
+//! ([`Door::shown`]): the door passes it and keeps none of its
 //! bytes, nothing is applied, and nothing is said of a file that cannot be
 //! read or does not run. So the door knows
 //! whether the file moved before or after the generations its replica
@@ -52,16 +59,87 @@ use std::{
 };
 
 use tokio::{sync::watch, task::JoinError, time::sleep};
-use tracing::debug;
+use tracing::{debug, error, info, warn};
 
-use super::generations::{ApplyOutcome, Format, Generations, SpecRejected, MAX_DOCUMENT_BYTES};
-use crate::document::operator::spec_store::NOT_A_FILE;
+use super::{spec_store::NOT_A_FILE, ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES};
+use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::InProcess,
+    store::StaleGeneration,
+};
+
+/// The lead a source read its bytes under ([`Door::lead`]): its entry is
+/// admitted under that lead, and under no other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Leading {
+    /// A replica alone over its lease: its source writes always. A host
+    /// that runs its own engine leads so.
+    Alone,
+    /// A replica under a shared lease, whose fence showed this term.
+    #[cfg(feature = "controller")]
+    Term(u64),
+}
+
+/// The door a file's watch hands its document to: who applies it, under
+/// which lead, and who is told a rejected state. A controller's door is the
+/// one of its generations, which stands under its lease. A host that runs
+/// its own engine has a door that leads alone ([`SpecFileWatch`]).
+pub(crate) trait Door: Send + Sync {
+    /// The lead the door writes under now: `None` for a replica that
+    /// follows.
+    fn lead(&self) -> Option<Leading>;
+
+    /// Hands the door the start's document, where it still waits for its
+    /// replica's first lead.
+    fn deferred_now(&self);
+
+    /// The door's count of takes of its lead.
+    fn takes(&self) -> u64;
+
+    /// Whether the file's document has stood on this replica since the
+    /// file took it.
+    fn source_stood(&self) -> bool;
+
+    /// Shows the door what the file holds, read by the look of a replica
+    /// that follows: nothing is applied.
+    fn shown(&self, document: Option<&[u8]>, format: Format);
+
+    /// The start's document: applied as the source's first, or kept for
+    /// the replica's first lead. A controller's start hands it: a host
+    /// reads its file at its own start.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a document that does not run: it refuses the start.
+    #[cfg(feature = "controller")]
+    fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected>;
+
+    /// Applies `document`, read under `lead`.
+    ///
+    /// # Errors
+    ///
+    /// Why the document was not applied: the running generation stays.
+    fn apply_under(
+        &self,
+        lead: Option<Leading>,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<ApplyOutcome, SpecRejected>;
+
+    /// Tells a rejected state of the file: one event and one count.
+    fn reject(&self, rejected: SpecRejected) -> SpecRejected;
+
+    /// How long the watch sleeps ahead of its next step: `most`, or less
+    /// where the start's document waits for a lead that opens sooner.
+    fn nap(&self, most: Duration) -> Duration;
+}
 
 /// Between two looks at the file.
 pub(crate) const POLL: Duration = Duration::from_secs(1);
 
 /// How many times a start reads a file that moves under its read before it
 /// refuses.
+#[cfg(feature = "controller")]
 const START_READS: usize = 3;
 
 /// How many looks in a row find the file moved before the watch tells it as
@@ -138,12 +216,20 @@ impl Identity {
 /// terminal. An open of a pipe waits for a writer otherwise, a start's
 /// without end, and a session leader that has no terminal takes the first
 /// terminal's device it opens: the kind is read after the open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open(path: &Path) -> io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags};
 
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let opened = rustix::io::retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))?;
     Ok(opened.into())
+}
+
+/// [`open`] on a target whose file calls this crate does not hold: the
+/// plain open, behind a look that found a regular file.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 /// The file's bytes, whole, when its opened descriptor was the looked file
@@ -220,7 +306,7 @@ enum Look {
     /// read: told at this look, once.
     Restless,
     /// The file was read while its replica follows: the door was shown what
-    /// the file holds and applied nothing ([`Generations::shown`]).
+    /// the file holds and applied nothing ([`Door::shown`]).
     Shown,
     /// The file was read and the door read nothing of it: its replica
     /// stopped leading under the look, or leads under another term by now,
@@ -236,12 +322,13 @@ enum Look {
 pub(crate) struct SpecFile {
     path: PathBuf,
     format: Format,
-    generations: Arc<Generations>,
+    door: Arc<dyn Door>,
     /// The state last read, by a leader's look or by the look of a replica
     /// that follows: seen again, it is read again only by a leader's look,
     /// while its document has not stood on this replica since the file
-    /// took it ([`Generations::source_stood`]). A leader runs what its
-    /// file says, and a mount that lags brings nothing older back.
+    /// took it ([`Door::source_stood`]). A leader runs what its
+    /// file says, and a mount that lags brings nothing older back. A
+    /// host's watch starts with no state read ([`Self::watching`]).
     read: Seen,
     /// The door's count of takes at the last read by a leader's look, or
     /// by the start. A state that such a read handed to the door is read
@@ -263,7 +350,7 @@ pub(crate) struct SpecFile {
 impl SpecFile {
     /// The start: reads the file at `path` as it stands and hands its
     /// document to the door, which knows the start its replica makes
-    /// ([`Generations::start_with`]). A replica alone over its lease
+    /// ([`Door::start_with`]). A replica alone over its lease
     /// applies the document as the source's first. A file that cannot be
     /// read, or a document that does not run, refuses the start.
     ///
@@ -273,33 +360,55 @@ impl SpecFile {
     /// a replica that follows a leader runs what the leader's log gives
     /// it. Under its first lead the door applies these bytes where the
     /// replica runs nothing, at the take or behind the lead's opening
-    /// ([`Generations::deferred_now`]). Behind a take the watch reads the
+    /// ([`Door::deferred_now`]). Behind a take the watch reads the
     /// file as it stands then, though it never moved, while its document
     /// has not stood on this replica since the file took it: a replica
     /// that followed another document runs its own file's once it leads.
+    #[cfg(feature = "controller")]
     pub(crate) fn start(
         path: PathBuf,
-        generations: Arc<Generations>,
+        door: Arc<impl Door + 'static>,
     ) -> Result<Self, SpecRejected> {
-        Self::start_looking(path, generations, look)
+        Self::start_looking(path, door, look)
     }
 
     /// [`SpecFile::start`] with the look as its argument: the identity is
     /// the file system's word, and a case hands in a file that moves under
     /// its read.
+    #[cfg(feature = "controller")]
     fn start_looking(
         path: PathBuf,
-        generations: Arc<Generations>,
+        door: Arc<impl Door + 'static>,
         look: impl FnMut(&Path) -> Seen,
     ) -> Result<Self, SpecRejected> {
-        Self::start_reading(path, generations, look, read)
+        Self::start_reading(path, door, look, read)
+    }
+
+    /// The watch of a host that read the file at its own start and runs
+    /// what it read: no state of the file is taken as read. The first look
+    /// finds the file moved, and the look behind it reads it whole and
+    /// hands it to the door, which answers that its engine runs it already
+    /// or takes what an edit left between the host's read and this watch.
+    fn watching(path: PathBuf, door: Arc<dyn Door>) -> Self {
+        Self {
+            format: Format::of(&path),
+            path,
+            door,
+            // No look answers this state: a look's error has a text.
+            read: Seen::Unreadable(String::new()),
+            took: 0,
+            shown: false,
+            moved: None,
+            unsettled: 0,
+        }
     }
 
     /// [`SpecFile::start_looking`] with the descriptor read as its
     /// argument: the start's read, and the document handed to the door.
+    #[cfg(feature = "controller")]
     fn start_reading(
         path: PathBuf,
-        generations: Arc<Generations>,
+        door: Arc<impl Door + 'static>,
         mut look: impl FnMut(&Path) -> Seen,
         mut read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
     ) -> Result<Self, SpecRejected> {
@@ -318,12 +427,12 @@ impl SpecFile {
                 continue;
             };
             if look(&path) == found {
-                generations.start_with(document?, format)?;
-                let took = generations.takes();
+                door.start_with(document?, format)?;
+                let took = door.takes();
                 return Ok(Self {
                     path,
                     format,
-                    generations,
+                    door,
                     read: found,
                     took,
                     shown: false,
@@ -356,17 +465,16 @@ impl SpecFile {
         // while its fence shows that term, and under no other. The start's
         // document, where it still waits for the replica's first lead, goes
         // through the door first.
-        let lead = self.generations.lead();
-        self.generations.deferred_now();
+        let lead = self.door.lead();
+        self.door.deferred_now();
         let now = look(&self.path);
-        let takes = self.generations.takes();
+        let takes = self.door.takes();
         // A state seen again is read again by a leader's look alone, while
         // its document has not stood on this replica since the file took
         // it: behind a take, or at any look where a replica that followed
         // showed it last.
-        let again = lead.is_some()
-            && (self.shown || takes != self.took)
-            && !self.generations.source_stood();
+        let again =
+            lead.is_some() && (self.shown || takes != self.took) && !self.door.source_stood();
         if now == self.read && !again {
             self.moved = None;
             self.unsettled = 0;
@@ -403,17 +511,16 @@ impl SpecFile {
             if let Err(unread) = &document {
                 debug!(%unread, "policy spec file not read on a standby: its take tells it");
             }
-            self.generations
-                .shown(document.as_deref().ok(), self.format);
+            self.door.shown(document.as_deref().ok(), self.format);
             self.read = now;
             self.shown = true;
             return Look::Shown;
         }
         let outcome = match document {
-            Ok(document) => self.generations.apply_under(lead, document, self.format),
+            Ok(document) => self.door.apply_under(lead, document, self.format),
             Err(unread) => {
                 // No document: the file holds none that stood.
-                self.generations.shown(None, self.format);
+                self.door.shown(None, self.format);
                 Err(unread)
             }
         };
@@ -426,7 +533,7 @@ impl SpecFile {
         self.read = now;
         self.took = takes;
         self.shown = false;
-        Look::Read(outcome.map_err(|rejected| self.generations.reject(rejected)))
+        Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
     }
 
     /// The loop's step behind a sleep of `nap`. Woken short of a poll, at
@@ -435,7 +542,7 @@ impl SpecFile {
     /// than a poll. Behind a whole poll it looks.
     fn woken(&mut self, nap: Duration, look: impl FnMut(&Path) -> Seen) {
         if nap < POLL {
-            self.generations.deferred_now();
+            self.door.deferred_now();
         } else {
             self.poll_looking(look);
         }
@@ -458,7 +565,7 @@ impl SpecFile {
         if self.unsettled != RESTLESS_LOOKS {
             return Look::Settling;
         }
-        self.generations.reject(SpecRejected::Unreadable(format!(
+        self.door.reject(SpecRejected::Unreadable(format!(
             "the file moved at each of {RESTLESS_LOOKS} looks"
         )));
         Look::Restless
@@ -474,13 +581,13 @@ impl SpecFile {
     /// A replica under a shared lease that does not lead looks all the
     /// same, and applies nothing: its look shows the door what the file
     /// holds, passed and by its digest and its own line
-    /// ([`Generations::shown`]). The door holds who
+    /// ([`Door::shown`]). The door holds who
     /// writes, and a look that was in flight when the replica stopped
     /// leading applies nothing there ([`ApplyOutcome::Waits`]). So two replicas
     /// that read one file never apply it twice under two numbers. The
     /// first looks after a take read the file as a start does, though it
     /// never moved, while its document has not stood on this replica since
-    /// the file took it ([`Generations::source_stood`]).
+    /// the file took it ([`Door::source_stood`]).
     pub(crate) async fn run(self, stop: watch::Receiver<bool>) -> Result<(), JoinError> {
         self.run_looking(stop, look).await
     }
@@ -499,7 +606,7 @@ impl SpecFile {
             // so "stood still for one poll" holds after a look that stalled.
             // The sleep is shorter where the start's document waits for a
             // lead that opens sooner.
-            let nap = self.generations.nap(POLL);
+            let nap = self.door.nap(POLL);
             tokio::select! {
                 () = sleep(nap) => {}
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
@@ -518,6 +625,192 @@ impl SpecFile {
     }
 }
 
+/// What a host's own check answers of a document: the document with its
+/// checked form, and `None` where the host runs no document of its own.
+type Checked = Option<(PolicySpec, AppliedSpec)>;
+
+/// A host's two hands at its file's watch ([`SpecFileWatch::start`]).
+struct Hands {
+    /// The host's own check of a document, the one its start runs.
+    check: Box<dyn FnMut(PolicySpec) -> Result<Checked, String> + Send>,
+    /// What puts a checked document in force on the host's engine.
+    put: Box<dyn FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send>,
+    /// Whether the watch handed its first document yet: the file as the
+    /// host's start read it, as a rule.
+    handed: bool,
+}
+
+/// The door of a host that runs its own engine ([`SpecFileWatch`]). It
+/// leads alone and always: a host has no lease, no replica and no start of
+/// the watch's own to wait for.
+struct HostDoor {
+    engine: &'static InProcess,
+    hands: parking_lot::Mutex<Hands>,
+}
+
+impl Door for HostDoor {
+    fn lead(&self) -> Option<Leading> {
+        Some(Leading::Alone)
+    }
+
+    fn deferred_now(&self) {}
+
+    fn takes(&self) -> u64 {
+        0
+    }
+
+    fn source_stood(&self) -> bool {
+        true
+    }
+
+    fn shown(&self, _: Option<&[u8]>, _: Format) {}
+
+    #[cfg(feature = "controller")]
+    fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
+        self.apply_under(self.lead(), document, format).map(|_| ())
+    }
+
+    /// The document is read by the read every source's document passes,
+    /// numbered the engine's next, handed to the host's own check and, where
+    /// that check takes it, put in force. A document whose digest is the
+    /// standing one's is no change, behind the check: nothing is applied.
+    ///
+    /// The watch's first document is the file as the host's start read it,
+    /// which that start checked: where its digest is the standing one's it
+    /// is taken as read, and the check does not say its warnings twice a
+    /// start.
+    fn apply_under(
+        &self,
+        _: Option<Leading>,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<ApplyOutcome, SpecRejected> {
+        let mut document = format.read(&document)?;
+        let mut hands = self.hands.lock();
+        let first = !std::mem::replace(&mut hands.handed, true);
+        // The handle is let go ahead of the apply: the standing document
+        // is the engine's to free.
+        let (stood, standing) = {
+            let standing = self.engine.spec();
+            (standing.generation(), standing.digest())
+        };
+        if first && standing == Some(document.digest()?) {
+            return Ok(ApplyOutcome::Unchanged(stood));
+        }
+        document.generation = stood.saturating_add(1);
+        let checked = (hands.check)(document).map_err(SpecRejected::Refused)?;
+        let Some((document, spec)) = checked.filter(|(_, spec)| spec.digest() != standing) else {
+            return Ok(ApplyOutcome::Unchanged(stood));
+        };
+        let generation = spec.generation();
+        (hands.put)(document, spec)?;
+        info!(generation, "an edit of the policy spec file is in force");
+        Ok(ApplyOutcome::Generation(generation))
+    }
+
+    /// One warning and one count for a state of the file that is not put
+    /// in force. A number the engine's own apply refused is counted there.
+    fn reject(&self, rejected: SpecRejected) -> SpecRejected {
+        if !matches!(rejected, SpecRejected::Stale(_)) {
+            self.engine.spec_rejected();
+        }
+        warn!(%rejected, "an edit of the policy spec file is refused: the spec in force stays");
+        rejected
+    }
+
+    fn nap(&self, most: Duration) -> Duration {
+        most
+    }
+}
+
+/// A host's watch of the policy spec file it started with: the watch a
+/// controller keeps of its own file, through a door that leads alone. The
+/// host runs its own engine and read the file at its own start. From then
+/// on the file is looked at each second, and a state that moved and then
+/// stood still for one look is read whole: an update that swaps a link, as
+/// a mounted volume does, is seen at once, and an edit in place is not
+/// read half written.
+///
+/// The watch ends where this value is dropped. A look in flight ends by
+/// itself.
+#[must_use = "the watch ends where its value is dropped"]
+pub struct SpecFileWatch {
+    /// The watch's loop ends where this end is dropped.
+    _stop: watch::Sender<bool>,
+}
+
+impl SpecFileWatch {
+    /// Starts the watch of the file at `path` for `engine`, the host's own.
+    ///
+    /// Each state of the file that stood still is read by the read every
+    /// source's document passes ([`Format::read`], in the form the path's
+    /// name states), numbered the engine's next, whatever its own line
+    /// writes, and handed to `check`: the host's own check of a document,
+    /// the one its start runs. It answers the document with its checked
+    /// form, `None` where the host runs no document of its own, or its
+    /// refusal in its own words. A checked document whose digest is not the
+    /// standing one's is handed to `put`, which puts it in force and
+    /// answers what [`InProcess::apply`] answered, as the `put` of a pushed
+    /// document does
+    /// ([`apply_pushes`](crate::service::client::apply_pushes)).
+    ///
+    /// A state that is not put in force is one warning and one count of
+    /// the engine's refused documents, and the document in force stays: a
+    /// file that cannot be read, one over the size bound, one that does not
+    /// read, one `check` refuses, and a file that never stands still. The
+    /// state is read no second time while it stands.
+    ///
+    /// The first state the watch reads is the file as the host's start read
+    /// it, as a rule: where its digest is the standing one's, nothing is
+    /// checked or applied. An edit between that start's read and this call
+    /// is taken as any later one.
+    ///
+    /// `check` and `put` run on a blocking thread of the runtime, one look
+    /// at a time. The call spawns the watch's task, so it is made inside a
+    /// Tokio runtime.
+    pub fn start(
+        path: PathBuf,
+        engine: &'static InProcess,
+        check: impl FnMut(PolicySpec) -> Result<Option<(PolicySpec, AppliedSpec)>, String>
+            + Send
+            + 'static,
+        put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
+    ) -> Self {
+        let hands = Hands {
+            check: Box::new(check),
+            put: Box::new(put),
+            handed: false,
+        };
+        let door = HostDoor {
+            engine,
+            hands: parking_lot::Mutex::new(hands),
+        };
+        info!(
+            path = %path.display(),
+            "the policy spec file is watched: an edit takes force with no restart"
+        );
+        let file = SpecFile::watching(path, Arc::new(door));
+        let (stop, stopped) = watch::channel(false);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the watch ends where its owner drops it, and a shutdown waits for no look"
+        )]
+        tokio::spawn(async move {
+            if let Err(end) = file.run(stopped).await {
+                error!(%end, "the policy spec file's watch ended: an edit now needs a restart");
+            }
+        });
+        Self { _stop: stop }
+    }
+}
+
 #[cfg(test)]
-#[path = "../../../../tests/unit/service/controller/policy/spec_file/tests.rs"]
+#[path = "../../../tests/unit/document/operator/spec_file/host.rs"]
+mod host;
+
+// A controller's cases. The test gate stands on a line of its own, as the
+// lints read a test module by it.
+#[cfg(test)]
+#[cfg(feature = "controller")]
+#[path = "../../../tests/unit/document/operator/spec_file/tests.rs"]
 pub(crate) mod tests;

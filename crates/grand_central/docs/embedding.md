@@ -266,6 +266,20 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new.
   A dispatch told while an apply is under way can miss a tally that apply builds new.
 
+**A spec file that a host watches.**
+
+- A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
+
+- The watch is the one a controller keeps of its own file.
+  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+
+- Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
+  A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
+
+- A file that is not put in force is one warning and one count under `smg_policy_spec_apply_total{result="rejected"}`, and the spec in force stays.
+
+- The watch ends where its value is dropped.
+
 ## Worker objects
 
 A host built with `worker-host` can keep a worker object for each membership row.

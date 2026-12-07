@@ -67,7 +67,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Yes over gRPC by admission in `enforce`. Otherwise not yet proved. A route that reads no cached part counts a whole prompt as uncached | Yes on a `single` binding: by tenant under `enforce` over gRPC and HTTP; uncached input over gRPC also by admission and under `count-only`. `pd-pair` and `epd` bindings: not yet proved | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
-| A spec change without a restart | No | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
+| A spec change without a restart | Yes: the gateway watches its spec file | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
 
 A gateway, alone or under a controller, also refuses two things as not in this build:
 

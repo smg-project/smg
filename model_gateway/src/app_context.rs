@@ -15,7 +15,7 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
+    document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
     service::worker_follower::{LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
@@ -183,6 +183,12 @@ pub struct AppContext {
     /// The name this gateway states to its controller, where it is under
     /// one: the gateway's ID in the controller's own calls.
     pub(crate) stated_name: Option<String>,
+    /// The watch of the policy spec file this gateway was started with,
+    /// where it runs under no controller: an edit of the file takes force
+    /// with no restart (`AppContextBuilder::with_spec_watch`). Nothing
+    /// reads it: it is held for its end, when the last clone of this
+    /// context is dropped.
+    pub(crate) _spec_file_watch: Option<Arc<SpecFileWatch>>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -291,6 +297,7 @@ pub struct AppContextBuilder {
     worker_registry: Option<Arc<WorkerRegistry>>,
     worker_follower: Option<Arc<ListFollower>>,
     stated_name: Option<String>,
+    spec_file_watch: Option<Arc<SpecFileWatch>>,
     engine_connector: Arc<dyn EngineConnector>,
     policy_registry: Option<Arc<PolicyRegistry>>,
     gateway: Option<Arc<Gateway>>,
@@ -500,6 +507,7 @@ impl AppContextBuilder {
             worker_registry: None,
             worker_follower: None,
             stated_name: None,
+            spec_file_watch: None,
             // A host's connector is wrapped once: the gateway fronts each
             // gRPC connection it makes.
             engine_connector: connector.map_or_else(BackendConnector::shared, Fronting::around),
@@ -816,6 +824,7 @@ impl AppContextBuilder {
             worker_registry,
             worker_follower: self.worker_follower,
             stated_name: self.stated_name,
+            _spec_file_watch: self.spec_file_watch,
             engine_connector: self.engine_connector,
             prefill_admission,
             policy_registry,
@@ -892,9 +901,14 @@ impl AppContextBuilder {
         // A gateway under a controller is handed none: its workers and their
         // labels are the controller's, and a label there builds no document
         // of this gateway's own. Its later specs are the ones its controller
-        // pushes, and each is checked over that same table.
+        // pushes, and each is checked over that same table. Beside a
+        // supplied spec no label is read, so the maker there takes the stock
+        // table, and the start's own goes to the watch of the spec's file,
+        // which checks each edit over it.
         let under_controller = router_config.grand_central_address.is_some();
+        let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
+            (true, false) if supplied => (Some(Self::respec(&router_config, None)), policy_stages),
             (true, false) => (Some(Self::respec(&router_config, policy_stages)), None),
             (_, true) => (None, policy_stages),
             (false, false) => (None, None),
@@ -1245,6 +1259,14 @@ impl AppContextBuilder {
     /// models alone is not said. With nothing left out the start says
     /// nothing, and with the option off this step returns at its first
     /// test.
+    ///
+    /// The overload veto's two words are held last
+    /// (`RouterConfig::supplied_overload_words`). They are read again where
+    /// the registration settings are made and the registry's shed word is
+    /// set. A supplied document this gateway refuses for them is refused
+    /// here, behind the document's own check and in the same form. Under a
+    /// controller each pushed spec sets the shed word again, and the
+    /// pairing word with it (`PolicyRegistry::put_pushed`).
     fn policy_in_force(
         config: &RouterConfig,
         stages: Option<&StageRegistry>,
@@ -1313,35 +1335,32 @@ impl AppContextBuilder {
         if !left.is_empty() {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
+        // The overload veto's two words come last, behind the document's
+        // own check and its lines.
+        config
+            .supplied_overload_words()
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         Ok(Some((document, spec)))
     }
 
     /// A start's whole check of its policy spec, and nothing else of a
-    /// start: the spec in force with its checked form
-    /// ([`Self::policy_in_force`]), then the overload veto's two words. A
-    /// host's table is made the gateway's first, with this gateway's own
-    /// words (`RouterConfig::stage_table`): it lends its ring, states a
-    /// request's caller and says what a caller can be. The table comes back
-    /// for the maker of later specs.
-    ///
-    /// The veto's two words are read again where the registration settings
-    /// are made and the registry's shed word is set. A supplied document
-    /// this gateway refuses for them is refused here, behind the document's
-    /// own check and in the same form. Under a controller each pushed spec
-    /// sets the shed word again, and the pairing word with it
-    /// (`PolicyRegistry::put_pushed`).
+    /// start: the spec in force with its checked form, and the overload
+    /// veto's two words behind it ([`Self::policy_in_force`]). A host's
+    /// table is made the gateway's first, with this gateway's own words
+    /// (`RouterConfig::stage_table`): it lends its ring, states a request's
+    /// caller and says what a caller can be. The table comes back for the
+    /// maker of later specs, or for the watch of the spec's file.
     ///
     /// A start runs this first, and `--check-policy-spec` runs it alone: a
-    /// spec passes that switch exactly where a start takes it.
+    /// spec passes that switch exactly where a start takes it. An edit of a
+    /// watched spec file is held to the same check, over the table made
+    /// here ([`Self::with_spec_watch`]).
     pub(crate) fn spec_checked(
         config: &RouterConfig,
         stages: Option<StageRegistry>,
     ) -> Result<(Option<SpecInForce>, Option<StageRegistry>), String> {
         let stages = stages.map(|own| config.stage_table(Some(own)));
         let policy = Self::policy_in_force(config, stages.as_ref())?;
-        config
-            .supplied_overload_words()
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         Ok((policy, stages))
     }
 
@@ -1516,8 +1535,10 @@ impl AppContextBuilder {
     /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
     /// dial is plain. The address is held to the validator's refusals here
-    /// too, for a configuration that was never validated. Nothing is
-    /// started without an address.
+    /// too, for a configuration that was never validated. Without an
+    /// address no follower is started: a gateway alone watches its own spec
+    /// file where it was started with one ([`Self::with_spec_watch`]), over
+    /// the same `stages`.
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
@@ -1528,7 +1549,7 @@ impl AppContextBuilder {
         ConfigValidator::validate_grand_central_address(config)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
-            return Ok(self);
+            return Ok(self.with_spec_watch(config, stages));
         };
         {
             use smg_grand_central::{
@@ -1596,6 +1617,74 @@ impl AppContextBuilder {
             self.worker_follower = Some(Arc::new(follower));
         }
         Ok(self)
+    }
+
+    /// Starts the watch of the policy spec file a gateway alone was started
+    /// with (`policy_spec_path`), behind the engine's start: the Grand
+    /// Central crate's watch ([`SpecFileWatch`]), the one a controller
+    /// watches its own file by. It looks at the file once a second and
+    /// reads it whole once the file stood still for one look. No request
+    /// waits on it.
+    ///
+    /// An edit is held to the start's own check ([`Self::policy_in_force`])
+    /// over `stages`, the table the start checked its spec over, with the
+    /// edited document in the supplied one's place. So an edit takes force
+    /// only where a start would take the file, and `--check-policy-spec`
+    /// says where a start would. The refusals below stand beside that
+    /// check, and the switch tells none of them. A spec the check takes is
+    /// put in force on the gateway's engine by the road a controller's push
+    /// takes ([`PolicyRegistry::put_pushed`]), under that engine's next
+    /// number. A refused edit is logged and counted rejected by the crate's
+    /// watch, and the spec in force stays.
+    ///
+    /// Two words of a spec are read by this gateway at its start alone: the
+    /// `overload` blocks' switch, which every worker object's default
+    /// thresholds are made under, and the pair plan's `pairing`, which the
+    /// routes derive a pair's classes under. An edit that turns either is
+    /// refused in words that name both: a restart turns them.
+    ///
+    /// The layer that states a request's own id is laid at a start alone
+    /// too, where the start's spec asks that id: it keeps a sample of its
+    /// decisions or issues a session id. So an edit that asks the id is
+    /// refused, in the same words, while the spec in force asks none: where
+    /// no layer stands it would take force and do nothing. A spec that asks
+    /// may be edited to one that asks none, and behind that edit only a
+    /// restart asks again.
+    ///
+    /// Nothing is started where the configuration names no file, where the
+    /// path's document was never loaded (that configuration runs the
+    /// routing settings' document), or where no engine stands: with the
+    /// option off no watch runs. Under a controller's address this step is
+    /// not reached: the controller's pushes are the later specs there.
+    fn with_spec_watch(mut self, config: &RouterConfig, stages: Option<StageRegistry>) -> Self {
+        let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
+            return self;
+        };
+        let (policies, workers) = (self.policy_registry.clone(), self.worker_registry.clone());
+        let engine = policies.as_ref().and_then(|policies| policies.engine());
+        let (Some(engine), Some(policies), Some(workers)) = (engine, policies, workers) else {
+            return self;
+        };
+        let protection = config.overload_words_in_force().protection;
+        let pairing = config.pd_pairing_in_force();
+        let mut edited = config.clone();
+        let check = move |document: PolicySpec| {
+            let asks =
+                document.explain.sample != 0 || document.issued_session_headers().next().is_some();
+            edited.policy_spec = Some(document);
+            let checked = Self::policy_in_force(&edited, stages.as_ref())?;
+            if edited.overload_words_in_force().protection != protection
+                || edited.pd_pairing_in_force() != pairing
+                || asks && !engine.keeps_sample() && !engine.issues_session_ids()
+            {
+                return Err("Grand Central: the edit turns `overload.enabled` or `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
+            }
+            Ok(checked)
+        };
+        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let watch = SpecFileWatch::start(path.into(), engine, check, put);
+        self.spec_file_watch = Some(Arc::new(watch));
+        self
     }
 
     /// Grand Central's start for a context a test builds by hand, field
@@ -3422,6 +3511,7 @@ pub(crate) mod testing {
             worker_registry: Arc::clone(&worker_registry),
             worker_follower: None,
             stated_name: None,
+            _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
             policy_registry: Arc::new(
@@ -3583,3 +3673,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 #[path = "../tests/unit/app_context/worker_follower_tests.rs"]
 pub(crate) mod worker_follower_tests;
+
+// The cases of a gateway alone that watches its spec file.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/spec_file_watch_tests.rs"]
+mod spec_file_watch_tests;
