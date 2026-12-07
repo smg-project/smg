@@ -30,7 +30,6 @@ use serde::{
     de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
-use serde_json::value::RawValue;
 
 use super::tenant_rate_limit::usage_from_body;
 use crate::{
@@ -39,17 +38,15 @@ use crate::{
 };
 
 #[derive(Deserialize)]
-struct UsageOnly<'a> {
-    #[serde(borrow)]
-    usage: Option<&'a RawValue>,
+struct UsageOnly {
+    usage: Option<Usage>,
 }
 
 /// A chunk of a chat or completions stream, read for its usage and for
 /// whether it holds a choice.
 #[derive(Deserialize)]
-struct StreamChunk<'a> {
-    #[serde(borrow)]
-    usage: Option<&'a RawValue>,
+struct StreamChunk {
+    usage: Option<Usage>,
     choices: Option<Vec<serde::de::IgnoredAny>>,
 }
 
@@ -336,8 +333,7 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
 /// body that is not JSON, and for a `usage` that is absent, `null` or not
 /// an object. The rest of the answer is scanned past, not built.
 pub(crate) fn body_usage(body: &[u8]) -> Option<UsageCounts> {
-    let raw_usage = serde_json::from_slice::<UsageOnly<'_>>(body).ok()?.usage?;
-    read_usage(raw_usage.get()).ok()?
+    serde_json::from_slice::<UsageOnly>(body).ok()?.usage?.0
 }
 
 /// How many entries a `/generate` answer holds and the sums of their
@@ -352,8 +348,7 @@ pub(crate) struct GenerateCounts {
 /// The counts of a whole `/generate` answer: one entry, or a non-empty
 /// array of them, each reporting both counts of its `meta_info` as `u32`s.
 /// `None` for a body that is not JSON and for an answer of any other shape.
-/// The body is read whole and as a `serde_json::Value` reads it, but no
-/// tree is built: the text of an entry is scanned past.
+/// The whole body is validated as JSON. Only the public token counts are kept.
 pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let GenerateAnswer(counts) = whole::<GenerateAnswer>()
@@ -404,21 +399,6 @@ fn parse_messages_usage(usage: &UsageCounts) -> Option<ReportedUsage> {
         cached_tokens: cache_read,
         cache_write_tokens: cache_write,
     })
-}
-
-/// Reads the counts of a usage value from its text: `None` where the value
-/// is not an object. Every value is read whole and as a `serde_json::Value`
-/// reads it, so the text a `Value` refuses is refused, but no tree is built.
-fn read_usage(text: &str) -> serde_json::Result<Option<UsageCounts>> {
-    read_text::<Usage>(text).map(|Usage(counts)| counts)
-}
-
-/// Reads a JSON text whole, as `T` takes it.
-fn read_text<T: Take>(text: &str) -> serde_json::Result<T> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = whole::<T>().deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
 }
 
 /// One count of a usage object, as `serde_json::Value::as_u64` reads it.
@@ -498,11 +478,6 @@ enum UsageKey {
     TotalThoughtTokens,
     TotalToolUseTokens,
     MetaInfo,
-    /// The key `serde_json` (its `raw_value` feature) reads an object by,
-    /// where it comes first, as the JSON text of its one value: a `Value`
-    /// parses `{"$serde_json::private::RawValue": "[1, 2]"}` as `[1, 2]`.
-    #[serde(rename = "$serde_json::private::RawValue")]
-    RawValue,
     #[serde(other)]
     Other,
 }
@@ -578,6 +553,12 @@ impl Take for Details {
 /// A usage value: its counts where it is an object.
 struct Usage(Option<UsageCounts>);
 
+impl<'de> Deserialize<'de> for Usage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        whole().deserialize(deserializer)
+    }
+}
+
 impl Take for Usage {
     const OTHER: Self = Self(None);
 
@@ -601,10 +582,7 @@ impl Take for Usage {
                 UsageKey::TotalOutputTokens => counts.total_output_tokens = keys.value()?,
                 UsageKey::TotalThoughtTokens => counts.total_thought_tokens = keys.value()?,
                 UsageKey::TotalToolUseTokens => counts.total_tool_use_tokens = keys.value()?,
-                UsageKey::CachedTokens
-                | UsageKey::MetaInfo
-                | UsageKey::RawValue
-                | UsageKey::Other => keys.skip()?,
+                UsageKey::CachedTokens | UsageKey::MetaInfo | UsageKey::Other => keys.skip()?,
             }
         }
         Ok(Self(Some(counts)))
@@ -683,54 +661,22 @@ impl Take for MetaInfo {
     }
 }
 
-/// The keys of an object a usage read takes apart, the first one already
-/// read: the visitor reads it first to see whether it is
-/// [`UsageKey::RawValue`].
-struct Keys<A> {
-    first: Option<UsageKey>,
-    map: A,
-}
+/// The map of an object a usage read takes apart.
+struct Keys<A>(A);
 
 impl<'de, A: MapAccess<'de>> Keys<A> {
     fn next(&mut self) -> Result<Option<UsageKey>, A::Error> {
-        match self.first.take() {
-            Some(key) => Ok(Some(key)),
-            None => self.map.next_key(),
-        }
+        self.0.next_key()
     }
 
     /// The value of the key last read, as `T` takes it.
     fn value<T: Take>(&mut self) -> Result<T, A::Error> {
-        self.map.next_value_seed(whole())
+        self.0.next_value_seed(whole())
     }
 
     /// Walks the value of the key last read to its end.
     fn skip(&mut self) -> Result<(), A::Error> {
         self.value::<Skip>().map(|Skip| ())
-    }
-}
-
-/// The value of an object keyed first by [`UsageKey::RawValue`]: a string
-/// whose JSON text is read as the object.
-struct RawText<T>(PhantomData<T>);
-
-impl<'de, T: Take> DeserializeSeed<'de> for RawText<T> {
-    type Value = T;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<T: Take> Visitor<'_> for RawText<T> {
-    type Value = T;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a JSON text")
-    }
-
-    fn visit_str<E: Error>(self, text: &str) -> Result<T, E> {
-        read_text(text).map_err(E::custom)
     }
 }
 
@@ -784,13 +730,8 @@ impl<'de, T: Take> Visitor<'de> for Whole<T> {
         T::array(items)
     }
 
-    /// An object whose first key is [`UsageKey::RawValue`] reads as the JSON
-    /// text of its value, as a `Value` reads it.
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        match map.next_key()? {
-            Some(UsageKey::RawValue) => map.next_value_seed(RawText(PhantomData)),
-            first => T::object(Keys { first, map }),
-        }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::object(Keys(map))
     }
 }
 
@@ -1177,20 +1118,14 @@ impl SseUsageTracker {
                 if !has_usage {
                     return;
                 }
-                let Ok(frame) = serde_json::from_slice::<StreamChunk<'_>>(data) else {
+                let Ok(frame) = serde_json::from_slice::<StreamChunk>(data) else {
                     return;
                 };
-                let Some(raw_usage) = frame.usage else {
-                    return;
-                };
-                if let Ok(usage) = read_usage(raw_usage.get()) {
-                    if let Some(parsed) = usage
-                        .as_ref()
-                        .and_then(|usage| parse_route_usage(CHAT_COMPLETIONS_ROUTE, usage))
-                    {
+                if let Some(Usage(Some(usage))) = frame.usage {
+                    if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
-                    *alone = usage.is_some() && frame.choices.is_none_or(|held| held.is_empty());
+                    *alone = frame.choices.is_none_or(|held| held.is_empty());
                 }
             }
             RESPONSES_ROUTE => {
@@ -1201,8 +1136,7 @@ impl SseUsageTracker {
                 struct ResponseFrame<'a> {
                     #[serde(rename = "type")]
                     event_type: Option<&'a str>,
-                    #[serde(borrow)]
-                    response: Option<&'a RawValue>,
+                    response: Option<UsageOnly>,
                 }
                 let Ok(frame) = serde_json::from_slice::<ResponseFrame<'_>>(data) else {
                     return;
@@ -1213,16 +1147,7 @@ impl SseUsageTracker {
                 ) {
                     return;
                 }
-                let Some(raw_response) = frame.response else {
-                    return;
-                };
-                let Ok(resp) = serde_json::from_str::<UsageOnly<'_>>(raw_response.get()) else {
-                    return;
-                };
-                let Some(raw_usage) = resp.usage else {
-                    return;
-                };
-                if let Ok(Some(usage)) = read_usage(raw_usage.get()) {
+                if let Some(Usage(Some(usage))) = frame.response.and_then(|resp| resp.usage) {
                     if let Some(parsed) = parse_route_usage(RESPONSES_ROUTE, &usage) {
                         *latest = Some(parsed);
                     }
@@ -1236,36 +1161,21 @@ impl SseUsageTracker {
                 struct MessagesFrame<'a> {
                     #[serde(rename = "type")]
                     event_type: Option<&'a str>,
-                    #[serde(borrow)]
-                    message: Option<&'a RawValue>,
-                    #[serde(borrow)]
-                    usage: Option<&'a RawValue>,
+                    message: Option<UsageOnly>,
+                    usage: Option<Usage>,
                 }
                 let Ok(frame) = serde_json::from_slice::<MessagesFrame<'_>>(data) else {
                     return;
                 };
                 match frame.event_type {
                     Some("message_start") => {
-                        let Some(raw_message) = frame.message else {
-                            return;
-                        };
-                        let Ok(msg) = serde_json::from_str::<UsageOnly<'_>>(raw_message.get())
-                        else {
-                            return;
-                        };
-                        let Some(raw_usage) = msg.usage else {
-                            return;
-                        };
-                        if let Ok(usage) = read_usage(raw_usage.get()) {
+                        if let Some(Usage(usage)) = frame.message.and_then(|msg| msg.usage) {
                             messages.saw_start = true;
                             messages.apply_usage(usage.as_ref(), true);
                         }
                     }
                     Some("message_delta") => {
-                        let Some(raw_usage) = frame.usage else {
-                            return;
-                        };
-                        if let Ok(usage) = read_usage(raw_usage.get()) {
+                        if let Some(Usage(usage)) = frame.usage {
                             messages.saw_delta = true;
                             messages.apply_usage(usage.as_ref(), false);
                         }
