@@ -6,6 +6,7 @@ The file is a shape to read, not a spec to run: where a field takes one of sever
 
 [Spec field reference](spec-field-reference.md) has each field's type and bounds.
 [The policy spec](policy-spec.md) has each field's rules, and [Write a policy spec](write-a-spec.md) builds a first file step by step.
+Where this page and the field reference differ, the field reference is right.
 
 ## How to read the file
 
@@ -112,7 +113,7 @@ profiles:                          # required; 1 to 65535 profiles
           headroom: 0              # the share of the capacity kept free; 0 to under 1
     score:                         # the scorers; default []
       - least-load:                # a scorer with its weight and settings
-          weight: 3
+          weight: 1                # every scorer takes a weight above 0; 1 is the default
       - prefix-affinity            # a scorer by its name alone; weight 1
     pick: best                     # required; one picker
     sent_ttl_ms:                   # how long a send counts; unset = sends do not expire by age
@@ -123,9 +124,9 @@ profiles:                          # required; 1 to 65535 profiles
 
 | Stage kind | Names |
 |---|---|
-| Filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
+| Filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried`, or a plugin's name |
 | Scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, or a plugin's name |
-| Picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
+| Picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature`, or a plugin's name |
 
 [Stages](stages.md) says what each one does.
 
@@ -212,7 +213,7 @@ score:
       margin:                      # a number, or this map
         absolute: 0
         relative: 0
-      unreported:                  # unset; missing-as-zero, or this map
+      unreported:                  # unset by default, required beside these terms: missing-as-zero, or this map
         over-least:
           request_cost: 13         # required in over-least; an example
 pick:
@@ -229,7 +230,7 @@ It can state rate limits, load limits with their queue, or both.
 admissions:                        # at most 16
   batch:                           # example name
     enabled: false                 # the switch
-    mode: count-only               # count-only | enforce: only judge and count, or hold requests
+    mode: count-only               # count-only | enforce: only judge and count, or also hold requests
     priority:                      # the priority bands the admission may hold
       max: -1                      # by default every band under 0; min is unset
     share: 1                       # the part of the room and of the budgets one host may use; above 0 to 1
@@ -270,7 +271,7 @@ admissions:                        # at most 16
         uncached_tokens_per_minute:  # input tokens that the worker computes
         cached_tokens_per_minute:  # input tokens that the worker takes from its cache
         output_tokens_per_minute:  # tokens of the answer
-        mode: count-only           # count-only | enforce: only judge and count, or refuse
+        mode: count-only           # count-only | enforce: only judge and count, or also refuse
 ```
 
 The admission's `mode` governs the hold alone, and each rate limit has a `mode` of its own.

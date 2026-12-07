@@ -71,6 +71,7 @@ If that still leaves no worker, the filters run once more and let in workers tha
 
 - [The reference tables](docs/reference-tables.md): the built-in stages, the controller's flags and limits, the gateway's answers and the refusal names.
 - [The spec field reference](docs/spec-field-reference.md): every field of a spec, with its type, bounds and default.
+- [The full spec in one file](docs/full-spec.md): every field of a spec at once, each with its default.
 - [The policy spec](docs/policy-spec.md): every rule of each field.
 - [The glossary](docs/glossary.md): the words these pages use.
 - [Presets](docs/presets.md): each built-in spec that a `--policy` value names.
