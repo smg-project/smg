@@ -57,6 +57,7 @@ use super::{
     Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
+    document::spec::QueueOrder,
     engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
     tracking::lease::{Lease, Outcome, Side, TransportClass},
@@ -83,6 +84,9 @@ pub(crate) struct BandTerms {
     pub(crate) starvation_threshold_ms: u32,
     /// The most tickets of those bands in one host (`queue_size`).
     pub(crate) queue_size: u16,
+    /// The order in which the tickets of one of those bands take their
+    /// turns (`queue_order`): `fifo` where the entry states none.
+    pub(crate) queue_order: QueueOrder,
     /// The share of every load limit that the bands under the entry leave
     /// free (`reserved_share`).
     pub(crate) reserved_share: f64,
@@ -92,6 +96,14 @@ impl BandTerms {
     /// Whether `band` is one of the entry's.
     pub(crate) const fn names(&self, band: i32) -> bool {
         self.bands.0 <= band && band <= self.bands.1
+    }
+
+    /// Whether `order` gives every turn of its band, the earliest
+    /// ticket's too. `fifo` and `first-fit` do not: under them a band's
+    /// earliest ticket takes its turn by arrival where it fits. That is
+    /// their own choice, and no rule of the queue.
+    pub(crate) const fn every_turn(order: QueueOrder) -> bool {
+        !matches!(order, QueueOrder::Fifo | QueueOrder::FirstFit)
     }
 }
 
@@ -116,11 +128,13 @@ pub(crate) struct BandEntries {
     /// The part of a load limit's ceiling that a band of each level may
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
-    /// The entries that say `first-fit` (`queue_order`), a bit an entry in
-    /// the document's order ([`Self::choosing`]). Where the first ticket
-    /// of such an entry's band does not fit, the earliest of the band's
-    /// first tickets that does goes. Every other entry's bands are `fifo`.
-    first_fit: u8,
+    /// What the entries' orders (`queue_order`) ask of a turn, two bits:
+    /// [`Self::CHOOSES`] where an entry says an order other than `fifo`,
+    /// and [`Self::EVERY_TURN`] where such an order gives every turn of
+    /// its bands ([`BandTerms::every_turn`]). One byte: a filing reads it
+    /// whole ([`Self::chooses`]), and a turn by one compare
+    /// ([`Self::walks`]).
+    chosen: u8,
 }
 
 impl Default for BandEntries {
@@ -138,6 +152,12 @@ impl BandEntries {
     /// reserve a share over it, from none to all of them.
     pub(crate) const LEVELS: usize = Self::MOST + 1;
 
+    /// The bit of an entry that says an order other than `fifo`.
+    const CHOOSES: u8 = 1;
+
+    /// The bit of an entry whose order gives every turn of its bands.
+    const EVERY_TURN: u8 = 2;
+
     /// No entry: every band reads the admission's own words.
     pub(crate) const NONE: Self = Self {
         entries: [BandTerms {
@@ -145,6 +165,7 @@ impl BandEntries {
             queue_timeout_ms: 0,
             starvation_threshold_ms: 0,
             queue_size: 0,
+            queue_order: QueueOrder::Fifo,
             reserved_share: 0.0,
         }; Self::MOST],
         listed: 0,
@@ -153,7 +174,7 @@ impl BandEntries {
         floors: [0; Self::MOST],
         reserving: 0,
         factors: [1.0; Self::LEVELS],
-        first_fit: 0,
+        chosen: 0,
     };
 
     /// The entries of `listed`, in their order: the first four stand.
@@ -163,6 +184,12 @@ impl BandEntries {
             *kept = entry;
             entries.listed += 1;
             entries.ages |= entry.starvation_threshold_ms != 0;
+            if entry.queue_order != QueueOrder::Fifo {
+                entries.chosen |= Self::CHOOSES;
+            }
+            if BandTerms::every_turn(entry.queue_order) {
+                entries.chosen |= Self::EVERY_TURN;
+            }
         }
         // The entries that age, the lowest band's first: the order a pass
         // tries their starved tickets in, written once, so a pass walks
@@ -268,32 +295,39 @@ impl BandEntries {
         self.ages
     }
 
-    /// These entries with their orders: `orders` says of each entry, in
-    /// the document's order, whether it states `first-fit`.
-    pub(crate) fn choosing(mut self, orders: impl IntoIterator<Item = bool>) -> Self {
-        let listed = orders.into_iter().take(usize::from(self.listed));
-        for (index, first_fit) in listed.enumerate() {
-            self.first_fit |= u8::from(first_fit) << index;
-        }
-        self
-    }
-
-    /// Whether an entry says `first-fit`: the word of the entries that a
-    /// turn's pass of the starved tickets reads, and that the filing of a
-    /// ticket reads. Where none does, no ticket passes another, as under
-    /// a document that lists no entry.
+    /// Whether an entry says an order other than `fifo`: the word of the
+    /// entries that the filing of a ticket reads. Where none does, no
+    /// ticket passes another, as under a document that lists no entry. A
+    /// band reads its own entry's order ([`Self::order_of`]). Such an
+    /// entry ages: the validator refuses one that states no threshold.
     pub(crate) const fn chooses(&self) -> bool {
-        self.first_fit != 0
+        self.chosen != 0
     }
 
-    /// The age at which a ticket of `band` is starved, in milliseconds,
-    /// where the entry that names the band says `first-fit`: `None` for
-    /// every other band, whose order is `fifo`. Such an entry ages: the
-    /// validator refuses one that states no threshold.
-    pub(crate) fn first_fit(&self, band: i32) -> Option<u32> {
-        let listed = self.entries.iter().take(usize::from(self.listed));
-        let (index, entry) = listed.enumerate().find(|(_, entry)| entry.names(band))?;
-        (self.first_fit & (1 << index) != 0).then_some(entry.starvation_threshold_ms)
+    /// Whether an entry says an order other than `fifo`, and each such
+    /// order walks its band by arrival, as `first-fit` does: none gives
+    /// every turn ([`Self::every_turn`]). The turns of such a document go
+    /// on by arrival, ahead of each band's pass. One compare of the byte:
+    /// the test a turn's pass of the starved tickets makes.
+    pub(crate) const fn walks(&self) -> bool {
+        self.chosen == Self::CHOOSES
+    }
+
+    /// Whether an entry's order gives every turn of its bands
+    /// ([`BandTerms::every_turn`]): the pass of such a band goes ahead of
+    /// its earliest ticket's own turn.
+    pub(crate) const fn every_turn(&self) -> bool {
+        self.chosen & Self::EVERY_TURN != 0
+    }
+
+    /// The order of the tickets of `band` (`queue_order`), with the age
+    /// at which one of them is starved, in milliseconds: the words of the
+    /// entry that names the band. A band that no entry names is `fifo`,
+    /// and reads no age.
+    pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
+        self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
+            (entry.queue_order, entry.starvation_threshold_ms)
+        })
     }
 
     /// The entries that age, the lowest band's first: the order their
@@ -308,9 +342,9 @@ impl BandEntries {
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
-    pub(crate) fn of_band(&self, band: i32) -> Option<BandTerms> {
+    pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
         let mut listed = self.entries.iter().take(usize::from(self.listed));
-        listed.find(|entry| entry.names(band)).copied()
+        listed.find(|entry| entry.names(band))
     }
 }
 
