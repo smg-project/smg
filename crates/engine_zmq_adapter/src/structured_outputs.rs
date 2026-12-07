@@ -709,7 +709,7 @@ mod tests {
 
     /// Bounds that leave no value, which xgrammar throws on at grammar
     /// compile, are refused as the caller's error under xgrammar alone, as a
-    /// JSON answer's schema and inside a call's tag; bounds that meet go to
+    /// JSON answer's schema and inside a call's tag; inclusive bounds that meet go to
     /// the engine, and so does every such schema under another backend.
     #[test]
     fn bounds_xgrammar_cannot_compile_are_refused_under_xgrammar_alone() {

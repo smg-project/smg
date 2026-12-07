@@ -840,8 +840,11 @@ the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
 a forced tool call's structural tag; bounds that leave no value (a `minimum`
-above its `maximum`, `minItems` above `maxItems`) wherever xgrammar is the
-backend, in either place, as its converter throws on them at compile; every kind
+above its `maximum`, or at it where one of the two is exclusive, an integer
+range with no whole number in it, `minItems` above `maxItems`; read where
+schemas stand, not inside a `const`, `enum`, `default` or `examples` value)
+wherever xgrammar is the backend, in either place, as its converter throws on
+them at compile; every kind
 of constraint on an engine with
 no grammar backend; a kind the backend does not compile; a structural tag
 without top-level `structures` and `triggers` where guidance is the backend
