@@ -591,6 +591,17 @@ pub(crate) struct GenerateInput {
     /// recorded asked otherwise; read off the request only while such lines
     /// are held.
     pub(crate) asked: Option<serde_json::Value>,
+    /// The W3C `traceparent` of the call's metadata, where the caller sent
+    /// one: what [`script::asked`] reads.
+    pub(crate) traceparent: Option<String>,
+}
+
+/// The W3C `traceparent` a call's metadata carries, where it is text.
+pub(crate) fn trace_context(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    metadata
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// How many bytes of what a request asked the error log line of a replay
@@ -1233,6 +1244,7 @@ impl MockScheduler {
                 stream: input.stream,
                 logprobs: input.named_logprobs,
                 score_ids: input.named_score_ids.clone(),
+                traceparent: input.traceparent.clone(),
             }),
         )
         .map_err(Status::failed_precondition)?;
@@ -5310,6 +5322,7 @@ mod tests {
                         encode_items: 0,
                         media: Box::new(Vec::new),
                         asked: None,
+                        traceparent: None,
                     })
                     .await
                     .expect("accepted");
@@ -5366,6 +5379,7 @@ mod tests {
                     encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
+                    traceparent: None,
                 })
                 .await
                 .expect("accepted");
@@ -5409,6 +5423,7 @@ mod tests {
                     encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
+                    traceparent: None,
                 })
                 .await
                 .expect("accepted");
