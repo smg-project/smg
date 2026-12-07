@@ -1652,6 +1652,9 @@ pub fn build_apps(
     // WebSocket and WebRTC routes: auth + admission but no WASM middleware.
     // The hooks filter HTTP requests and responses; a realtime session is
     // upgraded away from HTTP and its frames are not run through modules.
+    // The WebRTC set-up reads its whole body, so it reads it under the body
+    // clocks of the other data routes; the WebSocket upgrade reads no body
+    // and arms no clock.
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
@@ -1660,7 +1663,11 @@ pub fn build_apps(
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
                 .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone())),
+                .layer(InertLayer(legacy_limit.clone()))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
         );
     let realtime_routes = if websocket_enabled {
         let max_payload_bytes = max_payload_size.min(responses_ws::MAX_PAYLOAD_BYTES);
