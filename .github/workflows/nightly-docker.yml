@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       express:
-        description: 'amd64-only fast build (skips the QEMU-emulated arm64 half and the floating :nightly tag)'
+        description: 'amd64-only fast build (skips the native arm64 build and the floating :nightly tag)'
         type: boolean
         default: false
 
@@ -26,9 +26,21 @@ env:
   EXPRESS: ${{ github.event_name == 'workflow_dispatch' && inputs.express && 'true' || 'false' }}
 
 jobs:
+  gateway-arm64:
+    if: github.repository == 'smg-project/smg' && !inputs.express
+    uses: ./.github/workflows/_build-gateway-arm64.yml
+    permissions:
+      contents: read
+    with:
+      source-ref: ${{ github.sha }}
+
   build-and-push:
+    needs: gateway-arm64
     name: Build nightly Docker image
-    if: github.repository == 'smg-project/smg'
+    if: >-
+      !cancelled() && github.repository == 'smg-project/smg' &&
+      (needs.gateway-arm64.result == 'success' ||
+       (needs.gateway-arm64.result == 'skipped' && inputs.express))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,6 +50,13 @@ jobs:
 
       - name: Free disk space for Docker layers
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+
+      - name: Download the native ARM64 gateway layers
+        if: needs.gateway-arm64.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: gateway-arm64-cache
+          path: ${{ runner.temp }}/gateway-arm64-cache
 
       - name: Set up QEMU
         if: env.EXPRESS != 'true'
@@ -112,7 +131,9 @@ jobs:
           target: router-image
           push: true
           tags: ${{ steps.tags.outputs.list }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha
+            ${{ env.EXPRESS != 'true' && format('type=local,src={0}/gateway-arm64-cache', runner.temp) || '' }}
           cache-to: type=gha,mode=max
           platforms: ${{ steps.tags.outputs.platforms }}
 
@@ -125,7 +146,9 @@ jobs:
           target: router-slurm-image
           push: true
           tags: ${{ steps.tags.outputs.slurm_list }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha
+            ${{ env.EXPRESS != 'true' && format('type=local,src={0}/gateway-arm64-cache', runner.temp) || '' }}
           cache-to: type=gha,mode=max
           platforms: ${{ steps.tags.outputs.platforms }}
 
