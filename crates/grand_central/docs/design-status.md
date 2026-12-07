@@ -174,7 +174,7 @@ The record writer and its tests are 3,354 more.
 
 - The host contract of section 8.2 (`place`, `Placement`): `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes;
   an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images, which is shed under `target-worker` for the decode's side (section 8.2);
-  a controller's served decision reads no number for an encode request's frame (section 8.2)
+  a controller's served decision holds an encode request's frame by the same count, with that one shed (section 10.1)
 
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;

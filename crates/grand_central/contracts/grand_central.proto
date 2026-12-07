@@ -765,8 +765,8 @@ message DecideRequest {
   // frame of a host older than the field is decided as it was. Read under a
   // spec whose binding for the frame names a target source: on a frame that
   // is decided over one list, a single request's and one that stands alone
-  // at a side's phase, and on a pair's frame at its prefill. Not read on an
-  // encode request's frame.
+  // at a side's phase, and on a pair's frame at its prefill, an encode
+  // request's too.
   //
   // A pair's frame states the one number for its two sides, and each side
   // whose profile is the plain hash ring reads it. The prefill's side counts
@@ -784,6 +784,23 @@ message DecideRequest {
   // read. Where every decode is over its thresholds and the spec steers
   // such a pool, the decode goes by load and its number is not read. The
   // pair's decode_later stands as it is stated.
+  //
+  // An encode request's frame states the one number as its pair's frame
+  // does, and it is counted so, over the pair's two lists: no encoder takes
+  // a number. A frame that states no item and holds its decode to no
+  // images is decided as a pair's frame that states the number, where a
+  // side of its binding reads the number. For any other, where its items
+  // carry a key, a side of the pair is counted by every part of the
+  // request's demands but the media's, as its decision holds that side.
+  // The decision is held to the two workers, or to the prefill alone, and
+  // places each item's encoder beside them. What that decision answers for
+  // its encoders stands as it is, and so does a gap it names over the lists
+  // whole. Any other shed of it with no endpoint, or for workers over their
+  // thresholds, is the request's shed with no endpoint under
+  // `target-worker`. Where the decode's side alone reads the number such a
+  // frame is shed so too, and nothing is decided: an encode request's
+  // decision counts no number. A controller older than this read decides
+  // such a frame as one that names no worker.
   optional uint32 named_worker = 8;
   // The request's hard demands of the worker that takes it. Absent, or with
   // no part stated, the request demands nothing and the frame is decided as

@@ -978,7 +978,8 @@ fn frame<G: Generation>(
         }
     };
     let (mut asked, left_out) = match items {
-        Some(items) => wire::encode_request(&stated, items),
+        // Left above where the request names its worker: no number is stated.
+        Some(items) => wire::encode_request(&stated, items, None),
         None => wire::request(&stated, named),
     };
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
