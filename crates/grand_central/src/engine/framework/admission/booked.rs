@@ -105,6 +105,10 @@ pub(crate) struct BandEntries {
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
     ages: bool,
+    /// The entries that state that age, each by its place among `entries`,
+    /// the lowest band's first ([`Self::ageing`]). A place behind the last
+    /// of them names no entry: no count of them is kept.
+    aged: [u8; Self::MOST],
     /// The lowest band of each entry that reserves a share
     /// (`reserved_share`), the highest entry first, and how many they are.
     floors: [i32; Self::MOST],
@@ -145,6 +149,7 @@ impl BandEntries {
         }; Self::MOST],
         listed: 0,
         ages: false,
+        aged: [u8::MAX; Self::MOST],
         floors: [0; Self::MOST],
         reserving: 0,
         factors: [1.0; Self::LEVELS],
@@ -158,6 +163,21 @@ impl BandEntries {
             *kept = entry;
             entries.listed += 1;
             entries.ages |= entry.starvation_threshold_ms != 0;
+        }
+        // The entries that age, the lowest band's first: the order a pass
+        // tries their starved tickets in, written once, so a pass walks
+        // it in place. No band stands in two entries, so the entries stand
+        // apart by their lowest band.
+        let table = entries.entries;
+        let stated = (0_u8..).zip(table).take(usize::from(entries.listed));
+        let ageing = stated.filter(|(_, entry)| entry.starvation_threshold_ms != 0);
+        let mut aged = 0;
+        for (place, (at, _)) in entries.aged.iter_mut().zip(ageing) {
+            *place = at;
+            aged += 1;
+        }
+        if let Some(aged) = entries.aged.get_mut(..aged) {
+            aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
         // A level's factor leaves the reserves of the entries over it, the
         // highest entry first: ranges do not meet, so an entry lies wholly
@@ -277,16 +297,12 @@ impl BandEntries {
     }
 
     /// The entries that age, the lowest band's first: the order their
-    /// starved tickets are tried in. No band stands in two entries, so
-    /// the entries stand apart by their lowest band.
-    pub(crate) fn ageing(&self) -> impl Iterator<Item = BandTerms> {
-        let mut entries = self.entries;
-        let listed = usize::from(self.listed);
-        if let Some(listed) = entries.get_mut(..listed) {
-            listed.sort_unstable_by_key(|entry| entry.bands.0);
-        }
-        let listed = entries.into_iter().take(listed);
-        listed.filter(|entry| entry.starvation_threshold_ms != 0)
+    /// starved tickets are tried in. The table wrote that order once
+    /// ([`Self::of`]): a pass reads the entries where they stand, and
+    /// neither copies nor sorts them.
+    pub(crate) fn ageing(&self) -> impl Iterator<Item = &BandTerms> {
+        let aged = self.aged.iter();
+        aged.map_while(|&at| self.entries.get(usize::from(at)))
     }
 
     /// What the entry that names `band` says: `None` for a band that no

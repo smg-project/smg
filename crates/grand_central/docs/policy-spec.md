@@ -536,7 +536,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 | `priority` | The entry's bands, from `min` to `max`, inside the admission's `priority`. Write one bound or both. | Required |
 | `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
-| `reserved_share` | The share of every load limit's ceiling that the bands under the entry leave free, from 0 to under 1. Above 0 only where a held band lies under it. | `0` |
+| `reserved_share` | The share of every load limit that bands under the entry leave free, but for a starved ticket, from 0 to under 1. Above 0 only over a held band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under their longest wait. | Unset: no ageing |
 | `queue_order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit` in an entry that ages. | `fifo` |
 

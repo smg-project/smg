@@ -1822,17 +1822,18 @@ pub struct AdmissionBand {
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub queue_timeout_ms: Option<u32>,
     /// The share of every load limit's ceiling that the bands under the
-    /// entry leave free: from 0 to under 1 (default 0). An admission's
-    /// shares sum under 1, and an entry reserves only where a held band
-    /// lies under it.
+    /// entry leave free, but for a starved ticket: from 0 to under 1
+    /// (default 0). An admission's shares sum under 1, and an entry
+    /// reserves only where a held band lies under it.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
     /// The age, in milliseconds, at which the first waiting ticket of the
     /// entry's bands is starved: where room opens, it is tried ahead of
-    /// every higher band. From 1 to under the entry's longest wait: its
-    /// own `queue_timeout_ms`, or the admission's. Left out, the entry's
-    /// tickets do not age.
+    /// every higher band, against each load limit's whole ceiling: no
+    /// entry's `reserved_share` holds it back. From 1 to under the entry's
+    /// longest wait: its own `queue_timeout_ms`, or the admission's. Left
+    /// out, the entry's tickets do not age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,

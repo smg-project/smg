@@ -1565,14 +1565,14 @@
           "maximum": 3599999
         },
         "reserved_share": {
-          "description": "The share of every load limit's ceiling that the bands under the\nentry leave free: from 0 to under 1 (default 0). An admission's\nshares sum under 1, and an entry reserves only where a held band\nlies under it.",
+          "description": "The share of every load limit's ceiling that the bands under the\nentry leave free, but for a starved ticket: from 0 to under 1\n(default 0). An admission's shares sum under 1, and an entry\nreserves only where a held band lies under it.",
           "type": "number",
           "format": "double",
           "minimum": 0,
           "exclusiveMaximum": 1
         },
         "starvation_threshold_ms": {
-          "description": "The age, in milliseconds, at which the first waiting ticket of the\nentry's bands is starved: where room opens, it is tried ahead of\nevery higher band. From 1 to under the entry's longest wait: its\nown `queue_timeout_ms`, or the admission's. Left out, the entry's\ntickets do not age.",
+          "description": "The age, in milliseconds, at which the first waiting ticket of the\nentry's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: no\nentry's `reserved_share` holds it back. From 1 to under the entry's\nlongest wait: its own `queue_timeout_ms`, or the admission's. Left\nout, the entry's tickets do not age.",
           "type": [
             "integer",
             "null"

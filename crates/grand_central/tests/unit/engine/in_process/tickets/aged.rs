@@ -328,6 +328,30 @@ fn a_ticket_of_an_entrys_lowest_band_ages_where_it_is_the_entrys_first() {
     assert_eq!(stands(&tickets, high), None, "it went ahead");
 }
 
+/// An entry's threshold ages the tickets of its own bands alone. A ticket
+/// that stands first in the order is not asked the age of a higher entry
+/// that holds no ticket: under its own entry's threshold its turn is the
+/// order's, and the ask that takes it up counts a turn.
+#[test]
+fn a_higher_entrys_threshold_does_not_age_the_first_ticket_of_a_lower_band() {
+    let spec = ageing(&[entry((-100, -100), 5_000), entry((-50, -50), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+
+    // Past the higher entry's threshold, and under its own.
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "the order's turn");
+    let passed = tickets.admit(&again(-100, low), spec.pool(), &spec, now + AGE);
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1))
+        }
+    );
+    assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Turn, AGE)]);
+}
+
 /// A turn that books nothing is no starved ticket's. Over a pool with no
 /// worker every ticket's turn comes as the order has it, and the ask that
 /// takes one up counts a turn.
