@@ -131,14 +131,29 @@ struct Idle {
     /// classes between the lowest and the top one), the ones set aside among
     /// them.
     held: usize,
-    /// Buffers above the top class that came back while another one was
-    /// out, kept inside [`BOUND`] for the next take above the top class
-    /// they fit; freed the moment none is out. Each is longer than half the
-    /// bound, so at most one waits.
-    over: Vec<Vec<u8>>,
+    /// The buffer above the top class that came back while another one was
+    /// out, kept inside [`BOUND`] for the next take above the top class it
+    /// fits; freed the moment none is out. Each is longer than half the
+    /// bound, so one waits at most.
+    over: Option<Vec<u8>>,
     /// The buffers above the top class handed out by any take and not back
     /// yet; a trim starts it again.
     out_over: usize,
+}
+
+impl Idle {
+    /// One buffer above the top class fewer out, by a return or a refused
+    /// take: where none is out then, the waiting one, for the caller to free
+    /// once the lock is released.
+    fn back_over(&mut self) -> Option<Vec<u8>> {
+        self.out_over = self.out_over.saturating_sub(1);
+        if self.out_over > 0 {
+            return None;
+        }
+        let gone = self.over.take()?;
+        self.held -= gone.capacity();
+        Some(gone)
+    }
 }
 
 /// The process's pool.
@@ -223,7 +238,7 @@ impl BufferPool {
                 classes: [const { Vec::new() }; CLASSES],
                 aside: [const { Vec::new() }; CLASSES],
                 held: 0,
-                over: Vec::new(),
+                over: None,
                 out_over: 0,
             }),
         }
@@ -437,51 +452,39 @@ impl BufferPool {
     }
 
     /// A take of `len` bytes above the top class, counted out under the same
-    /// lock that hands it the kept buffer with the least capacity that takes
-    /// them, when one is kept.
+    /// lock that hands it the waiting buffer, when one waits that takes them.
     fn take_over(&self, len: usize) -> Option<Vec<u8>> {
-        let mut guard = self.idle();
-        let idle = &mut *guard;
+        let mut idle = self.idle();
         idle.out_over += 1;
-        let at = idle
-            .over
-            .iter()
-            .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= len)
-            .min_by_key(|(_, buf)| buf.capacity())
-            .map(|(at, _)| at)?;
-        let buf = idle.over.swap_remove(at);
+        let buf = idle.over.take_if(|buf| buf.capacity() >= len)?;
         idle.held -= buf.capacity();
         Some(buf)
     }
 
-    /// A take [`Self::take_over`] counted out that its allocation refused.
+    /// A take [`Self::take_over`] counted out that its allocation refused,
+    /// counted back as a return is: a buffer that came back meanwhile goes
+    /// where none is out now.
     fn refused_over(&self) {
-        let mut idle = self.idle();
-        idle.out_over = idle.out_over.saturating_sub(1);
+        let gone = self.idle().back_over();
+        drop(gone);
     }
 
     /// `buf`, above the top class, back: kept while another such buffer is
-    /// out and the bound has room for it; freed otherwise, and with it every
-    /// one kept when none is out.
+    /// out and the bound has room for it; freed otherwise, and with it the
+    /// waiting one when none is out.
     fn recycle_over(&self, buf: Vec<u8>) {
         let capacity = buf.capacity();
+        // What is turned away is freed after the lock is released.
         let turned_away = {
             let mut guard = self.idle();
             let idle = &mut *guard;
-            idle.out_over = idle.out_over.saturating_sub(1);
-            if idle.out_over > 0 && idle.held + capacity <= BOUND {
+            let gone = idle.back_over();
+            if idle.out_over > 0 && idle.over.is_none() && idle.held + capacity <= BOUND {
                 idle.held += capacity;
-                idle.over.push(buf);
-                Vec::new()
+                idle.over = Some(buf);
+                (gone, None)
             } else {
-                let mut gone = Vec::new();
-                if idle.out_over == 0 {
-                    idle.held -= idle.over.iter().map(Vec::capacity).sum::<usize>();
-                    gone = std::mem::take(&mut idle.over);
-                }
-                gone.push(buf);
-                gone
+                (gone, Some(buf))
             }
         };
         drop(turned_away);
@@ -490,8 +493,8 @@ impl BufferPool {
     /// Frees the idle buffers the call before this one set aside that no
     /// take needed since, sets the buffers idle now aside in their place and
     /// returns the bytes of capacity freed: 0 at the first call and whenever
-    /// every buffer set aside was taken again, beside the buffers beyond the
-    /// top class, which a trim frees at once.
+    /// every buffer set aside was taken again, beside the waiting buffer
+    /// beyond the top class, which a trim frees at once.
     pub(crate) fn trim_if_quiet(&self) -> usize {
         // The lock is held for moving the buffers' handles; the buffers are
         // freed after it is released.
@@ -504,10 +507,14 @@ impl BufferPool {
                 over,
                 out_over,
             } = &mut *idle;
-            let mut stale =
-                Vec::with_capacity(aside.iter().map(Vec::len).sum::<usize>() + over.len());
-            *held -= over.iter().map(Vec::capacity).sum::<usize>();
-            stale.append(over);
+            let waiting = over.take();
+            let mut stale = Vec::with_capacity(
+                aside.iter().map(Vec::len).sum::<usize>() + usize::from(waiting.is_some()),
+            );
+            if let Some(buf) = waiting {
+                *held -= buf.capacity();
+                stale.push(buf);
+            }
             // A buffer counted out that never comes back would keep the
             // count above zero: it starts again here.
             *out_over = 0;
@@ -871,6 +878,26 @@ mod tests {
         // one out is the only one, so it is freed when it comes back.
         assert_eq!(pool.trim_if_quiet(), len);
         pool.recycle(pool.take(len));
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn a_refused_take_beyond_the_top_class_is_counted_back_like_a_return() {
+        let pool = BufferPool::new();
+        let len = LARGEST + 1;
+        let out = pool.take(len);
+        assert!(pool.try_take(usize::MAX).is_err());
+        assert!(pool.take_empty(usize::MAX).is_err());
+        // Neither refusal is out: the one take out is the last, so it is freed.
+        pool.recycle(out);
+        assert_eq!(pool.held(), 0);
+        // One comes back while a take is still allocating, so it waits; the
+        // refusal of that allocation leaves none out, so it goes.
+        let out = pool.take(len);
+        assert_eq!(pool.take_over(len), None);
+        pool.recycle(out);
+        assert_eq!(pool.held(), len);
+        pool.refused_over();
         assert_eq!(pool.held(), 0);
     }
 
