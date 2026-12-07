@@ -1,7 +1,8 @@
 //! The body clocks of the routes outside the typed group that read a whole
 //! body: a body that stops is ended at the stall timeout, as on the typed
-//! routes, on a plain route and on the upload route alike; an upload that
-//! keeps arriving is read past the request timeout.
+//! routes, on a plain route, on the upload route and on the WebRTC set-up
+//! route alike; an upload that keeps arriving is read past the request
+//! timeout.
 
 use std::{convert::Infallible, sync::OnceLock};
 
@@ -22,7 +23,10 @@ use crate::{
     config::RouterConfig,
     middleware::body_timeout::REQUEST_BODY_STALLED,
     policies::PolicyRegistry,
-    routers::{common::snapshot::WorkerRegistry, gateway::Gateway},
+    routers::{
+        common::snapshot::WorkerRegistry, factory::router_ids, gateway::Gateway,
+        http::router::Router as HttpRouter,
+    },
     server::health::ProbeState,
 };
 
@@ -39,7 +43,14 @@ fn app() -> Router {
 /// The data routes of a gateway with no worker and no serving key, under
 /// `router_config`.
 fn app_with(router_config: RouterConfig) -> Router {
-    let context = Arc::new(
+    let context = context_of(router_config);
+    let gateway = Gateway::new(context.worker_registry.clone());
+    app_of(context, gateway)
+}
+
+/// The context of a gateway with no worker, under `router_config`.
+fn context_of(router_config: RouterConfig) -> Arc<AppContext> {
+    Arc::new(
         AppContext::builder()
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
@@ -57,9 +68,14 @@ fn app_with(router_config: RouterConfig) -> Router {
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .expect("an app context"),
-    );
+    )
+}
+
+/// The data routes of `context` with no serving key, `gateway` choosing the
+/// router of each request.
+fn app_of(context: Arc<AppContext>, gateway: Gateway) -> Router {
     let state = Arc::new(AppState {
-        router: Arc::new(Gateway::new(context.worker_registry.clone())),
+        router: Arc::new(gateway),
         probe_state: ProbeState::new(context.inflight_tracker.clone()),
         context,
         admission_queue: None,
@@ -152,6 +168,27 @@ async fn a_stopped_upload_is_408_request_body_stalled() {
         "/v1/audio/transcriptions",
         "multipart/form-data; boundary=b",
     ))
+    .await;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
+}
+
+/// So is a WebRTC set-up that stops, where the router of the gateway (here
+/// the HTTP router) reads the set-up body whole before it picks a worker.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_webrtc_set_up_is_408_request_body_stalled() {
+    let context = context_of(
+        RouterConfig::builder()
+            .stream_body_stall_timeout_secs(1)
+            .build_unchecked(),
+    );
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let router = HttpRouter::new(&context).await.expect("the HTTP router");
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(router));
+    let response = answer_of(
+        app_of(context, gateway),
+        stopped("/v1/realtime/calls", "application/sdp"),
+    )
     .await;
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
