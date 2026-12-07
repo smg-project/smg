@@ -95,6 +95,9 @@ async fn fetched(wire: SchedulerWire, address: &str) -> anyhow::Result<Fetched> 
         SchedulerWire::Vllm => fetched!(VllmEngineClient, address),
         SchedulerWire::TokenSpeed => fetched!(TokenSpeedSchedulerClient, address),
         SchedulerWire::Sglang => fetched!(SglangSchedulerClient, address),
+        SchedulerWire::Trtllm => {
+            anyhow::bail!("no case here records a tokenizer fetch of the trtllm wire")
+        }
     })
 }
 
