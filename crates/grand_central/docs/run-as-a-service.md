@@ -85,7 +85,7 @@ A worker that a call registered is gone until a caller registers it again.
 
 A gateway that was connected before the restart keeps the worker list it had.
 It decides its requests by itself until the controller's new list has settled.
-A request that waits in a hold keeps waiting until then.
+A request that waits in a hold keeps waiting until then, or until its own wait ends.
 A request for a model that still has no worker once the list has settled is refused then.
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.

@@ -1480,8 +1480,10 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
 /// Whether `decision` is a shed under no stage's name ([`NO_STAGE`]): the
 /// engine's answer over a pool that holds no worker for the request, which
 /// it sheds for no endpoint. The request's model has no worker in the
-/// list, or none in the role the request asks, or none that its gateway
-/// dials. A shed that names a stage judged a worker, and is none of these.
+/// list, or none in a role the request asks, or none that its gateway
+/// dials. A pair one of whose sides holds no worker is decided so too:
+/// one side alone is no pair ([`frame_decision::decide_pair`]). A shed
+/// that names a stage judged a worker, and is none of these.
 fn over_no_worker(decision: &Decision) -> bool {
     matches!(decision, Decision::Shed(shed) if shed.emptied_by == NO_STAGE)
 }
