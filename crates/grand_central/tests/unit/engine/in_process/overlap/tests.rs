@@ -39,6 +39,7 @@ mod placement_map;
 mod places;
 mod record;
 mod request_match;
+mod second_read;
 mod standing;
 mod stated;
 #[path = "lent/string_tree.rs"]
@@ -812,7 +813,10 @@ impl Bed {
             || None,
             |_| true,
             || None,
-            &|_, holders| kept(holders),
+            &|_, holders, head| {
+                assert!(head, "a lent map asks its head's word");
+                kept(holders).map(|stands| stands.then_some(0))
+            },
             || now,
             |facts| {
                 named = facts.named.map(Named::of);

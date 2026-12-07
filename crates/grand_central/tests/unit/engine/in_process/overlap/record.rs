@@ -44,7 +44,7 @@ fn a_naming_over_a_list_of_no_worker_asks_for_no_hashes() {
             asked.set(asked.get() + 1);
             None
         },
-        &|_, _| None,
+        &|_, _, _| None,
         Instant::now,
         |_| shed(),
     );

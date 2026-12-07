@@ -11734,7 +11734,7 @@ impl Engine {
     /// it too ([`RowTest::keeps_hard`]).
     ///
     /// The engine in process asks it of the holders a lent placement map
-    /// names, ahead of the decision.
+    /// names, and for a naming that fills its cap, ahead of the decision.
     ///
     /// With `by_request`, under a document whose profiles read rows of
     /// their own ([`Self::rows_apart`]), the profile is the one the request
