@@ -11,6 +11,10 @@
 //! [`BUDGET`] tokens a minute, in `enforce`, and reads the second request
 //! of a round: two requests of one tenant, the second behind the first
 //! one's end at the controller ([`second_of_a_round`]).
+//!
+//! A budget for one kind of token is trued up the same way, by the cached
+//! part of the answer's prompt too: its cases stand in a file of their own
+//! ([`kinds`]).
 
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::chat::ChatCompletionRequest;
@@ -22,6 +26,8 @@ use crate::routers::{
     grpc::{mode::Mode, router::GrpcRouter},
     http::tenant_rate_limit::TenantCharge,
 };
+
+mod kinds;
 
 /// The tokens a minute that the cases' spec gives each tenant.
 const BUDGET: u32 = 60;
@@ -95,12 +101,28 @@ struct Limiting {
 /// Serves a controller whose spec gives each tenant [`BUDGET`] tokens a
 /// minute, in `enforce`, runs `gateway` beside it once it leads, and stops
 /// it: what `gateway` answered.
-async fn beside_a_limiting_controller<Gateway, Read>(gateway: Gateway) -> Read::Output
+fn beside_a_limiting_controller<Gateway, Read>(
+    gateway: Gateway,
+) -> impl std::future::Future<Output = Read::Output>
 where
     Gateway: FnOnce(Limiting) -> Read,
     Read: std::future::Future,
 {
     let spec = limited_by("tenant", "tokens_per_minute", BUDGET);
+    beside_a_controller_limiting(spec, gateway)
+}
+
+/// Serves a controller under `spec`, whose limit is in `enforce`, runs
+/// `gateway` beside it once it leads, and stops it: what `gateway`
+/// answered.
+async fn beside_a_controller_limiting<Gateway, Read>(
+    spec: PolicySpec,
+    gateway: Gateway,
+) -> Read::Output
+where
+    Gateway: FnOnce(Limiting) -> Read,
+    Read: std::future::Future,
+{
     let (mut controller, [address, _admin], _file) = controller_limiting(&spec).await;
     // A case reads the controller's leases as its operator does, by name.
     controller
@@ -145,13 +167,28 @@ async fn gateway_reading_the_limit(limiting: &Limiting, url: &str) -> (Arc<AppCo
     (app, router)
 }
 
+/// The usage of a whole chat answer that counts `counts`.
+fn usage_of(counts: Counts) -> serde_json::Value {
+    serde_json::json!({
+        "prompt_tokens": counts.prompt,
+        "completion_tokens": counts.output,
+        "total_tokens": counts.both(),
+    })
+}
+
 /// A loopback worker that answers every chat with one whole answer, whose
 /// `usage` states `counts`.
+async fn chat_worker(counts: Counts) -> String {
+    chat_worker_stating(usage_of(counts)).await
+}
+
+/// A loopback worker that answers every chat with one whole answer under
+/// `usage`.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn chat_worker(counts: Counts) -> String {
+async fn chat_worker_stating(usage: serde_json::Value) -> String {
     let answer = serde_json::json!({
         "id": "chatcmpl-1",
         "object": "chat.completion",
@@ -161,11 +198,7 @@ async fn chat_worker(counts: Counts) -> String {
             "message": { "role": "assistant", "content": "ok" },
             "finish_reason": "stop",
         }],
-        "usage": {
-            "prompt_tokens": counts.prompt,
-            "completion_tokens": counts.output,
-            "total_tokens": counts.both(),
-        },
+        "usage": usage,
     });
     let answer = answer.to_string();
     let answers = axum::Router::new().route(
@@ -287,10 +320,15 @@ enum Sent<'a> {
     Generation(&'a GrpcRouter, &'a GenerateRequest),
 }
 
+/// What a request was answered: its status, the code of a refusal and its
+/// `Retry-After` ([`Refusal`]), with the message that an error's body says.
+type Answered = (Refusal, Option<String>);
+
 impl Sent<'_> {
     /// One request of `tenant`, its answer read to its end: the answer's
-    /// status, the code of a refusal, and its `Retry-After`.
-    async fn by(&self, tenant: &RouteRequestMeta) -> Refusal {
+    /// status, the code of a refusal and its `Retry-After`, with the message
+    /// that an error's body says beside them.
+    async fn by(&self, tenant: &RouteRequestMeta) -> Answered {
         let answer = match *self {
             Self::Chat(router, chat) => {
                 let chat = Arc::new(chat.clone());
@@ -306,8 +344,13 @@ impl Sent<'_> {
         let hint = hint.map(|sent| sent.to_str().expect("a number").to_owned());
         let status = answer.status();
         let read = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
-        read.expect("the answer is read to its end");
-        (status, code, hint)
+        let body = read.expect("the answer is read to its end");
+        let body = serde_json::from_slice::<serde_json::Value>(&body);
+        let said = body.ok().and_then(|body| {
+            let message = body["error"]["message"].as_str();
+            message.map(str::to_owned)
+        });
+        ((status, code, hint), said)
     }
 }
 
@@ -326,11 +369,12 @@ impl Deciders<'_> {
     /// the gateway's own engine is the controller's ([`counted_here`]). A
     /// request whose answer came behind the route's wait is decided by the
     /// gateway's own engine, against a budget of its own.
-    async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Refusal, bool) {
+    async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Answered, bool) {
         let placed = counted_for_the_controller(self.series);
         let refused_here = counted_here(self.app, "refused");
         let answer = sent.by(tenant).await;
-        let by_controller = if answer.0 == StatusCode::OK {
+        let ((status, ..), _) = &answer;
+        let by_controller = if *status == StatusCode::OK {
             counted_for_the_controller(self.series) > placed
         } else {
             counted_here(self.app, "refused") == refused_here
@@ -359,7 +403,7 @@ async fn second_of_a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
     control: SocketAddr,
-) -> Refusal {
+) -> Answered {
     let mut late = 0;
     let rounds = async {
         for round in 1..=ROUNDS {
@@ -370,12 +414,8 @@ async fn second_of_a_round(
                 late += 1;
                 continue;
             }
-            assert_eq!(
-                first.0,
-                StatusCode::OK,
-                "a whole budget has room: {}",
-                first.1
-            );
+            let ((first, code, _), _) = first;
+            assert_eq!(first, StatusCode::OK, "a whole budget has room: {code}");
             let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
             leases_the_controller_holds(control, "the first request's end", none).await;
             let (second, by_controller) = deciders.decided(sent, &tenant).await;
@@ -403,10 +443,17 @@ async fn second_of_a_round(
 /// The second answer of a round of `chat`s ([`second_of_a_round`]) through
 /// the regular HTTP router of a gateway under `limiting`, whose one worker
 /// answers every chat with `counts` as its usage.
-async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Refusal {
+async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    tell(&limiting.store, &limiting.holder, &url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, &url).await;
+    second_chat_at(limiting, &url, chat).await
+}
+
+/// The second answer of a round of `chat`s ([`second_of_a_round`]) through
+/// the regular HTTP router of a gateway under `limiting`, whose one worker
+/// is the chat worker at `url`.
+async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
+    tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
+    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();
@@ -426,10 +473,22 @@ async fn second_generation(
     limiting: Limiting,
     output: u32,
     generation: &GenerateRequest,
-) -> Refusal {
+) -> Answered {
     let url = engine_writing(output).await;
-    tell_engine(&limiting, &url);
-    let (app, _http) = gateway_reading_the_limit(&limiting, &url).await;
+    second_generation_at(limiting, &url, generation).await
+}
+
+/// The second answer of a round of `generation`s ([`second_of_a_round`])
+/// through the regular gRPC router of a gateway under `limiting`, whose one
+/// worker is the mock engine at `url`. The gateway decodes an answer by the
+/// mock tokenizer.
+async fn second_generation_at(
+    limiting: Limiting,
+    url: &str,
+    generation: &GenerateRequest,
+) -> Answered {
+    tell_engine(&limiting, url);
+    let (app, _http) = gateway_reading_the_limit(&limiting, url).await;
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> =
         Arc::new(llm_tokenizer::mock::MockTokenizer::new());
     let loaded = app
@@ -450,8 +509,8 @@ async fn second_generation(
 
 /// The second request of a round was answered: its controller gave back
 /// what the first request's charge held beyond its answer's counts.
-fn passes(second: Refusal) {
-    let (status, code, _) = second;
+fn passes(second: Answered) {
+    let ((status, code, _), _) = second;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -462,7 +521,8 @@ fn passes(second: Refusal) {
 /// The second request of a round was answered the limit's 429, under the
 /// limit's own code and with its hint ([`limits_refusal`]): its controller
 /// took what the first answer's output used beyond the request's charge.
-fn is_refused(second: Refusal) {
+fn is_refused(second: Answered) {
+    let (second, _) = second;
     assert_eq!(
         second.0,
         StatusCode::TOO_MANY_REQUESTS,
