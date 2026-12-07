@@ -81,6 +81,7 @@ These are new with Grand Central:
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
 | `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
+| `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 
@@ -114,7 +115,7 @@ The series to watch first:
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total` and the admission series.
+The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total` and the admission series.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 
@@ -135,6 +136,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
 | `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
+| `smg_policy_sheds_total{reason="no-endpoints"}` rises. | Requests find no worker. The label `name` says which stage or check left none. |
 
 ### When load reports stop
 

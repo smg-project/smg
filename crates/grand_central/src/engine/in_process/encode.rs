@@ -1009,6 +1009,10 @@ impl InProcess {
     /// that part of the demand, and a decode asked again would hold the
     /// decode to it.
     ///
+    /// A decision that sheds the request is counted by its reason and by
+    /// the name it was shed under, as a whole decision of
+    /// [`InProcess::decide_at`] is.
+    ///
     /// In the crate's own test program the maker and the clock go on behind
     /// one type each, as [`InProcess::decide_at`]'s do and for its reason.
     ///
@@ -1219,9 +1223,12 @@ impl Loaded<'_, '_> {
     /// `late` is the request as the engine's own call made it, which names
     /// its call: the request is asked of its admission at that call's
     /// first ask alone ([`asked_of_its_admission`]). A host's own maker
-    /// hands none, and its decision is asked. Where one is handed it is
-    /// `maker` itself, and the three lists are read from it where they
-    /// stand ([`Self::over_three`]): `maker` is not asked for them.
+    /// hands none, and its decision is asked. That decision's shed is
+    /// counted here, by its reason and its name: the entry hands the room's
+    /// decision on as it stands ([`InProcess::decide_encode_at`]). Where a
+    /// request is handed it is `maker` itself, and the three lists are read
+    /// from it where they stand ([`Self::over_three`]): `maker` is not
+    /// asked for them.
     pub(super) fn decide_encode_into(
         self,
         maker: &impl LendsLists,
@@ -1262,6 +1269,15 @@ impl Loaded<'_, '_> {
                 late,
                 answer,
             );
+            // A host's own maker is handed the room's decision as it
+            // stands, so its shed is counted here, behind one test of the
+            // room: the engine's own call counts its answer at its door.
+            // Counted at the entry, behind the answer's making, the count
+            // had the host copy the answer once more: 15 to 28 instructions
+            // a decision, counted with Callgrind.
+            if let (None, Decision::Shed(shed)) = (late, &answer.decision) {
+                self.object.count_shed(shed.reason, shed.emptied_by);
+            }
         })
     }
 

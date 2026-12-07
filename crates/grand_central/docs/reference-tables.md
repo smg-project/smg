@@ -133,6 +133,7 @@ The overload refusal's 503 carries `worker_overload_protection_shed`.
 ## Refusal names
 
 A refusal carries the name of the stage or the check that stopped the decision.
+The series `smg_policy_sheds_total` counts the refusals by that name and by their reason: [the metrics page](metrics.md#refusals-by-reason-and-name) has it.
 Grand Central refuses under these names of its own, which no built-in stage has:
 
 | Name | When |

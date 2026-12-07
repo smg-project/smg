@@ -59,6 +59,7 @@ mod admission;
 mod explain;
 mod policy_spec;
 mod regimes;
+mod sheds;
 mod snapshots;
 mod step_down;
 

@@ -119,8 +119,15 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     // The limit states no amount of requests, and none of all its tokens.
     assert!(!page.contains(r#"amount="requests""#), "{page}");
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
-    // The limit's three, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
+    // The limit's three, the family of the two sheds it answered, and the
+    // spec's two behind them.
+    let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 2"#;
+    assert_eq!(
+        page.lines().filter(|line| *line == shed).count(),
+        1,
+        "{page}"
+    );
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
 }
 
 /// A limit that states no kind shows no row of the tokens by kind, though

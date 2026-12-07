@@ -17,8 +17,10 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the admissions' and the tenants' families writes none of them, and
-//! [`render_spec`] writes the spec's two under every document.
+//! the admissions' and the tenants' families writes none of them. Two
+//! writers stand under every document: [`render_spec`] writes the spec's
+//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
+//! is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
@@ -27,6 +29,7 @@ use super::{
     limits::{Counts, KINDS, RESULTS},
     Engine,
 };
+use crate::engine::decision::ShedReason;
 
 /// Requests of a held band by their first answer, by `admission`, `band`
 /// and `result`.
@@ -117,6 +120,28 @@ const SPEC_APPLIES: Family = Family {
     kind: "counter",
     help: "Policy spec documents handed to the engine, by result (applied, rejected).",
 };
+/// The sheds an engine answered, by `reason` and `name`: why the request
+/// was shed ([`shed_reason`]), and the stage or the check that stopped its
+/// decision. No label names a model, a binding or a tenant.
+const SHEDS: Family = Family {
+    name: "smg_policy_sheds_total",
+    kind: "counter",
+    help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
+};
+
+/// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
+/// labels read. The contract's own words for a reason stand on the wire and
+/// in an explanation, and are not these. Every reason is named here: one
+/// added to the enum does not build until it takes a word.
+const fn shed_reason(reason: ShedReason) -> &'static str {
+    match reason {
+        ShedReason::Saturated => "saturated",
+        ShedReason::FlowLimit => "flow-limit",
+        ShedReason::NoEndpoints => "no-endpoints",
+        ShedReason::PolicyDeclined => "policy-declined",
+        ShedReason::Deadline => "deadline",
+    }
+}
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
@@ -148,6 +173,27 @@ impl Engine {
         if self.cuts_bands() {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
             let _ = writeln!(out, "{name} {count}");
+        }
+    }
+
+    /// Appends the family of the sheds an engine answered ([`SHEDS`]) to
+    /// `out`: its two head lines, and a row for each of `sheds`, a count
+    /// with its reason and its name. The counts are its caller's: the
+    /// engine over worker lists keeps them for its life, across documents,
+    /// and tells the ones that stand above zero. With no count told `out`
+    /// is left as it was.
+    pub(crate) fn render_sheds(sheds: &[(ShedReason, &str, u64)], out: &mut String) {
+        if sheds.is_empty() {
+            return;
+        }
+        let Family { name, kind, help } = SHEDS;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, stage, count) in sheds {
+            let (reason, stage) = (shed_reason(reason), escaped(stage));
+            let _ = writeln!(
+                out,
+                "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
+            );
         }
     }
 
