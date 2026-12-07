@@ -34,7 +34,9 @@
 //! of another history followed another run. It holds a list that was
 //! proven, and keeps it while its stream stands open and silent. It is told
 //! to start again once this list is proven: a row stands, none reads
-//! pending, and no row and no status was written for [`SETTLE`]. The word's
+//! pending, and no row and no status was written for [`SETTLE`]. The leader
+//! looks from its first take, watched or not: a watcher that resumes
+//! behind the proof is told to start again at once. The word's
 //! bound ends the hold whatever the rows read. From the first watch held so
 //! until then the leader decides nothing ([`MemoryStore::decides_nothing`]),
 //! so the watcher's host decides over the list it kept. A watch that asks
@@ -61,13 +63,14 @@
 //! feed, once its store has let its locks go, and that task wakes the
 //! parked streams, as it does at the role's word: a write pays one wake
 //! however many watch, and none of it under the membership lock. The task
-//! is the feed's. It is started with the feed's first watch, on that
-//! watch's runtime, and ended with the last feed; the serve does not tell
+//! is the feed's. It is started where the serve starts its election, on
+//! the serve's runtime, and by a watch that finds none, on that watch's
+//! runtime. It is ended with the last feed; the serve does not tell
 //! it the stop and the drain does not join it, since it holds nothing a
-//! drain waits on. A write on a feed whose watches have all left still
+//! drain waits on. A write on a feed that nobody watches still
 //! wakes it once, outside the locks. While its replica's list is unproven
-//! the task also wakes once a [`LOOK`] and reads the proof: the one timer
-//! here, for the word's time alone, and no watcher's.
+//! the task also wakes once a [`LOOK`] and reads the proof, watched or
+//! not: the one timer here, for the word's time alone, and no watcher's.
 //!
 //! A watch of some models is told a write when a row it names serves one of
 //! them: the row the write left in the table, or the row it took out. A
@@ -198,14 +201,17 @@ impl Feed {
         }
     }
 
-    /// Starts the feed's one task where none lives: with the feed's first
-    /// watch, on that watch's runtime, and again with the next watch where
-    /// the task has ended (its runtime went away). A watch that lives on
-    /// another runtime is woken by no write from that end until that next
-    /// watch. The task wakes the parked streams after each watched write
-    /// and at each word of `role`, off the writer and under no lock of the
-    /// store: of the feed a write wakes this task alone, however many
-    /// watch.
+    /// Starts the feed's one task where none lives. The serve starts it
+    /// where it starts its election
+    /// ([`Shared::elect`](super::service::Shared::elect)), on its own
+    /// runtime. A watch starts it where it finds none, on that watch's
+    /// runtime: the first watch of a feed under no serve, and the next
+    /// watch where the task has ended (its runtime went away). A watch
+    /// that lives on another runtime is woken by no write from that end
+    /// until that next watch. The task wakes the parked streams after each
+    /// watched write and at each word of `role`, off the writer and under
+    /// no lock of the store: of the feed a write wakes this task alone,
+    /// however many watch.
     ///
     /// While the list of `store`'s replica is unproven, the task wakes once
     /// a [`LOOK`] too. It reads the proof there and turns the word where
@@ -220,10 +226,15 @@ impl Feed {
     /// the bound's passing alone ends no look, so no stream held ahead of
     /// the bound waits behind it for a write.
     ///
+    /// The serve's task lives ahead of its replica's first take, so it
+    /// looks from that take on, watched or not. The rows that read proven
+    /// for [`SETTLE`] while no gateway watches prove the list there, and a
+    /// watcher that resumes behind that is held by no look.
+    ///
     /// The task takes nothing of a watch. `role` is the replica's word and
-    /// `store` its store, one of each for every watch: the watch that
-    /// starts the task hands it handles of its own.
-    fn start(&self, mut role: watch::Receiver<Option<u64>>, store: Arc<MemoryStore>) {
+    /// `store` its store, one of each for every watch: whoever starts the
+    /// task hands it handles of its own.
+    pub(super) fn start(&self, mut role: watch::Receiver<Option<u64>>, store: Arc<MemoryStore>) {
         let mut teller = self.teller.lock();
         // A live task alone counts. The set keeps one that ended until it
         // is joined: those are taken out first.

@@ -435,6 +435,11 @@ impl Shared {
     /// planned hand-over at a term's mark, and a `StepDown`, the planned
     /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
+    /// The feed's task is started here too, ahead of that thread
+    /// ([`Feed::start`]), on the runtime of this call: the serve's. So it
+    /// lives at the replica's first take, and looks at an unproven list
+    /// from there whether a gateway watches or none does.
+    ///
     /// # Errors
     ///
     /// The election's thread could not be started.
@@ -443,6 +448,10 @@ impl Shared {
         mut elector: Elector,
         standing: watch::Sender<ElectionObservation>,
     ) -> io::Result<Running> {
+        // No watch is waited for: the list a first take leaves unproven
+        // settles by this task's looks, and a gateway that comes back
+        // behind them is held by none.
+        self.feed.start(self.role.clone(), Arc::clone(&self.store));
         // At a take the door is its source's again, and a replica that
         // deferred its start's document applies it at its first one, behind
         // the stamp and under the fence: a take that never leads publishes
