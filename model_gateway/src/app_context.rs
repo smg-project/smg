@@ -1629,12 +1629,13 @@ impl AppContextBuilder {
     /// An edit is held to the start's own check ([`Self::policy_in_force`])
     /// over `stages`, the table the start checked its spec over, with the
     /// edited document in the supplied one's place. So an edit takes force
-    /// exactly where a start would take the file, and `--check-policy-spec`
-    /// says which. A spec the check takes is put in force on the gateway's
-    /// engine by the road a controller's push takes
-    /// ([`PolicyRegistry::put_pushed`]), under that engine's next number. A
-    /// refused edit is logged and counted rejected by the crate's watch,
-    /// and the spec in force stays.
+    /// only where a start would take the file, and `--check-policy-spec`
+    /// says where a start would. The refusals below stand beside that
+    /// check, and the switch tells none of them. A spec the check takes is
+    /// put in force on the gateway's engine by the road a controller's push
+    /// takes ([`PolicyRegistry::put_pushed`]), under that engine's next
+    /// number. A refused edit is logged and counted rejected by the crate's
+    /// watch, and the spec in force stays.
     ///
     /// Two words of a spec are read by this gateway at its start alone: the
     /// `overload` blocks' switch, which every worker object's default

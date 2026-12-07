@@ -164,7 +164,8 @@ an edit of the policy spec file is in force generation=2
 Each edit takes the next number, whatever `generation` line the file writes.
 
 The gateway checks an edit as a start checks the file, and logs the warnings that a start logs for it.
-So `--check-policy-spec` on your start line tells you beforehand whether an edit will take force.
+So `--check-policy-spec` on your start line tells you beforehand whether a start would take the edited file.
+An edit must pass that check, and it must also leave the words listed below as they are.
 An edit that the check refuses changes nothing: the spec in force stays, and one warning gives the reason.
 
 ```text
@@ -185,7 +186,7 @@ An edit keeps what the gateway holds of its work:
 An edit empties the kept decisions, as a restart does.
 
 Two words of a spec take a restart, because the gateway reads them at its start alone: `plans.pd-pair.pairing`, and a binding's `overload.enabled`.
-An edit that turns either one is refused, and the warning names both.
+An edit that turns either one is refused, and the warning names them.
 
 An edit cannot turn on `explain.sample` or `issue_session_id` while the spec in force has neither.
 A gateway that runs alone writes a request's own id only where it started under one of the two.
