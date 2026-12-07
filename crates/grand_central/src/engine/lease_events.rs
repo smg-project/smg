@@ -880,11 +880,19 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
         index,
     } = sent;
     if stages_hear(decision, side) {
-        let holding = || match side {
-            Side::Decode => 0,
-            Side::Single | Side::Prefill | Side::Encode => held_at(decision, lease, index),
+        // What the send's worker held of its prompt is read where a count
+        // gives a remainder back, and by no other end: one test of the
+        // engine's byte, and a plain number to the call.
+        let stated = match side {
+            Side::Decode => false,
+            Side::Single | Side::Prefill | Side::Encode => sends.ends_by_holding(),
         };
-        sends.send_ended(lease, went, side, holding);
+        let held = if stated {
+            held_at(decision, lease, index)
+        } else {
+            0
+        };
+        sends.send_ended(lease, went, side, held);
     } else {
         sends.untold_ended(lease, went, side);
     }

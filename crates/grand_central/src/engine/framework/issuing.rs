@@ -584,13 +584,25 @@ impl Engine {
         self.seat_flags & super::ADMISSIONS != 0
     }
 
+    /// Whether an end states what its send's worker held of the prompt:
+    /// under an admission's load limit a count of the document credits a
+    /// send's remainder ([`Tells::LoadLimitsHolding`]), as a dispatch
+    /// asks it ([`Self::credit_admitted`]). One byte of the engine, which
+    /// the rule of a lease's words reads ahead of the end's call: an end
+    /// under any other document reads no statement of its decision.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn ends_by_holding(&self) -> bool {
+        self.tells == Tells::LoadLimitsHolding
+    }
+
     /// The end of a send, told to each count of sends that took the send
     /// ([`Self::credit_admitted`]): the send of the side `side` under
     /// `lease` to the worker and the rank its dispatch counted it on,
     /// made at the lease's issue. Each count gives back the size it took
-    /// of the send: `holding` states what the send's worker held of its
-    /// prompt, and is asked where a count credits a send's remainder, as
-    /// the send's dispatch asked it ([`Tells::LoadLimitsHolding`]).
+    /// of the send: `held` states what the send's worker held of its
+    /// prompt where a count credits a send's remainder
+    /// ([`Self::ends_by_holding`]), and nothing under any other document.
     /// The rank's row keeps it among its ended sends
     /// ([`DispatchCredit::send_ended`]), and an admission's load limits read
     /// the row's sends less them. No stage hears an end: each reads a
@@ -606,18 +618,7 @@ impl Engine {
     /// ([`Self::ends_sends`]).
     #[cfg(feature = "in-process")]
     #[inline(never)]
-    pub(crate) fn send_ended(
-        &self,
-        lease: &Lease,
-        went: (WorkerId, u16),
-        side: Side,
-        holding: impl FnOnce() -> u32,
-    ) {
-        let held = if self.tells == Tells::LoadLimitsHolding {
-            holding()
-        } else {
-            0
-        };
+    pub(crate) fn send_ended(&self, lease: &Lease, went: (WorkerId, u16), side: Side, held: u32) {
         for credit in &self.sent_credits {
             credit.send_ended(self.generation, went, lease, side, held);
         }
