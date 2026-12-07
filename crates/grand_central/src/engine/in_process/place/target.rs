@@ -110,7 +110,6 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{EncodeItems, ShedOver},
         in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
-        view::Role,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -973,39 +972,10 @@ fn named<'a, B: Beside<'a>>(
     let demands = beside.demands(request);
     // The places of each side whose worker meets what its role is held to
     // of the request's hard demands, among the places its host states,
-    // where a demand leaves a worker out. A request that states none reads
-    // no record. The reads may be the lists' first, and so the fill of
-    // their cells: they stand under the engine's catch, as a decision's do.
-    // A side whose role is held to no part of the demands keeps every
-    // place. Its list's value is read all the same, so a list lent wrong
-    // is refused where this read makes its value, as before, and its
-    // records are not walked.
+    // where a demand leaves a worker out: the one test of them, which a
+    // call's rule reads too ([`super::pair::meeting`]).
     let mut meeting = [Vec::new(), Vec::new()];
-    let mut stated = [lists.prefill_places, lists.decode_places];
-    if !demands.is_none() {
-        let [prefills, decodes] = &mut meeting;
-        let judged = [
-            (lists.prefill, Role::Prefill, stated[0], prefills),
-            (lists.decode, Role::Decode, stated[1], decodes),
-        ];
-        let narrowed = engine
-            .caught(|| {
-                Ok(judged.map(|(list, role, among, kept)| {
-                    let records = engine.members_of(list).records(spec, &engine.clock);
-                    let demands = demands.held_by(role);
-                    if demands.is_none() {
-                        return false;
-                    }
-                    records.meeting(demands, among, kept).is_some()
-                }))
-            })
-            .map_err(Unplaced::Refused)?;
-        for (side, narrowed) in narrowed.into_iter().enumerate() {
-            if narrowed {
-                stated[side] = Some(&meeting[side]);
-            }
-        }
-    }
+    let stated = super::pair::meeting(engine, demands, lists, &mut meeting)?;
     // A place a standing veto of the lists' host masks takes no number
     // either, among the available workers and among the decodes over
     // their thresholds alone: the mask says of a place what a worker

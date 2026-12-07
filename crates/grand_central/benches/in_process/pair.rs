@@ -65,6 +65,7 @@
 //! A request by the one call states the hard demands of its cell's
 //! request. The cell `pair_consistent_hashing_bounded` bounds its
 //! completion ([`bounded`]): a demand a pair's decodes alone are held to.
+//! So does `pair_round_robin_bounded`, under pickers that take turns.
 //!
 //! Every worker has a load report, and a prefill states its rate as its
 //! measured input rate too: the one drain a prefill's record reads. Under

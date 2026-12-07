@@ -1430,13 +1430,16 @@ impl InProcess {
     /// decision named and with no side. A pair held to its named prefill
     /// alone is shed under `target-worker` in both, on that list's side
     /// ([`Unplaced::Shed::side`]). Where no prefill of its lists
-    /// pairs with a decode, or the pair states a hard demand, that shed
-    /// answers with its side and the rule is not asked behind it. Behind
-    /// a hard demand a pair's decision is handed the workers that meet
-    /// it, a part of each list, and its shed is not judged by the count
-    /// of a list: it is saturated where the overload veto left a pass
-    /// nobody, and else has no endpoint. A pair that states no hard demand,
-    /// and whose host states no places of the prefills or the decodes
+    /// pairs with a decode, or the request hands three lists and states a
+    /// hard demand, that shed answers with its side and the rule is not
+    /// asked behind it. Behind a hard demand such a request's decision is
+    /// handed the workers that meet it, a part of each list, and its shed
+    /// is not judged by the count of a list: it is saturated where the
+    /// overload veto left a pass nobody, and else has no endpoint. A
+    /// pair's own request that states a hard demand is decided, and its
+    /// rule asked, among the workers that meet the demand: it is held to
+    /// no part. A pair held to no part, whose host states no places of
+    /// the prefills or the decodes
     /// ([`PairLists::prefill_places`](crate::engine::PairLists::prefill_places),
     /// [`PairLists::decode_places`](crate::engine::PairLists::decode_places)),
     /// is answered otherwise in three cases, under a document that sheds

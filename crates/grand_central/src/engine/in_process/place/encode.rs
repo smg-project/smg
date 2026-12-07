@@ -364,7 +364,13 @@ fn held_first<'a, const LENT: bool>(
             return held_asks(engine, request, lists, items, kept.held, kept.nobody, call);
         }
     }
-    let ahead = pair::Ahead::of(engine, request, &lists.pair, call);
+    // As a pair's own hold: laid into the instance of a request that lends
+    // no cell, out of line for one that lends one.
+    let ahead = if LENT {
+        pair::Ahead::apart(engine, request, &lists.pair, call)?
+    } else {
+        pair::Ahead::of(engine, request, &lists.pair, call)?
+    };
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
@@ -517,7 +523,7 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         return call.again(|call| next(lent, call));
     }
-    pair::again(request, &lists.pair, lent, call, shed, &next)
+    pair::again(engine, request, &lists.pair, lent, call, shed, &next)
 }
 
 /// The `items` a request states, as its call lends them: with the ring
