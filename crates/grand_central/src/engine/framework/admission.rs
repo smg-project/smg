@@ -711,19 +711,27 @@ pub(crate) enum Judged {
     /// Under `enforce`: it took a ticket.
     Held,
     /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed.
+    /// the request was shed. A request of a host that holds none is
+    /// counted here too, where it would have been held.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed.
     Closed,
+    /// Under `enforce`: the entry of the request's band held its own
+    /// `queue_size` tickets while the admission's hold had room, and the
+    /// request was shed. Where both stand at their caps the request is
+    /// counted as [`Self::Full`]: a larger cap of the entry's would not
+    /// have held it. The last, so that each earlier answer keeps its cell.
+    BandFull,
 }
 
 /// The answers a count is kept by, in [`Judged`]'s order.
-const RESULTS: [AdmissionResult; 5] = [
+const RESULTS: [AdmissionResult; 6] = [
     AdmissionResult::Passed,
     AdmissionResult::WouldHold,
     AdmissionResult::Held,
     AdmissionResult::Full,
     AdmissionResult::Closed,
+    AdmissionResult::BandFull,
 ];
 
 /// How a ticket ended: one end a ticket, in the order its counts are kept
@@ -2317,10 +2325,17 @@ impl Admitted {
             let kept = admission.counts.load();
             for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
                 // An admission under `count-only` gives two answers, and one
-                // that holds requests the others.
-                let told = |result: &AdmissionResult| {
-                    let logged = matches!(result, AdmissionResult::WouldHold);
-                    *result == AdmissionResult::Passed || logged != admission.hold.enforce
+                // that holds requests the others. The answer of an entry's
+                // own cap is told where the admission lists an entry: a
+                // document without `bands` reads no row of it.
+                let hold = &admission.hold;
+                let told = |result: &AdmissionResult| match result {
+                    AdmissionResult::Passed => true,
+                    AdmissionResult::WouldHold => !hold.enforce,
+                    AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {
+                        hold.enforce
+                    }
+                    AdmissionResult::BandFull => hold.enforce && !hold.entries.is_empty(),
                 };
                 let results = RESULTS.into_iter().zip(counts);
                 for (result, count) in results.filter(|(result, _)| held && told(result)) {
@@ -2578,6 +2593,12 @@ pub enum AdmissionResult {
     /// Under `enforce`: the step was closed, and the request was shed
     /// under `admission-closed`.
     Closed,
+    /// Under `enforce`: the entry of the request's band in `bands` held
+    /// its own `queue_size` tickets while the admission's hold had room,
+    /// and the request was shed under `admission`. A request that finds
+    /// both at their caps is counted as [`Self::Full`]. An admission that
+    /// lists no entry tells no count of it.
+    BandFull,
 }
 
 /// One count of an admission's requests of a held band

@@ -431,7 +431,11 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
   Under `count-only`, `result` is `passed` or `would-hold`.
-  Under an admission that holds requests it is `passed`, `held`, `full` or `closed`.
+  Under an admission that holds requests it is `passed`, `held`, `full` or `closed`, and `band-full` where it lists `bands`.
+
+- `band-full` is a request shed at its band's entry's cap while the hold had room.
+  `full` counts the admission's cap, a request that found both caps reached, and one of a host that holds no request.
+  An admission that lists no entry of `bands` writes no `band-full` row.
 
 - `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` is a load limit's use over its ceiling in one model's pool.
   At 1 the load limit is crossed.
@@ -474,7 +478,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   They read zero where the admission never held a request.
 
 - A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
-  The request counts as `held` when the ticket is issued, and as `full` or `closed` where it is shed there.
+  The request counts as `held` when the ticket is issued, and as `full`, `band-full` or `closed` where it is shed there.
 
 - That ticket makes no load limit: the gateway shows a model's two load limit gauges only once its own engine decides a request of the model.
   The load limits that hold the fleet's requests stand on the controller's page.

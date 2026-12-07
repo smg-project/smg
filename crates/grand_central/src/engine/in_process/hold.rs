@@ -1002,9 +1002,19 @@ fn filed<'m>(
                 trace,
             }))
         }
-        tickets::Admitted::Full { retry_after_secs } => {
+        tickets::Admitted::Full {
+            retry_after_secs,
+            band_alone,
+        } => {
+            // One refusal to the client under either cap. The count says
+            // which cap refused: the entry's own, or the admission's.
             let reason = ShedReason::FlowLimit;
-            refused(Judged::Full, reason, ADMISSION, retry_after_secs)
+            let judged = if band_alone {
+                Judged::BandFull
+            } else {
+                Judged::Full
+            };
+            refused(judged, reason, ADMISSION, retry_after_secs)
         }
         tickets::Admitted::Closed { retry_after_secs } => {
             let reason = ShedReason::PolicyDeclined;

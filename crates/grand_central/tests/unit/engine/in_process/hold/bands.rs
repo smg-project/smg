@@ -13,7 +13,9 @@ use super::*;
 /// next request of the band is shed under the admission's name, with a
 /// hint of the admission's range. A band that no entry names takes a
 /// ticket still, for the admission's longest wait, until the admission's
-/// cap bounds the tickets of every band together.
+/// cap bounds the tickets of every band together. The entry's refusal is
+/// counted `band-full` while the admission's hold has room, and `full`
+/// where both caps stand reached.
 #[test]
 fn a_band_reads_its_entrys_longest_wait_and_cap() {
     // Two workers of one send each: the load limit's ceiling is two.
@@ -53,7 +55,10 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
         ),
         "the entry holds one ticket: {full:?}"
     );
-    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    // The entry's own cap refused, with room in the admission's three: the
+    // count names that refusal by itself, and `full` stays the admission's.
+    assert_eq!(counted(engine, AdmissionResult::BandFull), 1);
+    assert_eq!(counted(engine, AdmissionResult::Full), 0);
 
     let other = waits(place(-50));
     assert_eq!(other.max_wait_micros, 1_000_000, "the admission's wait");
@@ -67,7 +72,45 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
         })
     );
     assert!(shed, "the admission holds three tickets: {over:?}");
+    // Both caps stand reached now. The band's next refusal is the
+    // admission's: a larger cap of the entry's would not have held it.
+    let both = place(-100).map(|_| ());
+    assert!(matches!(both, Err(Unplaced::Shed { .. })), "{both:?}");
+    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    assert_eq!(counted(engine, AdmissionResult::BandFull), 1);
     drop(fitted);
+}
+
+/// The count of an entry's own cap is told where the admission lists an
+/// entry, a count of zero too, in each band the admission's range holds. A
+/// document that lists none tells no row of it: its counts read as they
+/// did.
+#[test]
+fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
+    let told = |entries: Vec<Value>| {
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+        let mut document = holding(stock("round_robin"), 1, load_limits, 3);
+        let bands = entries.into_iter().map(serde_json::from_value);
+        let bands: Result<Vec<_>, _> = bands.collect();
+        let batch = document.admissions.get_mut("batch");
+        batch.expect("the admission").bands = bands.expect("the entries");
+        let mut rows = Vec::new();
+        hosted(&document).admission_counts(|row| {
+            if row.result == AdmissionResult::BandFull {
+                rows.push((row.band, row.count));
+            }
+        });
+        rows
+    };
+    assert!(told(Vec::new()).is_empty(), "no entry, no row");
+    let entry = json!({
+        "priority": { "min": -100, "max": -100 },
+        "queue_size": 1,
+        "queue_timeout_ms": 250,
+    });
+    let listed = told(vec![entry]);
+    assert!(listed.contains(&(Some(-100), 0)), "{listed:?}");
+    assert!(listed.iter().all(|(_, count)| *count == 0), "{listed:?}");
 }
 
 /// `document`, whose admission `batch` lists one entry: the bands from -10
