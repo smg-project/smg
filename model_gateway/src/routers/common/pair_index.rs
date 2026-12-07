@@ -64,7 +64,7 @@ impl PdWire {
     /// difference on a runtime-specific wire is not the handoff's fact but
     /// the wire's, so no mode switches it off. An unknown runtime is not a
     /// different one and pairs as the mode says.
-    fn mismatch(
+    pub(crate) fn mismatch(
         self,
         prefill: &PdPairing,
         decode: &PdPairing,

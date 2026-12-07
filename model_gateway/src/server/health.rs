@@ -47,10 +47,19 @@
 //!
 //! Under encode-prefill-decode a model with an encode worker is ready only
 //! where its workers hold one prepared-input pipeline
-//! (`no_compatible_epd_pipeline` where they hold none). The pipeline is
-//! judged under the pairing mode and the shed word in force, read where a
-//! pair's placement reads them: a policy spec's own where the gateway runs
-//! one, else the gateway's two settings.
+//! (`no_compatible_epd_pipeline` where they hold none), while a model with no
+//! encode worker whose workers report prepared-input capabilities must still
+//! hold one compatible prefill/decode pair. The pipeline or pair is judged
+//! under the pairing mode and the shed word in force, read where a pair's
+//! placement reads them: a policy spec's own where the gateway runs one, else
+//! the gateway's two settings.
+//!
+//! At the gateway level, encode-prefill-decode stays ready (`200 OK`) in
+//! degraded `"text_only"` mode whenever healthy prefill and decode pools meet
+//! their configured thresholds (and, under SGLang prepared-input EPD, at least
+//! one model holds a compatible prefill/decode pair) even when no healthy
+//! compatible encode pipeline is available. Plain-text requests continue to be
+//! served on prefill and decode while multimodal requests return `503`.
 //!
 //! # Drain semantics
 //!
@@ -113,7 +122,9 @@ use tracing::{debug, error, info, warn};
 use crate::{
     app_context::ListFollower,
     config::{
-        bind_socket_addr, types::PdPairingMode, ReadinessRoleConfig, RouterConfig, RoutingMode,
+        bind_socket_addr,
+        types::{PdPairingMode, PolicyConfig},
+        ReadinessRoleConfig, RouterConfig, RoutingMode,
     },
     middleware::ProbeResponse,
     observability::inflight_tracker::InFlightRequestTracker,
@@ -121,6 +132,7 @@ use crate::{
     routers::{
         common::{
             overload,
+            pair_index::PdWire,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
@@ -141,17 +153,27 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
 
+/// Degraded readiness mode reported in `/readiness` when an EPD gateway has
+/// healthy prefill and decode capacity to serve plain-text requests but lacks
+/// a healthy compatible encode pipeline for multimodal requests.
+pub(crate) const DEGRADED_MODE_TEXT_ONLY: &str = "text_only";
+
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadinessSnapshot {
     /// Per-mode worker capacity: any healthy worker in IGW/single-pool modes,
-    /// or every pipeline role meeting its configured threshold in PD/EPD.
+    /// or the required prefill/decode pipeline roles meeting their configured
+    /// thresholds in PD/EPD.
     pub workers_ready: bool,
     /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
     pub tokenizers_ready: bool,
+    /// Degraded serving mode when the gateway stays ready without full EPD
+    /// encode capacity (such as `DEGRADED_MODE_TEXT_ONLY`); `None` when
+    /// serving at full capacity or when not ready.
+    pub degraded_mode: Option<&'static str>,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
     /// Total number of registered workers (reported in the ready response
@@ -198,19 +220,19 @@ impl ModelReadiness {
     /// none is not served and gets no entry), under the gateway's mode and
     /// tokenizer rule.
     ///
-    /// `pairing` and `shed` are the two words a pair's placement reads now:
-    /// the pairing mode ([`PolicyRegistry::pd_pairing_mode`]) and whether a
-    /// pool whose every worker is vetoed is refused
-    /// ([`WorkerRegistry::overload_shed_enabled`]). A prepared-input
-    /// pipeline is judged under them, so a model reads ready where its
-    /// pairs are placed. With no policy spec they are the gateway's two
+    /// `placement` holds the active pairing, overload-shed, and prefill
+    /// load-affinity words that pair placement reads
+    /// ([`PolicyRegistry::pd_pairing_mode`],
+    /// [`WorkerRegistry::overload_shed_enabled`], and
+    /// `LoadBalancingPolicy::balances_load_against_affinity`). A prepared-input
+    /// pipeline or text pair is judged under them, so a model reads ready where
+    /// its pairs are placed. With no policy spec they are the gateway's own
     /// settings. Under a spec they are the spec's own.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
-        pairing: PdPairingMode,
-        shed: bool,
+        placement: EpdPlacementPolicy,
         tokenizer_registered: &impl Fn(&str) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
@@ -262,9 +284,16 @@ impl ModelReadiness {
             .find(|(role, _)| healthy_of(Some(*role)) == 0)
         {
             Some(*lacking)
-        } else if router_config.is_sglang_epd()
-            && has_encode_worker()
-            && !prepared_pipeline_ready(workers, pairing, shed)
+        } else if matches!(router_config.mode, RoutingMode::EncodePrefillDecode { .. })
+            && if router_config.is_sglang_epd() {
+                if has_encode_worker() {
+                    !prepared_pipeline_ready_for_policy(workers, placement)
+                } else {
+                    !sglang_epd_text_pair_ready(workers, placement)
+                }
+            } else {
+                !non_sglang_epd_text_pair_ready(workers, placement)
+            }
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
@@ -381,6 +410,24 @@ impl ProbeState {
         }
     }
 
+    /// Whether `model`'s active prefill placement weighs load against cache
+    /// affinity, matching the prefill overload lift in Classic (`placement.rs`)
+    /// and Grand Central (`InProcess::lifts_prefills`).
+    fn prefill_weighs_load(&self, model: &str, router_config: &RouterConfig) -> bool {
+        if let Some(weighs) = self
+            .policies
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|policies| policies.prefill_weighs_load(model))
+        {
+            return weighs;
+        }
+        matches!(
+            router_config.mode.get_prefill_policy(&router_config.policy),
+            PolicyConfig::CacheAware { .. }
+        )
+    }
+
     /// Whether a gateway under a controller still waits for the first
     /// snapshot of the controller's worker list. Never under no controller.
     /// A follower that is gone went with its context: the gateway is
@@ -485,8 +532,12 @@ impl ProbeState {
                 let encode = role_snapshot(WorkerType::Encode, Default::default());
                 let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
                 let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
+                // Keep encode telemetry in `roles.encode`, but gate gateway
+                // readiness on prefill and decode so plain-text traffic keeps
+                // flowing in degraded `text_only` mode when no encode worker
+                // is healthy or registered.
                 (
-                    encode.ready && prefill.ready && decode.ready,
+                    prefill.ready && decode.ready,
                     Some(ReadinessRolesSnapshot {
                         encode: Some(encode),
                         prefill,
@@ -512,7 +563,7 @@ impl ProbeState {
         // wire. HTTP/proxy workers never autoload a local tokenizer and are
         // exempt; when autoload is disabled the gateway does not manage
         // tokenizers at all.
-        let tokenizers_ready = router_config.disable_tokenizer_autoload
+        let mut tokenizers_ready = router_config.disable_tokenizer_autoload
             || healthy_workers
                 .iter()
                 .filter(|w| w.connection_mode().uses_grpc_pipeline())
@@ -536,24 +587,92 @@ impl ProbeState {
         let mut model_ids = worker_registry.get_models();
         model_ids.sort_unstable();
         let pairing = self.pairing_in_force(router_config);
-        let shed = worker_registry.overload_shed_enabled();
+        let overload_shed = worker_registry.overload_shed_enabled();
+        let is_epd = matches!(router_config.mode, RoutingMode::EncodePrefillDecode { .. });
+        let mut epd_full_ready = false;
+        let mut epd_text_only_ready = false;
         let models: Vec<_> = model_ids
             .into_iter()
-            .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
                 let of_model = worker_registry.get_by_model(&model);
-                (!of_model.is_empty()).then(|| {
+                if of_model.is_empty() {
+                    return None;
+                }
+                let placement = EpdPlacementPolicy {
+                    pairing,
+                    overload_shed,
+                    prefill_weighs_load: self.prefill_weighs_load(&model, router_config),
+                };
+                let is_wildcard = model == UNKNOWN_MODEL_ID;
+                let entry = (!is_wildcard).then(|| {
                     ModelReadiness::derive(
                         model,
                         &of_model,
                         router_config,
-                        pairing,
-                        shed,
+                        placement,
                         &tokenizer_registered,
                     )
-                })
+                });
+                if entry
+                    .as_ref()
+                    .is_some_and(|e| e.reason == Some("tokenizer_not_ready"))
+                {
+                    tokenizers_ready = false;
+                }
+                if is_epd {
+                    if router_config.is_sglang_epd() {
+                        let has_encode = of_model
+                            .iter()
+                            .any(|worker| *worker.worker_type() == WorkerType::Encode);
+                        // A model waiting solely on tokenizer autoload already has
+                        // a compatible worker pipeline; only models with an encode
+                        // worker count toward full EPD readiness.
+                        let model_ready_for_workers = match &entry {
+                            Some(entry) => {
+                                entry.ready || entry.reason == Some("tokenizer_not_ready")
+                            }
+                            None => {
+                                if has_encode {
+                                    prepared_pipeline_ready_for_policy(&of_model, placement)
+                                } else {
+                                    sglang_epd_text_pair_ready(&of_model, placement)
+                                }
+                            }
+                        };
+                        if model_ready_for_workers {
+                            if has_encode {
+                                epd_full_ready = true;
+                            }
+                            epd_text_only_ready = true;
+                        } else if !epd_text_only_ready
+                            && sglang_epd_text_pair_ready(&of_model, placement)
+                        {
+                            epd_text_only_ready = true;
+                        }
+                    } else if non_sglang_epd_text_pair_ready(&of_model, placement) {
+                        epd_text_only_ready = true;
+                        if of_model.iter().any(|worker| {
+                            *worker.worker_type() == WorkerType::Encode
+                                && worker_admitted(worker.as_ref(), !placement.overload_shed)
+                        }) {
+                            epd_full_ready = true;
+                        }
+                    }
+                }
+                entry
             })
             .collect();
+
+        let final_workers_ready =
+            workers_ready && (!is_epd || epd_full_ready || epd_text_only_ready);
+        let gateway_ready = final_workers_ready && tokenizers_ready;
+        let encode_role = roles.and_then(|r| r.encode);
+        let degraded_mode = if gateway_ready && is_epd && !epd_full_ready {
+            Some(DEGRADED_MODE_TEXT_ONLY)
+        } else {
+            None
+        };
+
         {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
@@ -574,12 +693,50 @@ impl ProbeState {
                     );
                 }
             }
+            match (previous.degraded_mode, degraded_mode) {
+                (None, Some(mode)) => {
+                    warn!(
+                        degraded_mode = mode,
+                        healthy_encode = encode_role.map_or(0, |e| e.healthy_workers),
+                        registered_encode = encode_role.map_or(0, |e| e.registered_workers),
+                        "EPD readiness entered degraded mode ({mode}): no healthy compatible \
+                         encode pipeline; plain-text requests remain served while multimodal \
+                         requests return 503"
+                    );
+                }
+                (Some(prev_mode), None) if gateway_ready => {
+                    info!(
+                        previous_degraded_mode = prev_mode,
+                        healthy_encode = encode_role.map_or(0, |e| e.healthy_workers),
+                        "EPD readiness recovered from degraded mode ({prev_mode}): healthy \
+                         compatible encode pipeline is available"
+                    );
+                }
+                (Some(prev_mode), None) => {
+                    warn!(
+                        previous_degraded_mode = prev_mode,
+                        workers_ready = final_workers_ready,
+                        tokenizers_ready,
+                        healthy_prefill = roles.map_or(0, |r| r.prefill.healthy_workers),
+                        healthy_decode = roles.map_or(0, |r| r.decode.healthy_workers),
+                        "EPD readiness lost degraded mode ({prev_mode}): gateway is no longer ready"
+                    );
+                }
+                (Some(prev_mode), Some(mode)) if prev_mode != mode => {
+                    warn!(
+                        previous_degraded_mode = prev_mode,
+                        degraded_mode = mode,
+                        "EPD readiness degraded mode changed from {prev_mode} to {mode}"
+                    );
+                }
+                _ => {}
+            }
         }
 
         self.readiness.store(Arc::new(ReadinessSnapshot {
-            workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+            workers_ready: final_workers_ready,
             tokenizers_ready,
+            degraded_mode,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
             roles,
@@ -596,9 +753,11 @@ impl ProbeState {
     /// (liveness intentionally stays OK). Under worker-side media placement,
     /// the ready body names models no worker processes media for under
     /// `models_without_media_processing`; status stays ready because the pod
-    /// serves everything else. PD/EPD responses additionally expose the
-    /// cached per-role capacity decision. Both bodies carry the per-model
-    /// section (`models`).
+    /// serves everything else. In EPD mode without a healthy compatible encode
+    /// pipeline, the ready body adds `"degraded": true` and
+    /// `"degraded_mode": "text_only"` while status stays ready for plain-text
+    /// traffic. PD/EPD responses additionally expose the cached per-role
+    /// capacity decision. Both bodies carry the per-model section (`models`).
     ///
     /// A gateway under a controller reports not-ready, behind the drain's
     /// answer, until its follower has taken a first snapshot of the
@@ -640,6 +799,10 @@ impl ProbeState {
                 "healthy_workers": snapshot.healthy_workers,
                 "total_workers": snapshot.total_workers
             });
+            if let Some(degraded_mode) = snapshot.degraded_mode {
+                body["degraded"] = json!(true);
+                body["degraded_mode"] = json!(degraded_mode);
+            }
             if let Some(roles) = snapshot.roles {
                 body["roles"] = json!(roles);
             }
@@ -876,33 +1039,336 @@ pub fn start_probe_listener(
     Ok(local_addr)
 }
 
+/// Active placement words that govern EPD pair and pipeline admission in
+/// readiness probes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EpdPlacementPolicy {
+    pub pairing: PdPairingMode,
+    pub overload_shed: bool,
+    pub prefill_weighs_load: bool,
+}
+
+/// Filter `workers` belonging to `pool`.
+fn collect_pool_workers(workers: &[Arc<dyn Worker>], pool: RoutingPool) -> Vec<&dyn Worker> {
+    workers
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|w| pool.matches(*w))
+        .collect()
+}
+
+/// Whether `worker` is admitted under `lift`: either currently available or,
+/// when `lift` is true, vetoed by overload thresholds alone.
+fn worker_admitted(worker: &dyn Worker, lift: bool) -> bool {
+    worker.is_available() || (lift && overload::vetoed_by_overload_alone(worker))
+}
+
+/// Compute pool-level overload lift flags `(lift_prefill, lift_decode)` for
+/// `prefills` and `decodes`, matching pair placement in `placement.rs` and
+/// `grand_central`:
+///
+/// - Under `overload_shed`, overload is never lifted on either side.
+/// - Otherwise, if every statically pairable prefill (`pairs.prefill`) or
+///   every decode in `decodes` is unavailable, the all-vetoed pool fallback
+///   lifts overload on both sides; otherwise overload is lifted on prefills
+///   only when the active prefill policy weighs load against affinity.
+fn pd_overload_lifts(
+    prefills: &[&dyn Worker],
+    decodes: &[&dyn Worker],
+    wire: PdWire,
+    placement: EpdPlacementPolicy,
+) -> (bool, bool) {
+    if placement.overload_shed {
+        return (false, false);
+    }
+    let prefill_all_vetoed = !prefills.iter().any(|p| {
+        p.is_available()
+            && decodes.iter().any(|d| {
+                wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                    .is_none()
+            })
+    });
+    let decode_all_vetoed = !decodes.iter().any(|d| d.is_available());
+    let any_side_all_vetoed = prefill_all_vetoed || decode_all_vetoed;
+    (
+        any_side_all_vetoed || placement.prefill_weighs_load,
+        any_side_all_vetoed,
+    )
+}
+
+/// Whether `worker` is routable under `relaxed_pair`'s liveness fallback tier
+/// (`placement.rs:2727`): healthy, circuit breaker closed, and not overloaded
+/// when `overload_shed` is enabled.
+fn worker_routable_for_liveness_fallback(worker: &dyn Worker, overload_shed: bool) -> bool {
+    overload::routable_but_for_veto(worker) && !(overload_shed && worker.is_overloaded())
+}
+
+/// Whether `prefills` and `decodes` on `wire` trigger `relaxed_pair`'s
+/// all-vetoed liveness fallback (`placement.rs:2677, 2726-2728`): at least one
+/// side (statically pairable prefills or all decodes) has no available worker
+/// and is not both all-overloaded and shedding.
+fn liveness_fallback_applies(
+    prefills: &[&dyn Worker],
+    decodes: &[&dyn Worker],
+    wire: PdWire,
+    placement: EpdPlacementPolicy,
+) -> bool {
+    let pool_all_vetoed_for_liveness = |pool: &[&dyn Worker]| -> bool {
+        let mut routable = pool
+            .iter()
+            .copied()
+            .filter(|w| overload::routable_but_for_veto(*w))
+            .peekable();
+        if routable.peek().is_none() {
+            return false;
+        }
+        let mut any_available = false;
+        let mut all_overloaded = true;
+        for w in routable {
+            if w.is_available() {
+                any_available = true;
+            }
+            if !w.is_overloaded() {
+                all_overloaded = false;
+            }
+        }
+        !any_available && !(placement.overload_shed && all_overloaded)
+    };
+    let paired_prefills: Vec<&dyn Worker> = prefills
+        .iter()
+        .copied()
+        .filter(|p| {
+            decodes.iter().any(|d| {
+                wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                    .is_none()
+            })
+        })
+        .collect();
+    pool_all_vetoed_for_liveness(&paired_prefills) || pool_all_vetoed_for_liveness(decodes)
+}
+
+/// Whether `workers` hold an admitted, wire-compatible plain-text P/D pair for
+/// a non-SGLang EPD model under `placement` (checking both gRPC and HTTP wires
+/// with the same pool-level overload and liveness fallbacks as pair placement).
+fn non_sglang_epd_text_pair_ready(
+    workers: &[Arc<dyn Worker>],
+    placement: EpdPlacementPolicy,
+) -> bool {
+    [PdWire::Grpc, PdWire::Http].into_iter().any(|wire| {
+        let (prefill_pool, decode_pool) = wire.pools();
+        let all_prefills = collect_pool_workers(workers, prefill_pool);
+        let all_decodes = collect_pool_workers(workers, decode_pool);
+        let (lift_prefill, lift_decode) =
+            pd_overload_lifts(&all_prefills, &all_decodes, wire, placement);
+        let normal_or_overload = all_prefills
+            .iter()
+            .copied()
+            .filter(|p| worker_admitted(*p, lift_prefill))
+            .any(|p| {
+                all_decodes
+                    .iter()
+                    .copied()
+                    .filter(|d| worker_admitted(*d, lift_decode))
+                    .any(|d| {
+                        wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                            .is_none()
+                    })
+            });
+        if normal_or_overload {
+            return true;
+        }
+        liveness_fallback_applies(&all_prefills, &all_decodes, wire, placement)
+            && all_prefills
+                .iter()
+                .copied()
+                .filter(|p| worker_routable_for_liveness_fallback(*p, placement.overload_shed))
+                .any(|p| {
+                    all_decodes
+                        .iter()
+                        .copied()
+                        .filter(|d| {
+                            worker_routable_for_liveness_fallback(*d, placement.overload_shed)
+                        })
+                        .any(|d| {
+                            wire.mismatch(p.pd_pairing(), d.pd_pairing(), placement.pairing)
+                                .is_none()
+                        })
+                })
+    })
+}
+
+/// Whether `prefill` and `decode` are statically compatible for plain-text
+/// SGLang EPD pairing under `mode`.
+///
+/// A bare pair requires neither worker to advertise `sglang_prepared` (so a
+/// malformed `sglang_prepared` label that failed to parse cannot masquerade
+/// as a bare worker); a prepared pair requires [`prepared_input::pd_pair_fits`].
+/// Both cases must pass [`PdWire::mismatch`] on `PdWire::Grpc`, enforcing
+/// matching known runtimes and `sglang_prepared_key` even under
+/// `PdPairingMode::Off`.
+fn sglang_epd_text_pair_compatible(
+    prefill: &dyn Worker,
+    decode: &dyn Worker,
+    mode: PdPairingMode,
+) -> bool {
+    let cap_compatible = match (prefill.prepared_input(), decode.prepared_input()) {
+        (None, None) => {
+            !prefill
+                .metadata()
+                .spec
+                .labels
+                .contains_key(prepared_input::CAPABILITY_LABEL)
+                && !decode
+                    .metadata()
+                    .spec
+                    .labels
+                    .contains_key(prepared_input::CAPABILITY_LABEL)
+        }
+        (Some(_), Some(_)) => prepared_input::pd_pair_fits(prefill, decode),
+        _ => false,
+    };
+    cap_compatible
+        && PdWire::Grpc
+            .mismatch(prefill.pd_pairing(), decode.pd_pairing(), mode)
+            .is_none()
+}
+
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
 /// and a decode under the contracts, the pairing rule and the overload fallback that
 /// request placement applies.
+#[cfg(test)]
 pub(crate) fn prepared_pipeline_ready(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
     overload_shed: bool,
 ) -> bool {
-    let admitted: Vec<&dyn Worker> = workers
-        .iter()
-        .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+    prepared_pipeline_ready_for_policy(
+        workers,
+        EpdPlacementPolicy {
+            pairing: mode,
+            overload_shed,
+            prefill_weighs_load: false,
+        },
+    )
+}
+
+/// Whether the admitted workers hold one prepared-input pipeline under the
+/// active [`EpdPlacementPolicy`].
+///
+/// Mirrors multimodal EPD placement (`worker_selection.rs`): overload lifting
+/// on prefill/decode is evaluated over the subset of P/D workers compatible
+/// with the candidate encoder pool (`prepared_input::compatible`), so bare or
+/// contract-incompatible workers cannot suppress overload fallback for a
+/// compatible pipeline. Tries available encoders first and, when shedding is
+/// disabled, falls back to overload-vetoed encoders.
+fn prepared_pipeline_ready_for_policy(
+    workers: &[Arc<dyn Worker>],
+    placement: EpdPlacementPolicy,
+) -> bool {
+    let all_encoders: Vec<&dyn Worker> = collect_pool_workers(workers, RoutingPool::GrpcEncode)
+        .into_iter()
         .filter(|w| w.prepared_input().is_some())
         .collect();
-    let of = |pool: RoutingPool| -> Vec<&dyn Worker> {
-        admitted
+    let all_prefills = collect_pool_workers(workers, RoutingPool::GrpcPrefill);
+    let all_decodes = collect_pool_workers(workers, RoutingPool::GrpcDecode);
+
+    let pipeline_with_encoders = |encoders: &[&dyn Worker]| -> bool {
+        if encoders.is_empty() {
+            return false;
+        }
+        let compatible_prefills: Vec<&dyn Worker> = all_prefills
             .iter()
             .copied()
-            .filter(|w| pool.matches(*w))
-            .collect()
+            .filter(|p| encoders.iter().any(|e| prepared_input::compatible(*e, *p)))
+            .collect();
+        let compatible_decodes: Vec<&dyn Worker> = all_decodes
+            .iter()
+            .copied()
+            .filter(|d| encoders.iter().any(|e| prepared_input::compatible(*e, *d)))
+            .collect();
+        let (lift_prefill, lift_decode) = pd_overload_lifts(
+            &compatible_prefills,
+            &compatible_decodes,
+            PdWire::Grpc,
+            placement,
+        );
+        let prefills: Vec<&dyn Worker> = compatible_prefills
+            .into_iter()
+            .filter(|p| worker_admitted(*p, lift_prefill))
+            .collect();
+        let decodes: Vec<&dyn Worker> = compatible_decodes
+            .into_iter()
+            .filter(|d| worker_admitted(*d, lift_decode))
+            .collect();
+        prepared_input::pipeline_ready(encoders, &prefills, &decodes, placement.pairing)
     };
-    prepared_input::pipeline_ready(
-        &of(RoutingPool::GrpcEncode),
-        &of(RoutingPool::GrpcPrefill),
-        &of(RoutingPool::GrpcDecode),
-        mode,
-    )
+
+    let available_encoders: Vec<&dyn Worker> = all_encoders
+        .iter()
+        .copied()
+        .filter(|w| w.is_available())
+        .collect();
+    if pipeline_with_encoders(&available_encoders) {
+        return true;
+    }
+    if placement.overload_shed {
+        return false;
+    }
+    // Placement adds the overloaded encoders' P/D beside the available
+    // encoders' (`eligible`, `worker_selection.rs:4372-4376`): an available
+    // prefill an available encoder feeds still cancels the lift, so judge the
+    // union.
+    let fallback_encoders: Vec<&dyn Worker> = all_encoders
+        .into_iter()
+        .filter(|w| w.is_available() || overload::vetoed_by_overload_alone(*w))
+        .collect();
+    pipeline_with_encoders(&fallback_encoders)
+}
+
+/// Whether `workers` hold one plain-text prefill/decode pair for an SGLang EPD
+/// model under `placement`.
+///
+/// Applies pool-level overload and liveness admission (`pd_overload_lifts` and
+/// `liveness_fallback_applies`) matching request placement, then evaluates each
+/// admitted gRPC `(prefill, decode)` pair independently via
+/// `sglang_epd_text_pair_compatible`. Evaluating per admitted pair keeps mixed
+/// bare/prepared rollouts consistent while rejecting half-configured pairs,
+/// malformed `sglang_prepared` labels, mixed gRPC runtimes, and incompatible
+/// prepared contracts.
+pub(crate) fn sglang_epd_text_pair_ready(
+    workers: &[Arc<dyn Worker>],
+    placement: EpdPlacementPolicy,
+) -> bool {
+    let all_prefills = collect_pool_workers(workers, RoutingPool::GrpcPrefill);
+    let all_decodes = collect_pool_workers(workers, RoutingPool::GrpcDecode);
+    let (lift_prefill, lift_decode) =
+        pd_overload_lifts(&all_prefills, &all_decodes, PdWire::Grpc, placement);
+    let normal_or_overload = all_prefills
+        .iter()
+        .copied()
+        .filter(|p| worker_admitted(*p, lift_prefill))
+        .any(|p| {
+            all_decodes
+                .iter()
+                .copied()
+                .filter(|d| worker_admitted(*d, lift_decode))
+                .any(|d| sglang_epd_text_pair_compatible(p, d, placement.pairing))
+        });
+    if normal_or_overload {
+        return true;
+    }
+    liveness_fallback_applies(&all_prefills, &all_decodes, PdWire::Grpc, placement)
+        && all_prefills
+            .iter()
+            .copied()
+            .filter(|p| worker_routable_for_liveness_fallback(*p, placement.overload_shed))
+            .any(|p| {
+                all_decodes
+                    .iter()
+                    .copied()
+                    .filter(|d| worker_routable_for_liveness_fallback(*d, placement.overload_shed))
+                    .any(|d| sglang_epd_text_pair_compatible(p, d, placement.pairing))
+            })
 }
 
 #[cfg(test)]

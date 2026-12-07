@@ -1561,6 +1561,14 @@ impl InProcess {
         })
     }
 
+    /// Whether the prefill profile of `model`'s pair in the document in force
+    /// lifts the overload veto alongside available prefills: its binding steers
+    /// an all-vetoed pool and its prefill profile weighs load against affinity.
+    #[must_use]
+    pub fn lifts_prefills(&self, model: &str) -> bool {
+        self.with_spec(|spec| spec.engine().lifts_prefills(model))
+    }
+
     /// The number of the document in force, which no other applied
     /// document of the process has. A list's value is made under it
     /// and read under it alone ([`Self::members_of`]). Read of the
