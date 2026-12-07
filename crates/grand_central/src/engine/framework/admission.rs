@@ -57,8 +57,10 @@
 //! **A send that ends.** The side's count of sends holds a send until a
 //! report of its worker states it. A load limit lets it go sooner, where its
 //! request ends. The engine hears that end by the word of the request's
-//! lease, and tells each profile's count that took the send
-//! ([`DispatchCredit::send_ended`]). The count keeps the ended sends of
+//! lease, or by its placement's word where the send holds no lease, and
+//! tells each profile's count that took the send
+//! ([`DispatchCredit::send_ended`], [`DispatchCredit::sent_ended`]). The
+//! count keeps the ended sends of
 //! a rank on that rank's own row, beside its sends. So they go where the
 //! sends go: a push hands them on with the row, a row that a membership
 //! change drops takes them with it, and what the row's far bound lets go
@@ -196,11 +198,15 @@
 //!   whole sends. The term's count credits a remainder, so no count that is
 //!   left takes it on: under no time limit, a push that leaves no standing
 //!   count under its settings lays it so too. The count reads each
-//!   send as ended, and takes the ends of the next document's leases alone
+//!   send as ended, and takes the ends of the next document's leases and
+//!   of the sends said under it with no lease, and of no other
 //!   ([`DispatchCredit::ends_from`]). A send under a lease that was decided
 //!   ahead of the push and sent behind it joins the ended sends at its
 //!   dispatch. A send that no lease states is recorded whole, whichever
-//!   document decided it, and counts to its worker's next report. So a load
+//!   document decided it. Said behind the push, it counts from its send to
+//!   its request's end, as a send decided behind the push does: its
+//!   placement tells that end while the document that counted it stands
+//!   ([`Engine::sent_ended`]). So a load
 //!   limit starts empty at such a push and reads the sends decided from it
 //!   on: the use reads low by each earlier send, until that send ends or a
 //!   release through its worker's next report. Under `enforce` such a load

@@ -733,7 +733,10 @@ pub struct Placement<'a> {
     /// it, and one line of `std::mem::take` does that. The placement then
     /// tells its controller nothing, and its send is not counted: the
     /// count of sends reads its worker one send short until that worker's
-    /// next report. The send of a request that followed its key's settled
+    /// next report. A value taken out behind its send tells that send's
+    /// end where it is dropped: beside a load limit the send leaves there,
+    /// ahead of its request's end where the host drops the value sooner.
+    /// The send of a request that followed its key's settled
     /// pin is then not told to the session table either: where a claim
     /// took that pin's place since the follow, the worker stays out of the
     /// key's pins. Such a placement answers that no event is owed
