@@ -15,6 +15,8 @@
 //! in one write. Nothing but the writer thread waits for the window; a line
 //! is visible a few milliseconds later at most.
 
+mod lossy;
+
 use std::{
     ffi::OsStr,
     io::{self, IsTerminal, Write},
@@ -42,8 +44,6 @@ use super::{
     log_format::{JsonLine, SpanFields, TextFields, TextLine, UtcSeconds},
     otel_trace::get_otel_layer_at,
 };
-
-mod lossy;
 use crate::{config::TraceConfig, observability::metrics::Metrics};
 
 /// All workspace crate names (hyphens → underscores to match tracing targets).
@@ -452,9 +452,9 @@ fn close_sinks(sinks: Vec<Sink>) -> bool {
     ended.iter().all(|ended| ended.wait_until(deadline))
 }
 
-/// `batched` on its own writer thread behind a bounded, lossy channel, and
-/// the record of that thread: its guard, its dropped-line counter and the
-/// signal its end raises, for [`close_sinks`].
+/// `batched` on its own writer thread behind a lossy queue of a bounded
+/// number of lines, and the record of that thread: its guard, its
+/// dropped-line counter and the signal its end raises, for [`close_sinks`].
 fn start_sink<W: Write + Send + 'static>(
     batched: Batched<W>,
     name: &'static str,
@@ -471,7 +471,8 @@ fn start_sink<W: Write + Send + 'static>(
     (writer, sink)
 }
 
-/// Move `sink` to its own thread behind a bounded, lossy channel.
+/// Move `sink` to its own thread behind a lossy queue of a bounded number of
+/// lines.
 ///
 /// Callers never block on the sink: a line is queued for the writer thread, or
 /// counted and dropped when the queue is full. A sink that stalls therefore
