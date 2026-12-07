@@ -11,6 +11,8 @@ use smg_worker::identity::basic::RuntimeType;
 use super::*;
 use crate::routers::grpc::{mode::Mode, router::GrpcRouter};
 
+mod left_to_prefill;
+
 /// The tokens of a cache block: the mock engine's, and the size that a
 /// gateway's frame states under a spec that names none.
 const BLOCK: usize = 16;
@@ -97,6 +99,9 @@ struct Heard {
     /// The controller's admin listener, whose page tells the series its
     /// engine keeps.
     admin: SocketAddr,
+    /// The controller's control listener, where its operator reads the
+    /// leases it holds.
+    control: SocketAddr,
     /// The controller's tables of cache events, which a case reads alone.
     tables: Arc<KvTables>,
     /// The controller's row of the worker.
@@ -124,9 +129,19 @@ impl Heard {
 
     /// One generation of `prompt`, a prompt of token ids, through the
     /// gateway's router, read to its end: every generation is answered 200,
-    /// whoever decided it.
+    /// whoever decided it. The engine writes one token of output.
     async fn generated(&self, prompt: &[u32]) {
-        let written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
+        self.generated_writing(prompt, None).await;
+    }
+
+    /// [`Self::generated`], whose request asks for `tokens` tokens of
+    /// output where it states them. The engine writes them one a pass, so a
+    /// long answer keeps its request in flight while a case asks others.
+    async fn generated_writing(&self, prompt: &[u32], tokens: Option<u32>) {
+        let mut written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
+        if let Some(tokens) = tokens {
+            written["sampling_params"] = serde_json::json!({ "max_new_tokens": tokens });
+        }
         let generation: GenerateRequest =
             serde_json::from_value(written).expect("a generate request");
         let tenant = RouteRequestMeta::new(TenantKey::new("auth:acme"));
@@ -241,7 +256,13 @@ where
     Case: FnOnce(Heard) -> Read,
     Read: std::future::Future,
 {
-    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
+    let (mut controller, [address, admin], _file) = controller_limiting(&spec).await;
+    // A case reads the controller's leases as its operator does, by name.
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let control = controller.addresses().of(Scope::Control);
+    let control = control.expect("the control scope is mounted");
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let tables = controller.kv_tables();
@@ -264,6 +285,7 @@ where
         let router = GrpcRouter::new(&app, Mode::Regular).expect("the gRPC router");
         let heard = Heard {
             admin,
+            control,
             tables,
             row,
             router,
@@ -308,7 +330,15 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
     heard.decided_at_last(family, under, &held).await;
     let one_more = |try_: u32| held_with(2 + try_ % 4, BLOCK);
     heard.decided_so(family, (under, over), one_more).await;
-    let two_more = |try_: u32| held_with(6 + try_ % 4, BOUND);
+    // Four ids are left for this tail, so a try past the fourth turns the
+    // tail's second token too. No try repeats a prompt that the worker
+    // computed for an earlier one: it would hold that prompt whole, and
+    // the controller would count it `under`.
+    let two_more = |try_: u32| {
+        let mut prompt = held_with(6 + try_ % 4, BOUND);
+        prompt[HELD + 1] = 6 + try_ / 4;
+        prompt
+    };
     heard.decided_so(family, (over, under), two_more).await;
 }
 
