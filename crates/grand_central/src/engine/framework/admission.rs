@@ -651,8 +651,9 @@ impl LoadLimitSums {
             let turn = self.turn.load(Acquire);
             let [held, ceiling] = &self.pairs[turn & 1];
             let held = f64::from_bits(held.load(Acquire));
+            // A case's step runs here, between the reads of the two words.
             #[cfg(test)]
-            between();
+            tests::run_the_set_step();
             let ceiling = f64::from_bits(ceiling.load(Acquire));
             if self.turn.load(Acquire) == turn {
                 return (held, ceiling);
@@ -688,31 +689,12 @@ impl LoadLimitSums {
             next[at].store(sum.to_bits(), Release);
         };
         sum(0, is.0 - was.0);
+        // A case's step runs here, between the writes of the two words.
         #[cfg(test)]
-        between();
+        tests::run_the_set_step();
         sum(1, is.1 - was.1);
         self.turn.store(turn.wrapping_add(1), Release);
         *old = new;
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What a case runs between the two words of a load limit's sums, at each
-    /// read of them and at each write, and between a send's read of its
-    /// table and its adds: it judges inside a restate, restates inside a
-    /// judgment, or lets a member leave under a send.
-    static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Runs the case's step, where one is set. The step is taken out while it
-/// runs, so a read or a write of its own runs none.
-#[cfg(test)]
-fn between() {
-    if let Some(mut step) = BETWEEN.with(std::cell::RefCell::take) {
-        step();
-        BETWEEN.with(|between| *between.borrow_mut() = Some(step));
     }
 }
 
@@ -2148,8 +2130,9 @@ impl Admitted {
     #[inline(always)]
     fn sent_as(&self, worker: WorkerId, rank: u16, part: Part, held: Option<u32>) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
+            // A case's step runs here, between the table's read and the adds.
             #[cfg(test)]
-            between();
+            tests::run_the_set_step();
             for since in &**pools {
                 // The pool's sum first, the member's second: a restate
                 // lessens the pool by what the member's sum held, so it
@@ -2218,31 +2201,6 @@ impl Admitted {
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             count.send_ended(0, went, lease, side, 0);
         }
-    }
-
-    /// How many counts of sends the admissions keep as their own.
-    #[cfg(test)]
-    pub(crate) fn untold_counts(&self) -> usize {
-        self.untold.len()
-    }
-
-    /// The sends the admissions' own counts of `pool` hold of `row`.
-    #[cfg(test)]
-    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
-        let facts = RequestFacts::default();
-        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
-        counts
-            .map(|(_, count)| count.read(&facts, row).requests)
-            .sum()
-    }
-
-    /// Whether one of the admissions' own counts holds an entry of any
-    /// row: a row enters at its first send.
-    #[cfg(test)]
-    pub(crate) fn untold_holds(&self) -> bool {
-        let facts = RequestFacts::default();
-        let mut counts = self.untold.iter();
-        counts.any(|(_, count)| count.pass(&facts).holds_any())
     }
 
     /// The admissions' own counts hear a change of membership, as the

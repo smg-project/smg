@@ -35,6 +35,16 @@ mod turns;
 
 const MODEL: &str = "model-a";
 
+/// What the crate's cases read of a thread's kept rows.
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
+}
+
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
 }

@@ -18,13 +18,13 @@ use smg_worker::{
 
 use super::{
     AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged, LoadLimitRule,
-    LoadLimits, Part, Sums, TicketEnd, BETWEEN, DECODES, ENDS, FIRST,
+    LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
         decision::Target,
         records::{worker_id, DecisionClock},
-        view::{RequestFacts, WorkerId},
+        view::{Candidate, RequestFacts, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
@@ -52,6 +52,31 @@ const LOG_ONLY: Hold = Hold {
     retry_after_s: (0, 0),
     entries: BandEntries::NONE,
 };
+
+/// What the crate's cases read of the admissions' own counts of sends.
+impl Admitted {
+    /// How many counts of sends the admissions keep as their own.
+    pub(crate) fn untold_counts(&self) -> usize {
+        self.untold.len()
+    }
+
+    /// The sends the admissions' own counts of `pool` hold of `row`.
+    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
+        let facts = RequestFacts::default();
+        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
+        counts
+            .map(|(_, count)| count.read(&facts, row).requests)
+            .sum()
+    }
+
+    /// Whether one of the admissions' own counts holds an entry of any
+    /// row: a row enters at its first send.
+    pub(crate) fn untold_holds(&self) -> bool {
+        let facts = RequestFacts::default();
+        let mut counts = self.untold.iter();
+        counts.any(|(_, count)| count.pass(&facts).holds_any())
+    }
+}
 
 /// A load limit of the plan's one pool over `terms`, each worker holding
 /// `capacity`.
@@ -954,6 +979,29 @@ fn a_members_sends_stay_in_its_pools_sum_until_they_are_given_back() {
     assert_eq!(read(&pool), (1, 7), "still in the pool's sum");
     pool.less(taken);
     assert_eq!(read(&pool), (0, 0));
+}
+
+thread_local! {
+    /// What a case runs between the two words of a load limit's sums, at each
+    /// read of them and at each write, and between a send's read of its
+    /// table and its adds: it judges inside a restate, restates inside a
+    /// judgment, or lets a member leave under a send.
+    static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set. The step is taken out while it
+/// runs, so a read or a write of its own runs none.
+///
+/// Three places of the source call it under the test gate:
+/// `LoadLimitSums::whole`, `LoadLimitSums::restated` and
+/// `Admitted::sent_as`. A case reaches the instant between two words by
+/// those calls alone. A hook that every build kept would cost each
+/// judgment and each send a load and a branch.
+pub(super) fn run_the_set_step() {
+    if let Some(mut step) = BETWEEN.with(RefCell::take) {
+        step();
+        BETWEEN.with(|between| *between.borrow_mut() = Some(step));
+    }
 }
 
 /// Runs `step` between the two words of a load limit's sums, at each read
