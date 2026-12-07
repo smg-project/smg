@@ -18,6 +18,8 @@ Two modes:
 
 **HTTP** (vLLM/SGLang HTTP surface the gateway probes and routes to):
 - `GET /health` → `200 OK` (gates registration + health promotion)
+- `GET /health_generate` → `200 OK`, as `/health` answers (the HTTP PD router
+  checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
   or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`)

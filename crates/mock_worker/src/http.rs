@@ -90,6 +90,9 @@ fn router(state: Arc<AppState>) -> Router {
     };
     Router::new()
         .route("/health", get(health))
+        // The HTTP PD router checks each side of a pair with this route: it
+        // answers as `/health` does.
+        .route("/health_generate", get(health))
         .route("/v1/models", get(models))
         .merge(generate_routes)
         .route("/v1/loads", get(loads))
@@ -2278,6 +2281,48 @@ mod tests {
 
     async fn json_of(response: Response) -> Value {
         serde_json::from_str(&text_of(response).await).expect("json")
+    }
+
+    /// The health generate check the HTTP PD router sends to each side of a
+    /// pair is answered as `/health` is: 200 with `OK`.
+    #[tokio::test]
+    async fn the_health_generate_check_answers_as_health_does() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/health", "/health_generate"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await.expect("a body"), "OK", "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
     }
 
     /// A chat body of 3 MiB, an inline image past axum's 2 MiB default,
