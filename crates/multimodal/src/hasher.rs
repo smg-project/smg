@@ -3,7 +3,8 @@ use crate::{
     types::TransparencyPolicy,
 };
 
-/// Domain tag for digests that mix media bytes with request parameters.
+/// Domain tag for digests that mix media bytes with request parameters or
+/// with their modality.
 ///
 /// Together with the length prefix this makes the `(bytes, params)` encoding
 /// injective, so no two distinct parameter sets share a digest. It separates
@@ -190,13 +191,43 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
 }
 
 /// Compute a blake3 hex-digest hash for a single audio payload's raw bytes.
+///
+/// The modality is folded in under [`MEDIA_PARAM_DOMAIN`], so the digest is
+/// never the plain one an image or a video of the same bytes takes: the
+/// `mm_hashes` the backend keys its caches on hold one modality's item apart
+/// from another's.
 pub fn hash_audio(raw_bytes: &[u8]) -> String {
-    blake3::hash(raw_bytes).to_hex().to_string()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MEDIA_PARAM_DOMAIN);
+    write_len_prefixed(&mut hasher, raw_bytes);
+    hasher.update(b"audio");
+    hasher.finalize().to_hex().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An audio payload's digest is apart from every image and video digest
+    /// of the same bytes, so no item of one modality takes another's identity.
+    #[test]
+    fn an_audio_digest_is_apart_from_every_image_and_video_digest_of_its_bytes() {
+        let bytes = b"one-payload-read-as-two-modalities";
+        let audio = hash_audio(bytes);
+        let mut others = vec![hash_image(bytes), hash_video(bytes)];
+        for cap in [None, Some(504)] {
+            for policy in [
+                TransparencyPolicy::KeepAlpha,
+                TransparencyPolicy::CompositeOverWhite,
+                TransparencyPolicy::DropAlpha,
+            ] {
+                others.push(hash_image_with_transparency(bytes, cap, policy));
+            }
+        }
+        let shared = others.iter().filter(|other| **other == audio).count();
+        assert_eq!(shared, 0, "image and video digests equal to the audio one");
+        assert_eq!(audio, hash_audio(bytes));
+    }
 
     #[test]
     fn a_transparency_policy_is_part_of_the_hash_except_keep_alpha() {
