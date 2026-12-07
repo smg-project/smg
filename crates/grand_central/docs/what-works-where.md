@@ -92,8 +92,8 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 ## Not built under a controller
 
-- A rate limit that counts a response's tokens, where the controller decides a prefill-decode pair or an encode request: it charges the prompt alone.
-  The controller counts them for a single request, and a gateway or a library program for its own decisions.
+- A rate limit that counts a response's tokens, where the controller decides an encode request: it charges the prompt alone.
+  The controller counts them for a single request and for a prefill-decode pair, and a gateway or a library program for its own decisions.
   [The design's counter](rate-limit.md#the-counter) has the exceptions.
 - A rate limit's budget for one kind of token, for a prefill-decode pair or an encode request.
   The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` or an `epd` binding names.

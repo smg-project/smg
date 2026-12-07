@@ -55,13 +55,14 @@
 //! decode never went. A decode call that takes no decode leaves the word
 //! with the chosen ones again, as it leaves the pair's part. Such a
 //! document keeps the word here whether or not an admission of it keeps a
-//! booking. A single request that a controller decides keeps no word
-//! under a key here: the word waits with the thread that decided it
-//! ([`charged_unfiled`]), and that thread's filing keeps it under the
-//! lease that it files ([`take_unfiled`]). A seed is its gateway's to
-//! state, so a word that waited under one could be taken by another
-//! request of that seed. A pair's ask and an encode request's that a
-//! controller decides keep none: no end trues such a request up.
+//! booking. A request that a controller decides keeps no word under a key
+//! here: the word waits with the thread that decided it, a single
+//! request's ([`charged_unfiled`]) and a pair's ([`Unfiled`]), and that
+//! thread's filing keeps it under the lease that it files
+//! ([`take_unfiled`]). A seed is its gateway's to state, so a word that
+//! waited under one could be taken by another request of that seed. An
+//! encode request's ask that a controller decides keeps none: no end trues
+//! such a request up.
 //!
 //! **A charge by the estimate.** Under a limit that states an input kind,
 //! a made single request is charged inside its decision, where the part
@@ -407,12 +408,31 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
 }
 
 thread_local! {
-    /// The word of what the limits charged the single request that the
-    /// calling thread decided last for a host that files leases itself, a
-    /// controller, until the thread files that request's pick
-    /// ([`charged_unfiled`], [`take_unfiled`]). The word of no limit where
+    /// The word of what the limits charged the request that the calling
+    /// thread decided last for a host that files leases itself, a
+    /// controller, until the thread files that request's pick: a single
+    /// request's ([`charged_unfiled`]) or a pair's ([`Unfiled::keep`]),
+    /// taken at the filing ([`take_unfiled`]). The word of no limit where
     /// none waits.
     static UNFILED: Cell<Charged> = const { Cell::new(Charged::NONE) };
+}
+
+/// Leaves `word` with the calling thread ([`UNFILED`]), for the filing
+/// that the thread runs behind its decision.
+///
+/// The cell stands empty at each put: the thread's filing took its last
+/// word, or the thread took it where it counted a frame's fault
+/// ([`take_unfiled`]). A debug build asserts that. A road that decided a
+/// charged request and then neither filed its pick nor took the word would
+/// leave it for the thread's next filing, which would keep it under
+/// another request's lease: such a road fails its cases here.
+fn leave_unfiled(word: Charged) {
+    debug_assert!(
+        !UNFILED.get().any(),
+        "a word waits unfiled with this thread at a put: {:?}",
+        UNFILED.get()
+    );
+    UNFILED.set(word);
 }
 
 /// [`charged`] for a single request that a controller decides: `word` is
@@ -429,18 +449,18 @@ thread_local! {
 /// A decision that picks no worker leaves no word, as under [`charged`].
 /// The test is the filing's own: a pick that names a first target. So a
 /// word is left for no decision that its host files nothing for. The word
-/// is left as the last step of the request's road.
+/// is left as the last step of the request's road ([`leave_unfiled`]).
 pub(super) fn charged_unfiled(decision: &Decision, word: Charged) {
     let files = |pick: &Pick| pick.targets.first().is_some();
     if decision.pick().is_some_and(files) {
-        UNFILED.set(word);
+        leave_unfiled(word);
     }
 }
 
 /// Takes the word that the calling thread's last decision of a
-/// controller's single request left with it ([`charged_unfiled`]), once:
-/// none waits behind the take. The word of no limit where the decision
-/// left none.
+/// controller's request left with it, a single request's
+/// ([`charged_unfiled`]) or a pair's ([`Unfiled::keep`]), once: none waits
+/// behind the take. The word of no limit where the decision left none.
 ///
 /// A controller's filing takes it for each pick under a document that
 /// states a limit of tokens, whether the store files the pick a lease or
@@ -493,6 +513,65 @@ pub(super) fn keep_pair_charged(
     }
     if let Some(admitted) = own.document.spec.engine().admitted().filter(|_| later) {
         admitted.stands_chosen(key);
+    }
+}
+
+/// What the admission of a pair leaves for behind the pair's decision, at
+/// the entry of a host that files the pair's lease itself, a controller
+/// ([`Loaded::decide_without_lease_beside`]): the part that the hold booked
+/// for the pair, and under a document that states a limit of tokens the
+/// word of what the limits charged it.
+///
+/// One value holds the two, so the entry tests once behind the decision
+/// for both ([`Self::keep`]). A pair that booked no part and that no limit
+/// of tokens charged has none ([`Self::of`]): it pays that one test, as it
+/// paid it for the booking alone.
+pub(super) struct Unfiled<'m> {
+    /// The pair's part on its admission's load limits.
+    booking: Option<Booking<'m>>,
+    /// What the limits charged the pair: the word of no limit where no
+    /// limit of tokens charged it.
+    word: Charged,
+}
+
+impl<'m> Unfiled<'m> {
+    /// What `booking` and `word` leave for behind the pair's decision:
+    /// none where the pair booked no part and no limit of tokens charged
+    /// it. A pair whose judge keeps no word hands none.
+    pub(super) fn of(booking: Option<Booking<'m>>, word: Option<Charged>) -> Option<Self> {
+        let word = word.unwrap_or(Charged::NONE);
+        (booking.is_some() || word.any()).then_some(Self { booking, word })
+    }
+
+    /// Behind the pair's `decision`. The booking is kept under the
+    /// request's seed, as under any document ([`Booking::keep_unfiled`]).
+    /// The word waits with the calling thread under no key, as a single
+    /// request's does ([`charged_unfiled`]).
+    ///
+    /// The thread files the pair's lease in the same turn and takes the
+    /// word there ([`take_unfiled`]). Its host keeps it under the lease's
+    /// number from then on, and says there that a decode which its request
+    /// sends later stands chosen ([`Admitted::stands_chosen`]). The words
+    /// that its file tells of the lease end the word of the charge.
+    ///
+    /// A decision that picks no pair leaves no word. The test is the
+    /// pair's filing's own: a pick whose first target names its decode. So
+    /// a word is left for no decision that its host files nothing for.
+    ///
+    /// [`Admitted::stands_chosen`]: crate::engine::framework::admission::Admitted::stands_chosen
+    pub(super) fn keep(self, own: Loaded<'_, '_>, decision: &mut Decision) {
+        let Self { booking, word } = self;
+        if let Some(booking) = booking {
+            booking.keep_unfiled(own, decision);
+        }
+        let files = |pick: &Pick| {
+            pick.targets
+                .first()
+                .is_some_and(|first| first.pair.is_some())
+        };
+        if word.any() && decision.pick().is_some_and(files) {
+            leave_unfiled(word);
+        }
     }
 }
 

@@ -1710,10 +1710,11 @@ pub(crate) fn issue(
     Ok(Some(lease))
 }
 
-/// At the filing of a single request's pick that keeps something for it: a
-/// booking on an admission's load limits, where `booked`, and under a
-/// document that states a rate limit of tokens the word of what the rate
-/// limits charged the request.
+/// At the filing of a pick that keeps something for it, a single
+/// request's or a pair's: a booking on an admission's load limits, where
+/// `booked`, and under a document that states a rate limit of tokens the word
+/// of what the rate limits charged the request. A pair's pick comes here at
+/// its first side told ([`issue_pair`]).
 ///
 /// The booking moves as behind any booked pick ([`rebooked`]). The word
 /// waited with the thread that decided the request, this one, and under
@@ -1969,14 +1970,25 @@ pub(crate) fn issue_pair(
     // the worker, so an issue behind a removal enters none.
     let (prefill_untold, decode_untold) = (record.untold, side.untold);
     // A held pair's booking stands under its request's seed until its
-    // lease is filed ([`rebooked`]).
+    // lease is filed ([`rebooked`]). Under a document that states a limit
+    // of tokens, the word of a pair's charge waits with this thread until
+    // then ([`refiled`]). The document's word is read where the store
+    // tells the lease, and at a refusal, as for a single's pick
+    // ([`issue`]).
     let booked = pick.targets.booked();
+    let keeps = || booked || stages.admitted().is_some_and(|on| on.trues_up());
     let told = |lease: &Lease| {
-        if booked && lease.side != Side::Decode {
+        if lease.side != Side::Decode && keeps() {
             // Ahead of every stage, at the first side told. The second
-            // finds the booking moved, and asks for no move: one it found
-            // under the seed would be another request's.
-            rebooked(stages, pick.trace.seed, Some(lease));
+            // finds the booking moved and the word taken, and asks for
+            // neither: a booking it found under the seed would be another
+            // request's.
+            refiled(stages, booked, pick.trace.seed, Some(lease));
+            if later {
+                // The decode is filed chosen: nothing was issued for the
+                // side, and the word of the charge stands apart for it.
+                stands_chosen(stages, lease.id);
+            }
         }
         let untold = match lease.side {
             Side::Decode => decode_untold,
@@ -2004,8 +2016,8 @@ pub(crate) fn issue_pair(
     // the decision's word of its prefill's row, which that call tests.
     let words = (chosen.decode_placing.under_canary(), prefill_row);
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
-    if booked && filed.is_err() {
-        rebooked(stages, pick.trace.seed, None);
+    if filed.is_err() && keeps() {
+        refiled(stages, booked, pick.trace.seed, None);
     }
     let lease = filed?;
     front.count_sides(said, false);
@@ -2421,8 +2433,22 @@ pub(crate) fn issue_decode(
     // sessions rule keeps from the profile is counted at its dispatch: its
     // part books on until the file tells that word. The side's word is
     // asked last: a document with no admission asks what it asked before.
-    if issued.is_ok() && stages.admitted().is_some() && hears {
-        decode_taken(stages, lease);
+    if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
+        if hears {
+            decode_taken(stages, lease);
+        }
+        // The call issued the chosen decode. Under a document that states
+        // a limit of tokens the word of the pair's charge waits from here
+        // for the pair's next word: the decode's own end takes it and
+        // trues the limits up, and a call whose issue is taken back
+        // leaves it with the decode, chosen again ([`decode_unasked`]).
+        // No word of the lease is told between the issue and this move:
+        // a served controller hands a decode call to the decider of its
+        // lease's file, and while that thread is at work there no other
+        // thread applies a report at the file.
+        if admitted.trues_up() {
+            admitted.asked(Key::Lease(lease.0));
+        }
     }
     let issued = issued.map_err(DecodeUnissued::Lease)?;
     front.count_sides(said, true);
@@ -2464,6 +2490,42 @@ pub(crate) fn issue_decode(
 pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
         admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
+    }
+}
+
+/// Behind the filing of a pair whose decode stands chosen, under a
+/// document that states a limit of tokens: the word of the pair's charge,
+/// which the filing moved under the lease's number ([`rebooked`]), stands
+/// apart from here ([`Admitted::stands_chosen`]). The side goes by its own
+/// dispatch or by a decode call, and the prefill's last word ends the word
+/// of a pair whose decode never went. A document that states no limit of
+/// tokens keeps no word, and nothing moves.
+///
+/// Out of line and cold: a pair that keeps neither a booking nor a word
+/// holds no part of it.
+///
+/// [`Admitted::stands_chosen`]: crate::engine::framework::admission::Admitted::stands_chosen
+#[cold]
+#[inline(never)]
+fn stands_chosen(stages: &Engine, lease: LeaseId) {
+    if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
+        admitted.stands_chosen(Key::Lease(lease.0));
+    }
+}
+
+/// Behind a decider's take-back of its own decode call's issue, under a
+/// document that states a limit of tokens: the decode stands chosen again,
+/// and the word of the pair's charge with it
+/// ([`Admitted::decode_given_up_under`]). The file tells no word of that
+/// take-back, so its teller ends nothing for it
+/// (`decision_slots::take_back`).
+///
+/// [`Admitted::decode_given_up_under`]: crate::engine::framework::admission::Admitted::decode_given_up_under
+#[cold]
+#[inline(never)]
+pub(super) fn decode_unasked(stages: &Engine, lease: LeaseId) {
+    if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
+        admitted.decode_given_up_under(Key::Lease(lease.0));
     }
 }
 

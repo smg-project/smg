@@ -4,10 +4,10 @@
 //! kind with no room. The lease's good end corrects each kind's budget by
 //! the three counts that its `Completed` frame states, and the
 //! controller's page shows the tokens by kind. The catalog a controller
-//! serves still refuses a kind's budget in a pair's admission: a pair is
-//! charged there and not trued up. The cases of a host that decides in its
-//! own process stand with the engine's
-//! (tests/unit/engine/in_process/admitted/limits/kinds.rs).
+//! serves still refuses a kind's budget in a pair's admission: no case
+//! runs one through a pair's end yet (a pair's cases stand in `pair.rs`).
+//! The cases of a host that decides in its own process stand with the
+//! engine's (tests/unit/engine/in_process/admitted/limits/kinds.rs).
 
 use super::*;
 
@@ -94,8 +94,8 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds_at_a_controller() {
 /// The catalog a controller serves takes a kind's budget in an admission
 /// of single requests. It refuses one in an admission that a binding of
 /// the plan `pd-pair` names, at the first kind's word and as not in this
-/// build: a pair that a controller decides is charged and not trued up, so
-/// no end would correct its kinds.
+/// build: no case runs a kind's budget through the end of a pair that a
+/// controller decides.
 #[test]
 fn a_controllers_catalog_takes_a_singles_budget_by_kind_and_refuses_a_pairs() {
     assert!(judged(&limiting(false, 1, 1.0, &by_kind())).is_ok());
