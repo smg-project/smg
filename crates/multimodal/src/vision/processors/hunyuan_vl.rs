@@ -261,6 +261,8 @@ impl VisionPreProcessor for HunyuanVlProcessor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use image::{Rgb, RgbImage};
 
     use super::*;
@@ -384,5 +386,116 @@ mod tests {
         let processor = processor();
         assert!(processor.calculate_num_tokens(0, 100).is_err());
         assert!(processor.calculate_num_tokens(100, 0).is_err());
+    }
+
+    #[test]
+    fn a_zero_merge_or_temporal_size_is_refused() {
+        for (merge, temporal) in [(0, 1), (2, 0)] {
+            let config = PreProcessorConfig {
+                merge_size: Some(merge),
+                temporal_patch_size: Some(temporal),
+                ..Default::default()
+            };
+            assert!(HunyuanVlProcessor::from_config(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn the_size_edges_bound_the_pixels_of_a_config_without_pixel_bounds() {
+        let with_edge = |edge: &str| {
+            HunyuanVlProcessor::from_config(&PreProcessorConfig {
+                size: Some(HashMap::from([(edge.to_string(), 1024 * 1024)])),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // A floor of 1024 x 1024 pixels raises 120 x 90 to 1184 x 896, not to
+        // the 608 x 448 of the default floor.
+        let floor = with_edge("shortest_edge");
+        assert_eq!(floor.grid(120, 90).unwrap(), (56, 74));
+        // A cap of 1024 x 1024 pixels brings 4000 x 3000 to 1152 x 864, not
+        // to the 2336 x 1760 of the default cap.
+        let cap = with_edge("longest_edge");
+        assert_eq!(cap.grid(4000, 3000).unwrap(), (54, 72));
+    }
+
+    #[test]
+    fn the_mean_and_std_of_the_config_are_the_defaults_it_reports() {
+        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            image_mean: Some(vec![0.25, 0.5, 0.75]),
+            image_std: Some(vec![0.125, 0.25, 0.375]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(processor.default_mean(), [0.25, 0.5, 0.75]);
+        assert_eq!(processor.default_std(), [0.125, 0.25, 0.375]);
+    }
+
+    #[test]
+    fn with_do_resize_off_a_zero_side_is_refused() {
+        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        // Zero is a multiple of 32, yet no patch can be laid on it.
+        assert!(processor.calculate_num_tokens(0, 192).is_err());
+        assert!(processor.calculate_num_tokens(256, 0).is_err());
+    }
+
+    #[test]
+    fn an_empty_batch_is_refused() {
+        assert!(matches!(
+            processor().preprocess(&[]),
+            Err(TransformError::EmptyBatch)
+        ));
+    }
+
+    #[test]
+    fn the_grid_of_each_image_is_its_rows_then_its_columns() {
+        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        // With the resize off, 64 x 32 lays 2 rows of 4 patches and 32 x 96
+        // lays 6 rows of 2.
+        let wide = DynamicImage::ImageRgb8(RgbImage::new(64, 32));
+        let tall = DynamicImage::ImageRgb8(RgbImage::new(32, 96));
+        let out = processor.preprocess(&[&wide, &tall]).unwrap();
+        let ModelSpecificValue::IntTensor { data, shape } = &out.model_specific[IMAGE_GRID_THW]
+        else {
+            panic!("image_grid_thw must be an int tensor");
+        };
+        assert_eq!(shape, &[2, 3]);
+        assert_eq!(data, &[1, 2, 4, 1, 6, 2]);
+        let ModelSpecificValue::IntTensor { data, .. } = &out.model_specific[NUM_IMAGE_PATCHES]
+        else {
+            panic!("num_image_patches must be an int tensor");
+        };
+        assert_eq!(data, &[8, 12]);
+    }
+
+    #[test]
+    fn a_temporal_patch_of_two_repeats_each_channel_of_a_patch() {
+        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            temporal_patch_size: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let image = RgbImage::from_fn(32, 32, |x, y| Rgb([x as u8, y as u8, (x + y) as u8]));
+        let out = processor
+            .preprocess(&[&DynamicImage::ImageRgb8(image)])
+            .unwrap();
+        let pixels = out.encoder_input.as_f32();
+        // Four patches, each of 3 channels x 2 frames x 16 x 16 values, and
+        // the second frame of each channel repeats the first.
+        assert_eq!(pixels.shape(), &[4, 1536]);
+        for patch in pixels.rows() {
+            for channel in patch.as_slice().unwrap().as_chunks::<512>().0 {
+                assert_eq!(channel[..256], channel[256..]);
+            }
+        }
     }
 }
