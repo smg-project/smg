@@ -1475,7 +1475,7 @@
           ]
         },
         "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that. A load limit of the\n`prefill` or `decode` side takes it too in a host's own process,\nwhere `pd-pair` bindings alone name its admission: the standalone\nservice refuses it there. A decode worker prefills nothing, so the\nname reads whole tokens on that side.",
           "type": "object",
           "additionalProperties": {
             "type": "number",

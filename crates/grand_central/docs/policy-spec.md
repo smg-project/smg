@@ -544,6 +544,9 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 
 - A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
+
+- A load limit of the `prefill` or `decode` side takes the name too in a host's own process, where `pd-pair` bindings alone name its admission.
+  On the `decode` side it reads whole tokens: a decode worker prefills nothing.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.

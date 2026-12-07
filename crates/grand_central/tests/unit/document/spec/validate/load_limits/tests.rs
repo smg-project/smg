@@ -503,3 +503,52 @@ fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
     assert!(!load_limits_of(&whole).sized());
     assert!(!whole.engine().credits_a_remainder());
 }
+
+/// A pair's load limits take the name on either side. On the prefills the
+/// engine keeps the side's count under the floor of the profile that the
+/// first binding names for that side, and the load limits size a request
+/// and a prefill's send by it. A decode worker prefills nothing: on the
+/// decodes the name reads the side's whole tokens, one count with
+/// `sent.tokens`, so load limits that name it there alone size nothing and
+/// credit no remainder.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
+    let pair = || {
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p": { "score": [{ "least-load": { "mean_prefill_tokens": 2048 } }], "pick": "best" },
+                "d": { "score": [{ "least-load": { "mean_prefill_tokens": 512 } }], "pick": "best" }
+            },
+            "bindings": [{ "plan": "pd-pair", "profiles": { "prefill": "p", "decode": "d" } }]
+        });
+        serde_json::from_value::<PolicySpec>(written).expect("a well-formed document")
+    };
+    let left_on = |side: &str| json!({ "pool": side, "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 });
+    let load_limits_of = |applied: &AppliedSpec| {
+        let admitted = applied.engine().admitted();
+        let admitted = admitted.expect("an admission is on");
+        admitted
+            .load_limits(0, "a-model")
+            .expect("the admission's load limits")
+    };
+    let prefills = validated(&admitting(pair(), json!([left_on("prefill")])));
+    let prefills = prefills.expect("in this build");
+    assert!(prefills.engine().credits_a_remainder(), "a send's holding");
+    let load_limits = load_limits_of(&prefills);
+    assert!(load_limits.sized());
+    assert_eq!(load_limits.left(4_096, 4_096), 2_048, "the prefills' floor");
+
+    let decodes = validated(&admitting(pair(), json!([left_on("decode")])));
+    let decodes = decodes.expect("in this build");
+    assert!(decodes.needs().loads && decodes.needs().prompt_size);
+    assert!(!load_limits_of(&decodes).sized(), "a decode sizes whole");
+    assert!(!decodes.engine().credits_a_remainder());
+
+    let both = json!([left_on("prefill"), left_on("decode")]);
+    let both = validated(&admitting(pair(), both)).expect("in this build");
+    let load_limits = load_limits_of(&both);
+    assert!(load_limits.sized());
+    assert_eq!(load_limits.left(4_096, 4_096), 2_048, "the prefills' floor");
+}

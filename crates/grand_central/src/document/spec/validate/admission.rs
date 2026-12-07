@@ -113,6 +113,38 @@ const OTHER_LABELS: &str = "an admission whose bindings of one model state other
 const OTHER_TALLY: &str =
     "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`";
 
+/// Which load limits of an admission take the load limit's own term
+/// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), by its host and by the plans
+/// of the bindings that name it.
+#[derive(Clone, Copy)]
+enum Sizing {
+    /// None: the host's engine sizes no request by its estimate.
+    Nowhere,
+    /// A load limit of the `single` side alone: a binding of another plan
+    /// than `pd-pair` names the admission, or none names it, or the host's
+    /// requests are made of frames. No build sizes a request with an item
+    /// to encode by its estimate, a load limit of a pair's side is no side
+    /// of the plan `single`, and a host of frames sizes no pair: it judges
+    /// a pair ahead of its decision, at its whole prompt.
+    Single,
+    /// A load limit of the `single` side, and of a pair's two sides: the
+    /// prefills by the estimate, the decodes at the whole prompt. Bindings
+    /// of the plan `pd-pair` alone name the admission, and the host's
+    /// requests are not made of frames.
+    Sides,
+}
+
+impl Sizing {
+    /// Whether a load limit of `side` takes the name.
+    fn takes(self, side: &str) -> bool {
+        match self {
+            Self::Nowhere => false,
+            Self::Single => side == SIDES[0],
+            Self::Sides => side != SIDES[3],
+        }
+    }
+}
+
 /// What a host says on its catalog that an admission asks of it.
 #[derive(Clone, Copy)]
 pub(super) struct Host {
@@ -127,11 +159,13 @@ pub(super) struct Host {
     /// host's own process and in the standalone service. It is the build's
     /// word, and no catalog's: a build without that engine sizes none. A
     /// load limit of such a host takes the name of the load limit's own
-    /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]).
+    /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), on the sides that
+    /// the host sizes ([`Sizing`]).
     pub(super) sizes_by_estimate: bool,
     /// Whether the host's requests are made of frames: such a host trues
     /// up a single request and a pair, and no request with an item to
     /// encode.
+    /// Its engine sizes no pair by an estimate either ([`Sizing`]).
     pub(super) asks_by_frames: bool,
 }
 
@@ -164,7 +198,15 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        check_admission(admission, spec, signals, &at, host.sizes_by_estimate)?;
+        // A host of frames sizes no pair: it judges a pair ahead of its
+        // decision, at its whole prompt.
+        let pairs = !host.asks_by_frames && named_by_pairs_alone(spec, name);
+        let sizing = match (host.sizes_by_estimate, pairs) {
+            (false, _) => Sizing::Nowhere,
+            (true, false) => Sizing::Single,
+            (true, true) => Sizing::Sides,
+        };
+        check_admission(admission, spec, signals, &at, sizing)?;
         if !admission.enabled {
             continue;
         }
@@ -237,6 +279,20 @@ fn named_by(spec: &PolicySpec, name: &str, plan: PlanName) -> bool {
     })
 }
 
+/// Whether bindings of the plan `pd-pair` alone name the admission `name`,
+/// and one does: its load limits then read a pair's two sides, and no
+/// side of another plan.
+fn named_by_pairs_alone(spec: &PolicySpec, name: &str) -> bool {
+    let mut plans = spec.bindings.iter().filter_map(|binding| {
+        let names = matches!(
+            &binding.admission,
+            Some(BindingAdmission::Named(named)) if named == name
+        );
+        names.then(|| binding.plan.unwrap_or_default())
+    });
+    plans.next() == Some(PlanName::PdPair) && plans.all(|plan| plan == PlanName::PdPair)
+}
+
 /// One admission's fields, in the order the policy spec page lists them.
 /// The words of the hold are held to their ranges where the admission has
 /// a load limit, and are refused where it has none. An admission that is on
@@ -246,7 +302,7 @@ fn check_admission(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
-    estimates: bool,
+    sizing: Sizing,
 ) -> Result<(), SpecError> {
     check_bounds(&admission.priority, &at.sub("priority"))?;
     let load_limits = admission.load_limits.len();
@@ -257,7 +313,7 @@ fn check_admission(
     if load_limits == 0 {
         check_no_hold(admission, at)?;
     } else {
-        check_hold(admission, spec, signals, at, estimates)?;
+        check_hold(admission, spec, signals, at, sizing)?;
     }
     if !(admission.share > 0.0 && admission.share <= 1.0) {
         return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
@@ -357,12 +413,12 @@ fn check_hold(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
-    estimates: bool,
+    sizing: Sizing,
 ) -> Result<(), SpecError> {
     let mut counts_sends = false;
     for (index, load_limit) in admission.load_limits.iter().enumerate() {
         let at = At::new(format!("{}.load_limits[{index}]", at.0));
-        counts_sends |= check_load_limit(load_limit, spec, signals, &at, estimates)?;
+        counts_sends |= check_load_limit(load_limit, spec, signals, &at, sizing)?;
     }
     // A report states a send late. A load limit that counts the engine's own
     // sends holds the room a send takes until a report states it.
@@ -547,7 +603,7 @@ fn check_load_limit(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
-    estimates: bool,
+    sizing: Sizing,
 ) -> Result<bool, SpecError> {
     if let Some(side) = &load_limit.pool {
         if !SIDES.contains(&side.as_str()) {
@@ -558,11 +614,7 @@ fn check_load_limit(
     if load_limit.used.is_empty() {
         return Err(at.bad("used", "{}", "at least one field with its coefficient"));
     }
-    let own = estimates
-        && load_limit
-            .pool
-            .as_deref()
-            .is_none_or(|side| side == SIDES[0]);
+    let own = sizing.takes(load_limit.pool.as_deref().unwrap_or(SIDES[0]));
     let mut counts_sends = false;
     for (name, &coefficient) in &load_limit.used {
         if name.starts_with("request.") || name.starts_with("candidate.") {
@@ -572,10 +624,12 @@ fn check_load_limit(
         }
         // The load limit's own term is a `sent.` term that no stage's rule
         // takes, so the names' one resolver does not know it. A load limit of
-        // the `single` side takes it where the host's engine sizes a
-        // request by its estimate. Any other load limit is refused the name at
-        // the path and by the fault of a name the resolver does not know,
-        // with a reason that says which load limit takes it.
+        // the `single` side takes it where the host's engine sizes a request
+        // by its estimate, and so does one of a pair's side where bindings of
+        // the plan `pd-pair` alone name its admission and the host's requests
+        // are not made of frames ([`Sizing`]). Any other load limit is refused
+        // the name at the path and by the fault of a name the resolver does
+        // not know, with a reason that says which load limit takes it.
         let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
             Some(named_term(signals, at, "used", name)?)
         } else if own {
