@@ -47,6 +47,21 @@ const PART: Part = Part {
     uncached: 0,
 };
 
+impl Turned {
+    /// Lists the number `id` at this instant: the way of a session's
+    /// case, for a number that stands for no ticket on file.
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell(&self, id: u64) {
+        self.list((Instant::now(), Reverse(0), id));
+    }
+
+    /// [`Self::take_unless`] with no word asked: a case's read of the
+    /// list.
+    pub(crate) fn take(&self) -> Vec<u64> {
+        self.take_unless(|| false).unwrap_or_default()
+    }
+}
+
 /// Room may have opened in `admission`'s load limits for `model`: a case wakes
 /// one order by the file's own call. The engine wakes every order that
 /// holds a ticket ([`Tickets::reported`], [`Tickets::sweep`]). It reads

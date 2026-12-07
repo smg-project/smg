@@ -3,9 +3,9 @@
 //! request that the placing call takes, of one that names its profile and
 //! of one that its host makes, and which requests the engine counts.
 //! The table's own cases stand with it
-//! (tests/unit/engine/framework/tenant_bands), a pair's and an encode
-//! request's with their admission steps, and a controller's frame with
-//! its service.
+//! (tests/unit/engine/framework/request_match/tenant_bands.rs), a pair's
+//! and an encode request's with their admission steps, and a controller's
+//! frame with its service.
 
 use std::{sync::Arc, time::Instant};
 
