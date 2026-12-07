@@ -153,8 +153,9 @@ impl Assembler {
     /// the bytes the object took: all of them before the close, up to the closing brace in the
     /// piece that carries it, none after it. An object that ends where its outline stopped
     /// ([`Self::ending_where_refused`]) takes a long delta up to the end of the piece in which it
-    /// stopped. An argument fragment that lies within `bytes` borrows them (`'d`, the delta's
-    /// life, as the events of a text delta borrow it).
+    /// stopped. An argument fragment, and the source of the call's start or end, that lies
+    /// within `bytes` borrows them (`'d`, the delta's life, as the events of a text delta borrow
+    /// it).
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
@@ -253,7 +254,7 @@ impl Assembler {
                 index: self.index,
                 id: self.id.clone(),
                 name,
-                source: Text::uncounted(self.text[..head_end].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, 0, head_end, Some(arrived))),
             });
             self.started = true;
         }
@@ -287,7 +288,7 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..at].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, tail_start, at, Some(arrived))),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -316,7 +317,12 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..close].to_owned()),
+                source: Text::uncounted(Arrived::bytes(
+                    &self.text,
+                    tail_start,
+                    close,
+                    Some(arrived),
+                )),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -736,6 +742,30 @@ mod tests {
             ]
         );
         assert_eq!(sources(&events), CALL);
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_whole_object_borrow_its_delta() {
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        assembler.feed(CALL, &mut out);
+        let delta = CALL.as_bytes().as_ptr_range();
+        let borrowed = out
+            .as_slice()
+            .iter()
+            .filter(|event| match event {
+                Event::ToolCallStart { source, .. } | Event::ToolCallEnd { source, .. } => {
+                    delta.contains(&source.text.as_ptr())
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            borrowed,
+            2,
+            "the start or the end copied the bytes of its delta: {:?}",
+            out.as_slice()
+        );
     }
 
     #[test]
