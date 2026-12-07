@@ -2854,7 +2854,7 @@ fn as_said(spread: ScoreSpread, said: ScoreFront, stage: &[f32]) -> bool {
 /// `least` is the fewest rows a front holds ([`Buffers::least_front`]): as
 /// many as fill a decision's targets, or one for a caller that reads the
 /// decision's first target and no other. For that caller a rank that says
-/// nothing of its rows, as the affinity stages say nothing of rows a host
+/// nothing of its rows, as the warm-up slice says nothing of rows a host
 /// named, has its word read off its scores ([`ScoreFront::of`]). One row
 /// in front is the decision where the ranks' own tie band lies inside
 /// their room: no stage behind its rank is asked of it, and it holds the
