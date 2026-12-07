@@ -180,6 +180,7 @@ mod tests {
     use super::*;
     use crate::{
         registry::{test_helpers::*, ModelRegistry},
+        types::ImageSize,
         vision::processor::VideoClipOptions,
     };
 
@@ -308,5 +309,21 @@ mod tests {
             .audio_processor(&config, &PreProcessorConfig::default())
             .expect("no error")
             .is_none());
+    }
+
+    #[test]
+    fn a_clip_expands_the_video_token_to_its_count() {
+        let tokenizer = omni_tokenizer();
+        let config = omni_config();
+        let metadata = ModelMetadata {
+            model_id: "served-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[4]);
+        let replacements = Qwen25OmniSpec
+            .prompt_replacements_for(&metadata, &preprocessed, Modality::Video)
+            .unwrap();
+        assert_eq!(replacements[0].tokens, vec![151656; 4]);
     }
 }
