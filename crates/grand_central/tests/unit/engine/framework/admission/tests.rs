@@ -994,11 +994,11 @@ thread_local! {
 /// Runs the case's step, where one is set. The step is taken out while it
 /// runs, so a read or a write of its own runs none.
 ///
-/// Three places of the source call it under the test gate:
-/// `LoadLimitSums::whole`, `LoadLimitSums::restated` and
-/// `Admitted::sent_as`. A case reaches the instant between two words by
-/// those calls alone. A hook that every build kept would cost each
-/// judgment and each send a load and a branch.
+/// Four places of the source call it under the test gate:
+/// `LoadLimitSums::whole`, `LoadLimitSums::whole_and_sent`,
+/// `LoadLimitSums::restated` and `Admitted::sent_as`. A case reaches the
+/// instant between two words by those calls alone. A hook that every
+/// build kept would cost each judgment and each send a load and a branch.
 pub(super) fn run_the_set_step() {
     if let Some(mut step) = BETWEEN.with(RefCell::take) {
         step();

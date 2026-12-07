@@ -678,7 +678,7 @@ impl LoadLimitSums {
     /// one writes, the words that stood are whole.
     fn whole(&self) -> (f64, f64) {
         loop {
-            // The turn's read acquires the pair written ahead of it. A
+            // The turn's read acquires the words written ahead of it. A
             // word's read that finds a later write acquires the turn that
             // moved ahead of that write, so the turn's second read finds
             // it moved.
@@ -696,18 +696,25 @@ impl LoadLimitSums {
         }
     }
 
-    /// [`Self::whole`], and the host's own sends in what the workers hold
+    /// [`Self::whole`] with the host's own sends in what the workers hold
     /// ([`LoadLimitRule::part`]), as one restate left the three: the
-    /// share's rule reads them ([`LoadLimits::book`]). The turn only
-    /// rises, and a restate writes the three that do not stand. So a turn
-    /// that the last read finds unmoved names three words that no restate
-    /// wrote meanwhile, and the two that [`Self::whole`] read are of them.
-    /// Where the turn moved, the read is made again.
+    /// share's rule reads them ([`LoadLimits::book`]). One pass of its
+    /// own, in the order [`Self::whole`] reads by: the turn, the three
+    /// words that stand, the turn again. A restate writes the three that
+    /// do not stand and moves the turn behind them, so a turn that the
+    /// second read finds unmoved names three words of one restate. Where
+    /// the turn moved, the read is made again.
     fn whole_and_sent(&self) -> (f64, f64, f64) {
         loop {
             let turn = self.turn.load(Acquire);
-            let (held, ceiling) = self.whole();
-            let sent = f64::from_bits(self.words[turn & 1][2].load(Acquire));
+            let [held, ceiling, sent] = &self.words[turn & 1];
+            let held = f64::from_bits(held.load(Acquire));
+            // A case's step runs here, between the reads of the first two
+            // words.
+            #[cfg(test)]
+            tests::run_the_set_step();
+            let ceiling = f64::from_bits(ceiling.load(Acquire));
+            let sent = f64::from_bits(sent.load(Acquire));
             if self.turn.load(Acquire) == turn {
                 return (held, ceiling, sent);
             }

@@ -11,8 +11,8 @@ use std::{
 use smg_worker::worker::WorkerStatus;
 
 use super::{
-    between, load_limit, request, room_holding, Hold, Part, Room, BETWEEN, COUNT_ONLY, FIRST,
-    QUEUED,
+    between, load_limit, request, room_holding, Admitted, Hold, LoadLimitRule, Part, Room, BETWEEN,
+    COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
     stages::cost_terms::CostTerm,
@@ -87,6 +87,42 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
         sums.whole_and_sent(),
         (3.0, 24.0, 1.0),
         "the report holds two, and one send of the host's is out"
+    );
+}
+
+/// The third word holds every `sent.` term of the use: a send's request
+/// and its tokens, each by its coefficient, and the send of a pick that
+/// a sessions rule keeps from the profile, which the admissions' own
+/// count takes. One request and 300 tokens of the side's count, one
+/// request and 100 tokens of the admissions' own: 2 and half of 400.
+#[test]
+fn the_third_word_holds_each_sent_term_and_the_admissions_own_count() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(CostTerm::SentRequests, 1.0), (CostTerm::SentTokens, 0.5)];
+    let hold = Hold {
+        enforce: true,
+        share: 0.25,
+        ..COUNT_ONLY
+    };
+    let rules = |admitted: &mut Admitted| {
+        let untold = Some(admitted.untold_count(0, &tally));
+        vec![LoadLimitRule {
+            untold,
+            ..load_limit(&terms, 1000.0, Some(&tally))
+        }]
+    };
+    let room = room_holding(hold, rules, 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+    room.send(&tally, 0, 300, sent);
+    room.send_untold(0, 100, sent);
+    assert_eq!(room.first(), (202.0, 1000.0, 1));
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(
+        room.load_limits.sums[0].whole_and_sent(),
+        (202.0, 1000.0, 202.0),
+        "each term of both counts is the host's own"
     );
 }
 

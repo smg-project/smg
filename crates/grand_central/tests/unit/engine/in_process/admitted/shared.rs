@@ -17,7 +17,7 @@ use crate::{
     document::spec::{AdmissionMode, AppliedSpec, PolicySpec},
     engine::{
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
-        DecisionEngine, PartnerClasses, PlaceRequest, Ticket, Turn, Unplaced,
+        DecisionEngine, PartnerClasses, PlaceRequest, Prompt, Ticket, Turn, Unplaced,
     },
     stages::registry::StageRegistry,
     tracking::{
@@ -305,6 +305,49 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
         counted(engine, Some(-100)),
         (6, 2),
         "the six are this host's own behind the pass"
+    );
+    drop(flying);
+}
+
+/// The share's rule keeps a load limit's own term on the host's side
+/// too: the tokens of this host's sends that are left to prefill. No
+/// worker holds a block of these prompts, so a send counts its 300
+/// tokens whole. A quarter of a room of 2,400 is two such prompts: two
+/// requests pass, and the next two are counted `would-hold`, one ahead
+/// of the upkeep's pass and one behind it.
+#[test]
+fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
+    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 1200 }]);
+    let engine = hosted(&at_a_share(stock("round_robin"), 0.25, load_limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let ids = [7_u32; 300];
+    let sent = || {
+        let prompt = Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement
+    };
+    let mut flying: Vec<_> = (0..3).map(|_| sent()).collect();
+    assert_eq!(counted(engine, Some(-100)), (2, 1), "a quarter of 2,400");
+    // The third was placed all the same: its request ends here, so two
+    // prompts are out at the pass.
+    drop(flying.pop());
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(600.0, 2400.0, 2)]);
+    flying.push(sent());
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (2, 2),
+        "the two prompts are this host's own behind the pass"
     );
     drop(flying);
 }
