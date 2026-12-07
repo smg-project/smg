@@ -274,7 +274,10 @@ fn a_match_by_the_estimate_makes_every_request() {
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         let engine = hosted(InProcess::new(applied.expect("the document validates")));
         let document = engine.loaded().document;
-        (document.picked_by_request, document.drawn_by_request)
+        (
+            document.first_ask.picked_by_request,
+            document.first_ask.drawn_by_request,
+        )
     };
     assert_eq!(picked("prompt_tokens"), (true, false));
     assert_eq!(picked("uncached_tokens"), (false, false));

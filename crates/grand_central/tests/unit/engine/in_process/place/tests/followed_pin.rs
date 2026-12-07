@@ -150,7 +150,7 @@ fn pinned(engine: &'static InProcess, members: &PublishedList) -> WorkerId {
 #[test]
 fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
     let engine = manual(|_| {});
-    let follows = engine.in_force().follows_settled;
+    let follows = engine.in_force().first_ask.follows_settled;
     assert!(follows, "the preset names a place that follows a pin");
     let members = PublishedList::new(pool(8));
     let home = pinned(engine, &members);
@@ -394,7 +394,7 @@ fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
         ("a stage that hears", heard),
     ];
     for (what, engine) in engines {
-        let follows = engine.in_force().follows_settled;
+        let follows = engine.in_force().first_ask.follows_settled;
         assert!(!follows, "{what}: the call asks no follow");
         let members = PublishedList::new(pool(8));
         let home = pinned(engine, &members);
@@ -443,7 +443,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     assert!(!allowed, "the rule's table takes a word of a lease");
     let first = engine.in_force().single_first;
     assert_eq!(first, SingleFirst::Decision, "no key is asked first");
-    let follows = engine.in_force().follows_settled;
+    let follows = engine.in_force().first_ask.follows_settled;
     assert!(!follows, "so the call asks no follow");
 
     let list = six();
@@ -492,7 +492,7 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
     let engine = hosted(engine_of(&document));
     let asked = (
         engine.in_force().single_first,
-        engine.in_force().follows_settled,
+        engine.in_force().first_ask.follows_settled,
     );
     assert_eq!(asked, (SingleFirst::Key, true), "a key first, and a follow");
 

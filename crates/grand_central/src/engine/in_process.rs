@@ -58,6 +58,7 @@ mod by_canary;
 mod call;
 mod document;
 pub(super) mod encode;
+mod first_ask;
 mod hold;
 // The word of a charge that waits with a deciding thread, for a
 // controller's filing and its count of a fault.
@@ -432,7 +433,7 @@ fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
 /// second thing a list's bare word asks of its document ([`bare_stands`]).
 /// The draw of a request under the binding its own facts find asks the
 /// same, once, where the document is put in force
-/// ([`document::InForce::drawn_by_request`]). Under a binding that says
+/// ([`first_ask::FirstAsk::drawn_by_request`]). Under a binding that says
 /// `override: allowed` the answer counts every profile of the document:
 /// a request may name one that no single place names
 /// (`Engine::allow_override`).
@@ -781,7 +782,7 @@ impl PoolMembers {
     /// [`Self::labelled`] for a labelled place whose request is charged
     /// ahead of its pick, in the limits of its binding's admission. Asked
     /// under a document that names such a place
-    /// ([`InForce::charges_labelled`]), behind a labelled pick that named
+    /// ([`first_ask::FirstAsk::charges_labelled`]), behind a labelled pick that named
     /// nobody ([`place::labelled_made`]).
     fn labelled_charged(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
         let find = || Self::labelled_found(spec, model);
@@ -849,7 +850,7 @@ impl PoolMembers {
     /// to state, as the list's bare word asks ([`bare_stands`]). Found
     /// once a list, for the model of the first request that asks, as
     /// [`Self::alone`] is. Asked under a document that names such a place
-    /// ([`InForce::draws_charged`]), behind a bare word that named no
+    /// ([`first_ask::FirstAsk::draws_charged`]), behind a bare word that named no
     /// profile (`place::drawn_ahead`).
     fn drawn_charged(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
         let find = || {
@@ -1941,7 +1942,7 @@ impl Loaded<'_, '_> {
     /// decision, and a key that holds no pin costs no clock read.
     ///
     /// It is asked under a document that names such a place and asks a key
-    /// first, and under no other ([`InForce::follows_settled`]): such a
+    /// first, and under no other ([`first_ask::FirstAsk::follows_settled`]): such a
     /// document keeps no sample, and nothing of it beside its session
     /// table takes a word of a lease. `None` where the key's pin does not
     /// stand so, and at any other place. Nothing is written then, and the
@@ -1956,7 +1957,10 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
     ) -> Option<(AlonePick, Followed)> {
         let document = self.document;
-        debug_assert!(document.follows_settled, "a document that follows a pin");
+        debug_assert!(
+            document.first_ask.follows_settled,
+            "a document that follows a pin"
+        );
         let spec = &document.spec;
         let (word, at, kept) = members.alone_for_key(spec, model);
         let (profile, AloneAsks::SessionKey) = word? else {
@@ -2939,7 +2943,7 @@ impl Loaded<'_, '_> {
     ///
     /// Under a document that matches by a fact of the request, `facts`
     /// state what a match reads of the request beside the bare facts
-    /// ([`document::InForce::drawn_by_request`]), and `profile` is the one
+    /// ([`first_ask::FirstAsk::drawn_by_request`]), and `profile` is the one
     /// of the binding they find. The decision that answers where the draw
     /// is not asked finds the same binding by them.
     ///
@@ -3144,13 +3148,13 @@ impl Loaded<'_, '_> {
                     // pick of no limit does: the place where nobody
                     // takes a word of it, and else noted, below.
                     single::Ahead::Charged => {
-                        if let Some(made) = late.filter(|_| self.document.picks_charged) {
+                        if let Some(made) = late.filter(|_| self.document.first_ask.picks_charged) {
                             let charged = place::charged_made(self, made, members, whole);
                             if let Some(answer) = charged {
                                 return Ok(answer);
                             }
                         }
-                        match late.filter(|_| self.document.notes_charged) {
+                        match late.filter(|_| self.document.first_ask.notes_charged) {
                             Some(made) => match place::charged_made(self, made, members, whole) {
                                 Some(Some(pick)) => Some((pick, members, plain)),
                                 // The limit's shed, written into `whole`.
@@ -3179,7 +3183,9 @@ impl Loaded<'_, '_> {
                         // No labelled pick. A labelled place under a limit
                         // is charged ahead of its pick, out of line: one
                         // test more, under a document that names one.
-                        if let Some(made) = late.filter(|_| self.document.charges_labelled) {
+                        if let Some(made) =
+                            late.filter(|_| self.document.first_ask.charges_labelled)
+                        {
                             let charged = place::labelled_made(self, made, plain, members, whole);
                             if let Some(answer) = charged {
                                 return Ok(answer);
@@ -3245,7 +3251,7 @@ impl Loaded<'_, '_> {
             // on the pick's one read of its worker as above: that call's
             // placement owes its send. A host's own maker holds no
             // placement, and its pick is noted.
-            if document.owes_sends_unadmitted && late.is_some() {
+            if document.first_ask.owes_sends_unadmitted && late.is_some() {
                 return Ok(Some(pick));
             }
             picked = Some((pick, members, plain));

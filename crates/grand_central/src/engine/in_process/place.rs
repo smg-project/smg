@@ -1192,7 +1192,7 @@ fn worker_picked<'l>(
 /// call made it: nothing was charged.
 ///
 /// Under a document that takes a word on a lease and keeps no sample
-/// ([`InForce::notes_charged`](super::document::InForce::notes_charged))
+/// ([`FirstAsk::notes_charged`](super::first_ask::FirstAsk::notes_charged))
 /// the pass asks it too, and answers the pick as it answers a pick of no
 /// limit there: its place, or the pick noted with its lease.
 ///
