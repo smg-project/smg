@@ -132,7 +132,7 @@ Three other lines look wrong but are not:
 
 Wait for both "Activated" lines before you send a request: a request sent sooner meets only one worker.
 
-The gateway reads the spec once, at the start, so every edit needs a restart.
+The gateway watches the spec file: an edit takes force about two seconds after you save it, with no restart.
 The path `policy.yaml` is relative to the folder you start the gateway in.
 
 ## 5. Send a request and read its decision
@@ -231,9 +231,9 @@ The `routing_key` block says where the key comes from, and it is needed.
 Without it the gateway starts with no complaint, but every score is 0 and a key keeps no worker.
 The profile keeps its old name, `round_robin`, only to keep the edit small.
 
-Restart: press Ctrl-C, then run the working line of step 4 again.
-The old gateway takes five seconds to stop, by its default for `--shutdown-settle-secs`, and holds its port until then.
-A restart empties the kept decisions: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
+Save the file, and leave the gateway running.
+About two seconds later its log says `an edit of the policy spec file is in force`, with the number it now runs the spec under.
+An edit empties the kept decisions, as a restart does: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
 The *ring* is the gateway's store of kept decisions: an older one leaves as new ones arrive.
 
 Send six requests with two keys in turn, and print each decision on one line:
@@ -265,6 +265,6 @@ To stop, press Ctrl-C in each terminal: the gateway stops after five seconds, a 
 |---|---|---|
 | Keep `--policy` with `--policy-spec` | The start fails, exit 2. | Take `--policy` out; the spec replaces it. |
 | Ask for a decision under the printed spec | 404 `EXPLAIN_SAMPLE_OFF` | Add `explain: { sample: 1 }`, then restart. |
-| Edit the spec while the gateway runs | Nothing changes. | Restart the gateway. |
-| Ask for an id from before a restart | 404 `DECISION_NOT_KEPT` | Send the request again. |
+| Save a spec that the gateway refuses | The old spec keeps running, and one warning in the log gives the reason. | Fix the file, and save it again. |
+| Ask for an id from before an edit or a restart | 404 `DECISION_NOT_KEPT` | Send the request again. |
 | Use `consistent-hash` with no `routing_key` | It starts, and every score is 0. | Add the binding's three `routing_key` lines. |

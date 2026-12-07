@@ -373,7 +373,7 @@ Both load limits must have room for a request, or it is held.
 The hold begins where a load limit's use reaches its ceiling.
 So the ceiling to look for is the use at which your interactive requests begin to wait, and you find it on live traffic.
 A load limit's ratio shows its use over its ceiling at any hour, and `would-hold` is counted by admission and band.
-A gateway that runs alone reads its spec once, at its start, so each change needs a restart.
+A gateway that runs alone watches its spec file, so each change takes force about two seconds after the file is written.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
 Three things skew the `count-only` counts:
@@ -385,9 +385,9 @@ Three things skew the `count-only` counts:
 - Work that `enforce` would have held stays on the workers, and keeps the load limits crossed for longer.
 
 To go back from `enforce`, write `mode: count-only` again, or `enabled: false`.
-A gateway that runs alone needs a restart for that too, and it refuses the requests it still holds at its shutdown.
-Under a controller the push ends the hold at once, and each held request's turn comes.
-So up to `queue_size` requests held at the controller are placed together, and no load limit paces them.
+A gateway that runs alone takes that edit from its spec file, and a controller pushes it.
+Either way the hold ends at once, and each held request's turn comes.
+So up to `queue_size` held requests are placed together, and no load limit paces them.
 
 ## What the client sees
 

@@ -1,0 +1,529 @@
+//! A gateway alone that was started with a policy spec file watches that
+//! file (`AppContextBuilder::with_spec_watch`). An edit takes force with no
+//! restart, under the engine's next number, where the start's own check
+//! takes it. A bad edit is counted rejected, and the spec in force decides
+//! on. An edit that turns a word this gateway reads at its start alone is
+//! refused too, and so is one that asks a request's own id under a spec in
+//! force that asks none. A request that waits on a ticket keeps its wait
+//! across an edit, and goes where an edit ends its hold. A file that a
+//! mounted volume swaps is read at the swap. A gateway under a controller
+//! watches no file, and neither does one that leaves the option off. Beside
+//! a spec file no worker's label makes a spec, and an edit is judged over
+//! the table the start was handed, a host's own judge on it.
+//!
+//! The watch looks at the file once a second, and reads a file that moved
+//! once it stood still for one look: a case waits about two seconds for an
+//! edit, on the real clock.
+
+use std::path::{Path, PathBuf};
+
+use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+use smg_grand_central::document::{operator::Format, Digest, SpecError};
+use smg_worker::{
+    identity::basic::{ConnectionMode, Worker, WorkerType},
+    test_support::no_health_check,
+};
+
+use super::*;
+use crate::{
+    config::PdPairingMode,
+    routers::{
+        common::{
+            placement::{
+                self,
+                hold::{holding_spec, until},
+                PlacementInputs, RequestHold, Stated,
+            },
+            snapshot::RoutingPool,
+        },
+        grpc::backend_client::BasicWorkerBuilder,
+    },
+};
+
+const MODEL: &str = "sample-model";
+
+/// The spec a case's gateway starts with: every request by a rotation.
+const ROTATES: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
+
+/// An edit of it: every request at random.
+const AT_RANDOM: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+
+/// A file caught half written: it does not read.
+const HALF_WRITTEN: &str = "apiVersion: smg.policy/v1\nprofiles: [";
+
+/// A spec whose view reads the header a gateway keeps to itself, its tenant
+/// header: it reads, and a gateway's own check refuses it.
+const READS_THE_TENANT_HEADER: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-tenant-id]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+
+/// A spec that keeps a sample of its decisions.
+const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
+
+/// A spec whose one binding issues a session id.
+const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+
+/// A spec file of a case, in a directory of its own.
+struct SpecFile {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+/// A spec file named `name` that holds `document`.
+fn spec_file(name: &str, document: &str) -> SpecFile {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join(name);
+    std::fs::write(&path, document).expect("the spec is written");
+    SpecFile { dir, path }
+}
+
+impl SpecFile {
+    /// Writes the file as a writer that renames a finished file over it.
+    fn replace(&self, document: &str) {
+        let staged = self.dir.path().join("staged");
+        std::fs::write(&staged, document).expect("the staged file");
+        std::fs::rename(&staged, &self.path).expect("the rename");
+    }
+}
+
+/// The configuration of a gateway of `settings` that runs Grand Central
+/// with the spec file at `path`, as a launcher's builder makes one: the
+/// path, and the document read off it.
+fn config_with(path: &Path, settings: RouterConfig) -> RouterConfig {
+    let read = Format::of(path).read(&std::fs::read(path).expect("the spec file"));
+    RouterConfig {
+        grand_central: true,
+        policy_spec_path: Some(path.display().to_string()),
+        policy_spec: Some(read.expect("the spec reads")),
+        ..settings
+    }
+}
+
+/// A gateway alone, started with the spec file at `path`.
+async fn started_with(path: &Path) -> AppContext {
+    let start = AppContext::from_config(config_with(path, RouterConfig::default()), 60, None, None);
+    Box::pin(start).await.expect("the gateway starts")
+}
+
+/// The number and the digest of the spec in force on a gateway's own engine.
+fn in_force(app: &AppContext) -> (u64, Digest) {
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    let spec = engine.spec();
+    let digest = spec.digest().expect("the engine runs a document");
+    (spec.generation(), digest)
+}
+
+/// The digest of `document`, a spec as YAML writes it.
+fn digest_of(document: &str) -> Digest {
+    let read = Format::Yaml.read(document.as_bytes());
+    read.expect("the spec reads").digest().expect("a digest")
+}
+
+/// What the page of a gateway's own engine shows of its spec: the number
+/// the engine runs it under, the specs it put in force and the specs
+/// refused.
+fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let read = |row: &str| {
+        let shown = page
+            .lines()
+            .find_map(|line| line.strip_prefix(row)?.strip_prefix(' '));
+        let shown = shown.unwrap_or_else(|| panic!("no row {row}: {page}"));
+        shown.parse::<u64>().expect("a count")
+    };
+    (
+        read("smg_policy_spec_generation"),
+        read(r#"smg_policy_spec_apply_total{result="applied"}"#),
+        read(r#"smg_policy_spec_apply_total{result="rejected"}"#),
+    )
+}
+
+/// Registers at the gateway a ready worker at `url` that serves [`MODEL`].
+fn register(app: &AppContext, url: &str) {
+    let builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .health_config(no_health_check());
+    let worker: Arc<dyn Worker> = Arc::new(builder.build());
+    worker.set_status(WorkerStatus::Ready);
+    app.worker_registry
+        .register(worker)
+        .expect("the gateway's registry takes the worker");
+}
+
+/// One ask of the gateway's own engine for a single request of [`MODEL`]
+/// that states no band, with `hold` lent: the placement, kept, or `None`
+/// where the engine places nobody.
+fn ask(app: &AppContext, hold: Option<&RequestHold>) -> Option<placement::Placed> {
+    let inputs = PlacementInputs {
+        hold,
+        ..PlacementInputs::default()
+    };
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing);
+    let placed = placement::select_single(workers, policies, MODEL, pool, None, inputs, stated);
+    placed.ok()
+}
+
+/// An edit of the file takes force with no restart: the engine runs the
+/// edited spec under its next number and counts it applied. The start's own
+/// spec is counted once: the watch takes the file it finds as read.
+#[tokio::test]
+async fn an_edit_of_the_spec_file_takes_force_with_no_restart() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let app = started_with(&file.path).await;
+    assert_eq!(in_force(&app), (1, digest_of(ROTATES)));
+    assert_eq!(spec_counted(&app), (1, 1, 0));
+
+    file.replace(AT_RANDOM);
+    until("the edit takes force", || in_force(&app).0 == 2).await;
+    assert_eq!(in_force(&app), (2, digest_of(AT_RANDOM)));
+    assert_eq!(spec_counted(&app), (2, 2, 0));
+
+    // The file's own line numbers nothing: the engine's next number does.
+    file.replace(&format!("generation: 1\n{ROTATES}"));
+    until("the next edit takes force", || in_force(&app).0 == 3).await;
+    assert_eq!(in_force(&app), (3, digest_of(ROTATES)));
+    assert_eq!(spec_counted(&app), (3, 3, 0));
+}
+
+/// A bad edit is counted rejected, once, and the spec in force stays and
+/// decides on: a file that does not read, and a spec the start's own check
+/// refuses, which no start takes either. The edit that mends the file takes
+/// force.
+#[tokio::test]
+async fn a_bad_edit_is_counted_rejected_and_the_spec_in_force_decides_on() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let app = started_with(&file.path).await;
+    register(&app, "http://127.0.0.1:9");
+    let standing = in_force(&app);
+
+    file.replace(HALF_WRITTEN);
+    until("the file that does not read", || spec_counted(&app).2 == 1).await;
+    assert_eq!(in_force(&app), standing);
+
+    file.replace(READS_THE_TENANT_HEADER);
+    until("the spec the check refuses", || spec_counted(&app).2 == 2).await;
+    assert_eq!(in_force(&app), standing);
+    assert_eq!(spec_counted(&app), (1, 1, 2));
+    assert!(ask(&app, None).is_some(), "the spec in force decides on");
+    // A start refuses that file too: an edit is held to a start's check.
+    let config = config_with(&file.path, RouterConfig::default());
+    let start = AppContext::from_config(config, 60, None, None);
+    assert!(Box::pin(start).await.is_err(), "no start takes it");
+
+    file.replace(AT_RANDOM);
+    until("the mended file takes force", || in_force(&app).0 == 2).await;
+    assert_eq!(spec_counted(&app), (2, 2, 2));
+}
+
+/// A spec of one profile for every model's pair and for its single
+/// requests: `pick` is the profile's pick, `pairing` the pair plan's word
+/// and `enabled` the switch of each binding's `overload` block.
+fn spec_saying(pick: &str, pairing: &str, enabled: bool) -> String {
+    let block = format!("    overload: {{ enabled: {enabled} }}\n");
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: {pick}\nplans:\n  pd-pair: {{ pairing: {pairing} }}\nbindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{block}  - match: {{ model: \"*\" }}\n    profile: default\n{block}"
+    )
+}
+
+/// Two words of a spec are read by a gateway at its start alone: the pair
+/// plan's `pairing`, and the switch of the `overload` blocks. An edit that
+/// turns either is refused and counted, the spec in force stays, and the
+/// routes read the start's words on. An edit of the same shape that turns
+/// neither takes force.
+#[tokio::test]
+async fn an_edit_that_turns_a_word_read_at_the_start_is_refused() {
+    let file = spec_file("routing.yaml", &spec_saying("random", "strict", true));
+    let app = started_with(&file.path).await;
+    let standing = in_force(&app);
+    let pairing = || app.policy_registry.pd_pairing_mode();
+    assert_eq!(pairing(), PdPairingMode::Strict);
+
+    file.replace(&spec_saying("random", "lenient", true));
+    until("the edit of the pairing", || spec_counted(&app).2 == 1).await;
+    assert_eq!(in_force(&app), standing);
+    assert_eq!(pairing(), PdPairingMode::Strict);
+
+    file.replace(&spec_saying("random", "strict", false));
+    until("the edit of the switch", || spec_counted(&app).2 == 2).await;
+    assert_eq!(in_force(&app), standing);
+
+    file.replace(&spec_saying("round-robin", "strict", true));
+    until("the edit that turns neither", || in_force(&app).0 == 2).await;
+    assert_eq!(spec_counted(&app), (2, 2, 2));
+}
+
+/// A gateway alone states a request's own id by a layer it lays at its
+/// start, where the start's spec asks that id: it keeps a sample of its
+/// decisions or issues a session id. An edit that asks the id under a spec
+/// in force that asks none is refused and counted, and the spec in force
+/// stays: where no layer stands it would take force and do nothing. Under a
+/// spec that asks, an edit that asks by the other word takes force, and so
+/// does an edit that asks none. Behind that one no edit asks again: a
+/// restart does.
+#[tokio::test]
+async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let app = started_with(&file.path).await;
+    let standing = in_force(&app);
+
+    file.replace(KEEPS_A_SAMPLE);
+    until("the edit to a sample", || spec_counted(&app).2 == 1).await;
+    assert_eq!(in_force(&app), standing);
+
+    file.replace(ISSUES_A_SESSION_ID);
+    until("the edit to an issued id", || spec_counted(&app).2 == 2).await;
+    assert_eq!(in_force(&app), standing);
+
+    file.replace(AT_RANDOM);
+    until("the edit that does neither", || in_force(&app).0 == 2).await;
+    assert_eq!(spec_counted(&app), (2, 2, 2));
+
+    // A gateway that started under a sample laid the layer: an edit that
+    // issues a session id in the sample's place takes force.
+    let file = spec_file("routing.yaml", KEEPS_A_SAMPLE);
+    let app = started_with(&file.path).await;
+    file.replace(ISSUES_A_SESSION_ID);
+    until("the edit under a sample", || in_force(&app).0 == 2).await;
+    assert_eq!(in_force(&app), (2, digest_of(ISSUES_A_SESSION_ID)));
+    assert_eq!(spec_counted(&app), (2, 2, 0));
+
+    // An edit that asks none takes force, and behind it no edit asks
+    // again, though this gateway's layer stands: the refusal reads the
+    // spec in force.
+    file.replace(AT_RANDOM);
+    until("the edit that ends the asking", || in_force(&app).0 == 3).await;
+    file.replace(KEEPS_A_SAMPLE);
+    until("the edit that asks again", || spec_counted(&app).2 == 1).await;
+    assert_eq!(in_force(&app), (3, digest_of(AT_RANDOM)));
+    assert_eq!(spec_counted(&app), (3, 3, 1));
+}
+
+/// An edit while a request is held. The spec holds a request behind one
+/// send a worker. A first request takes the send, and the next takes a
+/// ticket and waits. An edit of the profile's pick takes force: the request
+/// waits on, on the ticket it took. The next edit writes the admission's
+/// mode `count-only`, which holds nobody: the turn of the request that
+/// waited comes, though the request ahead still keeps its send, and the
+/// engine places it. The request ahead, placed three specs before, ends as
+/// any other.
+#[tokio::test]
+async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_hold() {
+    let holding = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    let file = spec_file("routing.json", &holding.to_string());
+    let app = started_with(&file.path).await;
+    register(&app, "http://127.0.0.1:9");
+
+    let ahead = ask(&app, None).expect("the load limit has room");
+    let hold = RequestHold::default();
+    assert!(ask(&app, Some(&hold)).is_none(), "the load limit is full");
+    let wait = placement::turn(hold, &app.policy_registry).expect("the request waits");
+    tokio::pin!(wait);
+
+    let mut edited = holding.clone();
+    edited["profiles"]["p"]["pick"] = "random".into();
+    file.replace(&edited.to_string());
+    until("the edit takes force", || in_force(&app).0 == 2).await;
+    let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
+    assert!(still.is_err(), "the request waits on");
+
+    edited["admissions"]["batch"]["mode"] = "count-only".into();
+    file.replace(&edited.to_string());
+    until("the edit that ends the hold", || in_force(&app).0 == 3).await;
+    let hold = in_time(wait).await.expect("the turn comes");
+    assert!(ask(&app, Some(&hold)).is_some(), "the request is placed");
+    drop(ahead);
+    assert_eq!(spec_counted(&app), (3, 3, 0));
+}
+
+/// What `wait` answers, twenty seconds at most: a wait that no edit ends
+/// fails its case where it would hang it.
+async fn in_time<T>(wait: impl std::future::Future<Output = T>) -> T {
+    let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    waited.expect("the wait ends in time")
+}
+
+/// The other word that ends a hold: an edit that writes the admission's
+/// `enabled: false` ends it as `count-only` does. The turn of the request
+/// that waited comes, though the request ahead still keeps its send, and
+/// the engine places it.
+#[tokio::test]
+async fn a_held_request_goes_where_an_edit_switches_its_admission_off() {
+    let holding = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    let file = spec_file("routing.json", &holding.to_string());
+    let app = started_with(&file.path).await;
+    register(&app, "http://127.0.0.1:9");
+
+    let ahead = ask(&app, None).expect("the load limit has room");
+    let hold = RequestHold::default();
+    assert!(ask(&app, Some(&hold)).is_none(), "the load limit is full");
+    let wait = placement::turn(hold, &app.policy_registry).expect("the request waits");
+
+    let mut edited = holding.clone();
+    edited["admissions"]["batch"]["enabled"] = false.into();
+    file.replace(&edited.to_string());
+    until("the edit that ends the hold", || in_force(&app).0 == 2).await;
+    let hold = in_time(wait).await.expect("the turn comes");
+    assert!(ask(&app, Some(&hold)).is_some(), "the request is placed");
+    drop(ahead);
+}
+
+/// A file swapped as a mounted volume swaps it: the path is a link into a
+/// version's directory, and an update turns one link to the next version.
+/// The gateway reads the next version's spec at the swap.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_a_mounted_volume_swaps_is_read_at_the_swap() {
+    use std::os::unix::fs::symlink;
+
+    let mount = tempfile::tempdir().expect("a directory");
+    let at = |name: &str| mount.path().join(name);
+    for (version, document) in [("v1", ROTATES), ("v2", AT_RANDOM)] {
+        std::fs::create_dir(at(version)).expect("a version's directory");
+        std::fs::write(at(version).join("routing.yaml"), document).expect("its file");
+    }
+    symlink("v1", at("data")).expect("the data link");
+    symlink("data/routing.yaml", at("routing.yaml")).expect("the file's link");
+    let app = started_with(&at("routing.yaml")).await;
+    assert_eq!(in_force(&app), (1, digest_of(ROTATES)));
+
+    symlink("v2", at("next")).expect("the next link");
+    std::fs::rename(at("next"), at("data")).expect("the swap");
+    until("the swapped file takes force", || in_force(&app).0 == 2).await;
+    assert_eq!(in_force(&app), (2, digest_of(AT_RANDOM)));
+}
+
+/// How long a case waits to see that no watch took an edit: more than the
+/// two looks that an edit takes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NO_LOOK: Duration = Duration::from_millis(2500);
+
+/// A gateway under a controller watches no file: its controller's pushes
+/// are its later specs. It starts with its file's spec, and an edit of the
+/// file moves nothing. Nobody serves the case's address: the start waits
+/// for no controller.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_gateway_under_a_controller_watches_no_file() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let settings = RouterConfig {
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    assert!(app._spec_file_watch.is_none());
+    assert!(app.follows_controller());
+
+    file.replace(AT_RANDOM);
+    tokio::time::sleep(NO_LOOK).await;
+    assert_eq!(in_force(&app), (1, digest_of(ROTATES)));
+    assert_eq!(spec_counted(&app), (1, 1, 0));
+}
+
+/// A spec of one profile, `elsewhere`, for every request: the gateway's own
+/// check takes it, and the case's host refuses it.
+const ELSEWHERE: &str = "apiVersion: smg.policy/v1\nprofiles:\n  elsewhere:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: { model: \"*\" }\n    profile: elsewhere\n";
+
+/// A host's own judge: it refuses a spec that holds a profile named
+/// `elsewhere`, in words of its own.
+fn hosts_judge(spec: &PolicySpec) -> Result<(), SpecError> {
+    if !spec.profiles.contains_key("elsewhere") {
+        return Ok(());
+    }
+    Err(SpecError::BadField {
+        path: "profiles.elsewhere".to_owned(),
+        value: "elsewhere".to_owned(),
+        reason: "a profile this host runs",
+    })
+}
+
+/// What a worker's `policy` label does at `app`: a registration of
+/// [`MODEL`] under the label `round_robin`, then the leave of the model's
+/// last worker, as the registry is told each. The answer is what the
+/// engine's page shows of its spec behind the two.
+fn labelled(app: &AppContext) -> (u64, u64, u64) {
+    app.policy_registry
+        .on_worker_added(MODEL, Some("round_robin"));
+    app.policy_registry.on_model_unserved(MODEL);
+    spec_counted(app)
+}
+
+/// Beside a spec file no worker's label makes a spec: the maker of later
+/// specs is never called there, so the start hands it the stock table and
+/// hands the table it checked its spec over to the file's watch. The case's
+/// host brings a table with a judge of its own. A registration under a
+/// `policy` label and the leave of the model's last worker put no spec in
+/// force beside the file, where the same two calls put two in force under
+/// the spec the routing settings mean. And the watch judges an edit over the
+/// start's table: an edit that the gateway's own check takes and the host's
+/// judge refuses is refused, and the next edit takes force.
+#[tokio::test]
+async fn beside_a_spec_file_no_label_makes_a_spec_and_an_edit_meets_the_hosts_judge() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let config = config_with(&file.path, RouterConfig::default());
+    let judged = StageRegistry::builtin().judged_by(hosts_judge);
+    let start = AppContext::from_config_with_extensions(config, 60, None, None, None, Some(judged));
+    let app = Box::pin(start).await.expect("the gateway starts");
+    assert_eq!(labelled(&app), (1, 1, 0), "no label makes a spec");
+
+    let settings = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let own = Box::pin(start).await.expect("the gateway starts");
+    let before = spec_counted(&own);
+    let (number, applied, refused) = labelled(&own);
+    assert_eq!(
+        (number, applied, refused),
+        (before.0 + 2, before.1 + 2, 0),
+        "each call puts a spec in force under the settings' spec"
+    );
+
+    // No judge stands on the stock table: the same file starts a gateway.
+    file.replace(ELSEWHERE);
+    until("the edit the host refuses", || spec_counted(&app).2 == 1).await;
+    assert_eq!(in_force(&app), (1, digest_of(ROTATES)));
+    let stock = started_with(&file.path).await;
+    assert_eq!(in_force(&stock).1, digest_of(ELSEWHERE));
+
+    file.replace(AT_RANDOM);
+    until("the edit the host takes", || in_force(&app).0 == 2).await;
+    assert_eq!(spec_counted(&app), (2, 2, 1));
+}
+
+/// With the option off no watch is started, beside a spec file too: a
+/// configuration nobody validated can name one there, and no engine runs
+/// it. A gateway that runs Grand Central with no file of its own, under
+/// the spec its routing settings mean, starts none either. One that was
+/// started with a file holds its watch.
+#[tokio::test]
+async fn the_option_off_starts_no_watch() {
+    let file = spec_file("routing.yaml", ROTATES);
+    let off = RouterConfig {
+        grand_central: false,
+        ..config_with(&file.path, RouterConfig::default())
+    };
+    let settings_alone = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    for config in [RouterConfig::default(), off, settings_alone] {
+        let start = AppContext::from_config(config, 60, None, None);
+        let app = Box::pin(start).await.expect("the gateway starts");
+        assert!(app._spec_file_watch.is_none());
+    }
+    let app = started_with(&file.path).await;
+    assert!(app._spec_file_watch.is_some());
+}

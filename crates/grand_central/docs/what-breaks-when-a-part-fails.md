@@ -45,7 +45,7 @@ This table says what each section of this page means for such a gateway:
 | [Every worker is filtered out](#every-worker-is-filtered-out) | The section applies. |
 | [The load reports stop](#the-load-reports-stop) | The section applies. |
 | [A plugin fails](#a-plugin-fails) | The section applies to a program that embeds Grand Central, and to no gateway. |
-| [A new spec is refused](#a-new-spec-is-refused) | The first row applies: the gateway reads its spec once, at its start. |
+| [A new spec is refused](#a-new-spec-is-refused) | Two rows apply: the gateway's start, and the gateway's spec file, read again. |
 
 ## The controller does not answer
 
@@ -321,6 +321,7 @@ A plugin named in a live profile and in a shadow profile has one breaker, so the
 | Where | What happens |
 |---|---|
 | The gateway's start | The gateway does not start, and says which field is wrong. |
+| The gateway's spec file (`--policy-spec`), read again | The running spec stays. The gateway logs a warning that begins `an edit of the policy spec file is refused`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
 | The controller's spec file (`--spec-file`), read again | The running spec stays. The controller logs a warning, `policy spec rejected: the running generation stays`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
 | A spec applied by a call (`ApplyPolicySpec`) | The running spec stays; the answer gives the first issue, with its field path where it has one. |
 | A spec the controller sends to a gateway | That gateway keeps its old spec, while the controller decides under the new one. The list below says how to see it. |
