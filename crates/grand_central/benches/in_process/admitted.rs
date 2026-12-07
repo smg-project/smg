@@ -107,6 +107,16 @@
 //! `--bands 2` is what the word costs: a look a filing, and under
 //! `enforced-stopped` a pass over the one ticket that waits.
 //!
+//! `--order W`: the admission lists one entry for band 0 that says the
+//! order `W` by its word (`queue_order`) and ages at 400 milliseconds, as
+//! every order but `fifo` asks. Under a run that times one caller's ticket
+//! the entry keeps the cap and the wait of `--bands`, so `--order
+//! first-fit` is the document of `--bands 3`. Under `enforced-queue` it
+//! takes the admission's own cap and wait, which hold a ticket of every
+//! caller: the turns a second beside the same run under another order are
+//! what an order costs a queue with every caller in it. An order that the
+//! validator refuses stops the run in the validator's words.
+//!
 //! `--reserve 1`: the admission holds band 1 too, and lists an entry of
 //! `bands` for it that reserves a quarter of every load limit. Each request
 //! of the run, of band 0, reads its band's level and is judged under three
@@ -260,7 +270,10 @@ pub(super) fn room(run: &Run) -> usize {
 /// would count none of them, and a refused request is none of its kinds.
 /// So it is with a run of `enforced-queue`, whose load limit holds fewer
 /// requests than the run has callers, or the one caller's one: with room
-/// for every caller the order would empty, and a request would pass.
+/// for every caller the order would empty, and a request would pass. A run
+/// names its order (`--order`) where it times one caller's ticket or every
+/// caller's (`enforced-queue`), and beside no `--bands`: the order's entry
+/// is the one entry of the requests' band.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -298,6 +311,14 @@ pub(super) fn fits(run: &Run) {
     assert!(
         !run.bands || !(run.ticketed == Ticketed::No || run.ticketed.by_many()),
         "--bands: a run that times one caller's ticket"
+    );
+    assert!(
+        run.order.is_none() || !matches!(run.ticketed, Ticketed::No | Ticketed::Mix),
+        "--order: a run that times one caller's ticket, or a run of enforced-queue"
+    );
+    assert!(
+        run.order.is_none() || !run.bands,
+        "--order: its entry is the one entry of the requests' band, beside no --bands"
     );
     assert!(
         run.reserve == 0 || run.admission == Some(true),
@@ -506,6 +527,23 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // requests' band reads the rest. Or that one for the band under
         // it: the requests' band reads the whole.
         let mut entries = Vec::new();
+        // The entry of a run that names its order. It ages, as every order
+        // but `fifo` asks. One caller's keeps the cap and the wait of
+        // `--bands`. The entry of `enforced-queue` takes the admission's
+        // own, which hold a ticket of every caller.
+        let ordered = run.order.as_ref().map(|order| {
+            let own = if run.ticketed.by_many() {
+                ""
+            } else {
+                r#""queue_size":4,"queue_timeout_ms":500,"#
+            };
+            format!(
+                r#"{{"priority":{{"min":0,"max":0}},{own}"starvation_threshold_ms":400,"queue_order":"{order}"}}"#
+            )
+        });
+        if let Some(ordered) = &ordered {
+            entries.push(ordered.as_str());
+        }
         if run.bands {
             entries.push(if run.first_fit {
                 r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400,"queue_order":"first-fit"}"#
@@ -771,5 +809,9 @@ pub(super) fn word(run: &Run) -> String {
         Ticketed::Queue => format!(" room={}", room(run)),
         _ => String::new(),
     };
-    format!("{admission}{room}{bands}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
+    let order = match &run.order {
+        Some(order) => format!(" order={order}"),
+        None => String::new(),
+    };
+    format!("{admission}{room}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
 }
