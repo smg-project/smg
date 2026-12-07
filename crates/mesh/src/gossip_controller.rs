@@ -571,40 +571,57 @@ impl GossipController {
                     let mut target = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
-                    if let Some(unreachable_node) = target
-                        .remove(&peer_name)
-                        .and_then(|entry| Self::probe_verdict(&entry, &peer))
-                    {
-                        // Broadcast target nodes should include self.
-                        let target_nodes: Vec<NodeState> = target
-                            .values()
-                            .filter(|v| {
-                                v.name.ne(&peer_name)
-                                    && v.status == NodeStatus::Alive as i32
-                                    && v.status != NodeStatus::Leaving as i32
-                            })
-                            .cloned()
-                            .collect();
+                    match target.remove(&peer_name) {
+                        Some(entry) => match Self::probe_verdict(&entry, &peer) {
+                            Some(unreachable_node) => {
+                                // Broadcast target nodes should include self.
+                                let target_nodes: Vec<NodeState> = target
+                                    .values()
+                                    .filter(|v| {
+                                        v.name.ne(&peer_name)
+                                            && v.status == NodeStatus::Alive as i32
+                                            && v.status != NodeStatus::Leaving as i32
+                                    })
+                                    .cloned()
+                                    .collect();
 
-                        log::info!(
-                            "Broadcasting node status to {} alive nodes, new_state: {:?}",
-                            target_nodes.len(),
-                            unreachable_node
-                        );
+                                log::info!(
+                                    "Broadcasting node status to {} alive nodes, new_state: {:?}",
+                                    target_nodes.len(),
+                                    unreachable_node
+                                );
 
-                        let (success_count, total_count) = broadcast_node_states(
-                            vec![unreachable_node],
-                            target_nodes,
-                            None, // Use default timeout
-                            Arc::clone(&self.dialer),
-                        )
-                        .await;
+                                let (success_count, total_count) = broadcast_node_states(
+                                    vec![unreachable_node],
+                                    target_nodes,
+                                    None, // Use default timeout
+                                    Arc::clone(&self.dialer),
+                                )
+                                .await;
 
-                        log::info!(
-                            "Broadcast node status: {}/{} successful",
-                            success_count,
-                            total_count
-                        );
+                                log::info!(
+                                    "Broadcast node status: {}/{} successful",
+                                    success_count,
+                                    total_count
+                                );
+                            }
+                            None => {
+                                log::debug!(
+                                    "Skipping failure verdict for {}: table holds {:?} at version {} (probed {:?} at version {})",
+                                    peer_name,
+                                    status_of(&entry),
+                                    entry.version,
+                                    status_of(&peer),
+                                    peer.version,
+                                );
+                            }
+                        },
+                        None => {
+                            log::debug!(
+                                "Skipping failure verdict for {}: not in the membership table",
+                                peer_name,
+                            );
+                        }
                     }
                     return Err(anyhow::anyhow!(
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
