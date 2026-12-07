@@ -64,7 +64,9 @@ A host's registration and removal steps write rows at a membership door, `worker
 
 - It reads whether the worker takes images of the object's `supports_vision` label: none where the label says `false`, images under any other value and under no such label.
 
-- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`), and a new row that states none takes no images.
+- A registration by the `RegisterWorker` call states that bit itself (`WorkerSpec.vision`).
+  A new row whose registration states none is read as a found worker is, by the registration's own `supports_vision` label.
+  A registration that states none over a standing row keeps the row's bit, whatever its labels say.
 
 - A patch of a row's labels moves no word of it.
   The row keeps its bit under a label that says another, until the worker's next registration states the label's word.

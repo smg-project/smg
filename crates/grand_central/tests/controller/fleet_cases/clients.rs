@@ -607,7 +607,8 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
 /// Three engines register over the control listener. One states a runtime
 /// and a window, and processes media by reference by its registering
 /// party's pipeline. One states another runtime and a pipeline of its own.
-/// One states none of those, and that it takes images.
+/// One states none of those, and that it takes images. Each of the other
+/// two states that it takes none.
 ///
 /// The link's session is welcomed on protocol 2, so the handle states each
 /// demand on its frame. Every ask of a demand a worker meets is a pick, and
@@ -663,8 +664,9 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         ];
         for (engine, block) in stated.into_iter().enumerate() {
             harness.states(block);
-            // The last engine's registration says that it takes images.
-            harness.sees((engine == 2).then_some(true));
+            // The last engine's registration says that it takes images, and
+            // each of the others' that it takes none.
+            harness.sees(Some(engine == 2));
             harness
                 .register(&FLEET[engine..=engine])
                 .await

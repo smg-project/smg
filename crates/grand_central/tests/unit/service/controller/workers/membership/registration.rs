@@ -392,6 +392,8 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     // What the worker states for a request's hard demands alone, then
     // whether it takes images alone: the same worker, its facts moved.
     // Each is made in place, under the id and the incarnation that stand.
+    // The row takes images since its first registration, which stated no
+    // word of them: the word that moves it is that the worker takes none.
     let stating = proto::WorkerSpec {
         demand_facts: Some(proto::DemandFacts {
             runtime: 7,
@@ -399,13 +401,13 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         }),
         ..rewired
     };
-    let seeing = proto::WorkerSpec {
-        vision: Some(true),
+    let blind = proto::WorkerSpec {
+        vision: Some(false),
         ..stating.clone()
     };
     let changes = [
         ("demand facts", stating.clone()),
-        ("whether it takes images", seeing.clone()),
+        ("whether it takes images", blind.clone()),
     ];
     for (what, changed) in changes {
         let stood = door.objects.read_row_under(URL).expect("the row");
@@ -436,8 +438,8 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     // keeps the row's.
     let stood = door.objects.read_row_under(URL).expect("the row");
     assert_eq!(stood.facts.demand_facts.runtime, 7);
-    assert!(stood.facts.vision);
-    for again in [seeing, stating] {
+    assert!(!stood.facts.vision);
+    for again in [blind, stating] {
         let told = door
             .register(&operator(), under(TERM), &ask(again, Mode::Upsert))
             .expect("answered");
