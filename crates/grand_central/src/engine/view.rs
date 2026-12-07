@@ -1,5 +1,5 @@
 //! The bounded view: the per-decision, handle-free picture of one request and
-//! its candidates (design 4.1). Built once per decision by the host into a
+//! its candidates (design 5.3, 5.4). Built once per decision by the host into a
 //! reused buffer; every row is `Copy`, and nothing here reaches back into the
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request

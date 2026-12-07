@@ -1,7 +1,7 @@
-//! The framework (design 4.4): profiles of filters, weighted scorers and one
-//! picker; plans that sequence profiles; the engine that resolves a request
-//! to its binding and decides. A scorer or picker allocates nothing per
-//! decision: scratch lives in the per-thread [`Scratch`] the host keeps.
+//! The framework (design 3.5 and 5.6): profiles of filters, weighted scorers
+//! and one picker; plans that sequence profiles; the engine that resolves a
+//! request to its binding and decides. A scorer or picker allocates nothing
+//! per decision: scratch lives in the per-thread [`Scratch`] the host keeps.
 //!
 //! Its child modules:
 //! - `alone`: which places of a document one pick of a picker decides.
@@ -3283,7 +3283,7 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// the partnered test, the `epd` plan's compatibility and vision rules, the
 /// hard filters, then each soft filter as long as it leaves something.
 /// Returns the name of the stage that emptied the pool, if one did (design
-/// 4.2: a shed names it): a pool with no candidate was emptied by no stage,
+/// 5.5: a shed names it): a pool with no candidate was emptied by no stage,
 /// a prefill whose classes hold no decode by the partners.
 ///
 /// A set opens with the places the request is held to, where its host holds
@@ -6261,8 +6261,8 @@ pub struct Binding {
     /// The shadow of `decode_profile`, by position.
     pub decode_shadow: Option<u16>,
     /// Sticky sessions: a keyed request stays on the worker its key was
-    /// placed on (design 4.6), under the `single` plan and on each side of
-    /// a pair the rule covers, by the side's own session. A document states
+    /// placed on (design 3.1 and 6), under the `single` plan and on each side
+    /// of a pair the rule covers, by the side's own session. A document states
     /// the rule: code outside this crate builds none ([`SessionRule`]), so
     /// a binding it makes leaves this `None`, or takes the rule of a
     /// document's binding ([`Engine::binding`]).
@@ -10940,8 +10940,8 @@ impl Engine {
     }
 
     /// What a host must feed, as rows: one for each model glob the bindings
-    /// write and each phase with something to feed, in the bindings' order
-    /// (design 5.1's needs summary). A row is an obligation and not the
+    /// write and each phase with something to feed, in the bindings' order.
+    /// A row is an obligation and not the
     /// lookup: a host that feeds, for a model and a phase, every row whose
     /// glob matches the model feeds what any decision of that model and
     /// phase reads ([`Self::needs_for`]), and copies neither the bindings'
@@ -13134,7 +13134,7 @@ impl Engine {
         )
     }
 
-    /// A keyed decision under a sessions rule (design 4.6 and the host's
+    /// A keyed decision under a sessions rule (design 6 and the host's
     /// keyed path before it): the profile's filters narrow the pool; the
     /// key's preferred pin, or its failover when the preferred one is
     /// unroutable, is the decision while it is under the in-flight cap; a pin

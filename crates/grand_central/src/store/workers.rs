@@ -1,6 +1,6 @@
 //! The membership store: the worker row the handshake produces, the writes
-//! that change it and the watch the gateways' pools derive from (design 5.1,
-//! the workers row; 5.2, `WatchWorkers`).
+//! that change it and the watch the gateways' pools derive from (design 10.1,
+//! the worker records row and `WatchWorkers`).
 
 #![expect(
     clippy::exhaustive_enums,

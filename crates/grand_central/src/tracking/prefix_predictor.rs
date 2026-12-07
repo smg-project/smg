@@ -1,4 +1,4 @@
-//! The sent-prefix predictor (design 4.4): which workers each prefix of a
+//! The sent-prefix predictor (design 4.5): which workers each prefix of a
 //! model's requests was sent to. A worker its host hears no cache events
 //! from is remembered by what it was sent, and a decision reads that as it reads
 //! the holders of the event-fed index its host keeps: the

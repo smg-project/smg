@@ -1,4 +1,4 @@
-//! `PolicySpec` (design 4.6): the one versioned document. The view says what
+//! `PolicySpec` (design 3): the one versioned document. The view says what
 //! the host builds into every decision, the index map what the prefix index
 //! keeps per model, profiles name stages with their parameters, plans carry
 //! their rules, bindings match requests to profiles or plans, and explain
@@ -60,8 +60,9 @@ pub use self::{
 
 pub const API_VERSION: &str = "smg.policy/v1";
 
-/// Header names no allow-list may carry (design 4.6). A host adds the tenant
-/// header it is configured with through [`PolicySpec::validate_with`].
+/// Header names no allow-list may carry (`docs/policy-spec.md`, "The view"). A
+/// host adds the tenant header it is configured with through
+/// [`PolicySpec::validate_with`].
 pub const DENIED_HEADERS: [&str; 7] = [
     "authorization",
     "proxy-authorization",
