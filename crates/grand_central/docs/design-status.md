@@ -88,7 +88,8 @@ The record writer and its tests are 3,354 more.
   the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`;
   under `pd-pair` and `epd` each list of the request is held on its own, and the shed names the side of the first list the labels leave nobody;
   an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for;
-  a request that names its worker by a number counts the workers the labels leave out
+  a request that names its worker by a number counts the workers the labels leave out;
+  an encode request whose number the decode's side alone reads is shed under `target-worker` instead, for the decode's side, whatever the number: counting it there is planned
 
 - `canary`: built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7);
   also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw;

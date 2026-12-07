@@ -822,6 +822,7 @@ Its call lends the places of the decodes that can be sent to and states the numb
 A decision counts the number among the lent decodes that its encode pass admits, over the partners of the prefill it picks: a decode that takes no images takes no number of a request held to them.
 Classic's stage keeps such a request off those decodes ahead of its pair selection's count (`eligible` in `worker_selection.rs`).
 A number that reaches none of the decodes the pass admits sheds the request under `target-worker`, for the decode's side, as a number past the list does.
+Under a binding that lists labels such a request is shed under `target-worker` for the decode's side, whatever its number: counting it among the lent decodes there is **[planned]**.
 Any other answer of the call stands as it is, as for a pair named on its decode alone, and so does what the call answers for its encoders.
 
 A controller's served decision holds an encode request's frame by the same count (section 10.1).
