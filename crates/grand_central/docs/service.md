@@ -385,6 +385,13 @@ The stock image holds neither command, so the provider cannot start there: run i
   The probes judge the row from there.
   [Probes](worker-rows.md#probes) says which rows the write readies.
 
+- A registration whose read of the engine came back with nothing writes no row where a call of that read failed.
+  The next periodic pass asks it again, `--discovery-check-interval-secs` apart.
+  An engine that has no such call is registered as it was read.
+
+- Where that call fails for good, the worker is never registered and serves nothing.
+  Each pass's registration job fails, and the log says so at WARN with the worker's address and `no row is written`.
+
 - A removal marks the row draining, waits the worker's drain window and takes the row out.
 
 - A replica that does not lead runs no pass.
