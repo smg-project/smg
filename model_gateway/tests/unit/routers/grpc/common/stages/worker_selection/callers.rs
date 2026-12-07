@@ -18,15 +18,14 @@ use super::{
     tests::{prepared_ctx, regular_stage, retained_plan},
     *,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::routers::common::place_request::callers::{callers_spec_behind, unmatched_engine_on};
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
     middleware::TenantRequestMeta,
     routers::{
         common::{
             place_request::callers::{
-                asking, callers_engine_on, leasing_callers_engine_on, Said, OWN_TENANT,
+                asking, callers_engine_on, callers_spec_behind, leasing_callers_engine_on,
+                unmatched_engine_on, Said, OWN_TENANT,
             },
             placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
         },
@@ -149,7 +148,6 @@ async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
 /// under the spec then in force: the tenant's own profile takes its
 /// request, and the bands' profile another tenant's in a band over
 /// `default`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();

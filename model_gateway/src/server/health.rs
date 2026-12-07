@@ -141,20 +141,6 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
 
-/// Whether `follower` has taken a first snapshot of its controller's worker
-/// list.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn has_first_snapshot(follower: &ListFollower) -> bool {
-    follower.has_first_snapshot()
-}
-
-/// No follower exists on this target: a controller's address is refused at
-/// the start.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn has_first_snapshot(follower: &ListFollower) -> bool {
-    match *follower {}
-}
-
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -403,7 +389,7 @@ impl ProbeState {
         self.follower.as_ref().is_some_and(|follower| {
             !follower
                 .upgrade()
-                .is_some_and(|follower| has_first_snapshot(&follower))
+                .is_some_and(|follower| follower.has_first_snapshot())
         })
     }
 

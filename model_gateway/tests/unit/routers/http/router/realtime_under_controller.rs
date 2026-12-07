@@ -17,7 +17,7 @@
 //! controller's address too, and one that its controller's admission
 //! holds waits for the turn it tells.
 //!
-//! The cases stand on the two targets that build the controller's client.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{

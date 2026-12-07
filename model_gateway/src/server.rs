@@ -3251,7 +3251,6 @@ pub async fn startup_with(
     // the worker list was followed while the requests in flight ended, and
     // ahead of the rest of the cleanup. Its session has ended on its own
     // side before this call returns to a library host.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
@@ -3317,7 +3316,6 @@ impl ShutdownBudget {
 /// The wait is for what the reader holds: one push at most, with its check
 /// and its apply. The keeper's task ends at its word. Neither waits for
 /// the controller.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn leave_the_controller(app_context: &AppContext) {
     if let Some(follower) = &app_context.worker_follower {
         follower.stop().await;
@@ -4748,7 +4746,6 @@ mod tests {
     /// again. A push whose rule issues session ids starts the write as
     /// well, and the push that ends the rule ends it. The router is built
     /// as `build_apps` finishes one.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn under_a_controller_the_own_request_id_is_written_while_the_spec_in_force_samples() {
         use axum::body::Body;

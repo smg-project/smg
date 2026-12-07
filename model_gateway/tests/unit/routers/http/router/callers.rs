@@ -317,8 +317,7 @@ async fn a_handlers_taken_meta_leaves_the_request() {
 }
 
 /// The cases of a typed request whose headers its route states to a served
-/// controller. They stand on the two targets that build the controller's
-/// client.
+/// controller. They stand on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::collections::BTreeSet;

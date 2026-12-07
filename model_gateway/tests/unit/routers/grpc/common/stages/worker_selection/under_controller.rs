@@ -46,7 +46,7 @@
 //! A canary by a header takes the requests that carry it, as one by
 //! `tenants` takes its tenant's.
 //!
-//! The cases stand on the two targets that build the controller's client.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::mpsc};

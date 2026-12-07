@@ -14,11 +14,10 @@ use smg_data_connector::{
     StorageFactoryConfig,
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::worker_follower::{LinkKeeper, PemFile, Tls};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
+    service::worker_follower::{LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
 use smg_mcp::McpOrchestrator;
@@ -108,13 +107,11 @@ impl std::error::Error for AppContextBuildError {}
 /// keeps the reader of the policy specs the controller pushes over it
 /// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
 /// without a wait, and empties the cell the gateway's requests ask
-/// through. The crate's client builds on Linux and macOS (the
-/// manifest says why). On any other target no such thing exists, and the
-/// validator refuses a controller's address there.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// through. The type builds on every target. On one that is neither Linux
+/// nor macOS the validator refuses a controller's address, so no gateway
+/// there holds a follower.
 pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
     /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
@@ -140,9 +137,6 @@ impl ListFollower {
         keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
     }
 }
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) type ListFollower = std::convert::Infallible;
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -450,7 +444,6 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
 /// binds, so that two of those state two names. A controller keeps one
 /// session under a name, so two gateways that state one name end each
 /// other's session. The port keeps two gateways of one host apart.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn gateway_name(hostname: Option<String>, port: u16) -> String {
     hostname
         .filter(|host| !host.is_empty() && port != 0)
@@ -461,7 +454,6 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
 
 /// The flag that names the root of the dial to a controller, as a failed
 /// read says it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 
 /// The TLS of this gateway's dial to its controller: the one root file its
@@ -478,7 +470,6 @@ const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 /// dial's root store takes no certificate, is refused, in words that name
 /// the flag and the path and nothing of the file. A start that went on
 /// would fail at every dial and hold no worker.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
     let Some(path) = &config.grand_central_ca_cert_path else {
         return Ok(None);
@@ -1507,14 +1498,6 @@ impl AppContextBuilder {
     /// dial is plain. The address is held to the validator's refusals here
     /// too, for a configuration that was never validated. Nothing is
     /// started without an address.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        expect(
-            unused_mut,
-            unused_variables,
-            reason = "no follower builds on this target, where the validator refuses an address"
-        )
-    )]
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
@@ -1527,7 +1510,6 @@ impl AppContextBuilder {
         let Some(address) = &config.grand_central_address else {
             return Ok(self);
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use smg_grand_central::{
                 service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
@@ -3544,7 +3526,7 @@ pub(crate) mod testing {
     }
 
     /// The follower of a case that needs no context: on the two targets
-    /// that build one.
+    /// that build a controller, which such a case serves.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod follower {
         use std::sync::Arc;
@@ -3576,7 +3558,7 @@ pub(crate) mod testing {
 }
 
 // The follower's cases: their file holds itself to the two targets that
-// build the follower. Another file's case that serves a controller takes
+// build a controller. Another file's case that serves a controller takes
 // the controller's shape from them.
 #[cfg(test)]
 #[path = "../tests/unit/app_context/worker_follower_tests.rs"]
