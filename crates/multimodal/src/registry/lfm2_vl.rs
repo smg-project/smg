@@ -294,6 +294,53 @@ mod tests {
         assert_eq!(pads, 64);
     }
 
+    /// The expansion of one image of `width` by `height` pixels under the
+    /// sizes of `sizes`, as the media path reads a checkpoint's own.
+    fn expand_under(sizes: Value, width: u32, height: u32) -> Vec<TokenId> {
+        let tokenizer = tokenizer();
+        let config = config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let sizes: PreProcessorConfig = serde_json::from_value(sizes).unwrap();
+        let processor = Lfm2VlProcessor::from_config(&sizes).unwrap();
+        let image = DynamicImage::ImageRgb8(RgbImage::new(width, height));
+        let preprocessed = processor.preprocess(&[&image]).unwrap();
+        let mut replacements = Lfm2VlSpec
+            .prompt_replacements_with_media(&metadata, &preprocessed, Modality::Image, &[], &sizes)
+            .unwrap();
+        assert_eq!(replacements.len(), 1);
+        replacements.remove(0).tokens
+    }
+
+    /// With the thumbnail turned off, a split image expands to its tiles alone.
+    #[test]
+    fn a_split_image_with_no_thumbnail_expands_to_its_tiles_alone() {
+        let tokens = expand_under(json!({ "use_thumbnail": false }), 1536, 1024);
+        let mut expected = vec![START as TokenId];
+        for row in 1..=2 {
+            for column in 1..=3 {
+                expected.push(tile(row, column) as TokenId);
+                expected.extend(std::iter::repeat_n(IMAGE as TokenId, 256));
+            }
+        }
+        expected.push(END as TokenId);
+        assert_eq!(tokens, expected);
+    }
+
+    /// An image whose closest grid is one tile is laid as that one tile: its
+    /// 256 tokens between the start and end markers, with no tile marker.
+    #[test]
+    fn an_image_of_a_one_tile_grid_expands_to_its_tokens_alone() {
+        let tokens = expand_under(json!({ "min_tiles": 1, "max_tiles": 2 }), 960, 800);
+        let mut expected = vec![START as TokenId];
+        expected.extend(std::iter::repeat_n(IMAGE as TokenId, 256));
+        expected.push(END as TokenId);
+        assert_eq!(tokens, expected);
+    }
+
     /// The family serves images alone, and a worker expands the image token
     /// itself.
     #[test]
@@ -306,7 +353,7 @@ mod tests {
             config: &config,
         };
         let limits = Lfm2VlSpec.modality_limits(&metadata).unwrap();
-        assert_eq!(limits.keys().collect::<Vec<_>>(), [&Modality::Image]);
+        assert_eq!(limits, HashMap::from([(Modality::Image, usize::MAX)]));
         assert!(matches!(
             Lfm2VlSpec.vision_processor(&config, &PreProcessorConfig::default(), Modality::Video),
             Err(ModelRegistryError::UnsupportedModality { .. })
