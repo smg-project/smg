@@ -129,7 +129,21 @@ For example, a spec that holds requests is refused beside `--priority-scheduler-
 
 The check reads the files that a start reads while it builds its configuration, such as the listener's certificate.
 It does not read a file that a start opens later, such as the controller's root certificate of `--grand-central-ca-cert-path`: a pass says nothing of such a file.
-It prints none of the warnings that a start logs.
+
+A start takes a spec that has no binding for some of the requests that it serves: it says so in one warning, and answers each such request 501.
+The check prints that warning on stderr as a `WARNING:` row, in the start's own words, and still exits 0.
+Under `--enable-igw`, a spec that binds single requests alone passes with this row, which names the [plans](glossary.md#how-a-decision-works) that the spec lacks:
+
+```text
+WARNING: Grand Central: the policy spec in force binds no plan for the requests that need these plans: pd-pair, epd. Each such request is answered 501 no_policy_plan_for_model
+```
+
+Each such row is the word `WARNING:`, then the warning's message and its fields, such as `name=value`, as a line of a start's text log ends.
+It holds no time, no level and no source file, and a warning is one row: a line break in it is spelled out.
+
+The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
+A line at the error level is a `WARNING:` row too.
+A start's warning outside that check is not printed, such as the one for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
 ## Check it, restart it, turn it off

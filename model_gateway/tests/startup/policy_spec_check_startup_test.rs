@@ -2,7 +2,9 @@
 //! the file of `--policy-spec`, and starts nothing. A spec that a start would
 //! take is one line on stdout and a zero exit. One that a start would refuse
 //! is the start's own `Error:` line on stderr and exit 1. A line that the
-//! parser refuses is exit 2, as at a start.
+//! parser refuses is exit 2, as at a start. A warning that a start logs
+//! while it checks the spec is a `WARNING:` row on stderr, in the start's
+//! own words, and changes no exit.
 
 use std::{
     io::{self, Write},
@@ -109,6 +111,40 @@ fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
             format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
         assert_eq!(text(&answer.stdout), passes);
     }
+}
+
+#[test]
+fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
+    let preset = PolicySpec::preset("round_robin").expect("a preset");
+    let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
+    let file = file_of(&preset).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    // Both ports are held: a start of this line logs its warnings, then
+    // ends at a bind.
+    let (_held, port) = held_port().expect("a held port");
+    let (_held_too, metrics) = held_port().expect("a held port");
+    // A gateway of many routers serves pairs and encode requests too, and
+    // the preset binds single requests alone.
+    let mut start = line(path, &["--enable-igw", "--prometheus-port", &metrics]);
+    start.extend_from_slice(&["--host", "127.0.0.1", "--port", &port]);
+    let mut check = start.clone();
+    check.push("--check-policy-spec");
+    let checked = run(&check).expect("the binary runs");
+    let started = run(&start).expect("the binary runs");
+    let logged = text(&started.stdout);
+    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr));
+    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
+    assert_eq!(text(&checked.stdout), passes);
+    // One row in the shape of the command line's own warnings: no clock,
+    // no level and no source file stand in it.
+    let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
+               that need these plans: pd-pair, epd. Each such request is answered 501 \
+               no_policy_plan_for_model\n";
+    assert_eq!(text(&checked.stderr), row, "a start logged: {logged}");
+    // A start of the same line logs the same words, and ends at its bind.
+    assert_eq!(started.status.code(), Some(1), "{logged}");
+    let words = row.trim_start_matches("WARNING: ").trim_end();
+    assert!(logged.lines().any(|row| row.ends_with(words)), "{logged}");
 }
 
 #[test]
