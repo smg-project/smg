@@ -914,9 +914,10 @@ what the engine says; the file replays later with no engine behind it.
   presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
   `no_stop_trim`, `logit_bias` and the token ids it asks a score for, and on
   the vLLM wire `grammar_from_first_token` (with a constraint) and
-  `chat_template_kwargs_json` (the value it parses to, so its spelling moves
-  no key), on the SGLang wire `require_reasoning`. A request that states
-  none of these keeps the key it has on every wire. The
+  `chat_template_kwargs_json` (as `chat_template_kwargs`, the value it
+  parses to, so its spelling moves no key; text that does not parse keys as
+  itself, under its own name), on the SGLang wire `require_reasoning`. A
+  request that states none of these keeps the key it has on every wire. The
   lines of one key are served in turn, in file order, and from the first
   again; a frame carries the tokens of the recorded cut, and the completion
   the count the line states. On another wire than the line's

@@ -69,7 +69,7 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
 /// it did before hints existed. A constraint started at the first token
 /// (where the request has a constraint, as the engine reads it) and the chat
 /// template's kwargs (the value they parse to, so their spelling moves no
-/// key; text that does not parse as itself) are part of it only where the
+/// key; text that does not parse keys as itself) are part of it only where the
 /// request sets them, so a request that sets neither keeps its key.
 pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
     use vllm::sampling_params::Constraint;
