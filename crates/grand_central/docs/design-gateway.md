@@ -529,6 +529,7 @@ gateway                                           controller (leader)
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
   Until then the new leader holds the gateway's watch, its `WatchWorkers` stream, at its start, open and silent.
   From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
+  Ahead of that watch it answers so an ask for which its list holds no worker: that worker may still register.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
   A worker that a control call registered is gone until it is registered again.

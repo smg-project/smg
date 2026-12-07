@@ -175,6 +175,52 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     );
 }
 
+/// A pair one of whose sides holds no worker yet is decided over no worker:
+/// one side alone is no pair. Under an unproven list a pair's frame for a
+/// model whose prefill registered ahead of its decode is answered `Busy`
+/// with no reason, and no shed is counted. The decode registers, and the
+/// pair is picked. With no decode once the list is proven, the frame is
+/// shed for no endpoint, under no stage's name.
+#[tokio::test]
+async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unproven_list() {
+    const LATE: &str = "model-b";
+    let asks = |id| phased(frame_for(LATE, id, 1), proto::Phase::Prefill);
+    // A leader that took its lead over no row, and the model's prefill
+    // alone behind that.
+    let prefill_alone = || {
+        let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+        journaled.0.lead_taken();
+        journaled.0.lead_opened(Instant::now());
+        let spec = pair_plan(&StageRegistry::builtin(), "random");
+        let bed = bed_over(journaled, Some(spec), true, (1, 8), []);
+        let (store, objects) = (&bed.store, &bed.reads.objects);
+        let prefill = ready(store, objects, "p9", LATE, Role::Prefill, WireModes::NONE);
+        (bed, prefill)
+    };
+    let (mut bed, prefill) = prefill_alone();
+    assert_eq!(busy(&bed.ask(asks(1)).await), Reason::Unspecified);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
+    assert!(sheds(&bed.store).is_empty(), "no shed left");
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let decode = ready(store, objects, "d9", LATE, Role::Decode, WireModes::NONE);
+    let answer = bed.ask(asks(2)).await;
+    let Outcome::Pick(pick) = outcome(&answer) else {
+        panic!("a pick: {answer:?}");
+    };
+    let first = pick.targets.first().expect("a target");
+    let beside = first.pair.as_ref().expect("its decode");
+    assert_eq!(
+        (WorkerId(first.id), WorkerId(beside.decode_id)),
+        (prefill, decode)
+    );
+    // No decode, and the proof.
+    let (mut bed, _) = prefill_alone();
+    bed.store.list_proven();
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    assert_eq!(*outcome(&bed.ask(asks(1)).await), none);
+    assert_eq!(sheds(&bed.store).len(), 1);
+}
+
 /// The bed of a pair plan with the row of its one worker of `role` taken
 /// out around the holder ([`row_taken_out`]): that side of every pair's
 /// pick is no member of the store.

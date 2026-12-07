@@ -17,7 +17,7 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 |---|---|---|
 | The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once. On each gateway, watch the fraction of `smg_worker_selection_total` that counts under `policy="controller"`, and alarm on the controller's `/readiness`. |
 | The controller does not answer a [held request](#a-held-request): a low-priority request that waits in a queue, a *hold*, while the workers are busy | The request keeps waiting at its gateway, which asks again while the wait lasts. For workers reached over gRPC, the request ends once its asks have taken `--queue-timeout-secs` together. | For those workers, keep the hold's longest waits (`queue_timeout_ms`, and those set under `bands`) under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
-| The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. The first requests that reach it can get 503. | Register again each worker that a call registered; discovered ones return by themselves. Without TLS, a second controller that copies the worker list makes a restart a change of leader. |
+| The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. A held request waits instead, within its own wait. | Register again each worker that a call registered; discovered ones return by themselves. Without TLS, a second controller that copies the worker list makes a restart a change of leader. |
 | The leader changes | A *standby*, a second controller, takes over. It restores what each gateway tells it: requests in flight, and the worker of each sticky session (requests kept on one worker). | Run a second controller on the same *lease*, the lock a leader holds (`--lease-file` or `--lease-name`). Without TLS, have it copy the leader's worker list: [The leader changes](#the-leader-changes) says how. |
 | A gateway's stream of decisions ends | On such a stream the gateway asks, and the controller answers. The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a worker that the controller chose in an answer the gateway never read is freed after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
@@ -90,10 +90,14 @@ This table says what each section of this page means for such a gateway:
 - It first waits out its earlier run's lease, `--lease-duration-ms`, unless that run gave the lease up at its shutdown.
 - It keeps the number of a *ticket*, a held request's place in the hold, that its earlier run issued: that request keeps its place among the held requests that asked.
 - A request that reaches the controller before the first watch does is decided over the workers registered again by then.
-- With no worker registered yet for its model, the controller refuses that request, and the gateway answers 503 with the code `no_available_workers` and a `Retry-After` header.
+- With no worker registered yet for its model, the controller answers that request `Busy` too, until the list is proven.
+- Its gateway then decides it by itself, and a [held request](#a-held-request) keeps waiting, as above.
+- With a worker registered for its model and none ready yet, the controller still refuses that request, as under a proven list.
+- A request for a model that still has no worker once the list is proven is refused then, at most 120 seconds after the controller becomes the leader.
+- The gateway answers it 503 with the code `no_available_workers` and a `Retry-After` header.
 - A request refused in this way was sent to no worker: a client that retries it does not run it twice.
-- A standby that copies the worker list avoids these refusals: [The leader changes](#the-leader-changes) has its rules.
-- Without such a standby no setting avoids them: a client retries after the `Retry-After` header.
+- A standby that copies the worker list avoids that wait: [The leader changes](#the-leader-changes) has its rules.
+- Without such a standby no setting shortens it.
 - The list is *proven* once it has a worker, and no worker still waits for its health probes.
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.

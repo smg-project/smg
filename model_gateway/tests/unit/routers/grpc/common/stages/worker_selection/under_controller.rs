@@ -80,7 +80,8 @@ use crate::{
     app_context::{
         worker_follower_tests::{
             controller_config, counted_in, each_side_is_shadowed, gateway_no_controller_answers,
-            shadowed_pair, shadows_in, side_shadows_in, tell_over, until_one_waits, Refusal, SIDES,
+            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
+            until_one_waits, Refusal, SIDES,
         },
         AppContext,
     },
@@ -152,6 +153,15 @@ async fn served() -> Served {
     served_under(document.expect("the encode presets")).await
 }
 
+/// [`served`] for a controller whose list of workers is proven from its
+/// first lead ([`proven_from_its_first_lead`]).
+async fn served_proven() -> Served {
+    let document =
+        PolicySpec::epd_presets("round_robin", "consistent_hashing", "consistent_hashing");
+    let document = document.expect("the encode presets");
+    served_behind(document, proven_from_its_first_lead).await
+}
+
 /// The encode presets with every side by turns, and the pair's decode
 /// picked behind its prefill. An encode request then states its later
 /// decode: the controller's answer comes under the prefill's lease alone,
@@ -165,6 +175,12 @@ fn picking_the_decode_later() -> PolicySpec {
 
 /// Serves a controller under `document`.
 async fn served_under(document: PolicySpec) -> Served {
+    served_behind(document, |_| {}).await
+}
+
+/// [`served_under`] behind `ahead`, which is handed the controller once it
+/// is bound, before it serves.
+async fn served_behind(document: PolicySpec, ahead: fn(&Controller)) -> Served {
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&document).expect("the spec's text");
     let spec = tempfile::NamedTempFile::new().expect("a spec file");
@@ -182,6 +198,7 @@ async fn served_under(document: PolicySpec) -> Served {
             let mut controller = Controller::bind(controller_config())
                 .await
                 .expect("the controller binds");
+            ahead(&controller);
             controller
                 .identity_as_told("gateway")
                 .expect("a listener of the configuration");
@@ -1360,10 +1377,12 @@ async fn a_retry_states_its_attempt_to_its_controller() {
 /// No classic line names a gap behind the shed, and the gateway's own
 /// engine is asked neither first nor once more. A request whose answer came
 /// behind the wait is decided here and placed, so the case asks until one
-/// is shed.
+/// is shed. The controller's list is proven from its first lead
+/// ([`served_proven`]): under an unproven list it would answer `Busy`, and
+/// shed nothing for want of a worker.
 #[tokio::test]
 async fn a_controllers_shed_is_an_encode_requests_answer() {
-    let served = served().await;
+    let served = served_proven().await;
     let (app, stage) = encode_gateway(Some(served.address)).await;
     for worker in fleet(8960) {
         hold_here(&app, worker);

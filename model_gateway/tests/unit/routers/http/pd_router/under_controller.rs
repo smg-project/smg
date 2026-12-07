@@ -45,8 +45,8 @@ use super::{
 };
 use crate::{
     app_context::worker_follower_tests::{
-        controller_config, each_side_is_shadowed, gateway_no_controller_answers, shadowed_pair,
-        side_shadows_in, until_one_waits, SIDES,
+        controller_config, each_side_is_shadowed, gateway_no_controller_answers,
+        proven_from_its_first_lead, shadowed_pair, side_shadows_in, until_one_waits, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -1175,11 +1175,15 @@ async fn own_pair(
 /// own selection and meets the admission's word, so the case asks until one
 /// is shed, with a short wait between two asks. The queue's one place
 /// stayed its waiter's: the waiter is admitted once the first pair lets go.
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]): under an unproven list it would answer
+/// `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let document = document.expect("the pair presets");
     let (controller, [address, _], _file) = controller_holding(&document).await;
+    proven_from_its_first_lead(&controller);
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = controller.serve(async {
