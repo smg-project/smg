@@ -435,8 +435,8 @@ fn unreached(status: Status) -> Status {
 /// it ended (the engine's completion, a status, or the gateway letting go),
 /// where it holds a request message that reads as a request of its wire:
 /// a call that held none (the engine not reached, the request message not
-/// read) writes no line, nor does one the transport broke under (what the
-/// engine would have answered is not known: a replay misses it and says so).
+/// read) writes no line, nor does one the transport ended with an error
+/// (what the engine would have answered is not known).
 struct Exchange {
     kept: Kept,
     path: String,
@@ -1124,13 +1124,9 @@ mod tests {
         );
     }
 
-    /// A frame that numbers a choice its request did not ask leaves no line
-    /// (the calls of one key hold the same count of lines, on which the turn
-    /// of a replay stands), and one numbered past the most a request asks
-    /// leaves nothing at all.
-    /// A call whose transport broke under it writes no line: what the engine
-    /// would have answered is not known, so a replay that asks for it misses
-    /// and says so. A status the engine sent still writes its line.
+    /// A call the transport ended with an error writes no line: what the
+    /// engine would have answered is not known. A status the engine sent
+    /// still writes its line.
     #[tokio::test]
     async fn a_call_the_transport_broke_under_writes_no_line() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1159,7 +1155,7 @@ mod tests {
         broken.asked(&request(vec![1, 2, 3]));
         broken.answered(&Bytes::from(chunk.encode_to_vec()));
         let reset = std::io::Error::new(ErrorKind::ConnectionReset, "connection reset");
-        broken.refused(&Status::from_error(Box::new(reset)));
+        broken.refused(&unreached(Status::from_error(Box::new(reset))));
         drop(broken);
 
         let refused = exchange(dir.path(), path);
@@ -1183,6 +1179,10 @@ mod tests {
         assert_eq!(lines[0]["status"]["code"], json!(3));
     }
 
+    /// A frame that numbers a choice its request did not ask leaves no line
+    /// (the calls of one key hold the same count of lines, on which the turn
+    /// of a replay stands), and one numbered past the most a request asks
+    /// leaves nothing at all.
     #[tokio::test]
     async fn a_choice_the_request_did_not_ask_gets_no_line() {
         let dir = tempfile::tempdir().expect("temp dir");

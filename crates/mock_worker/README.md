@@ -843,13 +843,13 @@ what the engine says; the file replays later with no engine behind it.
   exchange of a scheduler wire (vLLM, TokenSpeed, SGLang) is appended to
   `PATH` when the call is over, one line for each choice the request asked
   (a call that failed or was let go early keeps a line for each all the
-  same, so the calls of one key hold the same count of lines; a call the
-  transport broke under, ahead of the engine's headers or behind them,
-  writes none, since what the engine would have answered is not known and
-  a replay that asks for it misses and says so; a call whose
+  same, so the calls of one key hold the same count of lines; a call whose
   request the recorder did not hand on, the engine not reached or the
-  request message not read, writes none, as does one whose request does
-  not read as a request of its wire: a replay holds nothing of such a
+  request message not read, writes none, as do one the transport ends with
+  an error (what the engine would have answered is not known; a stream
+  reset with `NO_ERROR` behind the engine's headers reads as an answer
+  that ended with no gRPC status and keeps its line) and one whose request
+  does not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
   `--script` reads: `input_ids` (for a request of the SGLang wire's
@@ -929,9 +929,7 @@ what the engine says; the file replays later with no engine behind it.
   completion, unless its `recorded.complete_ids` holds a count: that
   completion came and stated `error` itself, and one with that reason is
   sent), and a call that delivered nothing is answered with the
-  status alone. The status of a call the engine reset at the recording,
-  ahead of its headers or behind them, replays with the code and the words
-  its caller read then, `the recorder's upstream` ahead of the reason.
+  status alone.
   Once a recorded line is held, a gRPC worker of the process fails a request
   that finds nothing with `INTERNAL` and the key it missed (and whether the
   prompt is recorded, asked otherwise) instead of going on to its engine: a
