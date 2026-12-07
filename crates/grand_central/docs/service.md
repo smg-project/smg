@@ -1960,9 +1960,11 @@ Its lease stays on file.
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 
-- A watch that fails while the session stands opens again on that session, behind the same wait.
-  For the watch that wait doubles up to five seconds, inside the 30 seconds too.
+- A watch that fails while the session stands opens again on that session, behind the wait a dial takes then: cut at one second inside the 30 seconds.
   The asks the session carries go on.
+
+- Those 30 seconds start once more at each word of the controller that it no longer leads, however short the watch stood.
+  A leader whose lease renewal lands late ends each watch so and leads again with its next: the keeper asks once a second, then less often.
 
 - A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.
   A second such word in a row waits, as does every other watch that ends before it tells an event at a place.
