@@ -267,9 +267,9 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
 /// is refused: a value of such a schema would nest without end, as its
 /// required properties, the `prefixItems` entries before the `minItems` of an
 /// array or its items where `minItems` exceeds the length of `prefixItems`
-/// lead back into the recursion. Only that recursion is judged; keywords that conflict otherwise are left to the
-/// engine. The request-level tools and the tools declared on system and
-/// developer messages are judged alike.
+/// lead back into the recursion. Only that recursion is judged; keywords that
+/// conflict otherwise are left to the engine. The request-level tools and the
+/// tools declared on system and developer messages are judged alike.
 fn validate_strict_tool_schemas(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -335,8 +335,8 @@ struct SchemaNode {
     /// list of object and array: a value holds one of them.
     alternatives: Vec<Vec<usize>>,
     /// Schemas judged in their own right wherever this one is: every property,
-    /// required or not, and the items where the type names one kind, each
-    /// `allOf` branch and the `$ref` target.
+    /// required or not, and the `prefixItems` entries and the items where the
+    /// type names one kind, each `allOf` branch and the `$ref` target.
     /// A branch of an alternative is judged only through the schema that holds
     /// it, which needs one finite branch.
     declares: Vec<usize>,
@@ -370,23 +370,30 @@ impl<'a> SchemaGraph<'a> {
         index
     }
 
-    /// What `schema` names. A schema without a `type` takes the one its
-    /// keywords name: `properties` or `required` an object, else `items` or
-    /// `minItems` an array. A `type` list is read as an `anyOf` of its kinds:
-    /// a value takes one kind and holds what that kind needs, so a list that
-    /// names a kind other than object and array needs nothing, and its
-    /// properties and items are judged only through the kind that holds them.
-    /// The required names and the properties of an object, or of a schema
-    /// that names no kind but has an `allOf` branch of type object, and of its
-    /// `allOf` branches are read together; a name required or a property given
-    /// deeper (an `allOf` inside a branch, a branch behind a `$ref`) is not
-    /// read with them.
+    /// What `schema` names. A schema without a `type` takes the kinds that its
+    /// `allOf` branches and its `$ref` target all allow, where one of them
+    /// names a `type`, and else the one its keywords name: `properties` or
+    /// `required` an object, else `items` or `minItems` an array. A `type`
+    /// list is read as an `anyOf` of its kinds: a value takes one kind and
+    /// holds what that kind needs, so a list that names a kind other than
+    /// object and array needs nothing, and its properties and items are judged
+    /// only through the kind that holds them. The required names and the
+    /// properties of an object and of its `allOf` branches are read together;
+    /// a name required, a property or a `type` given deeper (an `allOf` inside
+    /// a branch, a branch behind a `$ref`) is not read with them.
     fn node(&mut self, schema: &'a Value, pending: &mut Vec<(usize, &'a Value)>) -> SchemaNode {
         let mut node = SchemaNode::default();
         let Some(object) = schema.as_object() else {
             return node;
         };
-        let kinds = match named_kinds(object) {
+        let all_of = object.get("allOf").and_then(Value::as_array);
+        let target = object
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| self.root.pointer(pointer));
+        let given = all_of.into_iter().flatten().chain(target);
+        let kinds = match named_kinds(object).or_else(|| allowed_kinds(given)) {
             Some(kinds) => kinds,
             None if object.contains_key("properties") || object.contains_key("required") => {
                 vec!["object"]
@@ -396,7 +403,6 @@ impl<'a> SchemaGraph<'a> {
             }
             None => Vec::new(),
         };
-        let all_of = object.get("allOf").and_then(Value::as_array);
         let items = object.get("items").filter(|items| !items.is_array());
         let min_items = object.get("minItems").and_then(Value::as_u64);
         // Beside `prefixItems`, `items` holds only the elements past the prefix,
@@ -405,12 +411,7 @@ impl<'a> SchemaGraph<'a> {
         let prefix = prefix_items.map_or(0, Vec::len);
         let items_needed = min_items.is_some_and(|min| min > prefix as u64);
         let held = usize::try_from(min_items.unwrap_or(0)).unwrap_or(usize::MAX);
-        let prefix_needed = || prefix_items.into_iter().flatten().take(held);
-        let object_branch = || {
-            let mut branches = all_of.into_iter().flatten().filter_map(Value::as_object);
-            branches.any(|branch| named_kinds(branch).is_some_and(|kinds| kinds == ["object"]))
-        };
-        if kinds == ["object"] || (kinds.is_empty() && object_branch()) {
+        if kinds == ["object"] {
             let properties = object.get("properties").and_then(Value::as_object);
             for property in properties.into_iter().flat_map(Map::values) {
                 let id = self.id(property, pending);
@@ -419,9 +420,12 @@ impl<'a> SchemaGraph<'a> {
             node.needs = self.required_properties(object, all_of, pending);
         }
         if kinds == ["array"] {
-            for entry in prefix_needed() {
+            for (at, entry) in prefix_items.into_iter().flatten().enumerate() {
                 let id = self.id(entry, pending);
-                node.needs.push(id);
+                node.declares.push(id);
+                if at < held {
+                    node.needs.push(id);
+                }
             }
             if let Some(items) = items {
                 let id = self.id(items, pending);
@@ -434,7 +438,8 @@ impl<'a> SchemaGraph<'a> {
         if kinds == ["array", "object"] {
             let object_needs = self.required_properties(object, all_of, pending);
             let items = items.filter(|_| items_needed);
-            let array_needs = prefix_needed()
+            let prefix_needed = prefix_items.into_iter().flatten().take(held);
+            let array_needs = prefix_needed
                 .chain(items)
                 .map(|schema| self.id(schema, pending))
                 .collect();
@@ -446,11 +451,6 @@ impl<'a> SchemaGraph<'a> {
             node.needs.push(id);
             node.declares.push(id);
         }
-        let target = object
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| reference.strip_prefix('#'))
-            .and_then(|pointer| self.root.pointer(pointer));
         if let Some(target) = target {
             let id = self.id(target, pending);
             node.needs.push(id);
@@ -573,6 +573,20 @@ fn named_kinds(schema: &Map<String, Value>) -> Option<Vec<&str>> {
     kinds.sort_unstable();
     kinds.dedup();
     Some(kinds)
+}
+
+/// The kinds that every schema of `schemas` naming a `type` allows, sorted and
+/// each once; `None` where none of them names one.
+fn allowed_kinds<'s>(schemas: impl Iterator<Item = &'s Value>) -> Option<Vec<&'s str>> {
+    schemas
+        .filter_map(Value::as_object)
+        .filter_map(named_kinds)
+        .reduce(|allowed, kinds| {
+            allowed
+                .into_iter()
+                .filter(|kind| kinds.contains(kind))
+                .collect()
+        })
 }
 
 fn approx_eq(a: f32, b: f32) -> bool {

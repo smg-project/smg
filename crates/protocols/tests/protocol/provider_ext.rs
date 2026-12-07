@@ -1642,7 +1642,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 17] {
+fn endless_schemas() -> [(&'static str, Value); 19] {
     let link = endless_link();
     [
         (
@@ -1754,6 +1754,20 @@ fn endless_schemas() -> [(&'static str, Value); 17] {
                    "required": ["expr"], "$defs": {"Expr": {
                        "type": "array", "prefixItems": [{"$ref": "#/$defs/Expr"}],
                        "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
+        ),
+        (
+            "an optional array whose one prefix entry recurses without end",
+            json!({"type": "object", "properties": {"xs": {
+                       "type": "array", "prefixItems": [{"$ref": "#/$defs/Link"}]}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "a type list of object and array whose array needs its prefix entry",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"], "minItems": 1,
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "prefixItems": [{"$ref": "#/$defs/Link"}]}},
+                   "required": ["node"], "$defs": {"Link": link}}),
         ),
     ]
 }
@@ -1880,6 +1894,27 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                    "required": ["expr"], "$defs": {"Expr": {
                        "type": "array", "prefixItems": [{"type": "string"}],
                        "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
+        ),
+        (
+            "an array of minItems 1 of itself first, where an allOf branch allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "minItems": 1, "prefixItems": [{"$ref": "#/properties/node"}],
+                       "allOf": [{"type": ["array", "null"]}]}},
+                   "required": ["node"]}),
+        ),
+        (
+            "the same through items, where the $ref target allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "minItems": 1, "items": {"$ref": "#/properties/node"},
+                       "$ref": "#/$defs/Maybe"}},
+                   "required": ["node"], "$defs": {"Maybe": {"type": ["array", "null"]}}}),
+        ),
+        (
+            "a required self cycle of an object, where an allOf branch allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "properties": {"next": {"$ref": "#/properties/node"}}, "required": ["next"],
+                       "allOf": [{"type": ["object", "null"]}]}},
+                   "required": ["node"]}),
         ),
     ] {
         let codes = error_codes(&strict_tool_request("kimi-k3", true, &parameters));
