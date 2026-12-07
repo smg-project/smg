@@ -214,14 +214,15 @@ impl CachedTokenizer {
 
 impl Encoder for CachedTokenizer {
     fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-        // L0 cache lookup (exact match on input + add_special_tokens); a miss
-        // keeps the key it computed for the fill after the encode.
+        // L0 cache lookup (exact match on input + add_special_tokens); a hit
+        // copies the ids while the entry is held, a miss keeps the key it
+        // computed for the fill after the encode.
         let miss = match self
             .l0
             .as_ref()
-            .map(|l0| l0.lookup(input, add_special_tokens))
+            .map(|l0| l0.lookup(input, add_special_tokens, |cached| Encoding::clone(cached)))
         {
-            Some(L0Lookup::Hit(cached)) => return Ok((*cached).clone()),
+            Some(L0Lookup::Hit(encoding)) => return Ok(encoding),
             Some(L0Lookup::Miss(miss)) => Some(miss),
             None => None,
         };
