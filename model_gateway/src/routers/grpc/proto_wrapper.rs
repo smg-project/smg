@@ -740,13 +740,12 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// Get opaque connector KV-transfer params JSON returned by the engine (vLLM only).
-    pub fn kv_transfer_params_json(&self) -> Option<&str> {
+    /// Take the opaque connector KV-transfer params JSON returned by the
+    /// engine (vLLM only): the text is moved out, not copied; an empty one
+    /// reads as none.
+    pub fn take_kv_transfer_params_json(&mut self) -> Option<String> {
         match self {
-            Self::Vllm(c) => c
-                .kv_transfer_params_json
-                .as_deref()
-                .filter(|s| !s.is_empty()),
+            Self::Vllm(c) => c.kv_transfer_params_json.take().filter(|s| !s.is_empty()),
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
