@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod held_side;
+mod looks;
 mod named_decode;
 
 /// A ready row at `position`, under an id and a stable key of its own.

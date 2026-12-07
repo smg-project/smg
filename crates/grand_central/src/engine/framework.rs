@@ -4897,7 +4897,7 @@ fn run_whole_first(
     let at = usize::from(index);
     let by_rank = engine.marks[at].ranked()
         && engine.orders[at].fronts != 0
-        && reports_stand(engine, facts, pool, set.candidates);
+        && reports_stand(engine, facts, pool, set.candidates, cx);
     whole_pass(engine, index, facts, pool, set, cx, buf, by_rank)
 }
 
@@ -12161,18 +12161,14 @@ impl Engine {
     /// request held to places, before it writes the records at the places
     /// alone.
     ///
-    /// Two looks of [`Self::decide`] read every row of a list, also of one
-    /// held to places. The rule for a list a hard filter leaves nobody of
-    /// asks whether any row is over its thresholds and whether any is
-    /// doubted ([`vetoed::emptied`]). A caller that reads the first target
-    /// alone is answered by rank where every row's report is current
-    /// ([`reports_stand`]). Under such a profile a row at no place moves
-    /// neither answer. A pass that lifts a veto keeps a place only where
-    /// the place's own row carries that veto, so a look that an older row
-    /// alone answers opens a pass that keeps nobody, and that pass ends at
-    /// the stage the pass before it ended at. The ranked pass reads the
-    /// rows kept. A host's own hard filter may answer otherwise in the
-    /// rule's passes, which set the tried list aside: under a profile that
+    /// Every pass of [`Self::decide`] over such a request opens its set
+    /// with the places, and its two looks at the list read the rows at the
+    /// places and no other ([`places::rows`]). The rule for a list a hard
+    /// filter leaves nobody of asks whether a row is over its thresholds
+    /// and whether one is doubted ([`vetoed::emptied`]). A decision is
+    /// taken by rank where every report is current ([`reports_stand`]). So
+    /// neither look reads a row at no place. A filter of a host is handed
+    /// the whole list and may read any row of it: under a profile that
     /// holds one, every record is written.
     #[cfg(feature = "in-process")]
     pub(crate) fn folds(&self, drawn: Drawn) -> bool {
@@ -12206,9 +12202,9 @@ impl Engine {
     /// [`Self::decide_claimed`] leaves such a request before it comes
     /// here. Under a profile that draw is found for, every stage reads a
     /// row alone, and [`Self::decide`] opens its set with the places. Its
-    /// looks at every row of the list move no answer where the profile's
-    /// filters fold into one test of a row ([`Self::folds`]): there its
-    /// host may write the records at the places alone.
+    /// looks at the list read the rows at the places alone. So where the
+    /// profile's filters fold into one test of a row ([`Self::folds`]),
+    /// its host may write the records at the places alone.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
@@ -12663,7 +12659,7 @@ impl Engine {
                 // after the ranks were read: a pool not said to hold none is
                 // asked whole at once. A configured age limit can make a
                 // reported row use that same path.
-                if marks.ranked() && reports_stand(self, facts, pool, candidates) {
+                if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
                     return run_ranked(self, index, facts, pool, set, cx, buf);
                 }
             }
@@ -12910,7 +12906,7 @@ impl Engine {
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }
-            if marks.ranked() && reports_stand(self, facts, pool, candidates) {
+            if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
@@ -14071,23 +14067,34 @@ impl Engine {
 /// after the ranks were read. One test for the ranked pass from its floor
 /// up ([`run_ranked`]) and for the whole pass of a caller that reads the
 /// first target alone ([`run_whole_first`]).
+///
+/// The age is read of the rows the request may take ([`places::rows`]):
+/// the pass by rank opens its set with the places a request is held to,
+/// and reads no row at no place. So an old report there sends no such
+/// request to the whole pass.
 #[inline(always)]
 fn reports_stand(
     engine: &Engine,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     candidates: &[Candidate],
+    cx: &Constraints<'_>,
 ) -> bool {
     pool.reported
         && engine
             .max_report_age_ms
-            .is_none_or(|max_age| all_reports_current(candidates, facts.now_micros, max_age))
+            .is_none_or(|max_age| all_reports_current(candidates, cx, facts.now_micros, max_age))
 }
 
 #[inline(never)]
-fn all_reports_current(candidates: &[Candidate], now_micros: u64, max_age_ms: u64) -> bool {
+fn all_reports_current(
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    now_micros: u64,
+    max_age_ms: u64,
+) -> bool {
     let cutoff = LoadReportCutoff::new(now_micros, max_age_ms);
-    candidates.iter().all(|row| cutoff.load(row).is_some())
+    places::rows(candidates, cx).all(|row| cutoff.load(row).is_some())
 }
 
 #[cfg(test)]

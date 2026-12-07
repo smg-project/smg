@@ -805,11 +805,11 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    For a request held to places no worker is drawn first.
    Where its profile is one that draws and its filters are one test of a worker's record, over a list of 16 workers or more, and its places are a third of the list or fewer, the records of the workers at its places are written and no other worker is read: every stage of such a profile reads one record at a time, and the pass opens with the places.
    They are written over the records the thread wrote for its last decision that read the whole list, so the first such decision of a thread, and the first behind a new snapshot of load reports, writes every worker's record.
-   The decision still looks at every record in two places.
-   Where a hard filter refuses every place, its rule asks whether any worker is over its thresholds or doubted.
-   For a caller that reads the first target alone it asks whether every report is current.
-   A worker at no place answers by its older record, and that moves neither answer under such filters: a veto is lifted for a place only where the place's own record carries it.
-   A host's own hard filter may answer otherwise there, so a profile that holds one has every record written.
+   The decision's two looks at the list read the records at the places alone.
+   Where a hard filter refuses every place, its rule asks whether a worker at a place is over its thresholds or doubted.
+   Under a report age limit, a decision by rank asks whether every report at a place is current.
+   A worker at no place opens no pass of that rule and sends no request to the whole pass.
+   A host's own filter is handed the whole list, so a profile that holds one has every record written.
    A record written on its own costs about twice a record of the whole write, so a request held to more of its list is written whole.
    For every other request held to places every worker's record is written.
    Under a binding that names a shadow every worker's record is written, for the two decisions.
