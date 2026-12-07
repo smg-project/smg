@@ -261,13 +261,14 @@ async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     refuses(&pair.standby).await;
 }
 
-/// A standby that is synced with its leader's log answers three slices
+/// A standby that is synced with its leader's log answers four slices
 /// under its own name. The worker rows and the spec's status are its
 /// leader's, row for row and field for field, as the log told them. The
 /// header's term is the one its store follows, which the log told it:
 /// its last look at the lease saw term 4, and the header says 1. The
 /// cache index's summary is of its own tables: it tells the blocks its
-/// own streams wrote, which its leader's tables do not hold.
+/// own streams wrote, which its leader's tables do not hold. The plugins
+/// are the ones its own catalog was handed: none in these cases.
 #[tokio::test]
 async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary() {
     use proto::snapshot_request::Slice;
@@ -313,7 +314,7 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
         BatchOutcome::Applied
     );
 
-    let slices = [Slice::Workers, Slice::Spec, Slice::KvIndex];
+    let slices = [Slice::Workers, Slice::Spec, Slice::Plugins, Slice::KvIndex];
     let led = pair.leader.get_snapshot(snapshot(&slices));
     let led = led.await.expect("the leader's").into_inner();
     let followed = pair.standby.get_snapshot(snapshot(&slices));
@@ -356,6 +357,7 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
     assert!(followed.ids.is_none() && followed.documents.is_empty() && !followed.truncated);
     assert!(followed.health.is_empty() && followed.loads.is_empty());
     assert!(followed.leases.is_empty() && followed.gateways.is_empty());
+    assert!(followed.plugins.is_empty() && led.plugins.is_empty());
 }
 
 /// A standby holds none of its leader's own state: the health of the
@@ -364,7 +366,10 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
 /// nobody there observed, and no report, no lease and no session. So a
 /// synced standby refuses a request that names one, whole and by the
 /// slices' names, with the `NotLeader` that names the holder: no slice is
-/// answered beside a refused one. Its leader serves the four.
+/// answered beside a refused one. A request that names no slice asks the
+/// four, and is refused so. Its leader serves the four, and it serves the
+/// request that names no slice: every slice, and no session row where no
+/// key is stated.
 #[tokio::test]
 async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     use proto::snapshot_request::Slice;
@@ -372,7 +377,9 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     let pair = Pair::new(true);
     pair.follow();
     let all = "SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_GATEWAYS";
-    let cases: [(&[Slice], &str); 7] = [
+    let cases: [(&[Slice], &str); 8] = [
+        // No slice named is every slice: the four among them.
+        (&[], all),
         (&[Slice::Health], "SLICE_HEALTH"),
         (&[Slice::Loads], "SLICE_LOADS"),
         (&[Slice::Leases], "SLICE_LEASES"),
@@ -399,7 +406,7 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
         let refused = pair.standby.get_snapshot(snapshot(slices));
         let refused = refused.await.expect_err("refused");
         let words = format!(
-            "slices: a standby does not serve its leader's own state ({own}): it serves SLICE_WORKERS, SLICE_SPEC, SLICE_KV_INDEX"
+            "slices: a standby does not serve its leader's own state ({own}): it serves SLICE_WORKERS, SLICE_SPEC, SLICE_PLUGINS, SLICE_KV_INDEX"
         );
         assert_eq!(
             (refused.code(), refused.message()),
@@ -411,14 +418,22 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     let own = [Slice::Health, Slice::Loads, Slice::Leases, Slice::Gateways];
     let served = pair.leader.get_snapshot(snapshot(&own));
     served.await.expect("the leader serves its own state");
+    let every = pair.leader.get_snapshot(snapshot(&[]));
+    let every = every.await.expect("the leader serves every slice");
+    let every = every.into_inner();
+    assert!(every.spec.is_some() && every.kv_index.is_some());
+    assert!(every.sessions.is_empty() && every.plugins.is_empty());
+    assert_eq!((every.controller_id.as_str(), every.truncated), (ID, false));
 }
 
 /// The sessions' pins are a leader's own state too: no entry of the log
 /// carries one, and a standby's table holds none of its leader's. So a
 /// synced standby refuses a request that asks keys of the sessions slice,
 /// whole and by the slice's name, and its leader answers the same request.
-/// The request's own rule comes first there too: the slice asked with no
-/// key is refused by `session_keys`, in the leader's words.
+/// The request's own rule comes first there too: the slice named with no
+/// key is refused by `session_keys`, in the leader's words. A request that
+/// names no slice and states a key asks the sessions beside the rest of
+/// its leader's state.
 #[tokio::test]
 async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
     use proto::snapshot_request::Slice;
@@ -432,7 +447,11 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
         };
         from("operator-a", keyed)
     };
-    let cases: [(&[Slice], &str); 3] = [
+    let cases: [(&[Slice], &str); 4] = [
+        (
+            &[],
+            "SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_GATEWAYS",
+        ),
         (&[Slice::Sessions], "SLICE_SESSIONS"),
         // Beside a slice a standby serves: the request is refused whole.
         (&[Slice::Workers, Slice::Sessions], "SLICE_SESSIONS"),
@@ -446,7 +465,7 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
         let refused = pair.standby.get_snapshot(asking(slices));
         let refused = refused.await.expect_err("refused");
         let words = format!(
-            "slices: a standby does not serve its leader's own state ({own}): it serves SLICE_WORKERS, SLICE_SPEC, SLICE_KV_INDEX"
+            "slices: a standby does not serve its leader's own state ({own}): it serves SLICE_WORKERS, SLICE_SPEC, SLICE_PLUGINS, SLICE_KV_INDEX"
         );
         assert_eq!(
             (refused.code(), refused.message()),
@@ -463,14 +482,17 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
 }
 
 /// A synced standby reads the request's own rules first, as a leader
-/// does, and answers each in the leader's words: a request that names no
-/// slice, a slice this build does not serve, identifiers in clear, and
-/// the spec slice of a controller with no spec source. Each comes ahead
-/// of the standby's own refusal, where the request names a slice of its
-/// leader's state too.
+/// does, and answers each in the leader's words: identifiers in clear,
+/// and the spec slice of a controller with no spec source, which a
+/// request that names no slice asks too. Each comes ahead of the
+/// standby's own refusal, where the request asks a slice of its leader's
+/// state too. Its plugins are its own to tell.
 #[tokio::test]
 async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     use proto::snapshot_request::Slice;
+
+    const NO_SOURCE: &str =
+        "slices: SLICE_SPEC is not served by a controller started with no spec source";
 
     let pair = Pair::new(false);
     pair.follow();
@@ -481,15 +503,11 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
         refused.message().to_owned()
     };
     let every = refused(from("operator-a", proto::SnapshotRequest::default())).await;
-    assert!(
-        every.starts_with("slices: none named is every slice"),
-        "{every}"
-    );
-    let plugins = refused(snapshot(&[Slice::Health, Slice::Plugins])).await;
-    assert!(
-        plugins.starts_with("slices: this build does not serve SLICE_PLUGINS: "),
-        "{plugins}"
-    );
+    assert_eq!(every, NO_SOURCE);
+    let own = pair.standby.get_snapshot(snapshot(&[Slice::Plugins]));
+    let own = own.await.expect("its own plugins").into_inner();
+    assert!(own.plugins.is_empty() && !own.truncated);
+    assert_eq!(own.controller_id, STANDBY);
     let plain = proto::SnapshotRequest {
         plain_identifiers: true,
         ..snapshot(&[Slice::Gateways]).into_inner()
@@ -520,10 +538,11 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     );
 }
 
-/// On the leader a snapshot is refused by its request's fields: one
-/// that names no slice, a slice this build does not serve, identifiers
-/// in clear, the sessions slice with no key. A leader with no spec source
-/// serves its rows, and refuses the spec slice by its name.
+/// On the leader a snapshot is refused by its request's fields:
+/// identifiers in clear, and the sessions slice named with no key. A
+/// leader with no spec source serves its rows and its plugins, and
+/// refuses the spec slice by its name. So it refuses a request that names
+/// no slice, which asks the spec's status too.
 #[tokio::test]
 async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     use proto::snapshot_request::Slice;
@@ -531,25 +550,19 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     let (_elector, _standing, control) = electing(true);
     let every = from("operator-a", proto::SnapshotRequest::default());
     let refused = control.get_snapshot(every).await.expect_err("refused");
-    assert_eq!(refused.code(), Code::Unimplemented);
-    assert!(
-        refused
-            .message()
-            .starts_with("slices: none named is every slice"),
-        "{}",
-        refused.message()
+    assert_eq!(
+        (refused.code(), refused.message()),
+        (
+            Code::Unimplemented,
+            "slices: SLICE_SPEC is not served by a controller started with no spec source"
+        )
     );
     let plugins = control
         .get_snapshot(snapshot(&[Slice::Workers, Slice::Plugins]))
         .await
-        .expect_err("refused");
-    assert_eq!(
-        (plugins.code(), plugins.message()),
-        (
-            Code::Unimplemented,
-            "slices: this build does not serve SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
-        )
-    );
+        .expect("the rows and the plugins")
+        .into_inner();
+    assert!(plugins.plugins.is_empty() && !plugins.truncated);
     let sessions = control
         .get_snapshot(snapshot(&[Slice::Workers, Slice::Sessions]))
         .await
@@ -673,11 +686,15 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         )
     );
     // A request refused by its field is refused by it, with no place.
-    let plugins = control
-        .get_snapshot(snapshot(&[Slice::Plugins]))
+    let plain = proto::SnapshotRequest {
+        plain_identifiers: true,
+        ..snapshot(&[Slice::Workers]).into_inner()
+    };
+    let plain = control
+        .get_snapshot(from("operator-a", plain))
         .await
         .expect_err("refused");
-    assert_eq!(plugins.code(), Code::Unimplemented);
+    assert_eq!(plain.code(), Code::Unimplemented);
     let sessions = control
         .get_snapshot(snapshot(&[Slice::Sessions]))
         .await

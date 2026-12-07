@@ -99,8 +99,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 
 - `GetSnapshot`, `Explain`: served by the leader;
   `Explain` only for decisions that were sampled.
-  A standby that is synced with its leader's log answers three slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own cache index's summary.
-  It refuses a request that names the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
+  A standby that is synced with its leader's log answers four slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own plugins and cache index's summary.
+  It refuses a request that asks the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
 
 - `StepDown`: served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more.
   A named successor steps first: the wait is for that standby, and its name ends each standby's stream.

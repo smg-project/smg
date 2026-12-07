@@ -362,10 +362,11 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
 
-- One slice of the snapshot call, `GetSnapshot`: the plugins' state.
-  The stock controller serves the worker rows, their health, their load reports, the leases in flight, the spec's status, the cache index's summary and the gateways.
-  It also tells where the session keys a call asks are pinned, 128 keys a call at most, and never the whole session table.
-  It refuses a request for the plugins' slice by the slice's name, and a request that names no slice asks for every slice.
+- A plugin's state dump in the snapshot call, `GetSnapshot`.
+  The plugins slice tells each plugin a controller was handed: its name, the digest of its bytes, its instances, its traps, its budget hits, its declines and whether its breaker is open.
+  A row's `state` is empty: a plugin can be asked for no dump yet.
+  A stock program loads no plugin, so the stock controller's slice answers empty.
+  The call tells where the session keys it states are pinned, 128 keys a call at most, and never the whole session table.
   It also refuses a request for identifiers in clear.
 
 - A dry run of an audit.

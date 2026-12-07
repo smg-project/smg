@@ -257,18 +257,20 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
 
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`.
-  It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways.
-  An empty list asks for every slice, and is refused the same way.
+- It serves every slice: the workers, their health, their loads, the sessions a call asks, the leases, the spec, the plugins, the cache index's summary and the gateways.
+
+- An empty list asks for every slice.
+  The sessions slice is then told by the keys the call states, and no session row where it states none.
 
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 
 - It refuses identifiers in clear as `UNIMPLEMENTED`.
 
-- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked.
+- It refuses the sessions slice named with no session key as `INVALID_ARGUMENT`, and session keys stated beside other slices' names.
   It refuses a list over 128 keys, and a key of 0.
 
 - It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec.
+  An empty list asks the spec slice, so it is refused there too.
   These checks run in the order of these points, and the first refusal answers.
 
 - The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table.
@@ -303,6 +305,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The count is whole whatever a file holds, and sets no `truncated`.
   A decision that meets a hold waits for it.
   A stream can also wait for the slice at its open, and at its first request under a new term.
+
+- The plugins slice of `GetSnapshot` tells each plugin the replica's catalog was handed, in the order of the hand-over, under the cap and 128 KiB.
+  It tells every plugin whatever models are asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A gRPC plugin's digest is empty and its traps are 0.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- A call that asks the plugins takes no lock, and no decision waits for it.
+  Each replica tells its own plugins, a standby too, with the counts of the decisions it made itself.
 
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`.
   With models named it sums their indexes alone, each row under its first model.
