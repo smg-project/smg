@@ -19,7 +19,7 @@ fn reserving() -> Room {
     };
     let hold = Hold {
         entries: BandEntries::of([entry((-50, -11)), entry((-10, -1))]),
-        ..LOG_ONLY
+        ..COUNT_ONLY
     };
     let rules = |_: &mut Admitted| vec![load_limit(&[(QUEUED, 1.0)], 8.0, None)];
     room_holding(hold, rules, 1)
@@ -102,7 +102,7 @@ fn a_part_over_its_bands_ceiling_alone_takes_no_reserved_room() {
             };
             let hold = Hold {
                 entries: BandEntries::of([entry]),
-                ..LOG_ONLY
+                ..COUNT_ONLY
             };
             let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
             let room = room_holding(hold, |_| vec![rule], 1);

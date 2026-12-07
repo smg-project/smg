@@ -246,7 +246,7 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
 /// booked, and its send reaches the load limit as ever. A send and a release
 /// end a booking.
 #[test]
-fn a_log_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
+fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     // Four workers of two sends each: the load limit's ceiling is eight,
     // and this host's half of its room is four.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
@@ -292,7 +292,7 @@ fn a_log_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
 /// count reads low under a burst. The document hears no word of a lease
 /// for a booking, and a send reaches the load limit as ever.
 #[test]
-fn a_log_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
+fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
     // Two workers of two sends each: the load limit's ceiling is four.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
@@ -917,7 +917,7 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
 /// `enforce`. A pair with no room in this host's share of a pool is
 /// counted `would-hold` and placed at once, with no part booked.
 #[test]
-fn a_pair_under_log_only_at_a_share_under_one_books_as_under_enforce() {
+fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     // Two prefills of four sends each, and two decodes of eight: this
     // host's half of the prefills' room is four.
     let load_limits = json!([
@@ -985,7 +985,7 @@ fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
 /// once and keeps no booking, whatever share the spec states. A part
 /// that stayed booked at the half would leave the fifth ask no room.
 #[test]
-fn a_controllers_single_under_log_only_is_counted_once_and_keeps_no_booking() {
+fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() {
     // Four workers of two sends each: the load limit's ceiling is eight, and a
     // half of its room is four.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
@@ -1006,7 +1006,7 @@ fn a_controllers_single_under_log_only_is_counted_once_and_keeps_no_booking() {
 /// that keeps a booking, and a controller's keeps one under `enforce`
 /// alone.
 #[test]
-fn a_controllers_pair_under_log_only_is_counted_once_and_keeps_no_booking() {
+fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
     // Two prefills of four sends each, and two decodes of eight: a half
     // of the prefills' room is four.
     let load_limits = json!([
@@ -1251,7 +1251,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
 /// stands booked past its prefill's end, the admissions' own count takes
 /// its send, and the load limit reads the pair once all along.
 #[test]
-fn a_kept_side_books_on_to_its_send_under_log_only_at_a_share_under_one() {
+fn a_kept_side_books_on_to_its_send_under_count_only_at_a_share_under_one() {
     // Two workers a side of four sends each: this host's half of each
     // pool's room is four.
     let load_limits = json!([
