@@ -2853,11 +2853,12 @@ pub async fn startup_with(
     // choose nothing where an engine's ranks are registered as workers: the
     // configuration runs, with the word that the setting does nothing. And
     // the settings stated beside a controller's address that reach no
-    // followed worker.
+    // followed worker, and an admin connection bound with no admin listener.
     for warning in [
         dp_aware_deprecation_warning(config.router_config.dp_aware),
         dp_minimum_tokens_scheduler_scope_warning(config.router_config.dp_minimum_tokens_scheduler),
         ConfigValidator::grand_central_address_scope_warning(&config.router_config),
+        ConfigValidator::admin_bound_without_port_warning(&config.router_config),
     ]
     .into_iter()
     .flatten()

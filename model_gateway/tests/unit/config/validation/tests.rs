@@ -3435,11 +3435,11 @@ fn an_admin_connection_limit_above_the_permit_maximum_is_rejected() {
 }
 
 /// The bound is the admin listener's own: without `admin_port` there is
-/// no listener to bound, so a bound without the port is refused by name
-/// (as a host without the port is); with the port, or without a bound,
-/// the settings pass.
+/// no listener to bound, so a bound without the port bounds nothing. That
+/// start goes on and its log names the port; with the port, or without a
+/// bound, the settings pass and nothing is said.
 #[test]
-fn an_admin_connection_bound_without_an_admin_port_is_rejected() {
+fn an_admin_connection_bound_without_an_admin_port_starts_with_a_warning() {
     let config = |admin_max_connections: usize, admin_port: Option<u16>| RouterConfig {
         admin_max_connections,
         admin_port,
@@ -3448,22 +3448,20 @@ fn an_admin_connection_bound_without_an_admin_port_is_rejected() {
         },
         ..Default::default()
     };
-    for (bound, port) in [(0, None), (16, Some(30004))] {
+    for (bound, port) in [(0, None), (16, Some(30004)), (16, None)] {
         ConfigValidator::validate(&config(bound, port))
             .unwrap_or_else(|e| panic!("bound {bound} with port {port:?}: {e}"));
     }
-    match ConfigValidator::validate(&config(16, None)) {
-        Err(ConfigError::InvalidValue {
-            field,
-            value,
-            reason,
-        }) => {
-            assert_eq!(field, "admin_max_connections");
-            assert_eq!(value, "16");
-            assert!(reason.contains("--admin-port"), "{reason}");
-        }
-        other => panic!("expected an invalid admin_max_connections, got {other:?}"),
+    for (bound, port) in [(0, None), (16, Some(30004))] {
+        assert_eq!(
+            ConfigValidator::admin_bound_without_port_warning(&config(bound, port)),
+            None,
+            "bound {bound} with port {port:?}"
+        );
     }
+    let warning = ConfigValidator::admin_bound_without_port_warning(&config(16, None))
+        .expect("a bound without a port is named");
+    assert!(warning.contains("--admin-port"), "{warning}");
 }
 
 #[test]

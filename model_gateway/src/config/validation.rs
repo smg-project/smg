@@ -1341,17 +1341,6 @@ impl ConfigValidator {
                 return Err(ConfigError::invalid_value("admin_host", admin_host, reason));
             }
         }
-        // The bound is the admin listener's own: without a port there is no
-        // listener for it to bound, and nothing would say so.
-        if config.admin_max_connections > 0 && config.admin_port.is_none() {
-            return Err(ConfigError::invalid_value(
-                "admin_max_connections",
-                config.admin_max_connections,
-                "--admin-max-connections needs --admin-port: the admin listener exists only \
-                 with a port",
-            ));
-        }
-
         // Each listener needs its own port. Two of them on one port used to
         // bind the first, answer, and die at the second bind with a raw
         // AddrInUse that named no flag: a partial start an operator's
@@ -2097,6 +2086,21 @@ impl ConfigValidator {
             );
         }
         Ok(())
+    }
+
+    /// The warning for an admin connection bound (`--admin-max-connections`)
+    /// without an admin port: the bound is the admin listener's own, and
+    /// without `--admin-port` there is no admin listener, so the bound does
+    /// nothing. The start goes on. Pure over the configuration so the rule
+    /// is testable; start-up logs it with the configuration's other warnings.
+    pub(crate) fn admin_bound_without_port_warning(config: &RouterConfig) -> Option<String> {
+        (config.admin_max_connections > 0 && config.admin_port.is_none()).then(|| {
+            format!(
+                "admin_max_connections (--admin-max-connections) is {} without admin_port \
+                 (--admin-port): there is no admin listener, so the bound does nothing",
+                config.admin_max_connections
+            )
+        })
     }
 
     /// The warning for the settings stated beside a controller's address
