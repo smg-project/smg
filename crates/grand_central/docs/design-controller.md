@@ -489,7 +489,7 @@ Four steps, each small:
    Its object takes the old life's place in the registry, with that object's running state, and its record takes a new id.
 
    The status that the store's rule hands on is the old life's for the same worker, and pending for another worker's next life or behind a drain.
-   A next life that starts pending starts its admission anew: ahead of the replacement the standing object's probes are counted anew, and it turns pending unless a drain marks it.
+   A next life that starts pending starts anew: ahead of the replacement and behind it the object's probes are counted anew, and it turns pending unless a drain marks it.
    So a decision reads the next life as ready in one case: under a success threshold of one, where the old life's probe passes between that write and the replacement.
    The rule's status, laid on the object again behind the replacement, ends it.
 2. A standby applies the leader's events to its own worker objects **[built]**.

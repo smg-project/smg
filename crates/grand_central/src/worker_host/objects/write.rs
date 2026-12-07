@@ -63,10 +63,10 @@
 //! and its object is built in it. The object it is laid in the place of
 //! hands it its own status and its probe counts with the running state.
 //! So a next life that starts pending starts its admission anew ahead of
-//! the replacement: the standing object's probes are counted anew, and it
-//! turns pending unless a drain marks it ([`Objects::start_anew`]). The
-//! holder lays the rule's status on the next life once more behind the
-//! replacement, as the store's word.
+//! the replacement and once more behind it: the object's probes are
+//! counted anew, and it turns pending unless a drain marks it
+//! ([`Objects::start_anew`]). The holder lays the rule's status on the
+//! next life once more behind the replacement, as the store's word.
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
 

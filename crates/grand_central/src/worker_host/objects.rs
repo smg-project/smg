@@ -177,11 +177,12 @@ enum OldLife {
     /// It stands until the registry's write lays the row's object in its
     /// place, with its running state. A key's next life is laid so, at a
     /// leader's write and at a follower's event: the requests that still
-    /// run on the address count on, and its breaker stands. One that
-    /// starts pending starts its admission anew first
-    /// ([`Objects::start_anew`]). So is a watcher's snapshot laid: its
-    /// host counts a request on its worker's address by a guard, whatever
-    /// id its controller gives the row.
+    /// run on the address count on, and its breaker stands. So is a
+    /// watcher's snapshot laid: its host counts a request on its worker's
+    /// address by a guard, whatever id its controller gives the row. A
+    /// next life that starts pending starts its admission anew at both
+    /// sides of that write ([`Objects::start_anew`]). A snapshot's lay
+    /// does not.
     HandsOn,
 }
 
@@ -1686,10 +1687,12 @@ impl<G: Generation> Objects<G> {
     ///
     /// The object a next life is laid in the place of hands it its status
     /// with the running state. So a next life that starts pending starts
-    /// its admission anew ahead of the registry's write
-    /// ([`Self::start_anew`]). The writer lays the status the row tells
-    /// behind this put once more ([`Self::copy_status`]), as the store's
-    /// word.
+    /// its admission anew ahead of the registry's write and once more
+    /// behind it ([`Self::start_anew`]). Whether it starts pending is read
+    /// once, off the object as it was built: behind the registry's write
+    /// the object reads the status it was handed. The writer lays the
+    /// status the row tells behind this put once more
+    /// ([`Self::copy_status`]), as the store's word.
     ///
     /// A row holds one object. Where the row's own object stands under
     /// another URL, that one is dropped first too. A cut that names an id
@@ -1714,46 +1717,55 @@ impl<G: Generation> Objects<G> {
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
-        if old == OldLife::HandsOn {
-            self.start_anew(row, &object);
+        // Read once, off the object as built: behind the registry's write
+        // it reads the status it was handed.
+        let anew = old == OldLife::HandsOn
+            && object.status() == ObjectStatus::Pending
+            && self.dials_row(row.facts.reachable_from);
+        if anew {
+            self.start_anew(row);
         }
         self.put_beside(row, object, RowRemainder::of(row), old);
+        if anew {
+            self.start_anew(row);
+        }
     }
 
     /// Start the admission of a key's next life anew on the object that
-    /// stands under its URL, ahead of the put that lays `object`, the next
-    /// life's, in that object's place. The registry's write hands `object`
-    /// the standing one's running state whole, its status and its probe
-    /// counts too. So where `object` was built pending, the status its row
-    /// starts in, the standing object's probes are counted anew and it
-    /// turns pending, under its mutation lock. The replacement the
-    /// registry tells then reads the status its row states, and the next
-    /// life is admitted by probes of its own. The requests that run on
-    /// the address and its breaker stand.
+    /// stands under its row's URL. The put of a next life that starts
+    /// pending runs it twice: ahead of the registry's write, on the object
+    /// the next life is laid in the place of, and behind it, on the next
+    /// life's own. The registry's write hands the next life the standing
+    /// object's running state whole, its status and its probe counts too.
+    /// So the object's probes are counted anew and it turns pending, the
+    /// status the next life's row starts in, under its mutation lock. The
+    /// replacement the registry tells then reads the status its row
+    /// states, and the next life is admitted by probes of its own. The
+    /// requests that run on the address and its breaker stand.
     ///
     /// The store's rule starts another worker's next life pending, and one
     /// behind a drain. The same worker's next life starts in the status
-    /// that stood: where that is not pending nothing is written here, and
-    /// its counts stand, as under a row changed in place.
+    /// that stood: where that is not pending its put writes nothing here,
+    /// and its counts stand, as under a row changed in place. The put
+    /// reads that once, off the object as it was built, and both writes
+    /// follow that one read: behind the registry's write the object reads
+    /// the status it was handed.
     ///
     /// A drain's mark is not written over: the registry's write clears it
     /// where the row does not tell it, with no event. The store's table is
     /// told nothing here: it holds the next life's row already. A row its
-    /// host does not dial lays no object, and nothing is written for it.
+    /// host does not dial lays no object, and its put writes nothing here.
     ///
-    /// The write and the registry's replacement are two holds of the
-    /// standing object's lock, and this write moves no revision. An
+    /// The write ahead and the registry's replacement are two holds of the
+    /// standing object's lock, and that write moves no revision. An
     /// outcome of the old life's probe that lands between the two is
-    /// judged on the standing object: it turns that object ready again
-    /// only under a success threshold of one, since its probes were just
-    /// counted anew. The status copy behind the put ends that. From the
-    /// replacement on, the revision has moved and such an outcome is
-    /// stale.
-    fn start_anew(&self, row: &WorkerRow, object: &Arc<dyn Worker>) {
-        let pending = ObjectStatus::Pending;
-        if object.status() != pending || !self.dials_row(row.facts.reachable_from) {
-            return;
-        }
+    /// judged on the standing object, and the replacement hands on what it
+    /// left: a pass counted, and under a success threshold of one the
+    /// ready status. The write behind the replacement ends both: the next
+    /// life's probes are counted anew there, and it turns pending again.
+    /// From the replacement on, the revision has moved and such an outcome
+    /// is stale: none follows the second write.
+    fn start_anew(&self, row: &WorkerRow) {
         let Some(id) = self.registry.get_id_by_url(&row.facts.key) else {
             return;
         };
@@ -1767,7 +1779,7 @@ impl<G: Generation> Objects<G> {
                 state.total_pending_probes_reset();
             }
             let marked = stands.status() == ObjectStatus::Draining;
-            ((), (!marked).then_some(pending))
+            ((), (!marked).then_some(ObjectStatus::Pending))
         };
         self.registry
             .apply_if_revision(&id, standing.revision(), anew);
