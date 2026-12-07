@@ -373,8 +373,10 @@ fn fault_text(fault: &(dyn Any + Send)) -> String {
 }
 
 /// Runs `pass`, a document's own, with its fault held: a panic of it is a
-/// refusal by name.
-fn holding<T>(pass: impl FnOnce() -> Result<T, SpecRejected>) -> Result<T, SpecRejected> {
+/// refusal by name. A host's check at its file's watch runs under it too.
+pub(super) fn holding<T>(
+    pass: impl FnOnce() -> Result<T, SpecRejected>,
+) -> Result<T, SpecRejected> {
     panic::catch_unwind(AssertUnwindSafe(pass)).unwrap_or_else(|fault| {
         // The text first: a payload's own drop can panic, and it is freed
         // under a catch of its own.

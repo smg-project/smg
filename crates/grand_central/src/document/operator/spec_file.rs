@@ -698,7 +698,12 @@ impl Door for HostDoor {
             return Ok(ApplyOutcome::Unchanged(stood));
         }
         document.generation = stood.saturating_add(1);
-        let checked = (hands.check)(document).map_err(SpecRejected::Refused)?;
+        // The check runs with its fault held, as a controller's door holds
+        // a document's pass: a panic inside it is a refused state, and the
+        // watch looks on.
+        let checked = super::document_manager::holding(|| {
+            (hands.check)(document).map_err(SpecRejected::Refused)
+        })?;
         let Some((document, spec)) = checked.filter(|(_, spec)| spec.digest() != standing) else {
             return Ok(ApplyOutcome::Unchanged(stood));
         };
@@ -757,8 +762,8 @@ impl SpecFileWatch {
     /// A state that is not put in force is one warning and one count of
     /// the engine's refused documents, and the document in force stays: a
     /// file that cannot be read, one over the size bound, one that does not
-    /// read, one `check` refuses, and a file that never stands still. The
-    /// state is read no second time while it stands.
+    /// read, one `check` refuses or panics on, and a file that never stands
+    /// still. The state is read no second time while it stands.
     ///
     /// The first state the watch reads is the file as the host's start read
     /// it, as a rule: where its digest is the standing one's, nothing is
