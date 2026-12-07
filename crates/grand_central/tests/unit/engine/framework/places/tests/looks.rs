@@ -17,7 +17,7 @@ use crate::{
         Scratch,
     },
     policies::random::Random,
-    stages::filters::{Healthy, NotOverloaded},
+    stages::filters::{HasCapacity, Healthy, NotOverloaded},
 };
 
 /// A host's filter that keeps every row and counts the rows it is asked
@@ -169,4 +169,102 @@ fn a_hosts_filter_is_asked_under_a_lifted_veto_for_a_places_own_worker_alone() {
     let pick = steered.pick().expect("a place takes it");
     assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
     assert!(pick.targets.iter().all(|t| [1, 4].contains(&t.position)));
+}
+
+/// A host's hard filter that refuses a worker the request tried: what a
+/// pass of the rule can gain a request by the tried list it sets aside.
+#[derive(Debug)]
+struct Untried;
+
+impl Filter for Untried {
+    fn name(&self) -> &'static str {
+        "untried"
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+        !facts.tried.contains(&row.id)
+    }
+}
+
+/// The health stage and the overload veto ahead of a host's hard filters.
+fn behind_stock(own: Vec<Box<dyn Filter>>) -> Engine {
+    let mut filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(NotOverloaded)];
+    filters.extend(own);
+    engine_of(filters)
+}
+
+/// Whether `decision` is a shed at the stage `stage`.
+fn shed_at(decision: &Decision, stage: &str) -> bool {
+    matches!(decision, Decision::Shed(shed) if shed.emptied_by == stage)
+}
+
+/// What sets a veto on a row, or leaves it as it reads.
+type Veto = fn(&mut Candidate);
+
+/// The liveness veto is lifted for a doubted worker at a place and for no
+/// other, whichever way the doubt is said: a row's own bit, or the host's
+/// mask. For a doubt at no place a host's hard filter that answers by the
+/// lift is asked under none, and the request is shed where that filter
+/// emptied its places.
+#[test]
+fn a_doubt_at_no_place_asks_a_hosts_filter_under_no_lift() {
+    let engine = behind_stock(vec![Box::new(Lifted)]);
+    let mut scratch = Scratch::new();
+    // The row's own bit.
+    let mut rows = pool(8);
+    rows[6].health.stalled = true;
+    let cx = stating(&[1, 4]);
+    let by_bit = engine.decide(&facts(1), &of(&rows), &rows, &cx, &mut scratch);
+    assert!(shed_at(&by_bit, "lifted"), "{by_bit:?}");
+    // The host's mask.
+    let rows = pool(8);
+    let masked = Constraints {
+        stalled: &[6],
+        ..stating(&[1, 4])
+    };
+    let by_mask = engine.decide(&facts(1), &of(&rows), &rows, &masked, &mut scratch);
+    assert!(shed_at(&by_mask, "lifted"), "{by_mask:?}");
+}
+
+/// Each pass of the rule sets the request's tried list aside, so a host's
+/// hard filter that refuses a tried worker keeps one there. The pass opens
+/// for a place's own worker alone: a request that tried both its places is
+/// shed at that filter, whichever veto a worker at no place carries.
+#[test]
+fn a_veto_at_no_place_sets_no_tried_list_aside() {
+    let engine = behind_stock(vec![Box::new(Untried)]);
+    let vetoes: [(&str, Veto); 3] = [
+        ("none", |_| {}),
+        ("over its thresholds", |row| row.health.overloaded = true),
+        ("doubted", |row| row.health.stalled = true),
+    ];
+    for (veto, set) in vetoes {
+        let mut rows = pool(8);
+        set(&mut rows[6]);
+        let gone = [rows[1].id, rows[4].id];
+        let request = RequestFacts {
+            attempt: 1,
+            tried: &gone,
+            ..facts(1)
+        };
+        let (cx, mut scratch) = (stating(&[1, 4]), Scratch::new());
+        let decision = engine.decide(&request, &of(&rows), &rows, &cx, &mut scratch);
+        assert!(shed_at(&decision, "untried"), "{veto}: {decision:?}");
+    }
+}
+
+/// A shed names the stage that refused the places in the request's own
+/// pass. A pass of the rule opened for a worker at no place would name a
+/// later one here: the host's filter keeps the places under the lift, and a
+/// stock hard filter behind it refuses them in every pass.
+#[test]
+fn a_shed_names_the_stage_that_refused_the_places() {
+    let engine = behind_stock(vec![Box::new(Lifted), Box::new(HasCapacity)]);
+    let mut rows = pool(8);
+    rows[6].health.overloaded = true;
+    rows[1].has_capacity = false;
+    rows[4].has_capacity = false;
+    let (cx, mut scratch) = (stating(&[1, 4]), Scratch::new());
+    let decision = engine.decide(&facts(1), &of(&rows), &rows, &cx, &mut scratch);
+    assert!(shed_at(&decision, "lifted"), "{decision:?}");
 }
