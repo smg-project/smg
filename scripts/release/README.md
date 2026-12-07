@@ -123,6 +123,9 @@ The workflow checks out the release tag, verifies its package version, and
 publishes the amd64 and arm64 gateway image under that version on Docker Hub
 and GHCR.
 
+For v1.15.0, the merge of #10746 into `main` by `slin1237` dispatches this
+command once. Check that release run before starting another publication.
+
 ## The gate
 
 A candidate or a final is tagged when, on the branch head:
