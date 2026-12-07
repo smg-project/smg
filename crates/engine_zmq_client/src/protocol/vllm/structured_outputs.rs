@@ -359,43 +359,34 @@ enum Places {
     /// Every object value and every object of an array value, as vLLM's
     /// check recurses.
     Every,
-    /// A schema object: only the values that hold schemas, so the literal
-    /// values of `const`, `enum`, `default` and `examples` are never read as
-    /// schemas.
+    /// A schema object: only the values the converter compiles as schemas
+    /// ([`SCHEMA_KEYWORDS`]), so the literal values of `const`, `enum`,
+    /// `default` and `examples` are never read as schemas.
     Schemas,
     /// An object that maps names to schemas (`properties` and its kin): a
     /// name here is no keyword, and every value is a schema.
     Names,
 }
 
-/// The keywords whose value is a schema or an array of schemas.
-const SCHEMA_KEYWORDS: [&str; 15] = [
-    "additionalItems",
+/// The keywords whose value xgrammar's converter compiles as a schema or an
+/// array of schemas (`items` in its object form alone). It never reads `not`,
+/// `if`, `then`, `else` or `contains`, refuses `additionalItems` and
+/// `propertyNames` with another error, and reads a definition only through a
+/// reference: a pair there is left to the engine.
+const SCHEMA_KEYWORDS: [&str; 8] = [
     "additionalProperties",
     "allOf",
     "anyOf",
-    "contains",
-    "else",
-    "if",
     "items",
-    "not",
     "oneOf",
     "prefixItems",
-    "propertyNames",
-    "then",
     "unevaluatedItems",
     "unevaluatedProperties",
 ];
 
-/// The keywords whose value maps names to schemas.
-const NAMED_SCHEMA_KEYWORDS: [&str; 6] = [
-    "$defs",
-    "definitions",
-    "dependencies",
-    "dependentSchemas",
-    "patternProperties",
-    "properties",
-];
+/// The keywords whose value maps names to schemas the converter compiles
+/// (`dependencies` and `dependentSchemas` it never reads).
+const NAMED_SCHEMA_KEYWORDS: [&str; 2] = ["patternProperties", "properties"];
 
 impl Places {
     /// Where the value under `key` of an object read at `self` stands, or
@@ -442,6 +433,8 @@ fn unsupported_in(
                 }
                 pointer.truncate(len);
             }
+            // The converter refuses `items` in its array form with another error.
+            Value::Array(_) if places == Places::Schemas && key == "items" => {}
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     if !item.is_object() {
@@ -565,17 +558,20 @@ fn conflicting_bounds_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'st
 /// inclusive one where two meet) against the weakest of its `upper` ones (the
 /// largest, likewise), each key given with whether it is exclusive, named
 /// with their values where no value is left between them: a lower bound above
-/// the upper one; without `whole`, at it, where one of the two is exclusive;
-/// with `whole`, no whole number between two bounds that are whole numbers. A
-/// bound that is not a number (an older schema's boolean `exclusiveMinimum`)
-/// is not one; bounds that meet and are both inclusive leave their value. The
-/// bounds are compared as they stand and written out on a hit alone.
+/// the upper one, or at it where one of the two is exclusive. A bound that is
+/// not a number (an older schema's boolean `exclusiveMinimum`) is not one;
+/// bounds that meet and are both inclusive leave their value. The bounds are
+/// read as doubles, as xgrammar's converter reads a number's; with `whole` (an
+/// integer schema) they go to [`no_integer_between`].
 fn no_value_between(
     obj: &serde_json::Map<String, Value>,
     lower: &[(&'static str, bool)],
     upper: &[(&'static str, bool)],
     whole: bool,
 ) -> Option<Cow<'static, str>> {
+    if whole {
+        return no_integer_between(obj, lower, upper);
+    }
     let bound = |&(key, exclusive): &(&'static str, bool)| {
         let value = obj.get(key)?;
         Some((key, value.as_f64()?, exclusive, value))
@@ -591,18 +587,48 @@ fn no_value_between(
     if low > high {
         return Some(format!("{low_key} {low_value} above {high_key} {high_value}").into());
     }
-    // An integer bound that is not a whole number counts only above the other.
-    let none_left = if whole {
-        let first = if low_exclusive { low + 1.0 } else { low };
-        let last = if high_exclusive { high - 1.0 } else { high };
-        low.fract() == 0.0 && high.fract() == 0.0 && first > last
-    } else {
-        low == high && (low_exclusive || high_exclusive)
+    if low == high && (low_exclusive || high_exclusive) {
+        return Some(format!("{low_key} {low_value} at or above {high_key} {high_value}").into());
+    }
+    None
+}
+
+/// [`no_value_between`] for an integer schema, whose bounds the converter
+/// reads exactly: compared as integers, named where no whole number is left
+/// between them. A bound that is a number but no whole one the converter
+/// refuses with another error, so such a pair is left to the engine.
+fn no_integer_between(
+    obj: &serde_json::Map<String, Value>,
+    lower: &[(&'static str, bool)],
+    upper: &[(&'static str, bool)],
+) -> Option<Cow<'static, str>> {
+    let whole = |keys: &[(&'static str, bool)]| {
+        keys.iter()
+            .filter_map(|&(key, exclusive)| {
+                let value = obj.get(key).filter(|value| value.is_number())?;
+                Some((key, value, exclusive))
+            })
+            .map(|(key, value, exclusive)| {
+                let exact = value
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| value.as_u64().map(i128::from))?;
+                Some((key, exact, exclusive, value))
+            })
+            .collect::<Option<Vec<_>>>()
     };
-    if !none_left {
+    let (low_key, low, low_exclusive, low_value) = whole(lower)?
+        .into_iter()
+        .min_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)))?;
+    let (high_key, high, high_exclusive, high_value) = whole(upper)?
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)))?;
+    if low + i128::from(low_exclusive) <= high - i128::from(high_exclusive) {
         return None;
     }
-    Some(if low == high {
+    Some(if low > high {
+        format!("{low_key} {low_value} above {high_key} {high_value}").into()
+    } else if low == high {
         format!("{low_key} {low_value} at or above {high_key} {high_value}").into()
     } else {
         format!("{low_key} {low_value} and {high_key} {high_value} leave no integer").into()
@@ -1003,11 +1029,12 @@ mod tests {
         );
     }
 
-    /// The bounds rule reads the places that hold schemas alone: a literal
-    /// under `const`, `enum`, `default` or `examples` (or under a key no schema
-    /// reads) that looks like a schema with a pair is served, a schema under a
-    /// name that spells one of those keywords is still read, and the keyword
-    /// rule keeps the walk of vLLM's check through every value.
+    /// The bounds rule reads the places the converter compiles alone: a pair
+    /// in a literal under `const`, `enum`, `default` or `examples` (or under a
+    /// key no schema reads), in a place the converter never reads or refuses
+    /// with another error, or in a definition is served; a schema under a name
+    /// that spells one of those keywords is still read, and the keyword rule
+    /// keeps the walk of vLLM's check through every value.
     #[test]
     fn the_bounds_rule_reads_the_places_that_hold_schemas_alone() {
         let pair = r#"{"type":"integer","minimum":10,"maximum":2}"#;
@@ -1017,6 +1044,14 @@ mod tests {
             format!(r#"{{"type":"object","default":{pair}}}"#),
             format!(r#"{{"type":"object","examples":[{pair}]}}"#),
             format!(r#"{{"type":"object","x-note":{pair}}}"#),
+            format!(r#"{{"not":{pair}}}"#),
+            format!(r#"{{"if":{pair},"then":{pair},"else":{pair}}}"#),
+            format!(r#"{{"contains":{pair}}}"#),
+            format!(r#"{{"dependencies":{{"a":{pair}}},"dependentSchemas":{{"b":{pair}}}}}"#),
+            format!(r#"{{"$defs":{{"a":{pair}}},"definitions":{{"b":{pair}}}}}"#),
+            format!(r#"{{"type":"object","propertyNames":{pair}}}"#),
+            format!(r#"{{"type":"array","items":[{{"type":"string"}}],"additionalItems":{pair}}}"#),
+            format!(r#"{{"type":"array","items":[{{"type":"string"}},{pair}]}}"#),
         ] {
             assert_eq!(xgrammar_refusal_in_text(&schema, false), None, "{schema}");
         }
@@ -1025,13 +1060,10 @@ mod tests {
                 format!(r#"{{"type":"object","properties":{{"const":{pair}}}}}"#),
                 "/properties/const",
             ),
+            (format!(r#"{{"type":"array","items":{pair}}}"#), "/items"),
             (
-                format!(r#"{{"$defs":{{"default":{pair}}}}}"#),
-                "/$defs/default",
-            ),
-            (
-                format!(r#"{{"type":"array","items":[{{"type":"string"}},{pair}]}}"#),
-                "/items/1",
+                format!(r#"{{"anyOf":[{{"type":"string"}},{pair}]}}"#),
+                "/anyOf/1",
             ),
         ] {
             let Some(XgrammarRefusal::ConflictingBounds(found)) =
@@ -1080,6 +1112,19 @@ mod tests {
                 r#"{"type":"integer","exclusiveMinimum":5,"maximum":5}"#,
                 "exclusiveMinimum 5 at or above maximum 5",
             ),
+            // Integer bounds are compared exactly, a number's as doubles.
+            (
+                r#"{"type":"integer","minimum":9007199254740993,"maximum":9007199254740992}"#,
+                "minimum 9007199254740993 above maximum 9007199254740992",
+            ),
+            (
+                r#"{"type":"integer","exclusiveMinimum":9007199254740992,"exclusiveMaximum":9007199254740993}"#,
+                "exclusiveMinimum 9007199254740992 and exclusiveMaximum 9007199254740993 leave no integer",
+            ),
+            (
+                r#"{"type":"number","minimum":9007199254740992,"exclusiveMaximum":9007199254740993}"#,
+                "minimum 9007199254740992 at or above exclusiveMaximum 9007199254740993",
+            ),
         ] {
             let Some(XgrammarRefusal::ConflictingBounds(found)) =
                 xgrammar_refusal_in_text(schema, false)
@@ -1096,6 +1141,9 @@ mod tests {
             r#"{"type":"integer","minimum":5,"exclusiveMinimum":5,"maximum":5}"#,
             r#"{"type":"integer","minimum":5,"maximum":5,"exclusiveMaximum":5}"#,
             r#"{"type":"integer","minimum":5.5,"exclusiveMaximum":5.5}"#,
+            r#"{"type":"integer","minimum":2.5,"maximum":1}"#,
+            r#"{"type":"integer","minimum":9007199254740992,"exclusiveMaximum":9007199254740993}"#,
+            r#"{"type":"integer","minimum":9007199254740993,"maximum":9007199254740993}"#,
         ] {
             assert_eq!(xgrammar_refusal_in_text(schema, false), None, "{schema}");
         }

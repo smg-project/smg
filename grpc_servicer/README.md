@@ -842,7 +842,8 @@ xgrammar is the backend, whether the schema is a `response_format`'s or inside
 a forced tool call's structural tag; bounds that leave no value (a `minimum`
 above its `maximum`, or at it where one of the two is exclusive, an integer
 range with no whole number in it, `minItems` above `maxItems`; read where
-schemas stand, not inside a `const`, `enum`, `default` or `examples` value)
+the converter compiles a schema, not inside a `const`, `enum`, `default` or
+`examples` value, a place it never reads or a definition)
 wherever xgrammar is the backend, in either place, as its converter throws on
 them at compile; every kind
 of constraint on an engine with
