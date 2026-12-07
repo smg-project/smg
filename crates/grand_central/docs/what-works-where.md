@@ -15,7 +15,7 @@ A *controller* is Grand Central's standalone service: the `smg-grand-central` pr
 | Controller | The standalone `smg-grand-central` program. A preview in this release. |
 | Library | A Rust program that links the crate, built with its `in-process` Cargo feature. |
 
-The two controller programs are *remote mode*.
+A gateway under a controller runs in *remote mode*, and the controller is the program that it asks.
 Remote mode is a preview in this release.
 It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
 This page's two controller columns and [What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) list the limits.
