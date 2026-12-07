@@ -969,7 +969,7 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) {
-        let entries = *room.entries();
+        let entries = room.entries();
         if TURN && entries.chooses() {
             return Self::fits_ahead(tickets, turned, (order, waiting), room, now);
         }
@@ -977,8 +977,18 @@ impl File {
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
-                let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
-                let first = order.range(run).next().copied();
+                // The order stands the higher band first, so its first
+                // ticket answers for an entry whose bands hold it, and for
+                // one whose bands all lie over it: no ticket of that entry
+                // waits. Only under a higher band's ticket is the entry's
+                // run of the order searched.
+                let first = match order.first().copied() {
+                    Some((Reverse(band), _)) if band > highest => {
+                        let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
+                        order.range(run).next().copied()
+                    }
+                    first => first.filter(|&(Reverse(band), _)| band >= lowest),
+                };
                 let Some((band, id)) = first else {
                     return false;
                 };
@@ -1029,15 +1039,16 @@ impl File {
         let Some(held) = self.held.get_mut(asked.admission) else {
             return (Held::of_entry(None, asked.band, entries), false, None);
         };
-        if lent == self.under {
-            if let Some(order) = held.orders.get_mut(asked.model) {
-                let waiting = (order, &mut held.waiting);
+        // One lookup of the order serves the pass and the read behind it.
+        let mut first = None;
+        if let Some(order) = held.orders.get_mut(asked.model) {
+            if lent == self.under {
+                let waiting = (&mut *order, &mut held.waiting);
                 Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
             }
+            first = order.first().copied();
         }
         let full = held.waiting >= u32::from(cap);
-        let order = held.orders.get_mut(asked.model);
-        let first = order.and_then(|order| order.first().copied());
         (
             Held::of_entry(Some(&*held), asked.band, entries),
             full,

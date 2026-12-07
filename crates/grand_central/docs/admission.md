@@ -1475,11 +1475,12 @@ Log lines come at an edge, and none at a request:
   Those cells read 3.1 more and 13.8 fewer: the C library's compare counts by its operands' addresses.
 
 - **Ageing, as built.**
-  Under an entry that ages a ticket's turn pays 1,103 instructions more, with no ticket starved: 37,677.8 against 36,574.9.
-  Its issue reads level, at 4,085.7, and no cell counts a starved turn.
+  Under an entry that ages a ticket's turn pays 648.9 instructions more, with no ticket starved: 35,108.1 against 34,459.2.
+  Its issue reads level, at 4,109.8, and no cell counts a starved turn.
 
-- **A spec whose entries do not age pays one test at each such place**: 3.0 instructions more across a turn with no entry, and 5.8 with one.
-  A ticket's issue reads 1.0 to 1.7 fewer, an open gate 1.0 fewer, and main's six cells level.
+- **A spec whose entries do not age pays on a held request's road alone**: 35.0 instructions more across a turn with no entry, and 36.2 with one.
+  A ticket's issue reads 21.0 more, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
+  An open gate and main's six cells read level.
 
 - **`first-fit`, as built.**
   A look reads 115 instructions.
