@@ -66,7 +66,11 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
 /// modality and URL whatever its length, with its per-item hints when it
 /// carries some ([`media_id`]): a reference can carry a credential, and a
 /// record file keeps what this returns. A reference without hints folds as
-/// it did before hints existed.
+/// it did before hints existed. A constraint started at the first token
+/// (where the request has a constraint, as the engine reads it) and the chat
+/// template's kwargs (the value they parse to, so their spelling moves no
+/// key; text that does not parse as itself) are part of it only where the
+/// request sets them, so a request that sets neither keeps its key.
 pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
     use vllm::sampling_params::Constraint;
     let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
@@ -112,7 +116,7 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
             .collect(),
         score_ids: &[],
     };
-    shaping.join(json!({
+    let mut asked = shaping.join(json!({
         "stream": request.stream,
         "max_new_tokens": params.max_tokens,
         "n": params.n,
@@ -136,7 +140,19 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
             Constraint::JsonObject(v) => constraint("json_object", *v),
             Constraint::Choice(v) => constraint("choice", v.choices.clone()),
         }),
-    }))
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if params.grammar_from_first_token && params.constraint.is_some() {
+            fields.insert("grammar_from_first_token".to_string(), json!(true));
+        }
+        if let Some(kwargs) = &request.chat_template_kwargs_json {
+            match serde_json::from_str::<Value>(kwargs) {
+                Ok(parsed) => fields.insert("chat_template_kwargs".to_string(), parsed),
+                Err(_) => fields.insert("chat_template_kwargs_json".to_string(), json!(kwargs)),
+            };
+        }
+    }
+    asked
 }
 
 pub(super) type Server = VllmEngineServer<MockScheduler>;
@@ -2068,6 +2084,52 @@ mod tests {
             Value::String(legacy),
             "a plain reference folds as before hints existed"
         );
+    }
+
+    /// A constraint started at the first token and the chat template's
+    /// kwargs are part of what a request asks: each keys apart from the
+    /// request that sets neither, the start only where the request has a
+    /// constraint and the kwargs whatever their spelling; that request states
+    /// neither, as a line recorded before they were read does.
+    #[test]
+    fn a_first_token_grammar_and_template_kwargs_key_apart() {
+        let first_token = |mut req: vllm::GenerateRequest| {
+            if let Some(params) = req.sampling_params.as_mut() {
+                params.grammar_from_first_token = true;
+            }
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(vllm::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&first_token(plain.clone())),
+            asked(&plain),
+            "a first-token grammar keys apart"
+        );
+        // With no constraint the start leaves the answer alone.
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(asked(&first_token(free.clone())), asked(&free));
+        let kwargs = |text: &str| {
+            let mut req = plain.clone();
+            req.chat_template_kwargs_json = Some(text.to_string());
+            asked(&req)
+        };
+        let enabled = kwargs(r#"{"thinking_mode":"enabled"}"#);
+        assert_ne!(enabled, asked(&plain), "template kwargs key apart");
+        assert_eq!(enabled, kwargs(r#"{ "thinking_mode": "enabled" }"#));
+        assert_ne!(enabled, kwargs(r#"{"thinking_mode":"disabled"}"#));
+        // Text that does not parse keys as itself, apart from no kwargs.
+        assert_ne!(kwargs(""), asked(&plain));
+        let neither = asked(&plain);
+        for name in [
+            "grammar_from_first_token",
+            "chat_template_kwargs",
+            "chat_template_kwargs_json",
+        ] {
+            assert!(neither.get(name).is_none(), "{name}: {neither}");
+        }
     }
 
     /// An encode worker's completion counts each media reference under its

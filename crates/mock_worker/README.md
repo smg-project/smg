@@ -912,8 +912,11 @@ what the engine says; the file replays later with no engine behind it.
   the logprobs, the constraint and the media, and where the request states
   one, a further field that shapes the answer: `min_p`, the frequency,
   presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
-  `no_stop_trim`, `logit_bias` and the token ids it asks a score for. A
-  request that states none of these keeps the key it has on every wire. The
+  `no_stop_trim`, `logit_bias` and the token ids it asks a score for, and on
+  the vLLM wire `grammar_from_first_token` (with a constraint) and
+  `chat_template_kwargs_json` (the value it parses to, so its spelling moves
+  no key), on the SGLang wire `require_reasoning`. A request that states
+  none of these keeps the key it has on every wire. The
   lines of one key are served in turn, in file order, and from the first
   again; a frame carries the tokens of the recorded cut, and the completion
   the count the line states. On another wire than the line's
@@ -973,10 +976,11 @@ what the engine says; the file replays later with no engine behind it.
   in turn; so do requests that differ only in the special-token settings
   (the wires state them differently for one client request) or in a field
   that stands in no key: `logprob_start_len` and `custom_params` (two wires
-  carry them), the adapter `lora_id` and `require_reasoning` (one wire
-  carries them), and every other field one wire alone carries. A media
-  item that states neither a hash nor a reference is one constant in the
-  key on the vLLM and TokenSpeed wires. A media item is keyed as its wire
+  carry them), the adapter `lora_id` (one wire carries it), and every other
+  field one wire alone carries but the three the key sentence above names:
+  a request that sets one of those replays on the wire that recorded it.
+  A media item that states neither a hash nor a reference is one constant
+  in the key on the vLLM and TokenSpeed wires. A media item is keyed as its wire
   names it (a reference, a hash),
   so a request with media replays on the wire that recorded it; another
   wire finds its line only where it names every item by the same text.
