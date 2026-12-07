@@ -1502,12 +1502,27 @@ fn tell_reached(
     url: &str,
     role: Role,
     model: &str,
+    stated: (WireModes, Reachability),
+) {
+    tell_life(store, holder, url, role, model, stated, 1);
+}
+
+/// [`tell_reached`] for the worker's life `life`. A row's id is its key
+/// and its life, so a later life of one address stands under another id,
+/// as a registration door of a later term numbers it.
+fn tell_life(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
     (wire_modes, reachable_from): (WireModes, Reachability),
+    life: u64,
 ) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
-        incarnation: 1,
+        incarnation: life,
         role,
         models: vec![model.to_owned()],
         dp_size: 1,
@@ -2133,6 +2148,108 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
             assert_eq!(running.await, StatusCode::OK);
             let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
             leases_the_controller_holds(control, "the lease's end", none).await;
+            stop.send(()).expect("the second controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, under_it);
+        served.expect("the second controller stops clean");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the first controller stops clean");
+}
+
+/// A request in flight keeps its count on its worker through the list of a
+/// controller that starts anew. A gateway counts a request on its worker's
+/// object, by a guard, from the request's placing to its end. The first
+/// controller stops while the request's worker holds its answer. A second
+/// one, started over the same lease file, is told the worker under its
+/// next life, as a registration door of a later term numbers it
+/// ([`tell_life`]): the worker's address stands under another id there.
+/// The gateway's watch takes that run's list and lays the new row's object
+/// in the standing one's place.
+///
+/// The object that then stands for the worker's address is another one,
+/// and it still reads the request in flight. The worker then answers: the
+/// request ends in its answer, and both objects read no request.
+#[tokio::test]
+async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_anew() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
+    std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
+    let first = replica_over(&lease, &spec).await;
+    let addresses = first.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = first.readiness();
+    let (store, holder) = (first.store(), first.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = first.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, taken, let_go) = holding_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (front, behind) = front_address(address).await;
+        let app = gateway_following(front, &url).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let standing = || {
+            let followed = app.worker_registry.get_by_url(&url);
+            followed.expect("the followed worker")
+        };
+
+        // A request runs: its worker holds its answer, and the gateway's
+        // object of that worker counts it.
+        let mut running = Box::pin(generate(&router));
+        let at_its_worker = until("the request at its worker", || {
+            taken.load(Ordering::SeqCst) == 1
+        });
+        let Either::Right(_) = select(running.as_mut(), Box::pin(at_its_worker)).await else {
+            panic!("the worker holds its answer");
+        };
+        let before = standing();
+        assert_eq!(before.load(), 1, "the request the guard counts");
+
+        // The first controller stops, and nobody stands behind the
+        // gateway's address.
+        stop.send(()).expect("the first controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+
+        // The second controller takes the lease. It is told the worker
+        // under its next life, and then stands behind the gateway's
+        // address.
+        let second = replica_over(&lease, &spec).await;
+        let addresses = second.addresses();
+        let address = addresses
+            .of(Scope::Gateway)
+            .expect("the gateway scope is mounted");
+        let mut readiness = second.readiness();
+        let (store, holder) = (second.store(), second.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = second.serve(async {
+            let _ = stopped.await;
+        });
+        let under_it = async {
+            let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
+            assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
+            let stated = (WireModes::default(), Reachability::Any);
+            tell_life(&store, &holder, &url, Role::Single, MODEL, stated, 2);
+            behind.send_replace(address);
+            until("the session with the new run", || link(&app).stands()).await;
+
+            // The gateway's watch lays the new run's row: another object
+            // stands for the worker's address, and it reads the request.
+            let laid = || !Arc::ptr_eq(&standing(), &before);
+            until("the new run's row of the worker", laid).await;
+            let after = standing();
+            assert_eq!(after.load(), 1, "the request in flight");
+
+            // The worker answers: the request ends, and so does its count.
+            let_go.notify_one();
+            assert_eq!(running.await, StatusCode::OK);
+            until("the request's end on its worker", || after.load() == 0).await;
+            assert_eq!(before.load(), 0, "the object that left reads none");
             stop.send(()).expect("the second controller still serves");
         };
         let (served, ()) = tokio::join!(served, under_it);
