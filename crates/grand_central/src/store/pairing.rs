@@ -1,4 +1,4 @@
-//! The pair classes (design 4.1 and 5.1): which decodes a prefill may hand
+//! The pair classes (design 4.1 and 5.3): which decodes a prefill may hand
 //! its KV blocks to, derived by whoever holds the worker objects of a
 //! model's two lists, and read by every pair decision as a class on its
 //! rows and a table of classes.

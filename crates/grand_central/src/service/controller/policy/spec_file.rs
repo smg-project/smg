@@ -1,4 +1,4 @@
-//! The policy spec's file source (design 4.6): the document is a file, read
+//! The policy spec's file source (design 10.1): the document is a file, read
 //! at the start and watched from then on.
 //!
 //! The start reads the file as it stands, through every link on its path (a

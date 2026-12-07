@@ -1,4 +1,4 @@
-//! The stages a build knows by name (design 4.5): the stock build's
+//! The stages a build knows by name (design 3.5): the stock build's
 //! filters, scorers and pickers, and the ones a host adds in code. A
 //! document names a stage; the validator resolves every name here, once,
 //! when the document becomes an engine. No decision reads the catalog.

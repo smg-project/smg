@@ -19,8 +19,8 @@ use crate::{engine::view, store::GatewayId};
 
 /// The newest protocol version this build speaks: the top of the range its
 /// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
-/// picks (design 5.2). A change a peer must know its controller reads
-/// raises it, and every other additive change within the package keeps
+/// picks (the contract's header). A change a peer must know its controller
+/// reads raises it, and every other additive change within the package keeps
 /// it. The rule binds from the first shipped release that carries the
 /// contract, as the contract's header says. Version 2 is the first whose
 /// frames state a request's hard demands (`DecideRequest.demands`).
