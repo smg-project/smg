@@ -4387,10 +4387,11 @@ fn continues_final_assistant_message(
     params.continue_final_message && final_message_is_assistant(messages)
 }
 
-/// DeepSeek V4.1 chat-template shim. Order: attach tools to the first system
-/// message (the engine's rule) -> resolve `reasoning_effort` -> resolve the
-/// thinking mode -> `drop_thinking` -> stamp `wo_eos` on a trailing assistant
-/// message when `continue_final_message` asks -> encode.
+/// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
+/// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
+/// trailing assistant message when `continue_final_message` asks -> encode,
+/// the encoder rendering the request's tools on the first system message (the
+/// engine's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -4443,7 +4444,8 @@ fn apply_deepseek_v41(
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // ride on the system message the wrapper step attaches them to.
+    // go to the encoder as they stand, and it renders them on the first
+    // system message.
     let mut msgs: Vec<serde_json::Value> = messages.to_vec();
 
     let effort_kwarg = params

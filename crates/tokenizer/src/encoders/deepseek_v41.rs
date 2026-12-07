@@ -1274,11 +1274,10 @@ mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator and the shim's
-            // `inject_tools_into_first_system_message` apply it: the request's
-            // tools land on the first system message wherever it sits; without
-            // one, an empty system message is inserted up front and carries
-            // them.
+            // Rule D4, as the generator and `render_messages` apply it: the
+            // request's tools land on the first system message wherever it
+            // sits; without one, an empty system message is inserted up front
+            // and carries them.
             if let Some(tools) = case.get("tools").filter(|t| !t.is_null()) {
                 let system_index = messages.iter().position(|m| m["role"] == json!("system"));
                 let index = system_index.unwrap_or_else(|| {
