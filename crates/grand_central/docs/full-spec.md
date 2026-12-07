@@ -1,0 +1,368 @@
+# The full policy spec in one file
+
+This page shows every field of a policy spec at once, as one annotated file cut into sections.
+Each field stands with its default, and a comment says what the field is for.
+The file is a shape to read, not a spec to run: where a field takes one of several values, its comment lists them.
+
+[Spec field reference](spec-field-reference.md) has each field's type and bounds.
+[The policy spec](policy-spec.md) has each field's rules, and [Write a policy spec](write-a-spec.md) builds a first file step by step.
+
+## How to read the file
+
+- A value shown beside a field is that field's default.
+- A field with no value is unset by default.
+- `# required` marks a field that has no default, and the value beside it is an example.
+- A name marked `example` is the operator's own choice.
+- `a | b` in a comment lists the values that a field takes.
+- A block such as `sessions` is unset by default, and the values inside it are what the block reads once it is written.
+
+## The twelve keys
+
+A spec has twelve top-level keys, in four groups.
+
+| Group | Keys | What they state |
+|---|---|---|
+| Routing | `profiles`, `plans`, `bindings` | How a worker is picked, and which requests use which profile. |
+| Limits and queues | `admissions`, `tenants` | Rate limits, load limits and the queue of held requests. |
+| What a stage may read | `view`, `index`, `signals`, `plugins` | Headers, labels, the prefix index, report values and plugins. |
+| Bookkeeping | `apiVersion`, `generation`, `explain` | The format's version, the spec's number and the sampling for explain. |
+
+A request takes the first binding that matches it.
+That binding names the profiles that pick the request's workers.
+It may also name one admission, which holds the rate limits, the load limits and the queue.
+
+The sections below follow the order of the file.
+
+## 1. `apiVersion` and `generation`
+
+```text
+apiVersion: smg.policy/v1          # required; exactly this string
+generation: 0                      # the spec's own number; 0 or above
+```
+
+The operator writes `generation`, or the `ApplyPolicySpec` call that stored the spec does.
+
+## 2. `view`: what every decision may read
+
+```text
+view:
+  headers: []                      # request headers a stage may read; at most 256, lower case
+  block_size:                      # token block size for prefix hashes; unset = the host's own
+  boundaries: []                   # token positions the hash index and the prefix ring key on
+  max_block_hashes: 256            # prefix block hashes a request carries; 1 to 8190
+  max_report_age_ms:               # an older load report counts as missing; unset = no limit
+  labels: []                       # worker labels a stage may read; at most 64; key or key=value
+  zones: []                        # zones a stage may tell apart; at most 256
+  runtimes: []                     # runtime families a stage may tell apart; at most 64
+```
+
+Credential headers are refused in `headers`.
+The key `runtimes` was first named `engines`, and that name is still read for one release.
+
+## 3. `index`: the prefix index of each model
+
+```text
+index:
+  "*":                             # a model pattern: an exact id, prefix*, *suffix or *
+    kind: tree                     # tree | hash
+    ttl_s: 180                     # under hash: seconds a placement lives in a map a host lends
+    max_size: 67108864             # a tree's size bound, summed over its workers
+    sweep_s: 120                   # seconds between sweeps
+```
+
+The kind `tree` keeps radix trees over the prefixes seen.
+The kind `hash` keeps the record of sent prefixes, keyed at `view.boundaries`.
+
+## 4. `signals`: named values from worker reports
+
+```text
+signals:                           # at most 64
+  kv_tokens_used:                  # example name
+    unit: tokens                   # required; a report must give this unit
+    max_age_ms:                    # an older value reads as no value; unset = no age limit
+    across_ranks: sum              # sum | max | min | mean, for a report of several ranks
+```
+
+A stage reads a signal as `signal.<name>`.
+
+## 5. `plugins`
+
+```text
+plugins:
+  my_scorer:                       # example name; a plugin loaded under this name
+    failure: open                  # open | closed; closed is refused for a scorer
+```
+
+The field `failure` says what the plugin's stage does when the plugin cannot answer.
+
+## 6. `profiles`: how one worker is picked
+
+A profile runs its filters in order, scores the workers that are left, and picks one.
+
+```text
+profiles:                          # required; 1 to 65535 profiles
+  default:                         # example name
+    filter:                        # the filters, in order; default []
+      - healthy                    # a filter by its name
+      - not-overloaded
+      - has-room:                  # the one filter that takes a rule
+          used:                    # required; each value times its coefficient, added up
+            load.running: 1
+          capacity: 8              # required; a number above 0, or signal.<name>
+          headroom: 0              # the share of the capacity kept free; 0 to under 1
+    score:                         # the scorers; default []
+      - least-load:                # a scorer with its weight and settings
+          weight: 3
+      - prefix-affinity            # a scorer by its name alone; weight 1
+    pick: best                     # required; one picker
+    sent_ttl_ms:                   # how long a send counts; unset = sends do not expire by age
+    sent_report_delay_ms:          # how long after a send a report must be sampled to end it; unset
+```
+
+### The names a profile can use
+
+| Stage kind | Names |
+|---|---|
+| Filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
+| Scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, or a plugin's name |
+| Picker | `best`, `best-with-temperature`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual` |
+
+[Stages](stages.md) says what each one does.
+
+### The value names of `used`
+
+The map `used` of `has-room` and of a load limit takes these value names, or `signal.<name>`.
+
+```text
+candidate.in_flight
+load.active_kv_permille
+load.kv_usage_permille
+load.queued
+load.resident_tokens
+load.running
+load.waiting_uncached_tokens
+request.max_output_tokens
+request.prompt_tokens
+sent.requests
+sent.tokens
+```
+
+### Scorer and picker settings
+
+Every scorer takes `weight`, a number above 0 that is `1` by default.
+The scorers `least-requests`, `fewest-sessions` and `session-affinity` have no other setting.
+The other scorers and two pickers have the settings below, each written as the field reference writes it.
+
+| Stage | Setting | Default | What it is |
+|---|---|---|---|
+| `least-load` | `kv_pressure_weight` | `0.15` | The weight of the penalty that grows as active KV usage nears full. |
+| `least-load` | `mean_prefill_tokens` | `1024` | The token work assumed for a request whose count is unknown. |
+| `least-load` | `default_throughput` | `2000` | The drain rate assumed where no worker reports one, in tokens a second. |
+| `prefix-affinity` | `threshold` | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
+| `prefix-affinity` | `decay` | `0` | How much a holder's waiting backlog lowers its match; 0 is off. |
+| `prefix-affinity` | `temperature` | `0` | The temperature of the random pick among the workers that hold part of the prefix; 0 is off. |
+| `prefix-affinity` | `source` | `merged` | Which record the stage reads: `index`, `predictor` or `merged`. |
+| `prefix-affinity` | `accounting_ttl_ms` | `0` | A sent prefix counts for its worker for this many milliseconds, before the worker reports it; 0 is off. |
+| `prefix-affinity` | `spill.abs` | `64` | The cap of the second spill bound's margin, in requests. |
+| `prefix-affinity` | `spill.rel` | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
+| `prefix-affinity` | `spill.prefix_margin_tokens` | `0` | Raises a holder's margin to one request for every N tokens of its match; 0 does not count the match. |
+| `prefix-affinity` | `spill.uncached_credit` | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
+| `kv-pressure` | `spread` | `1` | The KV-use spread above which load wins over affinity; 1 or above is off. |
+| `kv-pressure` | `ceiling` | `1` | The KV use of the hottest worker at which load wins over affinity; 1 or above is off. |
+| `warmup-slice` | `secs` | `60` | How long after it joins a worker counts as young, in seconds; 0 is off. |
+| `warmup-slice` | `share` | `0.25` | The share of misses offered to young or thin workers. |
+| `warmup-slice` | `blocks` | `1024` | The index growth that ends a worker's youth, in blocks. |
+| `warmup-slice` | `thin_ratio` | `0.5` | The share of the median index under which a worker is thin. |
+| `warmup-slice` | `divert_every` | `8` | At most one hit in this many goes to a thin worker; 0 is off. |
+| `warmup-slice` | `miss_share` | `0.3` | The overlap share at or under which a hit counts as a miss. |
+| `bucket` | `abs_threshold` | `64` | The first spread threshold, in booked tokens. |
+| `bucket` | `rel_threshold` | `1.5` | The second spread threshold, as a ratio. |
+| `bucket` | `adjust_interval_s` | `5` | The window in which bookings count, and how often the size ranges are adjusted, in seconds. |
+| `consistent-hash` | `prefix_tokens` | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
+| `consistent-hash` | `bounded_load.factor` | `1.25` | The relative part of the bounded-load rule. |
+| `consistent-hash` | `bounded_load.abs_margin` | `10` | The absolute part of the bounded-load rule, in requests. |
+| `resident-work` | `request_tokens` | Required | What one request adds to a worker's resident tokens. |
+| `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
+| `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score. |
+| `least-cost` | `unreported` | Unset | What a worker costs when a value is missing. |
+| `best`, a picker | `sample` | Required when the map is written | How many workers the picker scores as a random sample; 1 to 64. |
+| `best-with-temperature`, a picker | `temperature` | Required | The temperature of the random pick by score; 0 picks as `best` does. |
+
+## 7. `admissions`: rate limits, load limits and the queue
+
+An admission is a named set of limits that a binding refers to.
+It can state rate limits, load limits with their queue, or both.
+
+```text
+admissions:                        # at most 16
+  batch:                           # example name
+    enabled: false                 # the switch
+    mode: count-only               # count-only | enforce: hold requests, or only judge and count
+    priority:                      # the priority bands the admission may hold
+      max: -1                      # by default every band under 0; min is unset
+    share: 1                       # the part of the room and of the budgets one host may use; above 0 to 1
+
+    # ----- the queue of held requests -----
+    queue_size:                    # the most requests held at one time; 1 to 65535; required with a load limit
+    queue_timeout_ms:              # the longest a held request waits; required with a load limit
+    retry_after_s:                 # the range of a refusal's retry hint, in seconds; required with a load limit
+      min:
+      max:
+
+    # ----- load limits: what the workers can hold -----
+    load_limits:                   # at most 4; default []
+      - pool:                      # the side whose pool the limit reads; default the one side of single
+        used:                      # required; summed as has-room sums it
+          load.queued: 1
+          sent.requests: 1
+        capacity: 4                # required; one worker's capacity, or signal.<name>
+        headroom: 0                # the share of the capacity kept free; 0 to under 1
+        reopen: 0.9                # the share of the ceiling at which a crossed limit clears
+
+    # ----- bands: what a range of the held bands states of its own -----
+    bands:                         # at most 4; only with a load limit; default []
+      - priority:                  # required; inside the admission's priority
+          min:
+          max:
+        queue_size:                # default: the admission's
+        queue_timeout_ms:          # default: the admission's
+        reserved_share: 0          # the share of every ceiling that the bands under the entry leave free
+        starvation_threshold_ms:   # the age at which a waiting request is tried first; unset = no ageing
+        queue_order: fifo          # fifo | first-fit; first-fit needs starvation_threshold_ms
+
+    # ----- rate limits: each a budget for a minute -----
+    rate_limits:                   # at most 4; default []
+      - by: tenant                 # tenant | admission: whose budget the limit is
+        requests_per_minute:       # unset = no budget
+        tokens_per_minute:         # tokens of every kind together
+        uncached_tokens_per_minute:  # input tokens that the worker computes
+        cached_tokens_per_minute:  # input tokens that the worker takes from its cache
+        output_tokens_per_minute:  # tokens of the answer
+        mode: count-only           # count-only | enforce: refuse, or only judge and count
+```
+
+The admission's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
+A rate limit refuses or counts and holds no request, so the queue serves load limits alone.
+
+A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`, and reserves nothing.
+It does not age, and its order is `fifo`.
+
+The value name `sent.uncached_tokens` belongs to a load limit alone.
+A load limit of the `single` side takes it in a host's own process and in the standalone service.
+A load limit of the `prefill` or `decode` side takes it in a host's own process, where `pd-pair` bindings alone name its admission.
+Every other load limit refuses it.
+
+## 8. `tenants`
+
+```text
+tenants:                           # at most 1,024 ids
+  "*":                             # every request that no id names, and a request of no tenant
+    max_priority:                  # the tenant's highest priority band; unset = no bound
+```
+
+The engine cuts the band that a tenant's request states down to `max_priority`.
+
+## 9. `plans`
+
+```text
+plans:
+  pd-pair:
+    pairing: lenient               # off | lenient | strict: how strictly a prefill pairs with a decode
+    decode: with-prefill           # with-prefill | after-prefill: when a pair's decode side is picked
+```
+
+## 10. `bindings`: which requests use what
+
+The bindings are read in order, and the first match wins.
+With no binding, the spec's one profile serves every request that takes one worker.
+
+```text
+bindings:                          # default []; not empty where the spec has several profiles
+  - match:                         # which requests the binding applies to; default { model: "*" }
+      model: "*"                   # an exact id, prefix*, *suffix or *
+      phase: []                    # single | prefill | decode | encode; [] = every phase
+      tenant:                      # the tenant the request resolved to
+      priority:                    # the request's priority band, a closed range
+        min:
+        max:
+      header:                      # a request header
+        name:                      # required in header; lower case; listed in view.headers
+        values: []                 # [] = the header being present is enough
+      prompt_tokens:               # the request's prompt size, a closed range
+        min:
+        max:
+      uncached_tokens:             # the request's estimated uncached tokens, a closed range
+        min:
+        max:
+      labels: []                   # the binding's requests go only to workers that carry these labels
+
+    plan: single                   # single | pd-pair | epd: which roles one decision fills
+    profile:                       # the profile of a single decision
+    profiles: {}                   # the profile of each side: single, or every side of the plan
+    admission:                     # an admission's name, or { enabled: false }
+    override: locked               # allowed | locked: may a request name the profile that decides it
+    shadow:                        # a second profile that decides beside the live one and is only counted
+
+    canary:                        # a second profile that decides a share of the requests
+      profile:                     # the canary's profile under the single plan
+      profiles: {}                 # or the canary's profiles, by side
+      percent:                     # the percent of routing keys the canary decides; 1 to 100
+      tenants: []                  # the tenants whose requests the canary decides
+      header:                      # a request header that selects the canary, as match.header
+        name:
+        values: []
+
+    overload:                      # the binding's settings for the overload check
+      enabled: true                # whether the host's overload thresholds keep a worker out at all
+      shed_when_all_vetoed: false  # refuse with 503 when every usable worker is over, instead of falling back
+      waiting_requests:            # kept only so that a number written here is refused
+      token_usage:                 # kept only so that a number written here is refused
+
+    routing_key:                   # where the binding's requests take their routing key from
+      sources:                     # required; read in order, and the first with a value is the key
+        - header: x-smg-routing-key  # example; a request header to read
+          max_bytes: 128           # the longest value the source accepts, in bytes; 1 to 8192
+        - rid: true                # reads the request's own id; default false
+        - header: x-forwarded-for  # example
+          client: true             # the header tells one client from another, not one session; default false
+        # an entry with `target: true` picks one worker by its number and gives no key
+      strip_lineage: false         # cut the turn and retry suffixes off a key
+
+    sessions:                      # the sessions rule
+      sticky_header:               # the header whose value is the session key; required without routing_key
+      headers: []                  # the headers looked up in order for the key; [] = only the sticky header
+      ttl_s: 14400                 # how long an idle key stays pinned, in seconds
+      sweep_s: 120                 # the seconds between sweeps of idle keys
+      assignment: delegate         # delegate | random | min_load | min_group: how a new key finds its worker
+      inflight_cap: 2              # requests of one key in flight before the next one is placed again
+      issue_session_id: false      # whether a request that carries no key is given one
+      recovery: original           # original | latest: which of a key's two pins wins
+      rule_placed: told            # told | untold: is a request the rule placed reported to the stages
+      sides:                       # prefill, decode or both; unset = both sides
+```
+
+A canary sets exactly one of `percent`, `tenants` and `header`.
+The field `match.uncached_tokens` is read where the engine estimates it: in an SMG gateway, and in the standalone controller on a `single` binding.
+
+## 11. `explain`
+
+```text
+explain:
+  sample: 0                        # keep every Nth pick or refusal for explain; 0 = none
+```
+
+## One idea, several places
+
+The spec writes some ideas in more than one place.
+This table lists them, so that a reader can hold the places side by side.
+
+| Idea | Where the spec writes it |
+|---|---|
+| A worker is too busy | `has-room` in a profile's filter, `load_limits` in an admission, and `overload` on a binding. |
+| The queue | Its size, its timeout and its retry hint on the admission; its order, its ageing and its reserved room on a `bands[]` entry. |
+| Priority | An admission's `priority`, a band entry's `priority`, `match.priority` on a binding, and a tenant's `max_priority`. |
+| Whether anything is refused | The admission's `enabled`, the admission's `mode`, and each rate limit's own `mode`; each is off by default. |
+| A binding's profile | `profile` for the `single` plan, and `profiles` by side. |
+
+By default an admission may hold only the bands under 0, since its `priority` is `{ max: -1 }`.
+A tenant's own rate budget is not written under `tenants`: it is an admission and a binding that matches the tenant.
