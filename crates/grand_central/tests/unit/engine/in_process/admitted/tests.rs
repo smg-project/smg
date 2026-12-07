@@ -1157,7 +1157,7 @@ fn a_place_beside_another_bindings_admission_holds_no_lease_and_its_send_is_in_t
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     let engine = hosted(&document);
-    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
     assert!(!engine.loaded().document.owes_sends_alone);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1213,7 +1213,10 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
     let document = beside_a_plain_model(admitting(stock("power_of_two"), 1, load_limits));
     let engine = hosted(&document);
     let words = engine.loaded().document;
-    let owed = (words.owes_sends_unadmitted, words.owes_sends_alone);
+    let owed = (
+        words.first_ask.owes_sends_unadmitted,
+        words.owes_sends_alone,
+    );
     assert_eq!(owed, (true, false), "beside an admission's load limits");
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1374,7 +1377,7 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
     let document = beside_a_plain_model(admitting(stock("random"), 1, load_limits));
     let engine = hosted(&document);
-    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
@@ -1417,7 +1420,7 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4096 }]);
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     let engine = hosted(&document);
-    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
@@ -1471,7 +1474,7 @@ fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     let document = beside_a_plain_model(admitting(stock("cache_aware"), 1, load_limits));
     let (engine, _tree) = lending_text(applied(&document));
     let engine: &'static InProcess = Box::leak(Box::new(engine));
-    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
     let members = PublishedList::new(pool(2));
     let lists = || WorkerLists::Single(members.lent());
     // Four bytes a token: a text of 4,096 tokens.
