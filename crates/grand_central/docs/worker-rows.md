@@ -166,6 +166,12 @@ The controller probes its workers while it leads.
 - A new leader counts a row's failed probes from nothing.
   So a row some failed probes into its threshold is given the whole threshold again: two probes more at most under the default policy.
 
+- A new leader reads again the KV transfer engine id of each KV worker: a prefill or a decode worker on gRPC that names a KV connector.
+  A standby reads no engine, so an id the old leader still had to read would stay unread.
+
+- A ready worker's next passed probe makes that read, and its row is written again where the id moved.
+  A read that fails is made again at the next passed probe.
+
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
