@@ -173,6 +173,10 @@ A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) an
 The validator leaves a model's requests one such profile, or several that are named the same rows.
 Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
 
+Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
+The binding's own profile reads no holder there, so the list's one table is the canary's.
+`Engine::decide` asks no canary, so a host that decides by it names no rows there, and the lookup `overlap::decide` names no holder.
+
 A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process and through a served controller.
 A pair's first decision finds its binding by the request's facts, as a single request's does.
 So does an encode request's decision, which places its items and its pair under that one binding.

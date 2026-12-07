@@ -795,6 +795,32 @@ const CELLS: &[Cell] = &[
         document: ring_canary,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell's turns under the `least_load` preset whose
+    // binding names the `cache_aware` preset's profile as its canary, for
+    // every turn. The canary's profile alone reads who holds a prompt, so
+    // each turn is named its holders by that profile's words. Counted
+    // against `cache_aware`, where the same profile is the binding's own.
+    Cell {
+        name: "least_load_rows_canary",
+        document: || rows_canary(None),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // That cell under a canary by a header that no turn carries. Each turn
+    // is the binding's own profile's, which reads no holder: it is named
+    // none, and nothing is kept of where its prompt went.
+    Cell {
+        name: "least_load_rows_canary_left",
+        document: || rows_canary(Some("x-canary")),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The manual preset with a request of a session that comes back, one
     // of 4,096: its rule follows the key's pin. Through the one call with
     // the key under its header (`--entry place_keyed`) the engine derives
@@ -1509,6 +1535,33 @@ fn ring_canary() -> PolicySpec {
     document.profiles.insert("ring".to_owned(), ring);
     let canary = r#"{"profile":"ring","percent":100}"#;
     document.bindings[0].canary = serde_json::from_str(canary).ok();
+    document
+}
+
+/// The document of the two cells named `least_load_rows_canary`: the
+/// `least_load` preset whose binding names the profile of the `cache_aware`
+/// preset as its canary. That profile is named cached-block rows and the
+/// binding's own profile reads none: the canary reads rows of its own, and
+/// the place's holders are its profile's. The canary takes every request,
+/// or under `header` the requests that carry that header, which the view
+/// then lists.
+fn rows_canary(header: Option<&str>) -> PolicySpec {
+    let mut document = preset("least_load");
+    let aware = preset("cache_aware");
+    document.view = aware.view;
+    document.index = aware.index;
+    let rows = aware.profiles.into_values().next();
+    let rows = rows.expect("the preset's profile");
+    document.profiles.insert("rows".to_owned(), rows);
+    let by = match header {
+        Some(name) => {
+            document.view.headers.push(name.to_owned());
+            format!(r#""header":{{"name":"{name}"}}"#)
+        }
+        None => r#""percent":100"#.to_owned(),
+    };
+    let canary = format!(r#"{{"profile":"rows",{by}}}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
     document
 }
 

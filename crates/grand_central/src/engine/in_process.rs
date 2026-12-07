@@ -411,7 +411,9 @@ enum Second<'a> {
     Shadow(Option<ShadowWord>),
     /// The binding's canary as the document's engine holds it, and its
     /// shadow's word where it names one beside it: the shadow of the
-    /// requests the canary leaves.
+    /// requests the canary leaves. Under a canary whose profile alone
+    /// reads who holds a prompt it is the word of a request that is named
+    /// its holders by the request ([`Engine::left_by`]).
     Canary(&'a Canary, Option<ShadowWord>),
 }
 
@@ -892,12 +894,21 @@ impl PoolMembers {
     /// whose bindings names a shadow there ([`Engine::SHADOW_BY_REQUEST`]):
     /// each request of it asks the canary and the shadow of its own
     /// binding, found once.
+    ///
+    /// Under a binding whose canary profile alone reads who holds a
+    /// prompt, the first of those words stands in the place of the
+    /// canary's shadow ([`Engine::left_by`]). A request the canary leaves
+    /// is so decided by its own word, where a shadowed one is: the
+    /// binding's own profile reads no holder, and the request is named
+    /// none.
     fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
         let find = || {
             let engine = spec.engine();
             let at = engine.binding_position(model, phase);
             match at.and_then(|at| engine.canary_at(at)) {
-                Some(canary) => Second::Canary(canary, at.and_then(|at| engine.shadow_at(at))),
+                Some(canary) => {
+                    Second::Canary(canary, at.and_then(|at| engine.left_by(canary, at)))
+                }
                 None => Second::Shadow(engine.list_word_at(at, model, phase)),
             }
         };
@@ -2733,9 +2744,12 @@ impl Loaded<'_, '_> {
     /// Under a binding that names a canary, the canary's profile decides
     /// the requests it takes ([`by_canary::decide`]). Under one that
     /// names both, the shadow decides behind the requests the canary
-    /// leaves and behind none the canary decides. A document that names
-    /// neither pays one test: its path holds nothing else of a shadow or a
-    /// canary.
+    /// leaves and behind none the canary decides. Where the canary's
+    /// profile alone reads who holds a prompt, a request the canary leaves
+    /// is named no holder: the list's word says so in the shadow's place
+    /// ([`PoolMembers::second`]), and the shadow's road decides it. A
+    /// document that names neither pays one test: its path holds nothing
+    /// else of a shadow or a canary.
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
