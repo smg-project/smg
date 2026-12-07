@@ -316,7 +316,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Count an encode request's response in a rate limit | The controller charges it its prompt alone. It counts the answer's tokens of a single request and of a pair, and a gateway those of its own decisions. |
 | Limit one kind of token for an encode request | The controller refuses such a budget in an admission that is on and that an `epd` binding names. A gateway with no controller keeps one. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |

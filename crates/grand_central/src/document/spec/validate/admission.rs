@@ -77,10 +77,10 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
 
 /// What this build lacks under a host whose requests are made of frames,
-/// for an admission that a binding of the plan `epd` names: such a host
-/// charges a request with an item to encode and does not true it up, so a
-/// kind's budget would be charged its body whole and take nothing of what
-/// its end tells.
+/// for an admission that a binding of the plan `epd` names. Such a host
+/// trues a request with an item to encode up at the end of its pair's
+/// decode, as a pair, and its budgets by kind are not built there yet: no
+/// case holds one for such a request.
 const KIND_ON_EPD_BY_FRAMES: &str =
     "a rate limit's budget of one kind of token, in an admission that a binding of the plan `epd` names, under a host whose requests are made of frames";
 
@@ -183,10 +183,10 @@ pub(super) fn check_admissions(
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
         // A kind's budget is corrected at each request's end. A host's own
-        // process trues up each request. A host of frames trues up no
-        // request with an item to encode, which a binding of the plan `epd`
-        // takes: its end corrects no kind there, and the first such word is
-        // named.
+        // process trues up each request. A host of frames trues up a
+        // request with an item to encode too, which a binding of the plan
+        // `epd` takes, and its budgets by kind are not built there yet: the
+        // refusal stands, and the first such word is named.
         let kinds = admission
             .rate_limits
             .iter()
@@ -194,8 +194,8 @@ pub(super) fn check_admissions(
         let unheard = kinds
             .enumerate()
             .find_map(|(index, kind)| Some((index, kind?)));
-        let untrued = || host.asks_by_frames && named_by(spec, name, PlanName::Epd);
-        if let Some((index, kind)) = unheard.filter(|_| untrued()) {
+        let unbuilt = || host.asks_by_frames && named_by(spec, name, PlanName::Epd);
+        if let Some((index, kind)) = unheard.filter(|_| unbuilt()) {
             let path = format!("{}.rate_limits[{index}].{kind}", at.0);
             deferred.note(path, KIND_ON_EPD_BY_FRAMES);
         }

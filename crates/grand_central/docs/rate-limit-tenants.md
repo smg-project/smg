@@ -30,7 +30,7 @@ The two differ like this:
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back: under a controller, not for an encode request. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back. |
 | Counted over | One model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
@@ -153,8 +153,8 @@ A limit `by: admission` still bounds them all.
 
 A budget of tokens charges a request's prompt the first time a worker is sought for it.
 A gateway that decides by itself corrects the charge when the request succeeds: it adds the answer's tokens and uses the prompt's true count, where the end states them.
-A [controller](#several-gateways) corrects the charge of a `single` binding's request or a prefill-decode pair the same way, when the gateway reports the request's end.
-An encode request that a controller decides is charged its prompt alone: its output is not charged yet.
+A [controller](#several-gateways) corrects the charge of each request that it decides the same way, when the gateway reports the request's end.
+A prefill-decode pair is corrected at its decode's end, and so is an encode request.
 [The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
 
 Some requests are never given tokens back by that correction, and still pay what they used beyond their stated size.
@@ -193,7 +193,7 @@ An HTTP `/generate` answer and an HTTP pair's answer state none: their whole inp
 
 A controller keeps these budgets for its single requests and pairs: it charges a whole prompt as uncached, and corrects each budget when the gateway reports the request's end.
 One thing is not built yet.
-A controller refuses one of these budgets in an admission that an [`epd`](prefill-decode-and-encode.md#the-three-plans) binding names: it corrects no request with an item to encode yet.
+A controller refuses one of these budgets in an admission that an [`epd`](prefill-decode-and-encode.md#the-three-plans) binding names: its budgets by kind for an encode request are not built yet.
 [What works where](what-works-where.md) lists where each feature runs.
 
 ## The order of one decision

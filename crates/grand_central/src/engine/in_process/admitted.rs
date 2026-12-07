@@ -88,9 +88,12 @@
 //! A pair that a controller decides keeps its word the same way: its
 //! entry's judge is the step that keeps it ([`pair_unleased_keeping`]),
 //! behind the byte that says an admission is on, and the good end of the
-//! pair's decode settles the limits. An encode request's ask that a
-//! controller decides takes none of these roads: the limits charge it as
-//! under any other document ([`charge`]), and no end trues it up.
+//! pair's decode settles the limits. An encode request that a controller
+//! decides keeps its word so too. Its entry tests the byte that says a
+//! limit of tokens stands, once, and charges the request by the step that
+//! keeps the word, by its asker's word ([`super::encode`]). The word waits
+//! with the deciding thread, the filing of the pair's lease keeps it, and
+//! the good end of that pair's decode settles the limits.
 //!
 //! **The estimate.** Under a document one of whose limits states the
 //! budget of an input kind, a made single request of a host's own process
@@ -639,7 +642,7 @@ pub(super) fn pair_keeping(
 /// It keeps no word of the charge. Under a document that states a limit
 /// of tokens the step that keeps the word charges a made single request,
 /// a pair that its entry leases, a pair that a controller decides and an
-/// encode request at the entry that leases its pair
+/// encode request at the entry that leases its pair or at a controller's
 /// ([`charge_keeping`]). This step charges every other request there: one
 /// of a place that a pick or a draw decides ahead of a making, whose
 /// admission counts no token, and every other one at an entry that issues
@@ -700,8 +703,8 @@ pub(super) fn charge(
 /// word is none where no limit of tokens took the request's part.
 ///
 /// It is asked at each ask of a request, a single's and a pair's first
-/// decision and an encode request's at the entry that leases its pair,
-/// where [`charge`] is asked at the first alone.
+/// decision and an encode request's at the entry that leases its pair or
+/// at a controller's, where [`charge`] is asked at the first alone.
 ///
 /// **The word made again.** A retry, a decision that a placing call makes
 /// again and a ticket's turn charge nothing, as ever. Each was charged at
@@ -1350,21 +1353,24 @@ pub(super) fn leased<'m, const N: usize>(
 
 /// [`leased`] for a request that the limits charged ahead of this ask, by
 /// the step that keeps the word of a charge ([`charge_keeping`]): an encode
-/// request at the entry that leases its pair, under a document that states
-/// a limit of tokens ([`super::encode`]). The request is judged ([`judge`])
-/// and takes its step as there, and no limit is asked again: it is charged
-/// once. That entry is a host's own, and hands no asker's word.
+/// request under a document that states a limit of tokens
+/// ([`super::encode`]), at the entry that leases its pair and at a
+/// controller's. The request is judged ([`judge`]) and takes its step as
+/// there, and no limit is asked again: it is charged once. The entry that
+/// leases is a host's own, and hands no asker's word. A controller's hands
+/// what it says of the ask (`asker`), and the step reads it as there.
 #[inline(always)]
 pub(super) fn leased_charged<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> hold::Step<'m> {
     let load_limits = judge(own, facts, pools, late, loads, now);
-    stepped::<N>(own, facts, load_limits, late, None, now)
+    stepped::<N>(own, facts, load_limits, late, asker, now)
 }
 
 /// The step of a request of `N` lists behind its judge, whose answer is
