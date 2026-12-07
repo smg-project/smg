@@ -99,7 +99,11 @@ use crate::{
             },
             snapshot::test_support::grpc_worker,
         },
-        grpc::{backend_client::get_backend_client, context::LoadGuards},
+        grpc::{
+            backend_client::{get_backend_client, BasicWorkerBuilder},
+            common::stages::encode::test_capability,
+            context::LoadGuards,
+        },
     },
     server::http_client_builder,
     tenant::TenantKey,
@@ -320,6 +324,55 @@ impl Served {
         let joined = tokio::task::spawn_blocking(move || serving.join());
         let ended = joined.await.expect("the join is waited for");
         ended.expect("the controller's thread ends");
+    }
+}
+
+/// The policy crate's reading of a worker object states an encoder's and a
+/// prefill's end as this stage reads one ([`encode_offer`]), a connector
+/// past the blanks around it as that crate's store holds one. Two bodies
+/// read a worker so until this stage calls the worker crate's rule, and
+/// this case holds them to one answer: over every runtime, each side, and
+/// each way a worker's labels state a role, a connector and a
+/// prepared-input capability.
+#[test]
+fn the_policy_crates_reading_states_the_end_this_stage_reads_of_a_worker() {
+    use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
+    let runtimes = [
+        Vllm,
+        Sglang,
+        TokenSpeed,
+        Trtllm,
+        Mlx,
+        Generic,
+        External,
+        Unspecified,
+    ];
+    let transfers = ("supports_ec_transfer", "true");
+    for role in [WorkerType::Encode, WorkerType::Prefill] {
+        let capability = serde_json::to_value(test_capability(role, 2));
+        let capability = capability.expect("the capability as JSON").to_string();
+        let prepared = ("sglang_prepared", capability.as_str());
+        let labelled: [&[(&str, &str)]; 5] = [
+            &[],
+            &[transfers, ("ec_role", "ec_producer"), ("ec_connector", "c")],
+            &[transfers, ("ec_role", "ec_both"), ("ec_connector", " c ")],
+            &[("ec_role", "ec_consumer"), ("ec_connector", " ")],
+            &[prepared, ("mm_processor", "smg")],
+        ];
+        for runtime in runtimes {
+            for said in labelled {
+                let built = BasicWorkerBuilder::new("grpc://127.0.0.1:9990")
+                    .worker_type(role)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc);
+                let labels = said.iter().copied();
+                let built = labels.fold(built, |built, (name, value)| built.label(name, value));
+                let worker = built.build();
+                let found = worker_host::facts(&worker, None).encode;
+                let read = encode_offer(&worker).normalized();
+                assert_eq!(found, read, "{runtime:?} {role:?} under {said:?}");
+            }
+        }
     }
 }
 
