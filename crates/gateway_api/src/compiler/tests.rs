@@ -1890,6 +1890,184 @@ spec:
 }
 
 #[test]
+fn request_mirror_enforces_reference_grant_and_compiles_retry() {
+    use std::time::Duration;
+
+    use crate::matcher::MirrorFraction;
+
+    let mut f = Fixture::new();
+    f.inputs.http_routes = vec![obj("
+metadata: {name: chat, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /v1}}]
+    filters:
+    - type: RequestMirror
+      requestMirror:
+        backendRef: {name: local-shadow, port: 8080}
+        percent: 25
+    - type: RequestMirror
+      requestMirror:
+        backendRef: {name: remote-shadow, namespace: analytics, port: 8080}
+        fraction: {numerator: 1, denominator: 10}
+    backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+    retry: {codes: [502, 503], backoff: 100ms, attempts: 2}")];
+
+    // Without ReferenceGrant in `analytics`, remote mirror fails closed (RefNotPermitted) and is omitted.
+    let state = f.compile();
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+    let m = state
+        .match_request(
+            80,
+            "any.host",
+            &Method::GET,
+            "/v1/x",
+            None,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    let mirrors: Vec<_> = m.rule.mirrors().collect();
+    assert_eq!(mirrors.len(), 1);
+    assert_eq!(
+        mirrors[0].target.key(),
+        ObjectKey::new("ml", "local-shadow")
+    );
+    assert_eq!(
+        mirrors[0].fraction,
+        MirrorFraction {
+            numerator: 25,
+            denominator: 100,
+        }
+    );
+    let retry = m.rule.retry.as_ref().unwrap();
+    assert_eq!(retry.codes, vec![502, 503]);
+    assert_eq!(retry.backoff, Some(Duration::from_millis(100)));
+    assert_eq!(retry.attempts, Some(2));
+
+    // With matching ReferenceGrant in `analytics`, both mirrors compile and ResolvedRefs is True.
+    f.inputs.reference_grants = vec![obj("
+metadata: {name: allow-mirror, namespace: analytics}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: ml}]
+  to: [{group: '', kind: Service, name: remote-shadow}]")];
+    let state = f.compile();
+    assert_cond(
+        &route_conditions(&state, "chat"),
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    let m = state
+        .match_request(
+            80,
+            "any.host",
+            &Method::GET,
+            "/v1/x",
+            None,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    let mirrors: Vec<_> = m.rule.mirrors().collect();
+    assert_eq!(mirrors.len(), 2);
+    assert_eq!(
+        mirrors[1].target.key(),
+        ObjectKey::new("analytics", "remote-shadow")
+    );
+    assert_eq!(
+        mirrors[1].fraction,
+        MirrorFraction {
+            numerator: 1,
+            denominator: 10,
+        }
+    );
+
+    // Invalid mirror ratio or invalid retry code rejects the route fail-closed.
+    f.inputs.http_routes = vec![obj("
+metadata: {name: bad-mirror, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - filters: [{type: RequestMirror, requestMirror: {backendRef: {name: s, port: 80}, percent: 150}}]
+    backendRefs: [{name: ok, port: 80}]")];
+    let state = f.compile();
+    assert_cond(
+        &route_conditions(&state, "bad-mirror"),
+        types::ACCEPTED,
+        "False",
+        "UnsupportedValue",
+    );
+
+    // A missing mirror target is reported even when the rule fails for an
+    // unrelated reason (here, an invalid mirror ratio on the same rule).
+    f.inputs.http_routes = vec![obj("
+metadata: {name: bad-mirror, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - filters: [{type: RequestMirror, requestMirror: {backendRef: {name: s, namespace: other, port: 80}, percent: 150}}]
+    backendRefs: [{name: ok, port: 80}]")];
+    let state = f.compile();
+    let conds = route_conditions(&state, "bad-mirror");
+    assert_cond(&conds, types::ACCEPTED, "False", "UnsupportedValue");
+    assert_cond(
+        &conds,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+}
+
+#[test]
+fn an_out_of_range_retry_rejects_only_its_route() {
+    let mut f = Fixture::new();
+    f.inputs.http_routes = vec![
+        obj("
+metadata: {name: bad-retry, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /bad}}]
+    backendRefs: [{name: ok, port: 80}]
+    retry: {attempts: -1}"),
+        obj("
+metadata: {name: good, namespace: ml}
+spec:
+  parentRefs: [{name: gw}]
+  rules:
+  - matches: [{path: {value: /good}}]
+    backendRefs: [{name: ok, port: 80}]
+    retry: {codes: [503], attempts: 2}"),
+    ];
+    let state = f.compile();
+    assert_cond(
+        &route_conditions(&state, "bad-retry"),
+        types::ACCEPTED,
+        "False",
+        "UnsupportedValue",
+    );
+    assert_cond(
+        &route_conditions(&state, "good"),
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_eq!(select(&state, "/good").as_deref(), Some("ml/ok"));
+    assert_eq!(select(&state, "/bad"), None);
+}
+
+#[test]
 fn compilation_is_deterministic() {
     let f = Fixture::new();
     assert_eq!(f.compile().status, f.compile().status);
@@ -2604,4 +2782,55 @@ spec:
         .status
         .backend_tls_policies
         .contains_key(&ObjectKey::new("ml", "pool-tls")));
+}
+
+#[test]
+fn a_mirror_registers_its_pool_only_when_it_samples_traffic() {
+    let pool_key = ObjectKey::new("ml", "llama");
+    let policy_key = ObjectKey::new("ml", "pool-tls");
+    for (sampling, served) in [
+        ("", true),
+        ("percent: 10", true),
+        ("fraction: {numerator: 1, denominator: 2}", true),
+        ("percent: 0", false),
+        ("fraction: {numerator: 0}", false),
+    ] {
+        let mut f = Fixture::new();
+        f.inputs.http_routes = vec![obj(&format!(
+            "
+metadata: {{name: chat, namespace: ml}}
+spec:
+  parentRefs: [{{name: gw}}]
+  rules:
+  - filters:
+    - type: RequestMirror
+      requestMirror:
+        backendRef: {{group: inference.networking.k8s.io, kind: InferencePool, name: llama}}
+        {sampling}
+    backendRefs:
+    - {{name: primary, port: 80}}"
+        ))];
+        f.inputs.backend_tls_policies = vec![obj("
+metadata: {name: pool-tls, namespace: ml}
+spec:
+  targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
+  validation: {wellKnownCACertificates: System, hostname: llama.local}")];
+
+        let state = f.compile();
+        assert_eq!(
+            state.inference_pools.contains_key(&pool_key),
+            served,
+            "mirror sampling `{sampling}` serving"
+        );
+        assert_eq!(
+            state.status.inference_pools.contains_key(&pool_key),
+            served,
+            "mirror sampling `{sampling}` pool status"
+        );
+        assert_eq!(
+            state.status.backend_tls_policies.contains_key(&policy_key),
+            served,
+            "mirror sampling `{sampling}` BackendTLSPolicy ancestor"
+        );
+    }
 }
