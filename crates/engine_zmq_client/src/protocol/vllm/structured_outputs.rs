@@ -293,8 +293,11 @@ pub enum XgrammarRefusal {
 /// weakest upper one, so the pair leaves no value whichever of them the
 /// converter reads: on a number, a lower bound above the upper one, or at it
 /// where one of the two is exclusive; on an integer, no whole number between
-/// them (a bound that is not a whole number counts only above the other); on
-/// an array, a `minItems` above a `maxItems`. Bounds that meet and are both
+/// them (a double with no fraction part counts as that whole number up to
+/// 2^53 in magnitude; a pair with any other bound that is no integer is left
+/// to the engine); on an array, a `minItems` above a `maxItems`, each written
+/// as an integer (a count written as a double is left to the engine, which
+/// refuses it with another error). Bounds that meet and are both
 /// inclusive are left to the engine. The text is scanned for the keys of each
 /// rule and parsed once, only where a scan finds them, so the common schema
 /// costs the scans alone. `None` for a text that breaks neither rule, and for
@@ -538,18 +541,24 @@ fn names_type(obj: &serde_json::Map<String, Value>, wanted: &str) -> bool {
 /// type that names `integer` alone.
 fn conflicting_bounds_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'static, str>> {
     if names_type(obj, "integer") || names_type(obj, "number") {
-        let pair = no_value_between(
-            obj,
-            &[("minimum", false), ("exclusiveMinimum", true)],
-            &[("maximum", false), ("exclusiveMaximum", true)],
-            !names_type(obj, "number"),
-        );
+        let lower = [("minimum", false), ("exclusiveMinimum", true)];
+        let upper = [("maximum", false), ("exclusiveMaximum", true)];
+        let pair = if names_type(obj, "number") {
+            no_value_between(obj, &lower, &upper)
+        } else {
+            no_integer_between(obj, &lower, &upper, integer_bound)
+        };
         if pair.is_some() {
             return pair;
         }
     }
     if names_type(obj, "array") {
-        return no_value_between(obj, &[("minItems", false)], &[("maxItems", false)], false);
+        return no_integer_between(
+            obj,
+            &[("minItems", false)],
+            &[("maxItems", false)],
+            integer_written,
+        );
     }
     None
 }
@@ -561,17 +570,12 @@ fn conflicting_bounds_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'st
 /// the upper one, or at it where one of the two is exclusive. A bound that is
 /// not a number (an older schema's boolean `exclusiveMinimum`) is not one;
 /// bounds that meet and are both inclusive leave their value. The bounds are
-/// read as doubles, as xgrammar's converter reads a number's; with `whole` (an
-/// integer schema) they go to [`no_integer_between`].
+/// read as doubles, as xgrammar's converter reads a number's.
 fn no_value_between(
     obj: &serde_json::Map<String, Value>,
     lower: &[(&'static str, bool)],
     upper: &[(&'static str, bool)],
-    whole: bool,
 ) -> Option<Cow<'static, str>> {
-    if whole {
-        return no_integer_between(obj, lower, upper);
-    }
     let bound = |&(key, exclusive): &(&'static str, bool)| {
         let value = obj.get(key)?;
         Some((key, value.as_f64()?, exclusive, value))
@@ -593,14 +597,15 @@ fn no_value_between(
     None
 }
 
-/// [`no_value_between`] for an integer schema, whose bounds the converter
-/// reads exactly: compared as integers, named where no whole number is left
-/// between them. A bound that is a number but no whole one the converter
-/// refuses with another error, so such a pair is left to the engine.
+/// [`no_value_between`] for the bounds the converter reads exactly, as
+/// integers (an integer schema's, an array's item counts), each taken by
+/// `read`: compared as integers, named where no whole number is left between
+/// them. A pair with a bound that `read` does not take is left to the engine.
 fn no_integer_between(
     obj: &serde_json::Map<String, Value>,
     lower: &[(&'static str, bool)],
     upper: &[(&'static str, bool)],
+    read: fn(&Value) -> Option<i128>,
 ) -> Option<Cow<'static, str>> {
     let whole = |keys: &[(&'static str, bool)]| {
         keys.iter()
@@ -608,13 +613,7 @@ fn no_integer_between(
                 let value = obj.get(key).filter(|value| value.is_number())?;
                 Some((key, value, exclusive))
             })
-            .map(|(key, value, exclusive)| {
-                let exact = value
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| value.as_u64().map(i128::from))?;
-                Some((key, exact, exclusive, value))
-            })
+            .map(|(key, value, exclusive)| Some((key, read(value)?, exclusive, value)))
             .collect::<Option<Vec<_>>>()
     };
     let (low_key, low, low_exclusive, low_value) = whole(lower)?
@@ -632,6 +631,31 @@ fn no_integer_between(
         format!("{low_key} {low_value} at or above {high_key} {high_value}").into()
     } else {
         format!("{low_key} {low_value} and {high_key} {high_value} leave no integer").into()
+    })
+}
+
+/// A number written as an integer, the only spelling of an item count the
+/// converter takes (`3.0` it refuses with another error).
+fn integer_written(value: &Value) -> Option<i128> {
+    value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from))
+}
+
+/// The magnitude up to which a double holds every whole number, 2^53.
+const WHOLE_DOUBLE_LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// An integer schema's bound as the converter reads it: a number written as
+/// an integer, or a double with no fraction part (the converter casts `10.0`
+/// to `10`) up to [`WHOLE_DOUBLE_LIMIT`] in magnitude; any other double is
+/// not taken.
+fn integer_bound(value: &Value) -> Option<i128> {
+    integer_written(value).or_else(|| {
+        value
+            .as_f64()
+            .filter(|double| double.fract() == 0.0 && double.abs() <= WHOLE_DOUBLE_LIMIT)
+            .map(|double| double as i128)
     })
 }
 
@@ -1082,9 +1106,11 @@ mod tests {
 
     /// The exclusive forms as xgrammar's converter reads them: a number whose
     /// lower bound meets its upper one with one of the two exclusive, and an
-    /// integer range with no whole number in it, are refused; the shapes it
-    /// compiles are served, and so is an integer bound that is not a whole
-    /// number and does not stand above the other, which the rule does not judge.
+    /// integer range with no whole number in it, are refused; the rest is
+    /// served: the shapes it compiles, a side that holds a bound and its
+    /// exclusive form, which the rule reads by the weaker of the two, and an
+    /// integer pair with a bound that is no whole number, which it leaves to
+    /// the engine.
     #[test]
     fn exclusive_bounds_that_leave_no_value_are_refused_and_the_rest_served() {
         for (schema, pair) in [
@@ -1144,6 +1170,62 @@ mod tests {
             r#"{"type":"integer","minimum":2.5,"maximum":1}"#,
             r#"{"type":"integer","minimum":9007199254740992,"exclusiveMaximum":9007199254740993}"#,
             r#"{"type":"integer","minimum":9007199254740993,"maximum":9007199254740993}"#,
+        ] {
+            assert_eq!(xgrammar_refusal_in_text(schema, false), None, "{schema}");
+        }
+    }
+
+    /// An integer schema's bound written as a double with no fraction part is
+    /// the whole number xgrammar's converter casts it to, judged like one
+    /// written as an integer, up to 2^53 in magnitude; a double past that,
+    /// like an item count written as a double (which the converter refuses
+    /// with another error), leaves the pair to the engine.
+    #[test]
+    fn whole_doubles_bound_an_integer_schema_as_integers() {
+        for (schema, pair) in [
+            (
+                r#"{"type":"integer","minimum":10.0,"maximum":2.0}"#,
+                "minimum 10.0 above maximum 2.0",
+            ),
+            (
+                r#"{"type":"integer","minimum":10,"maximum":2.0}"#,
+                "minimum 10 above maximum 2.0",
+            ),
+            (
+                r#"{"type":"integer","minimum":10.0,"maximum":2}"#,
+                "minimum 10.0 above maximum 2",
+            ),
+            (
+                r#"{"type":"integer","minimum":5.0,"exclusiveMaximum":5.0}"#,
+                "minimum 5.0 at or above exclusiveMaximum 5.0",
+            ),
+            (
+                r#"{"type":"integer","exclusiveMinimum":2.0,"exclusiveMaximum":3.0}"#,
+                "exclusiveMinimum 2.0 and exclusiveMaximum 3.0 leave no integer",
+            ),
+            (
+                r#"{"type":"integer","minimum":100.0,"maximum":50.0}"#,
+                "minimum 100.0 above maximum 50.0",
+            ),
+            (
+                r#"{"type":"integer","minimum":9007199254740992.0,"maximum":2}"#,
+                "minimum 9007199254740992.0 above maximum 2",
+            ),
+        ] {
+            let Some(XgrammarRefusal::ConflictingBounds(found)) =
+                xgrammar_refusal_in_text(schema, false)
+            else {
+                panic!("no pair found in {schema}");
+            };
+            assert_eq!(found.keyword, pair, "{schema}");
+        }
+        for schema in [
+            r#"{"type":"integer","minimum":2.0,"maximum":2.0}"#,
+            r#"{"type":"integer","minimum":2.0,"maximum":10.0}"#,
+            r#"{"type":"integer","minimum":100.0,"maximum":200.0}"#,
+            r#"{"type":"integer","minimum":1e300,"maximum":2}"#,
+            r#"{"type":"integer","minimum":9007199254740994.0,"maximum":2}"#,
+            r#"{"type":"array","minItems":3.0,"maxItems":2}"#,
         ] {
             assert_eq!(xgrammar_refusal_in_text(schema, false), None, "{schema}");
         }
