@@ -7,8 +7,9 @@
 //! refuses under: a host's stage is taken under one of them, and the
 //! validator refuses a document that names it. At the name it answers
 //! [`SpecError::BadStage`]. A built-in whose parameters are a
-//! struct of the spec (every scorer, the `best-with-temperature` picker) is
-//! held by name and built by the validator from what the document wrote.
+//! struct of the spec (every scorer, the `best-with-temperature` picker, the
+//! `prefer-labels` filter) is held by name and built by the validator from
+//! what the document wrote.
 //! A factory that takes no parameters builds a stage at registration to
 //! check its name and again for each use during validation. A factory that
 //! takes parameters builds during validation from each entry that names it.
@@ -61,7 +62,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried, PreferLabels},
         pickers::{Best, CountFirst},
     },
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
@@ -556,6 +557,7 @@ impl StageRegistry {
                 ("has-capacity", of(|| Box::new(HasCapacity))),
                 ("has-room", of(|| Box::new(HasRoom))),
                 ("not-tried", of(|| Box::new(NotTried))),
+                (PreferLabels::NAME, Build::Typed),
             ],
             // Every scorer takes its weight, and most take more: each is
             // built from its typed parameters.

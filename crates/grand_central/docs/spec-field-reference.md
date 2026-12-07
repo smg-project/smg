@@ -68,7 +68,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `filter` | list | Each a name, or `has-room` with its rule | `[]` | The filters, in order. |
+| `filter` | list | Each a name, or `has-room` or `prefer-labels` with rules | `[]` | The filters, in order. |
 | `score` | list | Each a name, or a name with its weight and settings | `[]` | The scorers. |
 | `pick` | string or map | One picker | Required | The picker: a name, or `best` or `best-with-temperature` with settings. |
 | `sent_ttl_ms` | integer | 1 or above | Unset: sends do not expire by age | How long a send counts, in milliseconds. |
@@ -97,6 +97,20 @@ The value names of `used` are these, or `signal.<name>`:
 | `request.prompt_tokens` |
 | `sent.requests` |
 | `sent.tokens` |
+
+### `prefer-labels`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `labels` | list of strings | Unique; each listed in `view.labels` | `[]` | Labels a preferred worker carries. |
+| `without` | list of strings | Unique; listed in `view.labels`; disjoint from `labels` | `[]` | Labels a preferred worker lacks. |
+| `cap` | map | `used` and `under` | Unset | Load cap above which requests spill over. |
+| `cap.used` | map of value name to coefficient | At least one; no 0; -1e15 to 1e15 | Required in `cap` | Load sum as `has-room` sums `used`. |
+| `cap.under` | number, or `signal.<name>` | A number above 0 | Required in `cap` | Exclusive upper bound in the units of `used`. |
+| `borrow` | map | `used`, `at_least` and `under`; mutually exclusive with `cap` | Unset | Idle borrowing when every preferred worker reaches `at_least`. |
+| `borrow.used` | map of value name to coefficient | At least one worker field or signal; no 0; -1e15 to 1e15 | Required in `borrow` | Load sum as `has-room` sums `used`. |
+| `borrow.at_least` | number | Finite, above 0 | Required in `borrow` | Preferred-worker load threshold that enables borrowing. |
+| `borrow.under` | number, or `signal.<name>` | A number above 0 | Required in `borrow` | Exclusive upper bound for borrowing idle non-preferred workers. |
 
 ## Scorer settings
 

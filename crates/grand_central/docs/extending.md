@@ -502,7 +502,7 @@ pick:
 |---|---|---|---|
 | The map its factory gets | The entry's map less `weight`, which is the profile's. | The whole map: a filter has no weight. | The whole map: a picker has no weight. |
 | The path of a value refused with `StageError::bad` | `profiles.<profile>.score[<index>].<name>.<field>` | `profiles.<profile>.filter[<index>].<name>.<field>` | `profiles.<profile>.pick.<name>.<field>` |
-| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room` alone. | `best`, which takes `sample`, and `best-with-temperature`, which requires `temperature`. |
+| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room`, which takes a rule, and `prefer-labels`, which requires one. | `best`, which takes `sample`, and `best-with-temperature`, which requires `temperature`. |
 
 - Whatever a spec writes under a stock stage that takes no parameter is refused.
 

@@ -965,3 +965,272 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
         .expect("a gateway counts a rate limit of an admission that is on");
     assert_eq!(stated_by(&app).priority, 0);
 }
+
+/// A gateway spec using `prefer-labels` routes requests to preferred workers
+/// until they reach `cap.under`, then spills over to the general pool and
+/// returns to preferred workers once the in-flight guards drop.
+#[tokio::test]
+async fn prefer_labels_routes_and_spills_over_when_preferred_hits_cap() {
+    use std::collections::HashMap;
+
+    const PREFERRED: &str = "http://preferred-1.invalid:8000";
+    const GENERAL: &str = "http://general-1.invalid:8000";
+
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "labels": ["tier=high"] },
+        "profiles": {
+            "default": {
+                "filter": [
+                    "healthy",
+                    {
+                        "prefer-labels": {
+                            "labels": ["tier=high"],
+                            "cap": {
+                                "used": { "candidate.in_flight": 1 },
+                                "under": 2
+                            }
+                        }
+                    }
+                ],
+                "pick": "passthrough"
+            }
+        }
+    }))
+    .expect("a policy spec");
+
+    let config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        ..RouterConfig::default()
+    };
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("the gateway starts with prefer-labels");
+
+    let register = |url: &str, labels: HashMap<String, String>| {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .labels(labels)
+            .build();
+        app.worker_registry
+            .register(Arc::new(worker))
+            .expect("the worker registers");
+    };
+    register(GENERAL, HashMap::new());
+    register(
+        PREFERRED,
+        HashMap::from([("tier".to_owned(), "high".to_owned())]),
+    );
+
+    let place = || {
+        select_single(
+            &app.worker_registry,
+            &app.policy_registry,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect("a worker is picked")
+    };
+
+    let held_1 = place();
+    assert_eq!(held_1.worker().url(), PREFERRED);
+    held_1.worker().increment_load();
+    let held_2 = place();
+    assert_eq!(held_2.worker().url(), PREFERRED);
+    held_2.worker().increment_load();
+
+    // Both slots under `cap.under: 2` are held -> spills over to `GENERAL`.
+    let spilled = place();
+    assert_eq!(spilled.worker().url(), GENERAL);
+
+    held_1.worker().decrement_load();
+    held_2.worker().decrement_load();
+    drop(held_1);
+    drop(held_2);
+    drop(spilled);
+
+    let recovered = place();
+    assert_eq!(recovered.worker().url(), PREFERRED);
+}
+
+/// Dual bindings (`prefill-heavy` with `cap` and `prefill-normal` with
+/// `borrow`, selected by `match.uncached_tokens`) route heavy cold prompts to
+/// `pp_size=8`, spill over to `pp_size=4`, keep normal prompts isolated on
+/// `pp_size=4` while uncontested, and borrow idle `pp_size=8` once `pp_size=4`
+/// saturates.
+#[tokio::test]
+async fn prefer_labels_dual_bindings_route_spill_and_borrow_idle_workers() {
+    use std::collections::HashMap;
+
+    const BLOCK: usize = 16;
+    const BOUND: usize = 32;
+    const HEAVY: &str = "http://pp8-1.invalid:8000";
+    const NORMAL_1: &str = "http://pp4-1.invalid:8000";
+    const NORMAL_2: &str = "http://pp4-2.invalid:8000";
+
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "labels": ["pp_size=8"] },
+        "profiles": {
+            "prefill-heavy": {
+                "filter": [
+                    "healthy",
+                    {
+                        "prefer-labels": {
+                            "labels": ["pp_size=8"],
+                            "cap": {
+                                "used": { "candidate.in_flight": 1 },
+                                "under": 2
+                            }
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            },
+            "prefill-normal": {
+                "filter": [
+                    "healthy",
+                    {
+                        "prefer-labels": {
+                            "without": ["pp_size=8"],
+                            "borrow": {
+                                "used": { "candidate.in_flight": 1 },
+                                "at_least": 2,
+                                "under": 1
+                            }
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*", "uncached_tokens": { "min": BOUND } },
+                "profile": "prefill-heavy"
+            },
+            {
+                "match": { "model": "*" },
+                "profile": "prefill-normal"
+            }
+        ]
+    }))
+    .expect("a dual-binding policy spec");
+
+    let config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        ..RouterConfig::default()
+    };
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("the gateway starts with cap + borrow dual bindings");
+
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("the cache-event monitor");
+    let index = Arc::new(KvIndex::chain());
+    monitor.set_index(MODEL, index);
+    monitor.set_block_size(MODEL, BLOCK);
+
+    let register = |url: &str, labels: HashMap<String, String>| {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .labels(labels)
+            .build();
+        app.worker_registry
+            .register(Arc::new(worker))
+            .expect("the worker registers");
+    };
+    register(NORMAL_1, HashMap::new());
+    register(NORMAL_2, HashMap::new());
+    register(
+        HEAVY,
+        HashMap::from([("pp_size".to_owned(), "8".to_owned())]),
+    );
+
+    let place = |tokens: &[u32]| {
+        let inputs = PlacementInputs {
+            tokens: Some(tokens),
+            ..PlacementInputs::default()
+        };
+        select_single(
+            &app.worker_registry,
+            &app.policy_registry,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .expect("a worker is picked")
+    };
+
+    let heavy_prompt: Vec<u32> = (0..BOUND as u32).collect();
+    let short_prompt: Vec<u32> = (0..16).collect();
+
+    // Cold heavy prompt fills `HEAVY` up to `cap.under: 2`, then spills to `NORMAL_*`.
+    let h1 = place(&heavy_prompt);
+    assert_eq!(h1.worker().url(), HEAVY);
+    h1.worker().increment_load();
+    let h2 = place(&heavy_prompt);
+    assert_eq!(h2.worker().url(), HEAVY);
+    h2.worker().increment_load();
+    let spilled = place(&heavy_prompt);
+    assert_ne!(spilled.worker().url(), HEAVY);
+
+    h1.worker().decrement_load();
+    h2.worker().decrement_load();
+    drop(h1);
+    drop(h2);
+    drop(spilled);
+
+    // Normal prompts stay on `NORMAL_1`/`NORMAL_2` while either has `in_flight < 2`.
+    let mut guards = Vec::new();
+    for _ in 0..3 {
+        let p = place(&short_prompt);
+        assert_ne!(p.worker().url(), HEAVY);
+        p.worker().increment_load();
+        guards.push(p);
+    }
+    // Fourth normal prompt saturates both `NORMAL_*` (`in_flight == 2`).
+    let p4 = place(&short_prompt);
+    assert_ne!(p4.worker().url(), HEAVY);
+    p4.worker().increment_load();
+    guards.push(p4);
+
+    // Both `NORMAL_*` are at `2 >= at_least: 2` and `HEAVY` is at `0 < under: 1` -> borrows `HEAVY`.
+    let borrowed = place(&short_prompt);
+    assert_eq!(borrowed.worker().url(), HEAVY);
+    borrowed.worker().increment_load();
+    guards.push(borrowed);
+
+    // Once `HEAVY` is at `1 >= under: 1`, borrowing stops and routes back to `NORMAL_*`.
+    let capped_out = place(&short_prompt);
+    assert_ne!(capped_out.worker().url(), HEAVY);
+
+    for guard in guards {
+        guard.worker().decrement_load();
+    }
+}
