@@ -2000,3 +2000,210 @@ fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
         "{err}"
     );
 }
+
+/// No tool_use anywhere: pairing cannot disguise the missing role check
+/// as an unanswered call. Text keeps the turn nonempty so structural
+/// validation cannot mask the misplaced result.
+fn assistant_tool_result_request() -> Value {
+    json!({
+        "model":"sample-deployment", "max_tokens":32,
+        "messages":[
+            {"role":"user", "content":"Check the result."},
+            {"role":"assistant", "content":[
+                {"type":"text", "text":"Checking."},
+                {"type":"tool_result", "tool_use_id":"toolu_example", "content":"retained result"}
+            ]},
+            {"role":"user", "content":"Continue."}
+        ]
+    })
+}
+
+fn messages_http_request(body: Value) -> http::Request<axum::body::Body> {
+    http::Request::builder()
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn assert_misplaced_tool_result_refusal(error: PromptError) {
+    use crate::middleware::messages_errors::into_messages_envelope;
+
+    assert!(error.is_refusal(), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "messages.1.content.1: tool_result blocks are supported in user messages only"
+    );
+    // The stage/count error mapping and Messages middleware used by the
+    // HTTP endpoints must produce an input error rather than a 500.
+    let response = into_messages_envelope(error.answer(), "req-role-regression".to_string()).await;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("messages.1.content.1"));
+}
+
+#[tokio::test]
+async fn assistant_tool_result_is_refused_by_create_after_http_extraction() {
+    use axum::extract::FromRequest;
+    use openai_protocol::validated::ValidatedJson;
+    let ValidatedJson(request) = ValidatedJson::<CreateMessageRequest>::from_request(
+        messages_http_request(assistant_tool_result_request()),
+        &(),
+    )
+    .await
+    .unwrap();
+    messages::validate_with_betas(&request, messages::MessagesBetas::default()).unwrap();
+    let tokenizer = llm_tokenizer::mock::MockTokenizer::new();
+    let Err(error) = process_messages(
+        &request,
+        &tokenizer,
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::Generic,
+    ) else {
+        panic!("an assistant tool_result must not disappear from the prompt");
+    };
+    assert_misplaced_tool_result_refusal(error).await;
+}
+
+#[tokio::test]
+async fn assistant_tool_result_is_refused_by_count_after_http_extraction() {
+    use axum::extract::FromRequest;
+    use openai_protocol::validated::ValidatedJson;
+    let ValidatedJson(request) = ValidatedJson::<CountMessageTokensRequest>::from_request(
+        messages_http_request(assistant_tool_result_request()),
+        &(),
+    )
+    .await
+    .unwrap();
+    let tokenizer = llm_tokenizer::mock::MockTokenizer::new().with_deferred_chat_ids(vec![7, 8, 9]);
+    let error = count_input_tokens(
+        MessagesPrompt::from(&request),
+        Arc::new(tokenizer),
+        &[],
+        None,
+        MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
+    )
+    .await
+    .unwrap_err();
+    let CountError::Render(error) = error else {
+        panic!("expected the request's render refusal, got {error:?}");
+    };
+    assert_misplaced_tool_result_refusal(error).await;
+}
+
+#[test]
+fn a_user_tool_result_and_its_assistant_call_keep_their_text_and_id() {
+    use validator::Validate;
+    let body = json!({
+        "model":"sample-deployment", "max_tokens":32,
+        "tools":[{"name":"lookup", "input_schema":{"type":"object", "properties":{}}}],
+        "messages":[
+            {"role":"user", "content":"Check the result."},
+            {"role":"assistant", "content":[
+                {"type":"text", "text":"Checking."},
+                {"type":"tool_use", "id":"toolu_example", "name":"lookup", "input":{}}
+            ]},
+            {"role":"user", "content":[
+                {"type":"tool_result", "tool_use_id":"toolu_example", "content":"retained result"},
+                {"type":"text", "text":"Continue."}
+            ]}
+        ]
+    });
+    let create: CreateMessageRequest = serde_json::from_value(body.clone()).unwrap();
+    let count: CountMessageTokensRequest = serde_json::from_value(body).unwrap();
+    create.validate().unwrap();
+    count.validate().unwrap();
+    messages::validate_with_betas(&create, messages::MessagesBetas::default()).unwrap();
+    for content_format in [
+        ChatTemplateContentFormat::String,
+        ChatTemplateContentFormat::OpenAI,
+    ] {
+        let converted = process_message_content_format(
+            &create.messages,
+            content_format,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+        assert_eq!(converted.len(), 4);
+        assert_eq!(converted[1]["content"], "Checking.");
+        assert_eq!(
+            converted[1]["tool_calls"][0],
+            json!({
+                "id":"toolu_example", "type":"function",
+                "function":{"name":"lookup", "arguments":"{}"}
+            })
+        );
+        assert_eq!(
+            converted[2],
+            json!({
+                "role":"tool", "tool_call_id":"toolu_example", "content":"retained result"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn system_tool_result_is_refused_by_create_after_http_extraction() {
+    use axum::extract::FromRequest;
+    use openai_protocol::validated::ValidatedJson;
+    let mut body = assistant_tool_result_request();
+    body["messages"][1]["role"] = json!("system");
+    let ValidatedJson(request) =
+        ValidatedJson::<CreateMessageRequest>::from_request(messages_http_request(body), &())
+            .await
+            .unwrap();
+    messages::validate_with_betas(&request, messages::MessagesBetas::default()).unwrap();
+    let tokenizer = llm_tokenizer::mock::MockTokenizer::new();
+    let Err(error) = process_messages(
+        &request,
+        &tokenizer,
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::Generic,
+    ) else {
+        panic!("a system tool_result must not disappear from the prompt");
+    };
+    assert_misplaced_tool_result_refusal(error).await;
+}
+
+#[tokio::test]
+async fn system_tool_result_is_refused_by_count_after_http_extraction() {
+    use axum::extract::FromRequest;
+    use openai_protocol::validated::ValidatedJson;
+    let mut body = assistant_tool_result_request();
+    body["messages"][1]["role"] = json!("system");
+    let ValidatedJson(request) =
+        ValidatedJson::<CountMessageTokensRequest>::from_request(messages_http_request(body), &())
+            .await
+            .unwrap();
+    let tokenizer = llm_tokenizer::mock::MockTokenizer::new().with_deferred_chat_ids(vec![7, 8, 9]);
+    let error = count_input_tokens(
+        MessagesPrompt::from(&request),
+        Arc::new(tokenizer),
+        &[],
+        None,
+        MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
+    )
+    .await
+    .unwrap_err();
+    let CountError::Render(error) = error else {
+        panic!("expected the request's render refusal, got {error:?}");
+    };
+    assert_misplaced_tool_result_refusal(error).await;
+}
