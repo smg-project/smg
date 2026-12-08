@@ -258,6 +258,9 @@ The middle queue holds band 0, so an unmarked request waits in it too.
 A request is of band 100 only where its tenant may state `interactive`.
 A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
 
+The example leaves out the scheduler's `size`, a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so no queue ages or reserves.
+
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
@@ -314,13 +317,16 @@ An unmarked request is of band 0, the first queue's: it waits that queue's `time
 With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
 The scheduler's `size`, 500, bounds both queues together.
 
+This example leaves out a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so neither queue ages or reserves.
+
 A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
 A request of such a lower queue waits at its own part of a load limit, while the queue's bands and those above them are still placed.
 A starved request is the exception: it is tried against the load limit's whole ceiling.
 A queue reserves only where another queue's band lies under it: the example's second queue, `{ max: -1 }`, runs to the lowest band, so it may not.
 
 A queue may also say `can_preempt: true`.
-A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no byte of its answer.
+A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no data frame of its answer.
 That request is refused with a retry hint of one second, and its room goes to the first waiting request.
 
 Only a request whose host waits for that word can be put out.
@@ -332,6 +338,9 @@ One is a request past its first placement: a tool loop behind its first model ca
 The others are a realtime call, socket or set-up, a `/v1/responses` request with `background: true`, and a streamed one that runs tools.
 A stream whose first event does not wait for its worker, such as a `/v1/messages` stream, is not put out behind that event.
 A streamed prefill-decode request to HTTP workers is put out no more once both workers have answered.
+
+Under a controller such a request can still be chosen to be put out: the controller does not hear which requests its gateway waits for.
+Nobody is put out then, and the request that chose it waits on.
 
 Two rules bind the word, and the validator checks the first.
 Another queue's bands lie under the queue: a scheduler's lowest queue that says `true` is refused.
@@ -453,7 +462,8 @@ It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default,
 A load limit of the `single` pool takes it, in a gateway's own process or at a controller.
 So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 On the `decode` pool it counts whole tokens: a decode worker prefills nothing.
-No test of the gateway runs it under a controller or on a pair's pools yet: [What works where](what-works-where.md) lists where each feature runs.
+One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
+Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
 Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
 With another size no block of a prompt matches the controller's index of cache events.
@@ -462,6 +472,9 @@ Some rules of a load limit:
 
 - Where an admission has load limits, at least one reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
+- A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
+  A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
+- To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
 - A load limit that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
   A report no older than that is *fresh*.
@@ -575,7 +588,7 @@ Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.
 A refusal ends its stored response as `failed`, and it keeps its place after its client leaves.
 
-The first three answers draw their `Retry-After` from the scheduler's `retry_after_s`, so refused requests do not all retry at once.
+The two 429s and the shutdown's 503 draw their `Retry-After` from the scheduler's `retry_after_s`, so refused requests do not all retry at once.
 One refusal under a controller has a fixed `Retry-After` of 1 second: see [With the gateway's own waits](#with-the-gateways-own-waits).
 The gateway does not retry these answers on another worker.
 
@@ -629,7 +642,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
-| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first byte, by their band and by the band that put them out. Written under `can_preempt`. |
+| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first data frame, by their band and by the band that put them out. Written under `can_preempt`. |
 
 Under a queue's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
 

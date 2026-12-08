@@ -152,7 +152,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--load-monitor-interval` | 10 | Seconds between load polls, positive. A worker's stream report younger than this many seconds replaces a poll. |
+| `--load-monitor-interval` | 10 | Whole seconds between load polls, 1 at the least. A worker's stream report younger than this many seconds replaces a poll. |
 | `--worker-overload-waiting-requests` | 8 | A default overload threshold: a count of queued requests, from 1. |
 | `--worker-overload-token-usage` | 0.8 | A default overload threshold: a KV usage above 0 and at most 1. |
 
@@ -2078,7 +2078,8 @@ A worker object built from a membership row carries no credential, and no row, l
   Where it gave either, they hold two: the found one and its own.
 
 - The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
-  A worker object builds a client of its own only where the controller's clients build none, and one warning a process says so.
+  A worker object builds its own client only where the controller's clients build none.
+  A warning says so, once a process, or at each build of a found worker's object.
 
 - A host built with `worker-host` has no door that gives its worker objects a key.
   Its registration line, `worker_host::registration_into_store`, keeps none.

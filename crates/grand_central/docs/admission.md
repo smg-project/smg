@@ -562,6 +562,11 @@ Too short a time lets a burst through an open gate, and too long a time wastes r
 The tally counts a send until a report sampled at or after it states the work.
 `sent_ttl_ms` stays a far bound.
 
+**A load limit of `sent.` terms alone bounds what is sent between two reports, not the work in flight.**
+A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
+So a request that runs on past its worker's report is counted no more.
+To bound the work in flight, a load limit reads a `load.` term beside its `sent.` term.
+
 **Stale or missing reports close the gate, for the held bands alone.**
 A worker with no fresh value leaves both sums.
 A pool with no such worker has no room, so the held bands wait, up to their longest wait.
@@ -769,7 +774,7 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 **An admission's `scheduler` keeps the words of the gateway's priority scheduler, by band.**
 Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Built too: preemption, a queue's `can_preempt`, in a host's own process, for a host that takes the wait.
-Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine places and for one that its controller's answer places.
+Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine or its controller's answer places.
 Built too: a controller's side: it names the request's lease to the gateway that holds it.
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
@@ -909,7 +914,8 @@ Decision 57 gave the block these three parts.
   A worker that reports no more holds it until its report grows stale.
 
 - **Where a load limit counts sends under a profile's `sent_ttl_ms`**, an arrival that lacks room on it puts nobody out.
-  An end takes no send there, so no request put out would free room.
+  No send's end frees room there.
+  A listed request not yet sent is passed over too, though its booking would end.
 
 - A pair that was put out has both its workers restated at each end of a side.
   A room that the other side still holds is offered again at the pair's next word, and is owed to the upkeep's pass behind that.
@@ -928,8 +934,6 @@ Decision 57 gave the block these three parts.
 - **Under a load limit with no `sent.` term** a request put out frees nothing at once.
   Room comes at its worker's next report at the earliest, and none where the report in force did not yet state the request.
 
-- A `sent.` term beside the `load.` term lets the room of a request sent behind the last report come at once.
-
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or its report grew stale, or it left the list.
 
@@ -944,8 +948,10 @@ Decision 57 gave the block these three parts.
 
 - **The victim's host** ends its call to the worker and ends the request as one that it gives up: no new reason is told.
   Its refusal reads `preempted`, with a hint of one second.
-  An SMG gateway answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
-  It consents for a request's first placing call that places, under its handler's watch: a tool loop behind its first model call and a request that it places again are never put out.
+
+- **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+  It consents for a request's first placing call that places, under its handler's watch.
+  A tool loop behind its first model call, and a request that it places again, are never put out.
 
 - The refusal is shed under a name of its own, `admission-preempted`, which joins the engine's kept names.
   A spec that names a host's own stage so is refused from then on.
@@ -1169,7 +1175,8 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
-| Neither, for an encode request under no admission | 11.5 to 18.0 instructions more a decision by the placing call, on top of the first row, and level by the engine's own entry. |
+| Neither, for an encode request under no admission | 2 instructions more a decision, on top of the first row, by the placing call and by the engine's own entry. |
+| Neither, for an encode request that no admission holds, beside a binding that names one | 12 instructions more a decision by the placing call, and 7 by the engine's own entry. [Cost](#cost) has the classes. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
@@ -1179,7 +1186,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
-| The load limit's new term on an encode request's two load limits | A held encode request: 1,034 to 2,262 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new term on an encode request's two load limits | A held encode request: 875 to 2,352 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
@@ -1459,7 +1466,7 @@ A flag passes three steps, each in a release of its own:
 
 | Decision | The gate and its flags | The spec's word | What the word cannot do yet | Recommended |
 |---|---|---|---|---|
-| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
+| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); no case yet on `epd` or under a controller. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
@@ -1661,6 +1668,9 @@ Log lines come at an edge, and none at a request:
 
 - **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.
   The `in_process` bench times each by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
+
+- **The floor for tickets** is read as `turned_per_s` where every request takes a ticket (`--admission enforced-queue`).
+  It is judged at 96 callers, with one room and with room for half of them (`--room 48`), by the middle of five repeats.
 
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
@@ -1881,16 +1891,21 @@ Log lines come at an edge, and none at a request:
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
 
 - **An encode request's two load limits, as built.**
-  Under `enforce` a held encode request pays 1,034 to 2,262 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+  Under `enforce` a held encode request pays 875 to 2,352 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
 
 - **That price by the encode request's profile.**
-  `encode_round_robin` and `encode_least_load` read 1,034 to 1,082, and `encode_cache_aware` 1,655 at 8 workers and 2,262 at 64.
+  `encode_round_robin` and `encode_least_load` read 875 to 923, and `encode_cache_aware` 1,743 at 8 workers and 2,352 at 64.
 
-- **An encode request under no admission pays for the term on its two sides**: 11.5 to 18.0 instructions more a decision by the placing call.
-  `encode_round_robin` and `encode_least_load` read 17.7 to 18.0 more, and `encode_cache_aware` 17.3 at 8 workers and 11.5 at 64.
+- **An encode request under no admission pays 2 instructions more a decision for the term on its two sides**, in every cell.
+  The placing call pays them in its own function, and the engine's own entry in its caller.
 
-- **The cause is the placing call's own function**: 16 moves and one jump more, with no new test and no new call.
-  By the engine's own entry the three cells read level.
+- **An encode request that no admission holds pays more beside a binding that names one**: 12 instructions a decision by the placing call, 7 by the engine's own entry.
+  That is 0.02 to 0.08 percent of its cell.
+
+- **The placing call pays those 12 in two places**: 3 in its ask, and 9 moves in its own function.
+  Beside an `epd` binding whose admission reads the term and whose prefill profile reads holders, the ask pays 15 more.
+
+- **Under its own binding's admission, in a spec without the term, an encode request pays more too**: 4 instructions by the placing call, 9 by the engine's own entry.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
@@ -2006,7 +2021,9 @@ A pair pays two instructions a told word there: the compiler lays two words of t
 The six single cells read level, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
 
 The piece that ends a pair's completion where no count and no stage takes one moved four pair cells with no admission on, by `decide_at`.
-`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most: each side's completion built a word that nobody took, and the decode's built its lent lease first.
+`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most.
+Each side's completion built a word that nobody took, and the decode's built its lent lease first.
+
 `power_of_two` and `least_load` read 1.0 to 1.2 fewer.
 The other single cells read level by both entries.
 `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later` read level by `decide_at`, the one entry that counted them.
@@ -2308,7 +2325,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
    The gateway's cases hold a tenant's highest band for a `single` request: alone, where no controller answers, and under a controller that holds.
    One holds it for a pair too, with no controller.
-   None reads it for a pair under a controller or for an encode request, or over gRPC under a controller.
+   None reads it for a pair under a controller or for an encode request.
 
    Built too: a band's reserve, `reserved_share`, in that engine.
    The gateway's cases hold it under `enforce`: one with no controller, and one under a controller.
@@ -2316,6 +2333,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    Built too: ageing, `starvation_threshold_ms`, in that engine.
    The gateway's cases read a threshold for a `single` request: with no controller, and under a controller over gRPC.
    None reads one for a pair or for an encode request.
+
    Built too: preemption's rule in that engine, for a host that takes the wait.
    Built too: the gateway's answer, and the controller's frame.
    The gateway's cases hold the 503 of a request and of a pair, and the end of a stream behind its head, each with no controller.
@@ -2349,18 +2367,18 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
     Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
-    The two sides' cases are the crate's own: no case of the gateway runs the term there yet.
+    The two sides' cases are the crate's own, but for four gateway cases on a pair's prefill side.
     Built too: an encode request's statement in a band that its admission does not hold, and under no admission: its prefill's send counts what that worker leaves.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 
     Built so far: the term on a load limit of the `single` side, with a request's part at its estimate by the controller's own index of cache events.
-    The cases are the controller's own, over frames that hash tokens: no case of the gateway runs the term under a controller yet.
+    The cases are the controller's own, over frames that hash tokens, and one of the gateway's: a generation over gRPC, under `count-only`.
 
     Built too: the match on a `single` binding, by the same index over the controller's own list.
     No frame carries an estimate: the controller takes it where it decides a single request's frame.
     A held request's ticket keeps that count, and the ask at its turn matches by it.
-    No case of the gateway runs the match under a controller yet.
+    One case of the gateway runs the match under a controller: a generation over gRPC, on a `single` binding.
 
     A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
     So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.

@@ -417,6 +417,14 @@ Each refusal that prints "is not in this build" has an item here.
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
 
+- A load report told to a stage that keeps reports (`Lifecycle::keeps_loads`), under a controller.
+  A controller tells none yet, so a spec that holds such a stage reads no load report under it.
+  No stock stage keeps reports: [What a stateful stage hears](docs/extending.md#what-a-stateful-stage-hears) has the rule.
+
+- A load poll more often than once a second, at a controller.
+  The stock controller's `--load-monitor-interval` counts whole seconds, 1 at the least.
+  An SMG gateway alone polls as often as every 100 ms, by `--load-monitor-interval-ms`.
+
 - A plugin's state dump in the snapshot call, `GetSnapshot`.
   The plugins slice tells each plugin a controller was handed: its name, the digest of its bytes, its instances, its traps, its budget hits, its declines and whether its breaker is open.
   A row's `state` is empty: a plugin can be asked for no dump yet.
