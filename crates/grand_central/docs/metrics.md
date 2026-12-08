@@ -487,9 +487,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - The contract states no word of its own for a request put out.
   So a named lease that its own client cancels ahead of a first token counts here too.
 
-- A named lease that ends any other way counts as a lost try: nobody was put out, and the series counts nothing.
-  Mostly a byte went first.
+- A named lease that ends any other way counts as a lost try, and the series counts nothing.
+  Mostly a byte went first, and nobody was put out.
   A lease whose worker failed by itself ends so too.
+
+- A gateway may refuse a request just as its worker's answer ends.
+  That request was put out, and its lease counts as a lost try.
 
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.

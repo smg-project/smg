@@ -732,8 +732,11 @@ impl LoadLimits {
     /// load limit.
     ///
     /// Nobody is put out for a lack on a load limit whose count of sends
-    /// takes no end ([`ends_free`]): no request's end frees room there, so
-    /// a request put out would go for nothing.
+    /// takes no end ([`ends_free`]). No send's end frees room there, so a
+    /// request put out behind its send would go for nothing. A request
+    /// that its host's own engine listed and has not sent is passed over
+    /// too, though its booking would end with it: such an entry does not
+    /// say whether its request was sent.
     ///
     /// The request is counted as put out here, by both bands. A lease that
     /// a controller listed is only named here: the arrival's band is left
@@ -802,9 +805,9 @@ fn sizes(rule: &LoadLimitRule) -> bool {
     rule.terms.sent_requests != 0.0 || rule.terms.sent_tokens != 0.0 || rule.uncached != 0.0
 }
 
-/// Whether the end of a request frees its part on `rule`: each count of
-/// sends that the load limit reads takes ends. A count with a time limit
-/// (`sent_ttl_ms`) reads a send to that limit, whatever ends.
+/// Whether the end of a sent request frees its part on `rule`: each count
+/// of sends that the load limit reads takes ends. A count with a time
+/// limit (`sent_ttl_ms`) reads a send to that limit, whatever ends.
 fn ends_free(rule: &LoadLimitRule) -> bool {
     let counts = [&rule.sent, &rule.untold, &rule.left];
     counts.into_iter().flatten().all(|count| count.takes_ends())

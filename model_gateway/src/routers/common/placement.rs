@@ -31,8 +31,8 @@ use smg_grand_central::{
     engine::{
         Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
         LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, References, Refusal as EngineRefusal, RequestHold as EngineHold, ShedReason,
-        Ticket, Turn, Unplaced, WorkerLists,
+        PlaceRequest, Preemptible, References, Refusal as EngineRefusal, RequestHold as EngineHold,
+        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{KeyRead, Placement, PlacementSide},
@@ -49,7 +49,10 @@ use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
-    middleware::{shutdown_notice::shutting_down, ReportedRefusal},
+    middleware::{
+        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
+        ReportedRefusal,
+    },
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
@@ -867,12 +870,14 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             // admission step is left for the route's hold there. A copy of
             // this body built with no answer holds the engine's own call alone,
             // under the profile the request names ([`place_named`]). An answer
-            // keeps the name its ask stated.
-            let placed = if held.is_some() {
-                engine.place_by(request, held).0
-            } else {
-                place_named(engine, request, inputs.headers)
-            };
+            // keeps the name its ask stated. Under its handler's watch the
+            // request may be put out ([`consenting`]): the call takes its
+            // words by value, so that none of them is kept in memory for it.
+            let request = &*request;
+            let placed = consenting(engine, move || match held {
+                Some(_) => engine.place_by(request, held).0,
+                None => place_named(engine, request, inputs.headers),
+            });
             let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
             // A limit's refusal names its amount in the cell the request
             // lends: the miss takes it while the request is at hand.
@@ -2125,10 +2130,27 @@ pub(crate) fn hold_full(retry_after: Option<NonZeroU16>) -> Response {
     spec_refusal(error::too_many_requests(HOLD_FULL_CODE, full), retry_after)
 }
 
+/// The client-visible code of [`preempted`]: an arrival of a band that the
+/// policy spec in force gives the right put the placed request out.
+pub(crate) const PREEMPTED_CODE: &str = "policy_preempted";
+
+/// The 503 for a placed request that an arrival put out ahead of the first
+/// byte of its answer ([`EngineRefusal::Preempted`]), with the engine's
+/// retry hint. It bears the header by which a client tells a preemption
+/// from an overload, as the priority scheduler's own 503 does.
+pub(crate) fn preempted(retry_after: Option<NonZeroU16>) -> Response {
+    let put_out = "A request of a higher priority band took this request's place";
+    let mut refusal = error::service_unavailable(PREEMPTED_CODE, put_out);
+    let marked = HeaderValue::from_static("true");
+    refusal.headers_mut().insert(HEADER_X_SMG_PREEMPTED, marked);
+    spec_refusal(refusal, retry_after)
+}
+
 /// The answer for a request Grand Central refused by a typed word of its
 /// own ([`Unplaced::refusal`]), built here once for every route: a limit's
-/// 429, a full hold's 429, and the shutdown's 503 where the admission step
-/// is closed. `None` for a word this gateway answers by no status of its
+/// 429, a full hold's 429, the shutdown's 503 where the admission step is
+/// closed, and the 503 of a placed request that an arrival put out.
+/// `None` for a word this gateway answers by no status of its
 /// own: its judge reads the pool's state, as for a shed it has no word of.
 /// `amount` is the amount that a limit's refusal names, as the request
 /// bears it: a limit's 429 says it ([`rate_limited`]).
@@ -2137,8 +2159,139 @@ fn refusal_answer(refusal: EngineRefusal, amount: Option<LimitAmount>) -> Option
         EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after, amount)),
         EngineRefusal::Full { retry_after } => Some(hold_full(retry_after)),
         EngineRefusal::Closed { retry_after } => Some(spec_refusal(shutting_down(), retry_after)),
+        EngineRefusal::Preempted { retry_after } => Some(preempted(retry_after)),
         _ => None,
     }
+}
+
+tokio::task_local! {
+    /// What a handler's watch lends its request's task ([`watched`]):
+    /// whether a placing call of the request has placed or its route let
+    /// the wait go ([`committed`]), and that call's wait where the engine
+    /// listed the request as one an arrival may put out ([`consenting`]). A
+    /// placing call outside a watch finds no cell: a task of the route's
+    /// own, a body's stream behind its head, a session's set-up.
+    static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+}
+
+/// `placing`, one placing call of the gateway's engine on the calling
+/// thread, for a request that may be put out: its route's work runs under
+/// its handler's watch ([`watched`]). The engine's entry takes the call as
+/// the host's consent, and the watch is left the wait where the engine
+/// listed the request. One call of a watch is listed, the request's first
+/// that places. A later one follows work that a client's next ask would
+/// run again: a tool loop's next model call, a retry on another worker.
+/// Outside a watch the call is `placing` alone: nobody would hear the
+/// request being put out, so it is never listed. Under a spec that gives
+/// no band the right it is `placing` behind one load
+/// ([`InProcess::can_preempt`]).
+#[inline(always)]
+fn consenting<'a>(
+    engine: &'static InProcess,
+    placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
+) -> Result<Placement<'a>, Unplaced> {
+    if !engine.can_preempt() || PUT_OUT.try_with(|(closed, _)| closed.get()).unwrap_or(true) {
+        return placing();
+    }
+    let (placed, wait) = engine.preemptible(placing);
+    // The watch closes behind the call that placed, and keeps its wait.
+    PUT_OUT
+        .try_with(|(closed, kept)| {
+            closed.set(placed.is_ok());
+            kept.set(wait);
+        })
+        .unwrap_or_default();
+    placed
+}
+
+/// A route's `work` under the watch for its request being put out: what a
+/// handler runs its route under. A band of the policy spec in force may
+/// have the right to put a placed request of a lower band out, ahead of
+/// the first byte of its answer (`can_preempt`). The watch answers such a
+/// request by [`preempted`] and ends its work there: the call to its
+/// worker ends, and the placement with it, whose end hands the request's
+/// room on. An answer whose head comes first bears the request's wait to
+/// the edge's body wrapper ([`BodyDuties::placed`]): put out behind its
+/// head, the body ends with no frame, as a stream that the priority
+/// scheduler preempts does.
+///
+/// A gateway that started no engine is handed `work` itself, behind one
+/// test. So is one whose spec gives no band the right, behind one load
+/// more ([`InProcess::can_preempt`]): no cell is lent there.
+pub(crate) fn watched(
+    policies: &PolicyRegistry,
+    work: impl Future<Output = Response>,
+) -> impl Future<Output = Response> {
+    use std::{cell::Cell, task::Poll};
+
+    use futures_util::future::Either;
+
+    if !policies.engine().is_some_and(InProcess::can_preempt) {
+        return Either::Left(work);
+    }
+    let watch = async move {
+        let mut work = std::pin::pin!(work);
+        let race = std::future::poll_fn(|cx| {
+            let polled = work.as_mut().poll(cx);
+            // The wait that a placing call left, read out of its cell.
+            let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
+            let put_out = match &wait {
+                Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
+                None => Poll::Pending,
+            };
+            match (put_out, polled) {
+                // Put out ahead of its first byte, whatever the work ended
+                // with: the watch ends here and its work with it. The call
+                // to the worker ends there, and the placement's end hands
+                // the request's room on.
+                (Poll::Ready(put_out), _) => {
+                    let word = put_out.refusal();
+                    let answer = word.and_then(|word| refusal_answer(word, None));
+                    Poll::Ready(answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN))))
+                }
+                // The answer's head: its body keeps the wait from here on.
+                (Poll::Pending, Poll::Ready(mut response)) => {
+                    if let Some(wait) = wait {
+                        BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
+                    }
+                    Poll::Ready(response)
+                }
+                // The wait stays in its cell for the watch's next poll.
+                (Poll::Pending, Poll::Pending) => {
+                    PUT_OUT
+                        .try_with(|(_, kept)| kept.set(wait))
+                        .unwrap_or_default();
+                    Poll::Pending
+                }
+            }
+        });
+        race.await
+    };
+    Either::Right(PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch))
+}
+
+/// The calling task's request comes to work that no later ask of its client
+/// takes back: a tool loop's first tool, a pair's drain that runs on behind
+/// the answer. Its watch's wait is told the first byte there
+/// ([`Preemptible::first_byte`]) and let go, and no placing call of the
+/// request is listed from here on. `false` where an arrival put the request
+/// out first: the caller ends its work ahead of that act, and the watch
+/// answers [`preempted`]. `true` for every other request, and outside a
+/// watch. A route whose work runs on behind its answer says so ahead of its
+/// first placing call and is never listed: a background response.
+pub(crate) fn committed() -> bool {
+    let told = PUT_OUT.try_with(|(closed, kept)| {
+        let wait = kept.take();
+        let goes = wait.as_ref().is_none_or(Preemptible::first_byte);
+        if goes {
+            closed.set(true);
+        } else {
+            // The wait stays for the watch, which answers by it.
+            kept.set(wait);
+        }
+        goes
+    });
+    told.unwrap_or(true)
 }
 
 /// The client-visible code of [`decision_failed`].
@@ -3005,9 +3158,8 @@ impl AskedPair<'_> {
     /// as the engine's own.
     ///
     /// Nor is the answer of a request that the placing call asks of no
-    /// controller by its own rule, as a pair whose profile name is too
-    /// long for a frame. That answer states no cause: it reads here as a
-    /// pick does, and the pair is asked once.
+    /// controller by its own rule. That answer states no cause: it reads
+    /// here as a pick does, and the pair is asked once.
     pub(crate) fn unanswered(&self) -> bool {
         self.0.unavailable().is_some()
     }
@@ -3708,11 +3860,14 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             // and no log line reads it. A request that holds none is placed
             // by the gateway's own engine, under the profile it names
             // ([`place_named`]). A ticket of the admission step is left for
-            // the route's hold.
-            let answered = match answer {
+            // the route's hold. Under its handler's watch the request may be
+            // put out whole ([`consenting`]), by a call that takes its words
+            // by value.
+            let request = &*request;
+            let answered = consenting(engine, move || match answer {
                 Some(asked) => engine.place_by(request, Some(*asked.0)).0,
                 None => place_named(engine, request, headers),
-            };
+            });
             let answered = answered.inspect_err(|miss| {
                 RequestHold::keep(inputs.hold, engine, miss);
                 lacking = request.refusal_amount();

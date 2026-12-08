@@ -31,7 +31,7 @@ use crate::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
             openai_bridge::{self, ResponseFormat},
-            placement::IssuedHeader,
+            placement::{self, IssuedHeader},
         },
         error,
         grpc::{
@@ -368,6 +368,12 @@ pub(super) async fn execute_tool_loop(
                 .collect();
             let (inputs, formats): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
 
+            // A client's next ask would run the tools again. A request that
+            // a queue's `can_preempt` put out ahead of them runs none: its
+            // handler's watch answers.
+            if !placement::committed() {
+                return Err(placement::preempted(None));
+            }
             let results = session.execute_tools(inputs).await;
             // `session.execute_tools` preserves input order and length; assert
             // it so a regression there can't silently truncate via `zip`.

@@ -1352,3 +1352,7 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
         "the request is placed at its turn"
     );
 }
+
+/// A placed request that an arrival puts out, under its handler's watch.
+#[path = "hold/put_out.rs"]
+mod put_out;

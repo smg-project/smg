@@ -762,7 +762,8 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 **An admission's `scheduler` keeps the words of the gateway's priority scheduler, by band.**
 Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Built too: preemption, a queue's `can_preempt`, in a host's own process, for a host that takes the wait.
-Proposed and not built: an SMG gateway's own side, and a controller's: under either the word is read and nobody is put out.
+Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine places and for one that its controller's answer places.
+Built too: a controller's side: it names the request's lease to the gateway that holds it.
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to four queues.
@@ -933,7 +934,8 @@ Decision 57 gave the block these three parts.
 
 - **The victim's host** ends its call to the worker and ends the request as one that it gives up: no new reason is told.
   Its refusal reads `preempted`, with a hint of one second.
-  An SMG gateway answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`.
+  An SMG gateway answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+  It consents for a request's first placing call that places, under its handler's watch: a tool loop behind its first model call and a request that it places again are never put out.
 
 - The refusal is shed under a name of its own, `admission-preempted`, which joins the engine's kept names.
   A spec that names a host's own stage so is refused from then on.
@@ -2284,8 +2286,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    The gateway's cases read a threshold for a `single` request: with no controller, and under a controller over gRPC.
    None reads one for a pair or for an encode request.
    Built too: preemption's rule in that engine, for a host that takes the wait.
-   No case of the gateway runs it yet.
-   Proposed and not built: the gateway's answer and the controller's frame.
+   Built too: the gateway's answer, and the controller's frame.
+   The gateway's cases hold the 503 of a request and of a pair, and the end of a stream behind its head, each with no controller.
+   None runs it under a controller yet.
 
 9. **`first-fit`**, behind the ageing of piece 8.
 

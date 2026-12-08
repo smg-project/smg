@@ -422,8 +422,10 @@ impl Loaded<'_, '_> {
     ///   counted so, by its band and the arrival's, and its room goes to
     ///   its order of tickets, in that call
     ///   ([`Tickets::handed`](super::tickets::Tickets::handed)). A named
-    ///   lease that ends any other way counts as a lost try: nobody was
-    ///   put out.
+    ///   lease that ends any other way counts as a lost try. Mostly a byte
+    ///   went first, and nobody was put out. A gateway may refuse a request
+    ///   just as its worker's answer ends: that request was put out, and
+    ///   its lease counts as a lost try.
     ///
     /// The end of a send moves no load limit's use: a request that was
     /// sent stands in its workers' parts until they are restated. So the

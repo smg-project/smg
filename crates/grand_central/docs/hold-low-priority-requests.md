@@ -171,6 +171,11 @@ Under `enforce` it holds.
 | SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
 | A program that links the library | Yes, where it states its requests' bands (`stating_priorities`). | Yes, where it also keeps a held request until its turn (`holding_requests`). |
 
+A queue's `can_preempt` acts under `enforce`, in a program that also waits for the word that puts a placed request out.
+An SMG gateway waits for it, alone and under a controller.
+A program that links the library waits for it where it places through `InProcess::preemptible`.
+It also tells the engine each answer's first byte, and ends a request that is put out.
+
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one cap for all its gateways.
 Each gateway keeps its held requests open, and asks the controller again when the controller says that a request's turn has come.
@@ -317,7 +322,96 @@ A queue reserves only where another queue's band lies under it: the example's se
 A queue may also say `can_preempt: true`.
 A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no byte of its answer.
 That request is refused with a retry hint of one second, and its room goes to the first waiting request.
-Only a request whose host waits for that word can be put out: an SMG gateway does not yet.
+
+Only a request whose host waits for that word can be put out.
+An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
+No test of the gateway runs it under a controller yet: [What works where](what-works-where.md) lists where each feature runs.
+
+Some requests are never put out there.
+One is a request past its first placement: a tool loop behind its first model call, or a request that the gateway places again on another worker.
+The others are a realtime call, socket or set-up, a `/v1/responses` request with `background: true`, and a streamed one that runs tools.
+A stream whose first event does not wait for its worker, such as a `/v1/messages` stream, is not put out behind that event.
+A streamed prefill-decode request to HTTP workers is put out no more once both workers have answered.
+
+Two rules bind the word, and the validator checks the first.
+Another queue's bands lie under the queue: a scheduler's lowest queue that says `true` is refused.
+The scheduler's `mode` is `enforce`: under `count-only` every request is placed, and nobody is put out.
+
+A request puts one request out, and only where it is the next of its queue to go.
+The one put out is the lowest band's request that was placed last, among 32 looked at.
+A request that waited its queue's `starvation_threshold_ms`, and so took its turn starved, is never put out.
+
+This admission gives its upper queue every word of a queue, `can_preempt` among them:
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    load_limits:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { min: 0, max: 100 }
+          size: 300
+          timeout_ms: 30000
+          reserved_share: 0.2
+          starvation_threshold_ms: 10000
+          order: first-fit
+          can_preempt: true
+        - priority: { max: -1 }
+          size: 100
+          timeout_ms: 600000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+| Field | Here | What it does |
+|---|---|---|
+| a queue's `reserved_share` | 0.2 | A fifth of every load limit stays free of the queue under it, but for a starved request. |
+| a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
+| a queue's `order` | `first-fit` | Where the queue's first waiting request does not fit, the earliest of its band's first 32 that fits goes. |
+| a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
+
+The first queue holds bands 0 to 100, and the second every band below 0.
+So a request of the first may put out a placed request of the second.
+
+This example leaves out the scheduler's `size` and a load limit's `pool`, `headroom` and `reopen`: they keep their defaults.
+Its lower queue leaves out `reserved_share`, `starvation_threshold_ms`, `order` and `can_preempt` too: they keep their defaults.
+
+The room that a request leaves when it is put out is not kept for the request that put it out.
+That request waits in its queue as any held request does, and the room goes to the first request that waits then.
+
+That room can come late, or not at all:
+
+- Under a load limit that reads a `load.` name, the worker's last load report can still count the request that was put out.
+  The room then comes behind that worker's next report: one report interval and a second at the most.
+- So give a queue that says `can_preempt` beside such a load limit a `timeout_ms` over the report interval and a second.
+  A request of a shorter wait gives up before the room comes, though it put a request out.
+- A request that gives up and asks again before the room came can put a second request out.
+- A `sent.` name beside the `load.` name lets the room of a request sent after the worker's last report come at once.
+- A load report can also cross the request: measured before its send, and received after its end.
+  The send then stays counted until that worker's next report, under any load limit.
+  A worker that reports no more holds the room until its report goes stale.
+- Under load limits of `sent.` names alone, a load report may already have taken the request's send out of the count.
+  Its end then frees no room: it was put out for nothing, and the request that put it out waits on.
+- A request whose worker the load limit counts no more frees no room either.
+  Such a worker is not ready, or its report went stale, or it left the list.
+- Under `sent.uncached_tokens` an end frees what the request really still held, which can be less than its booked estimate.
+- Where a load limit counts sends under a profile's `sent_ttl_ms`, the end of a request takes no send out of the count.
+  So a request that lacks room on such a load limit puts nobody out.
 
 ## Load limits
 
@@ -470,6 +564,8 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
+| A request of a queue with `can_preempt` put this placed request out, before the head of its answer. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
+| The same, behind the head of a stream and before its first data frame. | The stream ends with no event behind its 200 head. No header marks it: the head has left. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
