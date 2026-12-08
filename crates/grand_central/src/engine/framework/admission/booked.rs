@@ -37,7 +37,7 @@
 //! tokens keeps none, and its bookings stand as they did.
 
 use std::{
-    collections::hash_map::Entry,
+    collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
             AtomicI64,
@@ -57,6 +57,7 @@ use super::{
     Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
+    document::spec::QueueOrder,
     engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
     tracking::lease::{Lease, Outcome, Side, TransportClass},
@@ -67,22 +68,25 @@ use crate::{
 /// beside its pair's two. No part is booked on it.
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 
-/// What one entry of an admission's `bands` says of the tickets of its
-/// bands: each word is the entry's own, or the admission's where the entry
-/// states none.
+/// What one queue of an admission's scheduler says of the tickets of its
+/// bands: an entry. A queue that states the hold's own size and wait and
+/// nothing more gives none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BandTerms {
     /// The entry's bands, both inclusive.
     pub(crate) bands: (i32, i32),
     /// The longest a ticket of those bands waits, in milliseconds
-    /// (`queue_timeout_ms`).
+    /// (the queue's `timeout_ms`).
     pub(crate) queue_timeout_ms: u32,
     /// The age at which the first waiting ticket of those bands is
     /// starved, in milliseconds (`starvation_threshold_ms`): zero where
     /// the entry states none, and its tickets do not age.
     pub(crate) starvation_threshold_ms: u32,
-    /// The most tickets of those bands in one host (`queue_size`).
+    /// The most tickets of those bands in one host (the queue's `size`).
     pub(crate) queue_size: u16,
+    /// The order in which the tickets of one of those bands take their
+    /// turns (the queue's `order`): `fifo` where the queue states none.
+    pub(crate) queue_order: QueueOrder,
     /// The share of every load limit that the bands under the entry leave
     /// free (`reserved_share`).
     pub(crate) reserved_share: f64,
@@ -93,18 +97,30 @@ impl BandTerms {
     pub(crate) const fn names(&self, band: i32) -> bool {
         self.bands.0 <= band && band <= self.bands.1
     }
+
+    /// Whether `order` gives every turn of its band, the earliest
+    /// ticket's too. `fifo` and `first-fit` do not: under them a band's
+    /// earliest ticket takes its turn by arrival where it fits. That is
+    /// their own choice, and no rule of the queue.
+    pub(crate) const fn every_turn(order: QueueOrder) -> bool {
+        !matches!(order, QueueOrder::Fifo | QueueOrder::FirstFit)
+    }
 }
 
-/// The entries of an admission's `bands`, in the document's order. A band
-/// that no entry names reads the admission's own words.
+/// The entries an admission's queues give, in the document's order. A band
+/// that no entry names reads the hold's own words.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
-    /// How many of them the document lists.
+    /// How many of them the document's queues give.
     listed: u8,
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
     ages: bool,
+    /// The entries that state that age, each by its place among `entries`,
+    /// the lowest band's first ([`Self::ageing`]). A place behind the last
+    /// of them names no entry: no count of them is kept.
+    aged: [u8; Self::MOST],
     /// The lowest band of each entry that reserves a share
     /// (`reserved_share`), the highest entry first, and how many they are.
     floors: [i32; Self::MOST],
@@ -112,11 +128,13 @@ pub(crate) struct BandEntries {
     /// The part of a load limit's ceiling that a band of each level may
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
-    /// The entries that say `first-fit` (`queue_order`), a bit an entry in
-    /// the document's order ([`Self::choosing`]). Where the first ticket
-    /// of such an entry's band does not fit, the earliest of the band's
-    /// first tickets that does goes. Every other entry's bands are `fifo`.
-    first_fit: u8,
+    /// What the entries' orders (a queue's `order`) ask of a turn, two bits:
+    /// [`Self::CHOOSES`] where an entry says an order other than `fifo`,
+    /// and [`Self::EVERY_TURN`] where such an order gives every turn of
+    /// its bands ([`BandTerms::every_turn`]). One byte: a filing reads it
+    /// whole ([`Self::chooses`]), and a turn by one compare
+    /// ([`Self::walks`]).
+    chosen: u8,
 }
 
 impl Default for BandEntries {
@@ -126,29 +144,37 @@ impl Default for BandEntries {
 }
 
 impl BandEntries {
-    /// The most entries an admission lists: the shape's check holds a
-    /// document to it.
+    /// The most entries an admission's queues give: the shape's check holds
+    /// a document to as many queues.
     pub(crate) const MOST: usize = 4;
 
     /// The levels a band may stand at: one for each count of entries that
     /// reserve a share over it, from none to all of them.
     pub(crate) const LEVELS: usize = Self::MOST + 1;
 
-    /// No entry: every band reads the admission's own words.
+    /// The bit of an entry that says an order other than `fifo`.
+    const CHOOSES: u8 = 1;
+
+    /// The bit of an entry whose order gives every turn of its bands.
+    const EVERY_TURN: u8 = 2;
+
+    /// No entry: every band reads the hold's own words.
     pub(crate) const NONE: Self = Self {
         entries: [BandTerms {
             bands: (0, 0),
             queue_timeout_ms: 0,
             starvation_threshold_ms: 0,
             queue_size: 0,
+            queue_order: QueueOrder::Fifo,
             reserved_share: 0.0,
         }; Self::MOST],
         listed: 0,
         ages: false,
+        aged: [u8::MAX; Self::MOST],
         floors: [0; Self::MOST],
         reserving: 0,
         factors: [1.0; Self::LEVELS],
-        first_fit: 0,
+        chosen: 0,
     };
 
     /// The entries of `listed`, in their order: the first four stand.
@@ -158,6 +184,27 @@ impl BandEntries {
             *kept = entry;
             entries.listed += 1;
             entries.ages |= entry.starvation_threshold_ms != 0;
+            if entry.queue_order != QueueOrder::Fifo {
+                entries.chosen |= Self::CHOOSES;
+            }
+            if BandTerms::every_turn(entry.queue_order) {
+                entries.chosen |= Self::EVERY_TURN;
+            }
+        }
+        // The entries that age, the lowest band's first: the order a pass
+        // tries their starved tickets in, written once, so a pass walks
+        // it in place. No band stands in two entries, so the entries stand
+        // apart by their lowest band.
+        let table = entries.entries;
+        let stated = (0_u8..).zip(table).take(usize::from(entries.listed));
+        let ageing = stated.filter(|(_, entry)| entry.starvation_threshold_ms != 0);
+        let mut aged = 0;
+        for (place, (at, _)) in entries.aged.iter_mut().zip(ageing) {
+            *place = at;
+            aged += 1;
+        }
+        if let Some(aged) = entries.aged.get_mut(..aged) {
+            aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
         // A level's factor leaves the reserves of the entries over it, the
         // highest entry first: ranges do not meet, so an entry lies wholly
@@ -236,65 +283,68 @@ impl BandEntries {
         (2 << self.reserving) - 1
     }
 
-    /// Whether the document lists no entry.
+    /// Whether the document's queues give no entry.
     pub(crate) const fn is_empty(&self) -> bool {
         self.listed == 0
     }
 
     /// Whether an entry ages: the one word of the entries that a turn's
     /// choice reads. Where none does, an order's turns are chosen as
-    /// under a document that lists no entry.
+    /// under a document whose queues give none.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
     }
 
-    /// These entries with their orders: `orders` says of each entry, in
-    /// the document's order, whether it states `first-fit`.
-    pub(crate) fn choosing(mut self, orders: impl IntoIterator<Item = bool>) -> Self {
-        let listed = orders.into_iter().take(usize::from(self.listed));
-        for (index, first_fit) in listed.enumerate() {
-            self.first_fit |= u8::from(first_fit) << index;
-        }
-        self
-    }
-
-    /// Whether an entry says `first-fit`: the word of the entries that a
-    /// turn's pass of the starved tickets reads, and that the filing of a
-    /// ticket reads. Where none does, no ticket passes another, as under
-    /// a document that lists no entry.
+    /// Whether an entry says an order other than `fifo`: the word of the
+    /// entries that the filing of a ticket reads. Where none does, no
+    /// ticket passes another, as under a document whose queues give none. A
+    /// band reads its own entry's order ([`Self::order_of`]). Such an
+    /// entry ages: the validator refuses one that states no threshold.
     pub(crate) const fn chooses(&self) -> bool {
-        self.first_fit != 0
+        self.chosen != 0
     }
 
-    /// The age at which a ticket of `band` is starved, in milliseconds,
-    /// where the entry that names the band says `first-fit`: `None` for
-    /// every other band, whose order is `fifo`. Such an entry ages: the
-    /// validator refuses one that states no threshold.
-    pub(crate) fn first_fit(&self, band: i32) -> Option<u32> {
-        let listed = self.entries.iter().take(usize::from(self.listed));
-        let (index, entry) = listed.enumerate().find(|(_, entry)| entry.names(band))?;
-        (self.first_fit & (1 << index) != 0).then_some(entry.starvation_threshold_ms)
+    /// Whether an entry says an order other than `fifo`, and each such
+    /// order walks its band by arrival, as `first-fit` does: none gives
+    /// every turn ([`Self::every_turn`]). The turns of such a document go
+    /// on by arrival, ahead of each band's pass. One compare of the byte:
+    /// the test a turn's pass of the starved tickets makes.
+    pub(crate) const fn walks(&self) -> bool {
+        self.chosen == Self::CHOOSES
+    }
+
+    /// Whether an entry's order gives every turn of its bands
+    /// ([`BandTerms::every_turn`]): the pass of such a band goes ahead of
+    /// its earliest ticket's own turn.
+    pub(crate) const fn every_turn(&self) -> bool {
+        self.chosen & Self::EVERY_TURN != 0
+    }
+
+    /// The order of the tickets of `band` (its queue's `order`), with the age
+    /// at which one of them is starved, in milliseconds: the words of the
+    /// entry that names the band. A band that no entry names is `fifo`,
+    /// and reads no age.
+    pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
+        self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
+            (entry.queue_order, entry.starvation_threshold_ms)
+        })
     }
 
     /// The entries that age, the lowest band's first: the order their
-    /// starved tickets are tried in. No band stands in two entries, so
-    /// the entries stand apart by their lowest band.
-    pub(crate) fn ageing(&self) -> impl Iterator<Item = BandTerms> {
-        let mut entries = self.entries;
-        let listed = usize::from(self.listed);
-        if let Some(listed) = entries.get_mut(..listed) {
-            listed.sort_unstable_by_key(|entry| entry.bands.0);
-        }
-        let listed = entries.into_iter().take(listed);
-        listed.filter(|entry| entry.starvation_threshold_ms != 0)
+    /// starved tickets are tried in. The table wrote that order once
+    /// ([`Self::of`]): a pass reads the entries where they stand, and
+    /// neither copies nor sorts them.
+    pub(crate) fn ageing(&self) -> impl Iterator<Item = &BandTerms> {
+        let aged = self.aged.iter();
+        aged.map_while(|&at| self.entries.get(usize::from(at)))
     }
 
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
-    pub(crate) fn of_band(&self, band: i32) -> Option<BandTerms> {
+    pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
         let mut listed = self.entries.iter().take(usize::from(self.listed));
-        listed.find(|entry| entry.names(band)).copied()
+        listed.find(|entry| entry.names(band))
     }
 }
 
@@ -307,16 +357,16 @@ pub(crate) struct Hold {
     /// The part of a load limit's room this host may use (`share`): the whole
     /// of it for a host that reads no share.
     pub(crate) share: f64,
-    /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`):
-    /// the word of every band that no entry of `bands` names.
+    /// The longest a ticket waits, in milliseconds (a queue's `timeout_ms`):
+    /// the word of every band that no entry names.
     pub(crate) queue_timeout_ms: u32,
-    /// The most tickets the admission holds in one host (`queue_size`),
-    /// over every band.
+    /// The most tickets the admission holds in one host (the scheduler's
+    /// `size`, or its queues' sizes together), over every band.
     pub(crate) queue_size: u16,
     /// The range a refusal's retry hint is drawn from, in seconds
-    /// (`retry_after_s`).
+    /// (the scheduler's `retry_after_s`).
     pub(crate) retry_after_s: (u16, u16),
-    /// What the entries of `bands` say of their bands' tickets.
+    /// What the queues that give an entry say of their bands' tickets.
     pub(crate) entries: BandEntries,
 }
 
@@ -324,9 +374,10 @@ impl Hold {
     /// Whether a part that passes stays booked until its send: under
     /// `enforce`, and under `count-only` at a `share` under 1. Such an
     /// admission's document hears the words of its leases that end a
-    /// booking, which every request of the document pays for. Under
-    /// `count-only` at the whole share a part is judged with nothing
-    /// booked ([`LoadLimits::fits`]), and the document pays none of it.
+    /// booking, and a send of the document reads its pick's word of one.
+    /// Under `count-only` at the whole share a part is judged with
+    /// nothing booked ([`LoadLimits::fits`]), and the document pays none
+    /// of it.
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }
@@ -520,6 +571,54 @@ impl LoadLimits {
         open && self.holds_booked(part, pools, true, false)
     }
 
+    /// The measure of a turn of a band of `level` ([`Measure`]): the
+    /// tightest of the load limits that size a request. A load limit's
+    /// room is its band's ceiling less its use, as a reader is told the
+    /// two ([`Self::used`]): what its workers hold and what this host
+    /// added, with no part that is only tried. The tightest is the one
+    /// whose room is the smallest share of its band's ceiling, and a tie
+    /// goes to the first listed. A load limit whose sum names no `sent.`
+    /// term is never the measure: no part adds to it. Neither is one that
+    /// counts no worker: no part fits there.
+    ///
+    /// The pass of a band that says `best-fit` reads it once a turn, and
+    /// sets each ticket's part against it ahead of the ticket's look. It
+    /// passes no part: the look does ([`Self::candidate`]). It tells the
+    /// parts that cannot fit on it, which need no look
+    /// ([`Measure::left_by`]). It writes no sum and marks no load limit
+    /// crossed.
+    ///
+    /// Out of line: that pass alone asks it.
+    #[inline(never)]
+    pub(crate) fn measure(&self, level: usize) -> Measure {
+        let mut measure = Measure::NONE;
+        let mut tightest = f64::INFINITY;
+        for (rule, sums) in self.rules.iter().zip(&self.sums) {
+            let terms = &rule.terms;
+            if terms.sent_requests == 0.0 && terms.sent_tokens == 0.0 && rule.uncached == 0.0 {
+                continue;
+            }
+            let (used, whole) = self.used(rule, sums);
+            let ceiling = self.hold.entries.ceiling_of(level, whole);
+            if ceiling <= 0.0 {
+                continue;
+            }
+            let room = ceiling - used;
+            if room / ceiling < tightest {
+                tightest = room / ceiling;
+                measure = Measure {
+                    room,
+                    whole,
+                    request: terms.sent_requests,
+                    token: terms.sent_tokens,
+                    uncached: rule.uncached,
+                    pool: 1 << rule.pool,
+                };
+            }
+        }
+        measure
+    }
+
     /// Books `part` on the load limits of `pools` again, with no test of room:
     /// the part of a request that passed once, which a word took off the
     /// load limits and its pair's state puts back ([`Admitted::books_again`]).
@@ -601,9 +700,17 @@ impl LoadLimits {
     /// counted beside what it is judged against. In line at its three
     /// callers, each with its own words settled: one rule in the source,
     /// and the booking's road reads no word of the others.
+    ///
+    /// Under a `share` below 1 the host's own sends in what the workers
+    /// hold are read with that pair, and stay on the host's side of the
+    /// share ([`super::LoadLimitSums::whole_and_sent`]). Only load limits
+    /// that keep a booking state such a share ([`Hold::keeps`]): the
+    /// judgment that keeps none tests for no share.
     #[inline(always)]
     fn holds_booked(&self, part: impl Booked, pools: u8, own: bool, among: bool) -> bool {
         let mut holds = true;
+        // Whether the host keeps to a share of each load limit's room.
+        let shared = own && self.hold.share < 1.0;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A load limit of a pool the request books nothing on reads no
             // part.
@@ -630,7 +737,14 @@ impl LoadLimits {
             } else {
                 (asked, tried, added)
             };
-            let (held, whole) = sums.whole();
+            // Under a share the host's own sends in what the workers hold
+            // are read with the two, as one restate left the three.
+            let (held, whole, sent) = if shared {
+                sums.whole_and_sent()
+            } else {
+                let (held, whole) = sums.whole();
+                (held, whole, 0.0)
+            };
             // The ceiling of the part's band: the load limit's own, less
             // the reserves of the entries over the band. A part that states
             // no level reads the load limit's own, and multiplies nothing.
@@ -664,7 +778,19 @@ impl LoadLimits {
                 } else {
                     added + tried + asked
                 };
-                with <= self.hold.share * (ceiling - held)
+                if shared {
+                    // The room is the ceiling less what the reports hold,
+                    // and the workers' parts hold this host's own sends
+                    // beside the reports' values. Those sends are the
+                    // host's, as what it added since: its whole side
+                    // stays under its share of the ceiling less the
+                    // reports' side. Here the host's terms stand on the
+                    // left, so the whole share's rule is the arm below.
+                    let share = self.hold.share;
+                    with <= share * (ceiling - held) - (1.0 - share) * sent
+                } else {
+                    with <= self.hold.share * (ceiling - held)
+                }
             };
         }
         holds
@@ -706,6 +832,89 @@ impl LoadLimits {
     }
 }
 
+/// The measure of one turn of a band that says `best-fit`
+/// ([`LoadLimits::measure`]): the tightest load limit that sizes a
+/// request, as that turn finds it, with its room and the terms a part is
+/// sized by on it. The looks of one turn read one measure, so each
+/// ticket's part is set against the same room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Measure {
+    /// The room the load limit has for a part of the turn's band, in the
+    /// unit of its sum.
+    pub(crate) room: f64,
+    /// The load limit's whole ceiling, in that unit. A part that asks
+    /// more books only where the load limit stands low enough.
+    pub(crate) whole: f64,
+    /// What one request adds to the load limit's sum (`sent.requests`).
+    pub(crate) request: f64,
+    /// What a token of a prompt adds (`sent.tokens`).
+    pub(crate) token: f64,
+    /// What a token left to prefill adds (`sent.uncached_tokens`).
+    pub(crate) uncached: f64,
+    /// The bit of the pool the load limit reads: a part that books
+    /// nothing on that pool adds nothing to it.
+    pub(crate) pool: u8,
+}
+
+impl Measure {
+    /// No load limit sizes a request, or none of them counts a worker:
+    /// every part leaves the same, and the earliest candidate goes.
+    pub(crate) const NONE: Self = Self {
+        room: 0.0,
+        whole: 0.0,
+        request: 0.0,
+        token: 0.0,
+        uncached: 0.0,
+        pool: 0,
+    };
+
+    /// What a sum of the judgment may be off by, as a share of the load
+    /// limit's whole ceiling and the part: far over what its few additions
+    /// round by, and far under any part.
+    const ROUNDING: f64 = 1e-9;
+
+    /// Whether the measure load limit stands at its band's ceiling, or
+    /// over it. The judgment then holds no part of that band, whatever
+    /// the part asks ([`LoadLimits::candidate`]): a turn that reads such
+    /// a measure has no candidate. Never so where no load limit is the
+    /// measure ([`Self::NONE`]).
+    #[inline(always)]
+    pub(crate) fn full(&self) -> bool {
+        self.pool != 0 && self.room <= 0.0
+    }
+
+    /// The room that `part`, booked on `pools`, would leave on the
+    /// measure: its room less what the part adds there, as the part's
+    /// booking counts it ([`Left`]). A part over the load limit's whole
+    /// ceiling books where the load limit stands low enough
+    /// ([`LoadLimits::book`]): it leaves none, whatever the room reads. A
+    /// load term of a negative weight can lift the room over the ceiling.
+    ///
+    /// None where the part cannot fit there: it asks more than the room,
+    /// and no more than the whole ceiling. The judgment holds such a part
+    /// nowhere: what the part adds beside the host's own parts must stay
+    /// inside the room that this measure states, under any share the host
+    /// keeps to ([`LoadLimits::candidate`]). So its ticket needs no look.
+    /// A part within a rounding of either bound is left to the look, and
+    /// leaves none where it fits.
+    #[inline(always)]
+    pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
+        let asked = if pools & self.pool == 0 {
+            0.0
+        } else {
+            let Part { tokens, uncached } = Left(part).whole();
+            let whole = self.request + f64::from(tokens) * self.token;
+            whole + f64::from(uncached) * self.uncached
+        };
+        let left = self.room - asked;
+        if left >= 0.0 && asked <= self.whole {
+            return Some(left);
+        }
+        let rounding = Self::ROUNDING * (self.whole + asked);
+        (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
+    }
+}
+
 /// A part as the load limits book and judge it ([`LoadLimits::book`],
 /// [`LoadLimits::fits`]): its numbers, and the word of its load limits that
 /// says whether they read the tokens left to prefill
@@ -720,7 +929,7 @@ pub(crate) trait Booked: Copy {
     /// Whether the part's load limits read the tokens left to prefill.
     fn sized(self) -> bool;
 
-    /// How many entries of `bands` reserve room over the part's band
+    /// How many entries reserve room over the part's band
     /// ([`BandEntries::level_of`]). None for a part that states no level
     /// ([`Under`]): it is judged by each load limit's whole ceiling.
     #[inline(always)]
@@ -767,7 +976,7 @@ impl Booked for Left {
     }
 }
 
-/// A part of a band that `level` entries of `bands` lie over, under an
+/// A part of a band that `level` entries lie over, under an
 /// admission whose entries reserve room (`reserved_share`): each load limit
 /// is judged by the band's own ceiling ([`BandEntries::ceiling_of`]). The
 /// level is the part's type, as the word of [`Left`] is: the booking of a
@@ -959,6 +1168,30 @@ impl Standing {
             }
         }
     }
+
+    /// The booking kept under `key`, as the entry that can take it out:
+    /// one find serves the word that reads the record and ends it
+    /// ([`Admitted::unbook`], [`Admitted::left`]). `None` where the key
+    /// keeps none.
+    ///
+    /// A map that keeps no booking is asked for no entry. The entry of a
+    /// key that the map does not hold reserves room for it, and a map
+    /// that never kept a booking has none: the test keeps a word that
+    /// ends nothing from that allocation. Under a map that keeps
+    /// bookings such an entry may grow the map as the next booking would
+    /// have: a word that finds no record there is a release behind its
+    /// dispatch, a second end of one pool, or a word of a lease that
+    /// keeps none ([`Admitted::unbook`]).
+    #[inline(always)]
+    fn record_of(&mut self, key: Key) -> Option<OccupiedEntry<'_, Key, Booking>> {
+        if self.booked.is_empty() {
+            return None;
+        }
+        match self.booked.entry(key) {
+            Entry::Occupied(record) => Some(record),
+            Entry::Vacant(_) => None,
+        }
+    }
 }
 
 /// What stands under one engine until the words of each request's lease
@@ -978,9 +1211,11 @@ impl Bookings {
 impl Admitted {
     /// Whether an admission of the document keeps a booking
     /// ([`Hold::keeps`]): such a document takes the release of a lease,
-    /// which ends a booking.
-    pub(crate) fn holds(&self) -> bool {
-        self.held_bands().is_some()
+    /// which ends a booking. One word, said where an admission is turned
+    /// on: a lease's word reads it ahead of each end of a booking.
+    #[inline(always)]
+    pub(crate) const fn holds(&self) -> bool {
+        self.keeps
     }
 
     /// Whether an admission of the document holds requests
@@ -1047,18 +1282,23 @@ impl Admitted {
     /// the part to stand again ([`Self::books_again`]). Every other word
     /// ends that wait, and a record with no pool left goes with it. The
     /// prefill's last word always comes, so no record outlives its pair.
+    ///
+    /// The record is found once ([`Standing::record_of`]): the entry that
+    /// reads it takes it out. Read by one find and removed by a second,
+    /// the end of a booking hashed its key and probed the map twice.
     fn end(&self, key: Key, pools: u8, released: bool) {
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
+        let Some(mut record) = kept.record_of(key) else {
             return;
         };
+        let booking = record.get_mut();
         booking
             .load_limits
             .unbook(booking.part, booking.pools & pools);
         booking.pools &= !pools;
         booking.asked &= released;
         if booking.pools == 0 && !booking.asked {
-            kept.booked.remove(&key);
+            record.remove();
         }
     }
 
@@ -1164,9 +1404,10 @@ impl Admitted {
         // the end of one that leaves. The prefill's end is no release of
         // the decode: a call's wait ends here.
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
+        let Some(mut record) = kept.record_of(key) else {
             return;
         };
+        let booking = record.get_mut();
         booking.asked = false;
         if booking.to_send && booking.pools & DECODES != 0 {
             return;
@@ -1176,7 +1417,7 @@ impl Admitted {
             .unbook(booking.part, booking.pools & DECODES);
         booking.pools &= !DECODES;
         if booking.pools == 0 {
-            kept.booked.remove(&key);
+            record.remove();
         }
     }
 

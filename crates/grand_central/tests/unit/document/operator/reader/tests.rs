@@ -492,7 +492,7 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(
-            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity: 4\n    queue_timeout_ms: 60000\n    queue_size: 500\n    retry_after_s: {{min: 10, max: 30}}\n    {key}: 1\n"
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity_per_worker: 4\n    scheduler:\n      retry_after_s: {{min: 10, max: 30}}\n      queues:\n      - priority: {{max: -1}}\n        size: 500\n        timeout_ms: 60000\n    {key}: 1\n"
         );
         refusal(Format::Yaml, document.as_bytes())
     };
@@ -502,15 +502,15 @@ fn an_admissions_key_is_unknown(key: &str) {
     assert_eq!(refused, refusal_of("another").replace("another", key));
 }
 
-/// `queue_size` was written `max_held`. The read keeps no second name
-/// for it: the old key is one it does not know.
+/// A queue's `size` was first written `max_held`. The read keeps no name
+/// for that key: it is one it does not know.
 #[test]
 fn an_admission_that_writes_max_held_is_refused_as_an_unknown_key() {
     an_admissions_key_is_unknown("max_held");
 }
 
-/// `queue_timeout_ms` was written `max_wait_ms`, and that key is
-/// refused alike.
+/// A queue's `timeout_ms` was first written `max_wait_ms`, and that key
+/// is refused alike.
 #[test]
 fn an_admission_that_writes_max_wait_ms_is_refused_as_an_unknown_key() {
     an_admissions_key_is_unknown("max_wait_ms");
@@ -606,11 +606,12 @@ fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
 fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     let old = ["log", "only"].join("-");
     let yaml = format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    mode: {old}\n"
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    scheduler:\n      mode: {old}\n"
     );
     let refused = refusal(Format::Yaml, yaml.as_bytes());
-    let begins =
-        format!("not a policy spec in yaml: admissions.batch.mode: unknown variant `{old}`");
+    let begins = format!(
+        "not a policy spec in yaml: admissions.batch.scheduler.mode: unknown variant `{old}`"
+    );
     assert!(
         refused.starts_with(&begins) && refused.contains("`count-only`"),
         "{refused}"

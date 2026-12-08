@@ -16,6 +16,10 @@ There the place one pick decides for a single request the one call places has no
 The binding of the place one pick decides names no admission, or one that states limits alone, whose charge the pick is made behind.
 No binding that names an admission has a decision with no request made.
 The placement owes its send, which the load limits take by its worker.
+Where no stage of the document reads a count, a load limit alone reads that send, over the workers its pools ever took.
+There the place one pick decides owes no send over a list that shares no worker with those.
+A worker that enters a pool later is read without the sends such places put on it.
+The load limit reads it low by each until its request ends, or until a report of the worker sampled behind the send states it.
 A request the call built keeps its lease there, as a request whose binding names an admission with a load limit does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.

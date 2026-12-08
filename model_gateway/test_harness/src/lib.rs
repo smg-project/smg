@@ -529,7 +529,7 @@ fn start_engine(
 /// family below: registries, storage backends, worker monitor, job queue,
 /// workflow engines, OpenAI-mode external worker registration, and MCP
 /// orchestrator startup are identical across all of them. Only the
-/// tokenizer registry, whether the legacy parser factories are built, the
+/// tokenizer registry, the
 /// rate-limit manager, and MCP config vary by caller, so those are the only
 /// parameters.
 #[expect(
@@ -540,7 +540,6 @@ fn start_engine(
 async fn build_test_app_context(
     mut config: RouterConfig,
     tokenizer_registry: Arc<TokenizerRegistry>,
-    legacy_parsers: bool,
     rate_limit_manager: Option<Arc<smg::rate_limit::RateLimitManager>>,
     mcp_config: smg_mcp::McpConfig,
     storages: Option<StorageBundle>,
@@ -635,10 +634,6 @@ async fn build_test_app_context(
             )
             .rate_limit_manager(rate_limit_manager)
             .tokenizer_registry(tokenizer_registry)
-            // `Default` builds each factory: naming its type would make this
-            // crate depend on the legacy parser crates.
-            .reasoning_parser_factory(legacy_parsers.then(Default::default))
-            .tool_parser_factory(legacy_parsers.then(Default::default))
             .worker_registry(worker_registry)
             .policy_registry(policy_registry)
             .response_storage(response_storage)
@@ -732,11 +727,8 @@ pub fn create_test_context(
     create_test_context_with_tokenizer_registry(config, Arc::new(TokenizerRegistry::new()))
 }
 
-/// Same as [`create_test_context`], but with a caller-supplied tokenizer
-/// registry instead of an always-empty one, and real (not `None`) parser
-/// factories -- `GrpcRouter::new` requires both to be `Some`. For tests that
-/// build a real gRPC router (e.g. against a gRPC mock worker, which has no
-/// tokenizer artifacts of its own to autoload from).
+/// A test context using the caller's tokenizers, including tokenizers for
+/// gRPC mock workers that have no tokenizer artifacts to load.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -769,7 +761,6 @@ pub fn create_test_context_with_rate_limiter(
         build_test_app_context(
             config,
             tokenizer_registry,
-            true,
             rate_limit_manager,
             empty_mcp_config(),
             None,
@@ -841,27 +832,12 @@ pub fn create_test_context_with_storages(
         build_test_app_context(
             config,
             tokenizer_registry,
-            true,
             tenant_rate_limit_manager,
             empty_mcp_config(),
             Some(storages),
         )
         .await
     })
-}
-
-/// Helper function to create AppContext for tests with parser factories initialized
-pub fn create_test_context_with_parsers(
-    config: RouterConfig,
-) -> Pin<Box<dyn Future<Output = Arc<AppContext>> + Send>> {
-    Box::pin(build_test_app_context(
-        config,
-        Arc::new(TokenizerRegistry::new()),
-        true,
-        None,
-        empty_mcp_config(),
-        None,
-    ))
 }
 
 /// Helper function to create AppContext for tests with MCP config from file
@@ -881,7 +857,6 @@ pub fn create_test_context_with_mcp_config(
         build_test_app_context(
             config,
             Arc::new(TokenizerRegistry::new()),
-            false,
             None,
             mcp_config,
             None,

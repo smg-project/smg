@@ -69,44 +69,25 @@ pub(super) fn templates() -> Templates {
     Templates::new(Arc::new(TokenizerRegistry::new()))
 }
 
-/// [`super::check_names`] of the labels, against the legacy registries as the gateway builds
-/// them.
-pub(super) fn check(parser: ParserChoice, names: &ModelNames<'_>) -> Result<(), String> {
-    let tools = tool_parser::ParserFactory::new();
-    let reasoning = reasoning_parser::ParserFactory::new();
-    check_names(parser, &names.labels, Some(&tools), Some(&reasoning)).map_err(String::from)
-}
-
 /// [`super::assign`] with no templates: the names never say `hf`, so nothing is refused.
 pub(super) fn assign(
-    parser: ParserChoice,
     names: &ModelNames<'_>,
     request: &ChatCompletionRequest,
     constraint: Option<&(String, String)>,
     prompt: &str,
-) -> Option<Assignment> {
-    super::assign(
-        parser,
-        names,
-        Asks::Chat(request),
-        constraint,
-        prompt,
-        &templates(),
-    )
-    .expect("no hf")
+) -> Assignment {
+    super::assign(names, Asks::Chat(request), constraint, prompt, &templates()).expect("no hf")
 }
 
 /// [`super::constraint`](fn@super::constraint) with no templates, as [`assign`]; a JSON answer's
 /// tag as a worker that does not say where it starts the grammar takes it.
 pub(super) fn constraint(
-    parser: ParserChoice,
     names: &ModelNames<'_>,
     request: &ChatCompletionRequest,
     tools: &[Tool],
     reasoning_open: bool,
 ) -> Option<ToolConstraint> {
     super::constraint(
-        parser,
         names,
         Asks::Chat(request),
         tools,
@@ -280,7 +261,7 @@ pub(super) fn read_with(format: Format) -> Vec<Event<'static>> {
         forced_ids: None,
         json_answer: false,
         span: tracing::Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let mut events = Events::new();
     let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");

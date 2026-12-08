@@ -350,7 +350,7 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ruled"}"#;
         let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
         let mut document = document(&format!("{sized},{later}"));
-        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#;
+        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#;
         let mut ruled = aware();
         ruled
             .filter
@@ -394,9 +394,10 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     );
 }
 
-/// A canary's profile counts for no model in that walk: the engine takes
-/// a canary only where its profile reads the rows named for its own
-/// binding's profile. So a canary that reads who holds a prompt stands
+/// A canary's profile counts for no model in that walk: under a document
+/// that matches by a fact of the request the engine takes a canary only
+/// where its profile reads the rows named for its own binding's profile,
+/// or none. So a canary that reads who holds a prompt stands
 /// beside a second binding of its model whose profile reads them too,
 /// where the three are named alike, and the model's list is named by the
 /// first taker's words. A canary held to another test of a row is
@@ -438,7 +439,8 @@ fn a_canary_that_reads_the_holders_stands_beside_a_second_binding_named_alike() 
         with("apart").err(),
         Some(SpecError::NotInBuild {
             path: "bindings[0].canary.profile".to_owned(),
-            what: "a canary profile that reads affinity rows of its own",
+            what:
+                "a canary profile that reads affinity rows another way than its binding's profile",
         })
     );
 }

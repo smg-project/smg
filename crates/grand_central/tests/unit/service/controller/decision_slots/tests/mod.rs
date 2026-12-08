@@ -53,9 +53,8 @@ use crate::{
                 journaled_at,
                 standby::{self, Lag, LagWriter},
             },
-            watch_workers::Feed,
             wire::{self, Checked},
-            worker_objects::WorkerObjects,
+            workers::{watch_workers::Feed, worker_objects::WorkerObjects},
         },
         elector::{Elector, TickOutcome, TERM_CEILING},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
@@ -85,6 +84,7 @@ impl DecisionSlots {
 pub(crate) mod admitted;
 #[path = "deciders/busy.rs"]
 mod busy;
+mod canary_holders;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;
@@ -102,6 +102,7 @@ mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
 mod watches;
+pub(crate) mod would_refuse;
 
 /// How long a case waits for a decider before it fails.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -278,7 +279,8 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
@@ -303,13 +305,13 @@ pub(crate) fn holding_at(
     catalog: StageRegistry,
 ) -> AppliedSpec {
     let written = serde_json::json!({
-        "enabled": true,
-        "mode": "enforce",
         "share": share,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
@@ -751,7 +753,7 @@ impl Bed {
             let decided = front.decide_without_lease(&maker, self.script.taken);
             decided.expect("the engine decides").0
         });
-        wire::decided(frame.request_id.clone(), term, &decision, None, None)
+        wire::decided(frame.request_id.clone(), term, &decision, None, None, None)
     }
 }
 
@@ -810,6 +812,15 @@ fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
         wait_allowed: false,
         amount: proto::LimitAmount::Unspecified.into(),
     })
+}
+
+/// The rows of the sheds' family on the page of `store`'s engine, as a
+/// scrape of its controller reads them.
+pub(crate) fn sheds(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let family = |row: &&str| row.starts_with("smg_policy_sheds_total{");
+    page.lines().filter(family).map(str::to_owned).collect()
 }
 
 #[tokio::test]
@@ -994,7 +1005,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                 }
                 decision
             });
-            let made = wire::decided(vec![id], 1, &made, None, None);
+            let made = wire::decided(vec![id], 1, &made, None, None, None);
             assert_eq!(said(&served), said(&made), "{name}, request {id}");
         }
     }

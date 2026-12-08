@@ -9,14 +9,14 @@ use reqwest::Client;
 use serde_json::json;
 use smg::{
     app_context::AppContext,
-    config::{ParserChoice, RouterConfig, RoutingMode},
-    routers::{grpc::utils::ALIASES, RouterFactory, RouterTrait},
+    config::{RouterConfig, RoutingMode},
+    routers::{RouterFactory, RouterTrait},
 };
 use symphony::formats::Table;
 use tower::ServiceExt;
 
 use crate::common::{
-    create_test_context_with_parsers,
+    create_test_context,
     mock_worker::{MockWorker, MockWorkerConfig},
     test_app::create_test_app_with_context,
 };
@@ -92,8 +92,7 @@ impl ParserTestContext {
             .build()
             .unwrap();
 
-        // Create app context with parser factories initialized
-        let app_context = create_test_context_with_parsers(config.clone()).await;
+        let app_context = create_test_context(config.clone()).await;
 
         // Create router
         let router = RouterFactory::create_router(&app_context).await.unwrap();
@@ -302,7 +301,7 @@ mod separate_reasoning_tests {
 
         let payload = json!({
             "text": "<think>Let me think about this problem. The user is asking for help.</think>Sure, I can help you with that.",
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -314,7 +313,6 @@ mod separate_reasoning_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // Should return 200 with parser factory initialized
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -379,7 +377,7 @@ mod separate_reasoning_tests {
 
         // Missing 'text' field
         let payload = json!({
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -418,7 +416,7 @@ mod separate_reasoning_tests {
 
         let payload = json!({
             "text": "",
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -448,7 +446,7 @@ mod separate_reasoning_tests {
 
         let payload = json!({
             "text": "Just a normal text without any reasoning tags",
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -474,10 +472,8 @@ mod separate_reasoning_tests {
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(body_json["success"], true);
-        // When there are no reasoning tags, parser returns empty normal_text and empty reasoning_text
-        // since the detect_and_parse_reasoning method only extracts if it finds reasoning markers
-        assert!(body_json.get("normal_text").is_some());
-        assert!(body_json.get("reasoning_text").is_some());
+        assert_eq!(body_json["normal_text"], payload["text"]);
+        assert_eq!(body_json["reasoning_text"], "");
 
         ctx.shutdown().await;
     }
@@ -490,7 +486,7 @@ mod separate_reasoning_tests {
         // Some parsers may handle multiple reasoning blocks
         let payload = json!({
             "text": "<think>First thought</think>Text 1<think>Second thought</think>Text 2",
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -523,7 +519,6 @@ mod api_routing_tests {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
 
-        // Test that both endpoints exist and are accessible (even if parser factory not initialized)
         let payload = json!({
             "text": "test",
             "tool_call_parser": "json",
@@ -544,7 +539,7 @@ mod api_routing_tests {
 
         let payload = json!({
             "text": "test",
-            "reasoning_parser": "step3"
+            "reasoning_parser": "steptml"
         });
 
         let req = Request::builder()
@@ -604,11 +599,9 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// `qwen3` on the function-call route and `qwen` on the reasoning route are no older
-    /// parser's name: the Qwen3 table answers to both, and each route leaves the other's part
-    /// of the text as written.
+    /// Both endpoints select the Qwen3 table and leave the other part of the text as written.
     #[tokio::test]
-    async fn a_name_only_a_table_answers_to_is_read_by_the_table_on_both_routes() {
+    async fn both_routes_read_the_same_named_table() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
         let call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
@@ -629,7 +622,7 @@ mod api_routing_tests {
             ),
             (
                 "/parse/reasoning",
-                json!({"text": text, "reasoning_parser": "qwen"}),
+                json!({"text": text, "reasoning_parser": "qwen3"}),
                 json!({
                     "normal_text": format!("Checking.{call}"),
                     "reasoning_text": "plan",
@@ -642,49 +635,6 @@ mod api_routing_tests {
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(body, read, "{path}");
         }
-        ctx.shutdown().await;
-    }
-
-    /// Under the legacy parser choice both routes read with the older parsers, as a chat
-    /// completion does then: the two names of the case above, which only a table answers to, are
-    /// refused as unknown names, and `json` on the function-call route reads the call list
-    /// inside `<TOOLCALL>` tags that its table reads as text. A text over the size limit of a
-    /// table's read is refused as an unknown name too, not with its size: no table would have
-    /// read it under this choice.
-    #[tokio::test]
-    async fn under_the_legacy_parser_choice_both_routes_read_with_the_older_parsers() {
-        let mut config = ParserTestContext::config();
-        config.parser = ParserChoice::Legacy;
-        let ctx = ParserTestContext::new_with_config(config, vec![]).await;
-        let app = ctx.create_app();
-        let text = "<think>plan</think>Checking.";
-        let list = "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}]</TOOLCALL>";
-        let tools = weather_tools();
-
-        let payload = json!({"text": text, "tool_call_parser": "qwen3", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown tool parser: qwen3"));
-
-        let payload = json!({"text": text, "reasoning_parser": "qwen"});
-        let (status, body) = answer(&app, "/parse/reasoning", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown reasoning parser: qwen"));
-
-        let payload = json!({"text": list, "tool_call_parser": "json", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["tool_calls"][0]["function"]["name"],
-            json!("get_weather")
-        );
-        assert_eq!(body["remaining_text"], json!("<TOOLCALL></TOOLCALL>"));
-
-        let over = "a".repeat(4 * 1024 * 1024 + 1);
-        let payload = json!({"text": over, "tool_call_parser": "qwen3", "tools": tools});
-        let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], json!("Unknown tool parser: qwen3"));
         ctx.shutdown().await;
     }
 
@@ -869,13 +819,7 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The reasoning route under six names, each with a thought between its tags, with the
-    /// closing tag alone and with no tag; a route carries no prompt to say where a text begins.
-    /// `deepseek_r1`, `qwen3_thinking` and `step3` are names no table answers to: their older
-    /// parsers begin inside the thought, so a text with no tag is a thought whole. The tables of
-    /// `qwen3` and `kimi_thinking` begin inside the thought where the closing tag comes first,
-    /// and a text with no tag is the answer. `minimax` reads with the table of its family's
-    /// current line, whose thought has other tags: these tags are text.
+    /// The registered format defines how a whole response is read without a prompt.
     #[tokio::test]
     async fn a_thought_name_reads_its_tag_pair_the_closing_tag_alone_and_no_tag() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -885,24 +829,15 @@ mod api_routing_tests {
         let none = "an answer with no tag";
         // The name, the text, the normal text and the reasoning text.
         let rows = [
-            ("deepseek_r1", pair, "answer", "plan"),
-            ("deepseek_r1", close, "answer", "plan"),
-            ("deepseek_r1", none, "", none),
-            ("qwen3_thinking", pair, "answer", "plan"),
-            ("qwen3_thinking", close, "answer", "plan"),
-            ("qwen3_thinking", none, "", none),
-            ("step3", pair, "answer", "plan"),
-            ("step3", close, "answer", "plan"),
-            ("step3", none, "", none),
             ("qwen3", pair, "answer", "plan"),
             ("qwen3", close, "answer", "plan"),
             ("qwen3", none, none, ""),
-            ("kimi_thinking", pair, "answer", "plan"),
-            ("kimi_thinking", close, "answer", "plan"),
-            ("kimi_thinking", none, none, ""),
-            ("minimax", pair, pair, ""),
-            ("minimax", close, close, ""),
-            ("minimax", none, none, ""),
+            ("kimi_k2", pair, "answer", "plan"),
+            ("kimi_k2", close, "answer", "plan"),
+            ("kimi_k2", none, none, ""),
+            ("minimax_m3", pair, pair, ""),
+            ("minimax_m3", close, close, ""),
+            ("minimax_m3", none, none, ""),
         ];
         for (name, text, normal, thought) in rows {
             let payload = json!({"text": text, "reasoning_parser": name});
@@ -914,14 +849,32 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The size limit of a table's read, on the reasoning route under `qwen3`. A text of exactly
-    /// 4 MiB is read by the table, which ends a thought at a closing tag alone. One byte more and
-    /// the route answers as it did before: the older parser of that name refuses a text of that
-    /// size. A name that only a table answers to (`qwen3` on the function-call route, `json` on
-    /// the reasoning route) is refused with the size then, not as an unknown name. A name
-    /// nothing answers to stays an unknown name at that size.
     #[tokio::test]
-    async fn a_text_over_four_mebibytes_is_left_to_the_older_parser_or_refused_with_its_size() {
+    async fn retired_selectors_are_refused_on_both_parse_routes() {
+        let ctx = ParserTestContext::new(vec![]).await;
+        let app = ctx.create_app();
+        for name in ["qwen_xml", "base", "pythonic", "deepseek_r1", "passthrough"] {
+            for (path, payload) in [
+                (
+                    "/parse/reasoning",
+                    json!({"text":"hello", "reasoning_parser":name}),
+                ),
+                (
+                    "/parse/function_call",
+                    json!({"text":"hello", "tool_call_parser":name, "tools":[]}),
+                ),
+            ] {
+                let (status, body) = answer(&app, path, payload).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {name}");
+                assert!(body["error"].as_str().unwrap().contains(name));
+            }
+        }
+        ctx.shutdown().await;
+    }
+
+    /// All names use one byte limit. Unknown names are reported as such.
+    #[tokio::test]
+    async fn a_text_over_four_mebibytes_is_refused_with_its_size() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
         let limit = 4 * 1024 * 1024;
@@ -964,13 +917,9 @@ mod api_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// The function-call route under two older tool-call parser names a table answers to.
-    /// `qwen`: the arguments of a call come back as the model spelled them. `json`: the table
-    /// reads a JSON answer, and a call list inside `<TOOLCALL>` tags, which the older parser of
-    /// that name found anywhere in a text, is text. A text over the size limit of a table's read
-    /// is not refused under such a name: the older parser of `qwen` reads it.
+    /// The function route preserves argument bytes and applies the same size limit to each table.
     #[tokio::test]
-    async fn an_older_call_name_a_table_answers_to_is_read_by_the_table() {
+    async fn the_function_route_reads_calls_in_the_selected_format() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();
         let tools = weather_tools();
@@ -978,7 +927,12 @@ mod api_routing_tests {
         let list = "<TOOLCALL>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}]</TOOLCALL>";
         let rows = [
             (
-                "qwen",
+                "sarashina",
+                "[{'name':'get_weather','arguments':{'city':'Paris'}}]".to_string(),
+                json!({"remaining_text": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}], "success": true}),
+            ),
+            (
+                "qwen3",
                 format!("<think>plan</think>Checking.{call}"),
                 json!({
                     "remaining_text": "<think>plan</think>Checking.",
@@ -1003,17 +957,17 @@ mod api_routing_tests {
         }
 
         let over = "a".repeat(4 * 1024 * 1024 + 1);
-        let payload = json!({"text": over, "tool_call_parser": "qwen", "tools": tools});
+        let payload = json!({"text": over, "tool_call_parser": "qwen3", "tools": tools});
         let (status, body) = answer(&app, "/parse/function_call", payload).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tool_calls"], json!([]));
-        let rest = body["remaining_text"].as_str().map(str::len);
-        assert_eq!(rest, Some(over.len()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("4194305 bytes exceeds the maximum"));
         ctx.shutdown().await;
     }
 
-    /// Every table's own name and every older name a table answers to is read on both routes:
-    /// one text with a thought, an answer and a call answers 200 under each.
+    /// Both parse routes accept every registered table name.
     #[tokio::test]
     async fn every_name_a_table_answers_to_is_read_on_both_routes() {
         let ctx = ParserTestContext::new(vec![]).await;
@@ -1021,8 +975,7 @@ mod api_routing_tests {
         let tools = weather_tools();
         let text = "<think>plan</think>Checking.<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
         let tables = Table::ALL.iter().map(|table| table.name());
-        let aliases = ALIASES.iter().map(|(alias, _)| *alias);
-        for name in tables.chain(aliases) {
+        for name in tables {
             let asks = [
                 (
                     "/parse/function_call",

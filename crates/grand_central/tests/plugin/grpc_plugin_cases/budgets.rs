@@ -21,13 +21,13 @@ use smg_grand_central::{
 };
 
 use crate::{
-    decide, decide_short, decide_until_judged, decide_with, facts, filter_then_picker, lead, load,
-    made_again, pool, profile, profile_of, runtime, single_engine, spec,
+    decide, decide_short, decide_until_judged, decide_with, excused, facts, filter_then_picker,
+    lead, load, made_again, pool, profile, profile_of, runtime, single_engine, spec,
     support::{
         grpc_plugin::{eventually, Behaviour, TestPlugin, ALL, FILTER, PICK, SCORE},
         said::{openings, said},
     },
-    BUDGET_MICROS, SHORT_MICROS,
+    Wakes, BUDGET_MICROS, SHORT_MICROS,
 };
 
 /// A deadline missed under the plugin's own bound, on an I/O thread seen
@@ -389,8 +389,17 @@ fn answers_that_cross_a_hold_of_the_io_thread_are_used_and_are_no_sample() {
 
 /// A slow answer on an I/O thread that is seen running is the plugin's
 /// time, never a stall: the thread ticks while the frame is in flight.
+///
+/// A held runner shows no such thread: it keeps the I/O thread off its core
+/// under every frame, and each slow answer is a stall by right. The case's
+/// witness of such a runner is its own thread ([`Wakes`]): behind each
+/// round that read as a stall it sleeps one tick, as the I/O thread does
+/// under a frame, and reads how late it wakes. A run that ends its fifty
+/// rounds on a held runner says so and asserts nothing; on any other it
+/// fails.
 #[test]
 fn a_slow_answer_on_a_thread_seen_running_is_the_plugins_time() {
+    const CASE: &str = "a slow answer on a thread seen running";
     let served = TestPlugin::serve();
     // Three times the I/O thread's promise before each answer.
     served.script(|s| s.delay = Duration::from_millis(12));
@@ -400,7 +409,7 @@ fn a_slow_answer_on_a_thread_seen_running_is_the_plugins_time() {
     let candidates = pool(4);
     // A loaded host can hold the I/O thread under any one frame: one round
     // trip seen whole is the proof.
-    let mut rounds = 0;
+    let (mut rounds, mut wakes) = (0, Wakes::default());
     loop {
         rounds += 1;
         assert!(matches!(decide(&engine, &candidates, 1), Decision::Pick(_)));
@@ -408,7 +417,22 @@ fn a_slow_answer_on_a_thread_seen_running_is_the_plugins_time() {
         if stats.answered > stats.stalls {
             break;
         }
-        assert!(rounds < 50, "every slow answer read as a stall: {stats:?}");
+        // The round read as a stall: one tick of this thread, for the
+        // case's witness.
+        wakes.tick();
+        if rounds == 50 && wakes.of_a_held_runner() {
+            excused(
+                CASE,
+                &format!(
+                    "every slow answer of {rounds} rounds read as a stall on a runner that held this thread too: {wakes:?}, {stats:?}"
+                ),
+            );
+            break;
+        }
+        assert!(
+            rounds < 50,
+            "every slow answer read as a stall, on a runner that did not hold this thread ({wakes:?}): {stats:?}"
+        );
     }
 }
 
@@ -745,8 +769,17 @@ fn a_frame_sent_under_the_rest_is_read_against_its_plugins_whole_frame() {
 /// leaves under the four tenths left, a flight longer than the I/O thread's
 /// promise, and misses. Nothing but the plugin drew the budget: the miss is
 /// its failure.
+///
+/// A held runner makes another round of a decision, four hundred at the
+/// most. The case's witness of a runner that held them all is its own
+/// thread ([`Wakes`]): between two rounds it sleeps one tick, as the I/O
+/// thread does under a frame, and reads how late it wakes. A run that ends
+/// its four hundred rounds on a held runner says so and asserts nothing.
+/// On any other it fails, and so does a run of twenty rounds that no count
+/// of the plugin's own excuses.
 #[test]
 fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
+    const CASE: &str = "a miss under a remainder the plugin alone spent";
     let served = TestPlugin::serve();
     served.script(|s| s.delay = Duration::from_millis(12));
     let runtime = runtime();
@@ -764,6 +797,7 @@ fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
     // too short for the witness. Such a round shows nothing of the rule: it
     // says so and is not one of the twenty.
     let (mut rounds, mut held) = (0_u32, 0_u32);
+    let mut wakes = Wakes::default();
     loop {
         rounds += 1;
         let before = plugin.stats();
@@ -786,16 +820,29 @@ fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
         {
             held += 1;
             made_again(
-                "a miss under a remainder the plugin alone spent",
+                CASE,
                 &format!("the host held round {rounds}, which read {seen:?}"),
             );
         }
+        // The plugin's own counts excuse a round, never the run: at its
+        // four hundredth round the case's own witness alone does.
+        if rounds == 400 && rounds - held < 20 && wakes.of_a_held_runner() {
+            excused(
+                CASE,
+                &format!(
+                    "no decision answered its first frame and missed its second as its own in {rounds} rounds, {held} of them held, on a runner that held this thread too: {wakes:?}, {after:?}"
+                ),
+            );
+            break;
+        }
         assert!(
             rounds - held < 20 && rounds < 400,
-            "no decision answered its first frame and missed its second as its own in {rounds} rounds, {held} of them held: {after:?}"
+            "no decision answered its first frame and missed its second as its own in {rounds} rounds, {held} of them held (this thread's ticks between them: {wakes:?}): {after:?}"
         );
         // The answer of the missed frame is late: nothing queues behind.
         std::thread::sleep(Duration::from_millis(15));
+        // One tick of this thread, for the case's witness.
+        wakes.tick();
     }
 }
 

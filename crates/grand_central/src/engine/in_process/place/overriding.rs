@@ -85,6 +85,9 @@ impl InProcess {
     /// The named profile's document makes its own value of a list once, at
     /// its first request over the list, as a document put in force does.
     ///
+    /// A shed this call answers is counted once, as [`Self::place`] counts
+    /// one: by its reason and by the name the call answers it under.
+    ///
     /// # Errors
     ///
     /// [`Unplaced`], as [`Self::place`] answers it. The request is also
@@ -119,7 +122,10 @@ impl InProcess {
             return self.place(request);
         }
         let document = self.in_force();
-        let (named, held) = self.named_under(&document, request, profile)?;
+        // The call answers its own refusals from here, and counts the shed
+        // of each where it is made: three arms, each a refusal's own.
+        let named = self.named_under(&document, request, profile);
+        let (named, held) = named.inspect_err(|unplaced| self.count_unplaced(unplaced))?;
         let (decides, kept) = match named {
             // No binding takes the request, or its binding is locked: the
             // document read above decides it, by the road [`Self::place`]
@@ -138,7 +144,9 @@ impl InProcess {
                 // keeps, so a pair whose name has no number is declined.
                 // No later decision of a single request reads the name.
                 if pair.is_some() && number.is_none() {
-                    return Err(declined(PROFILE_OVERRIDE));
+                    let declined = declined(PROFILE_OVERRIDE);
+                    self.count_unplaced(&declined);
+                    return Err(declined);
                 }
                 let sides = pair.map(|pair| [pair.prefill, pair.decode]);
                 let lists = one.into_iter().chain(sides.into_iter().flatten());
@@ -152,10 +160,21 @@ impl InProcess {
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
         let own = self.under(decides);
-        let mut placement = match held {
+        let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
-        }?;
+        };
+        // One match takes the placement out, as the `?` it stands for did.
+        // The call's answer is final on its other arm, where a shed is
+        // counted by what it states: a request that is placed runs none of
+        // that arm.
+        let mut placement = match placed {
+            Ok(placement) => placement,
+            Err(unplaced) => {
+                self.count_unplaced(&unplaced);
+                return Err(unplaced);
+            }
+        };
         placement.named = kept;
         Ok(placement)
     }
@@ -255,7 +274,10 @@ impl InProcess {
     /// for the estimate is answered beside the place, and the request's
     /// placing states it and takes none ([`placed_by_count`]): one
     /// estimate a call. None where the lookup took none: under a document
-    /// that matches by no estimate, and for a request estimated whole.
+    /// that matches by no estimate, and for a request estimated whole. A
+    /// request that carries its binding's number is asked no list, and
+    /// its count is zero (`Made::held_blocks`): the binding that its whole
+    /// prompt finds is the one whose word counts for its name.
     ///
     /// [`Engine::binding_position_of`]: crate::engine::framework::Engine::binding_position_of
     #[cold]
@@ -311,9 +333,11 @@ impl InProcess {
 /// No one binding takes its model's every request, so its model names no
 /// place, and each of those asks hands such a request on to its decision.
 ///
-/// A document that names a target source reads a named worker first:
-/// [`placed_under`] answers under it, and the validator takes no such
-/// source beside a match by a fact. A request over no list is
+/// A request that carries a number under its binding's target source
+/// ([`target::number`](super::target::number)) is [`placed_under`]'s,
+/// which reads a named worker first. The lookup of its name took no
+/// estimate of it, and no statement of its call takes one
+/// (`Made::held_blocks`): `held` is zero. A request over no list is
 /// [`placed_under`]'s too: no estimate is taken of it.
 ///
 /// Under a document that states a tenant's highest band the call goes on
@@ -337,7 +361,8 @@ fn placed_by_count<'a>(
     }
     let spec = &own.document.spec;
     let listed = !matches!(request.lists, WorkerLists::None);
-    if !listed || spec.names_target() {
+    let numbered = || super::target::number(own, request).map(|named| named.is_some());
+    if !listed || (spec.names_target() && numbered().map_err(Unplaced::Refused)?) {
         return placed_under(own, request);
     }
     let mut call = Call::default();

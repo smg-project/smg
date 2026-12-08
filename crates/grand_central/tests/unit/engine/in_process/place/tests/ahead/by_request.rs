@@ -67,7 +67,7 @@ fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
 /// asked first, and whether its pick is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.picked_by_request)
+    (in_force.single_first, in_force.first_ask.picked_by_request)
 }
 
 /// What a request is answered where no worker of its list is ready.

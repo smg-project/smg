@@ -49,7 +49,7 @@ mod pushes;
 /// One load limit over the plan's one pool that counts this host's sends alone,
 /// `capacity` a worker: a worker with no report is counted too.
 fn sends_alone(capacity: u32) -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity": capacity }])
+    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": capacity }])
 }
 
 /// The engine of the cases that read reports, its list of two workers,
@@ -59,7 +59,8 @@ fn sends_alone(capacity: u32) -> Value {
 /// was asked, and a report of each worker was read: one request waits on
 /// each, of a limit of four.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
-    let load_limits = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits =
+        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&document);
@@ -73,7 +74,7 @@ fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
 
 /// The model's first ask over `members`: it enters the list's workers in
 /// the load limits. The request is given up unsent.
-fn asked(engine: &'static InProcess, members: &PublishedList) {
+pub(super) fn asked(engine: &'static InProcess, members: &PublishedList) {
     let asked = request(0, 0, WorkerLists::Single(members.lent()));
     drop(engine.place(&asked).expect("a placement"));
 }
@@ -83,7 +84,7 @@ fn asked(engine: &'static InProcess, members: &PublishedList) {
 /// them. The sample stands apart from the sends on either side of it: a
 /// send made in the sample's own microsecond reads as one that the report
 /// states.
-fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
+pub(super) fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
     thread::sleep(Duration::from_millis(2));
     let sampled = Instant::now();
     let report = |worker: &Arc<dyn Worker>| {
@@ -98,7 +99,7 @@ fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
 
 /// One request of the band `priority` over `members`, placed and sent.
 /// Its placement says the request's end where it is dropped.
-fn sent<'a>(
+pub(super) fn sent<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
     priority: i32,
@@ -111,7 +112,7 @@ fn sent<'a>(
 
 /// The upkeep's pass over the load limits, as the engine's task runs it once a
 /// second.
-fn swept(engine: &InProcess) {
+pub(super) fn swept(engine: &InProcess) {
     engine.admitted_swept(Instant::now());
 }
 
@@ -150,12 +151,12 @@ fn a_load_limit_reads_its_report_alone_once_the_sends_behind_it_have_ended() {
 /// that holds requests.
 fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let written = json!({
-        "enabled": true,
-        "mode": "enforce",
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 1,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 1, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
@@ -244,7 +245,7 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
 /// One load limit over the plan's one pool that reads the tokens of this host's
 /// sends that are left to prefill, 4,096 a worker.
 fn tokens_left() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4096 }])
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4096 }])
 }
 
 /// One request of the prompt `ids` over `members`, of a band that no
@@ -343,7 +344,7 @@ fn an_end_takes_no_send_that_a_report_states() {
 #[test]
 fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     let mut document = stock("round_robin");
-    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity": 1 } });
+    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity_per_worker": 1 } });
     let room: FilterSpec = serde_json::from_value(room).expect("a rule of `has-room`");
     let profile = document.profiles.get_mut("round_robin");
     profile.expect("the preset's profile").filter.push(room);
@@ -380,8 +381,8 @@ fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
 #[test]
 fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
@@ -477,8 +478,7 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
 /// nothing there, and the load limit reads each send to its limit.
 #[test]
 fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit() {
-    let load_limits =
-        || json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = || json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let hosted_with = |ttl_ms: Option<u32>, delay_ms: Option<u32>| {
         let mut document = stock("least_load");
         let profile = document.profiles.get_mut("least_load");
@@ -754,13 +754,12 @@ fn decided<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placem
 }
 
 /// A plain model's send beside another binding's admission. Its place holds
-/// no lease, its placement states its send, and no count takes an end of
-/// it. Each count records it whole, as a count records a send under a
-/// document with no load limit: the load limit of that admission reads it
-/// across the upkeep's pass and past its request's end, until its worker's
-/// next report states it.
+/// no lease, and its placement states its send and its end. Each count
+/// records the send whole: the load limit of that admission reads it across
+/// the upkeep's pass, from its dispatch to its request's end. The end takes
+/// it, and its worker's next report finds nothing of it left to state.
 #[test]
-fn a_send_owed_beside_an_admission_counts_to_its_workers_next_report() {
+fn a_send_owed_beside_an_admission_leaves_its_load_limit_at_its_requests_end() {
     let load_limited = admitting(stock("round_robin"), 1, sends_alone(100));
     let engine = hosted(&beside_a_plain_model(load_limited));
     let list = pool(2);
@@ -784,8 +783,161 @@ fn a_send_owed_beside_an_admission_counts_to_its_workers_next_report() {
     swept(engine);
     assert_eq!(
         load_limits_of(engine),
+        [(0.0, 200.0, 2)],
+        "its request's end takes it"
+    );
+    reported(engine, &list, 0);
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 200.0, 2)],
+        "its worker's report finds nothing of it"
+    );
+}
+
+/// A request of the plain model over `members`: its binding names no
+/// admission, beside the one every other model's binding names
+/// ([`beside_a_plain_model`]).
+fn plain(members: &PublishedList) -> PlaceRequest<'_> {
+    PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("plain", WorkerLists::Single(members.lent()))
+    }
+}
+
+/// The document of the cases of a plain model's send beside an admission:
+/// the stock `round_robin` under the generation `number`, with one load
+/// limit of this host's sends alone, and the plain model's binding ahead
+/// of its own.
+fn beside(number: u64) -> PolicySpec {
+    beside_a_plain_model(admitting(stock("round_robin"), number, sends_alone(100)))
+}
+
+/// The end's word of such a placement tells the send's end, and tells it
+/// once: the placement let go behind that word takes nothing more, so the
+/// plain send beside it still reads whole.
+#[test]
+fn the_end_of_a_send_owed_beside_an_admission_is_told_once() {
+    let engine = hosted(&beside(1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let mut first = engine.place(&plain(&members)).expect("a placement");
+    let mut second = engine.place(&plain(&members)).expect("a placement");
+    first.sent(Side::Single);
+    second.sent(Side::Single);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "two sends");
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(!first.owes_events(), "its end was said");
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
         [(1.0, 200.0, 2)],
-        "no count takes its end"
+        "the end's word takes its send"
+    );
+    drop(first);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "the placement let go behind it takes nothing more"
+    );
+    drop(second);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// An end with no send said: a request whose send failed was sent, so its
+/// end says the send first, and ends it there. The load limit reads
+/// nothing of it behind the upkeep's next pass.
+#[test]
+fn a_send_owed_that_its_end_says_first_ends_at_that_word() {
+    let engine = hosted(&beside(1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let mut placement = engine.place(&plain(&members)).expect("a placement");
+    assert!(placement.owes_events(), "a send is owed");
+    placement.ended(
+        Side::Single,
+        Outcome::reported(502, TransportClass::ConnectFailed),
+    );
+    assert!(!placement.owes_events(), "the send and its end were said");
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// A report of each worker comes between a plain send and its end. The
+/// report states the send, and each row's ended sends start anew at it:
+/// the end takes nothing, so a plain send made since reads whole.
+#[test]
+fn the_end_of_a_send_owed_that_a_report_stated_takes_nothing() {
+    let engine = hosted(&beside(1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let mut early = engine.place(&plain(&members)).expect("a placement");
+    early.sent(Side::Single);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "ahead of the report"
+    );
+    reported(engine, &list, 0);
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 200.0, 2)],
+        "the report states it"
+    );
+    let mut late = engine.place(&plain(&members)).expect("a placement");
+    late.sent(Side::Single);
+    drop(early);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "the end of a send its report stated takes nothing"
+    );
+    drop(late);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// A plain send whose document was succeeded between its send and its
+/// end. Its placement states the document that counted its send, and
+/// tells its end while that document stands. Under the next one it tells
+/// none: the send counts to its worker's next report, as it did.
+#[test]
+fn a_send_said_under_the_document_before_counts_to_its_workers_next_report() {
+    let engine = hosted(&beside(1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let mut placement = engine.place(&plain(&members)).expect("a placement");
+    placement.sent(Side::Single);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "ahead of the push"
+    );
+    engine
+        .apply(applied(&beside(2)))
+        .expect("a number above the standing one");
+    asked(engine, &members);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "the next document reads it on"
+    );
+    drop(placement);
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(1.0, 200.0, 2)],
+        "its end is told to no count"
     );
     reported(engine, &list, 0);
     assert_eq!(

@@ -154,9 +154,10 @@ pub(crate) struct Unleased {
 enum Owes {
     /// The send: it is counted where it is said.
     Send,
-    /// The end alone: the send was said. No count takes an end, so nothing
-    /// is said at it, and a host is answered that an event is owed until
-    /// then, as under a lease ([`Placement::owes_events`]).
+    /// The end alone: the send was said. The end is told to the counts
+    /// where the document that counted the send states a load limit
+    /// ([`SendOwed::let_go`]), and a host is answered that an event is owed
+    /// until then, as under a lease ([`Placement::owes_events`]).
     End,
     /// Nothing: the side ended.
     Nothing,
@@ -175,7 +176,11 @@ struct SendOwed {
     /// and the rank taken of it.
     worker: WorkerId,
     dp_rank: u16,
-    stated: Unleased,
+    /// What the call that placed the request stated of the send
+    /// ([`Unleased`]): its size, and the decision's instant on its
+    /// engine's clock.
+    size: SendSize,
+    issued_micros: u64,
     /// The decision's instant on its host's clock. The send is dated the
     /// whole microseconds from here behind the issue's instant, as a
     /// lease's dispatch is
@@ -190,6 +195,12 @@ struct SendOwed {
     /// The send keeps its own: a host may write its placement's statement
     /// ([`Placement::overlap`]).
     share: Share,
+    /// What the send's word took of the document whose counts took the
+    /// send (`InForce::ends_unleased`), by which the send's end is told to
+    /// those counts ([`InProcess::sent_ended`]). Zero ahead of the send,
+    /// behind its end, and where that document states no load limit: the
+    /// placement then tells no end. Four bytes inside the 56.
+    ends: u32,
 }
 
 impl fmt::Debug for SendOwed {
@@ -205,30 +216,72 @@ impl fmt::Debug for SendOwed {
 impl SendOwed {
     /// The request went out at `now`: every count of sends in force takes
     /// the send ([`InProcess::sent`]), once. A second word says nothing, as
-    /// a lease's second dispatch says nothing.
+    /// a lease's second dispatch says nothing. The door hands the send
+    /// what its end states of the document that counts it, and the send
+    /// keeps that where it states itself ([`Self::ends`]): the door reads
+    /// the document once, and the decision carries nothing for the end.
     fn sent(&mut self, now: Instant) {
         if self.owes != Owes::Send {
             return;
         }
         self.owes = Owes::End;
         let since = micros(now.saturating_duration_since(self.decided));
-        self.door.sent(RankSend {
-            rank: (self.worker, self.dp_rank),
-            at_micros: self.stated.issued_micros + u64::from(since),
-            size: self.stated.size,
-            share: self.share,
+        let door = self.door;
+        door.sent(|ends| {
+            self.ends = ends;
+            RankSend {
+                rank: (self.worker, self.dp_rank),
+                at_micros: self.issued_micros + u64::from(since),
+                size: self.size,
+                share: self.share,
+            }
         });
     }
 
     /// The side ended with an outcome. A send never said is said first, at
     /// the end's instant, as a lease's end with no dispatch says its
     /// dispatch first ([`DecisionGuard::completed`]): a request whose send
-    /// failed was sent. `at` is asked there alone.
+    /// failed was sent. `at` is asked there alone. The send's end is then
+    /// told ([`Self::let_go`]), as the end's last step: an end that tells
+    /// none keeps no register across that call.
     fn ended(&mut self, at: impl FnOnce() -> Instant) {
         if self.owes == Owes::Send {
             self.sent(at());
         }
         self.owes = Owes::Nothing;
+        self.let_go();
+    }
+
+    /// The request ended behind its send, by its end's word or with its
+    /// placement ([`release`]): the counts are told the send's end, once
+    /// ([`Self::end_said`]). So an admission's load limit reads the send
+    /// from its dispatch to its request's end. A send that a document
+    /// with no load limit counted tells none, and a send never said ends
+    /// nothing ([`Self::ends`]). One test in line, and the word out of
+    /// line: as a call of its own the test cost a request 42
+    /// instructions, counted with Callgrind.
+    #[inline]
+    fn let_go(&mut self) {
+        if self.ends != 0 {
+            self.end_said();
+        }
+    }
+
+    /// Tells the counts the send's end ([`InProcess::sent_ended`]) and
+    /// keeps the word no longer: a second end says nothing. The end
+    /// states the send's issue, as a lease's end states its lease's.
+    #[inline(never)]
+    fn end_said(&mut self) {
+        let ends = std::mem::take(&mut self.ends);
+        self.door.sent_ended(
+            RankSend {
+                rank: (self.worker, self.dp_rank),
+                at_micros: self.issued_micros,
+                size: self.size,
+                share: self.share,
+            },
+            ends,
+        );
     }
 }
 
@@ -354,10 +407,12 @@ impl Encoders {
             door,
             worker: rank.0,
             dp_rank: rank.1,
-            stated,
+            size: stated.size,
+            issued_micros: stated.issued_micros,
             decided,
             owes: Owes::Send,
             share: Share::default(),
+            ends: 0,
         });
         Self(Some(Self::room(Box::default(), false, Some(send))))
     }
@@ -533,8 +588,13 @@ impl Drop for Encoders {
 
 /// Releases an encode request's named encoders. It stands out of line, so
 /// that the end of a placement that names none holds one test and no call.
+/// A send owed to the counts ends here where no word ended it: a placement
+/// let go behind its send is its request's end ([`SendOwed::let_go`]).
 #[inline(never)]
-fn release(named: Box<Named>) {
+fn release(mut named: Box<Named>) {
+    if let Some(Owed::Counts(send)) = named.send.as_mut() {
+        send.let_go();
+    }
     drop(named);
 }
 
@@ -676,7 +736,10 @@ pub struct Placement<'a> {
     /// next report. The send of a request that followed its key's settled
     /// pin is then not told to the session table either: where a claim
     /// took that pin's place since the follow, the worker stays out of the
-    /// key's pins. Such a placement answers that no event is owed
+    /// key's pins. A value taken out behind its send tells that send's
+    /// end where it is dropped: beside a load limit the send leaves there,
+    /// ahead of its request's end where the host drops the value sooner.
+    /// Such a placement answers that no event is owed
     /// ([`Self::owes_events`]). Where it owed its send under no lease, its
     /// id ([`Self::id`]) is then the fingerprint of the worker's address:
     /// another id where the host states ids of its own.

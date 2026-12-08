@@ -330,7 +330,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
         live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = engine.decide_drawn(
+    let decision = engine.decide_drawn::<false>(
         drawn.expect("a pick of two over eight workers is its draw's"),
         &facts,
         &unsaid,
@@ -739,13 +739,14 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     // A profile that holds a filter the engine does not fold into its one
     // test of a row, here the room rule, draws from the floor on: the
     // request below is its draw's but for the places. Such a filter may be
-    // a host's own, and the rule for a list whose every place is refused
-    // looks at every row, so every record is written.
+    // a host's own, which is handed the whole list and may read any row of
+    // it, so every record is written.
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-            capacity: Capacity::Fixed(1_000.0),
+            capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
             headroom: 0.0,
+            capacity: None,
         }));
         let ((spec, _), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
         let size = 4 * DRAW_FROM;
@@ -900,8 +901,8 @@ fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool)
 }
 
 /// Where a hard filter refuses every place, the engine's rule for such a
-/// list looks at every row of it: whether any is over its thresholds, and
-/// whether any is doubted. On this road a row at no place holds what the
+/// list reads the rows at its places: whether one is over its thresholds,
+/// and whether one is doubted. On this road a row at no place holds what the
 /// thread's last whole write left on it. Here one such row reads over its
 /// thresholds and one doubted where their workers say neither now, and
 /// then the other way about. Under a binding that steers and one that
@@ -1214,8 +1215,9 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-        capacity: Capacity::Fixed(1_000.0),
+        capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
         headroom: 0.0,
+        capacity: None,
     }));
     let ((alone, mixed), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
     let decided = |spec: &AppliedSpec,
@@ -1320,7 +1322,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = spec.engine().decide_drawn(
+    let decision = spec.engine().decide_drawn::<false>(
         drawn,
         &facts,
         &unsaid,

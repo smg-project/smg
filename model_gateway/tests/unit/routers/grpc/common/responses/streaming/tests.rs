@@ -579,7 +579,7 @@ async fn signal_stream_startup_returns_sse_after_success() {
     let (_sse_tx, sse_rx) = sse_channel();
     let mut startup = Some(startup_tx);
 
-    assert!(signal_stream_startup(&mut startup, Ok(Relayed::default())));
+    assert!(signal_stream_startup(&mut startup, Ok(None)));
     assert!(startup.is_none());
 
     let response = await_stream_startup(startup_rx, sse_rx).await;
@@ -592,31 +592,19 @@ async fn signal_stream_startup_returns_sse_after_success() {
     );
 }
 
-/// A started stream's answer names the parser the barrier brought, as the
-/// chat answer it relays does, and bears the header of the issued session
-/// id the barrier brought; a start without either names none and bears none.
 #[tokio::test]
-async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    let talk = http::HeaderName::from_static("x-talk");
-    let issued = IssuedHeader(talk.clone(), HeaderValue::from_static("0123"));
-    for (parser, issued) in [
-        (Some(HeaderValue::from_static("symphony")), Some(issued)),
-        (None, None),
-    ] {
+async fn a_started_stream_returns_the_session_id_under_the_issued_header_name() {
+    let name = http::HeaderName::from_static("x-talk");
+    let value = HeaderValue::from_static("0123");
+    for issued in [Some(IssuedHeader(name.clone(), value.clone())), None] {
+        let expected = issued.as_ref().map(|IssuedHeader(_, id)| id.clone());
         let (startup_tx, startup_rx) = stream_startup_channel();
         let (_sse_tx, sse_rx) = sse_channel();
         let mut startup = Some(startup_tx);
 
-        let relayed = Relayed {
-            parser: parser.clone(),
-            issued: issued.clone(),
-        };
-        assert!(signal_stream_startup(&mut startup, Ok(relayed)));
-
+        assert!(signal_stream_startup(&mut startup, Ok(issued)));
         let response = await_stream_startup(startup_rx, sse_rx).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
-        let id = issued.as_ref().map(|IssuedHeader(_, id)| id);
-        assert_eq!(response.headers().get(&talk), id);
+        assert_eq!(response.headers().get(&name), expected.as_ref());
     }
 }

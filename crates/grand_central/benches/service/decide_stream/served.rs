@@ -19,7 +19,9 @@ use smg_grand_central::{
         controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
         proto::{grand_central_client::GrandCentralClient, RegimeRequest},
     },
-    store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    store::{
+        EncodeHandoff, EncodeOffer, HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow,
+    },
     worker_host::{Members, Objects},
 };
 use smg_worker::metrics::handles;
@@ -180,6 +182,20 @@ fn unprobed() -> HealthPolicy {
     }
 }
 
+/// What a member of an encode plan's row says of an item's handoff: an
+/// encoder pushes its output and a prefill takes it, over one connector. A
+/// decode says nothing, and neither does a member of any other row.
+fn offer(road: Road, role: Role) -> EncodeOffer {
+    let mut said = EncodeOffer::default();
+    if road.encodes() && matches!(role, Role::Encode | Role::Prefill) {
+        said.handoff = EncodeHandoff::Push;
+        said.producer = role == Role::Encode;
+        said.consumer = role == Role::Prefill;
+        said.connector = Some("bench".to_owned());
+    }
+    said
+}
+
 /// The shape's fleet: ready members under the row's preset as generation
 /// 1, written through `objects`, the controller's holder of its worker
 /// objects. No report is written for them ([`READS_LOADS`]):
@@ -189,7 +205,10 @@ fn unprobed() -> HealthPolicy {
 /// A shared fleet is one set of members that serve every model; fleets of
 /// their own are the same count a model, over members that serve it
 /// alone. A pair plan's row holds that many members a side, under the pair
-/// cell's plan.
+/// cell's plan. An encode plan's row holds that many encoders too, under
+/// the row's preset on each of its three sides: an encoder pushes an item's
+/// output and a prefill takes it, over one connector ([`offer`]), and every
+/// member of the row names one runtime.
 ///
 /// The fill pays each member's HTTP client too. A worker object builds its
 /// client at its first use. Left to the load monitor's first poll, on the
@@ -216,7 +235,13 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             .map(|(fleet, model)| (format!("{fleet}-"), vec![model]))
             .collect(),
     };
-    let sides: &[(Role, &str)] = if shape.road.pair() {
+    let sides: &[(Role, &str)] = if shape.road.encodes() {
+        &[
+            (Role::Prefill, "prefill"),
+            (Role::Decode, "decode"),
+            (Role::Encode, "encode"),
+        ]
+    } else if shape.road.pair() {
         &[(Role::Prefill, "prefill"), (Role::Decode, "decode")]
     } else {
         &[(Role::Single, "worker")]
@@ -233,15 +258,25 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             .flat_map(|&(role, name)| (0..shape.members).map(move |index| (role, name, index)));
         for (role, name, index) in rows {
             let key = format!("http://{name}-{fleet}{index}.fleet:8000");
+            // An encoder hands an item to a prefill of its own runtime, so
+            // an encode plan's row names one for every member. A member of
+            // any other row names none, as it did.
+            let engine_kind = if shape.road.encodes() {
+                "bench".to_owned()
+            } else {
+                String::new()
+            };
             let facts = WorkerFacts {
                 key: key.clone(),
                 engine: key,
+                engine_kind,
                 incarnation: 1,
                 role,
                 models: models.clone(),
                 dp_size: 1,
                 max_running: Some(ceiling),
                 health: unprobed(),
+                encode: offer(shape.road, role),
                 ..WorkerFacts::default()
             };
             let written = objects.upsert(store, facts, Registrant::Control);
@@ -250,7 +285,9 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             objects.connect_row(store, id, revision);
         }
     }
-    let mut document = if shape.road.pair() {
+    let mut document = if shape.road.encodes() {
+        PolicySpec::epd_presets(PRESET, PRESET, PRESET).expect("presets of this build")
+    } else if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
         let hashed = shape.road.hashed();
@@ -310,8 +347,7 @@ fn limited(document: &PolicySpec) -> PolicySpec {
         "tokens_per_minute": BUDGET,
         "mode": "enforce",
     });
-    written["admissions"] =
-        serde_json::json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     serde_json::from_value(written).expect("a well-formed document")
 }

@@ -713,27 +713,37 @@ pub(crate) fn release_unlisted(
 
 /// Whether `hello`, on a session of `protocol`, states that its gateway
 /// holds nothing: it says that it states all the gateway holds
-/// (`Hello.resume`), and counts neither a lease nor a pin. A session of an
-/// older protocol counts none of either, so its `Hello` states no such
-/// thing, whatever word it says.
+/// (`Hello.resume`), and counts neither a lease nor a pin. A gateway says
+/// that word only where no request of it waits on a ticket either, and a
+/// `Hello` counts no ticket. A session of an older protocol counts none
+/// of either, so its `Hello` states no such thing, whatever word it says.
 pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
     protocol >= PAGED_FROM && hello.resume && hello.lease_count == 0 && hello.pin_count == 0
 }
 
-/// Releases, through `hand`, each side of a lease of the hand's gateway
-/// that stands dispatched on file, a pair's sides too. A `Hello` that
-/// states its gateway holds nothing ([`holds_nothing`]) orders it: such a
-/// gateway holds none of them, as a process that started again under its
-/// name holds none. A side that waits for its dispatch is left to its
-/// deadline, as the inverse rule leaves it.
+/// Lets go what the store holds of the hand's gateway behind a `Hello`
+/// that states its gateway holds nothing ([`holds_nothing`]): such a
+/// gateway holds none of it, as a process that started again under its
+/// name holds none.
+///
+/// The gateway's tickets leave the engine's file first, each counted as
+/// where the gateway goes: its host's give-up. Then each side of a lease
+/// of the gateway that stands dispatched on file is released through
+/// `hand`, a pair's sides too. A side that waits for its dispatch is left
+/// to its deadline, as the inverse rule leaves it. The order matters: a
+/// release frees room, and that room goes to the first tickets of its
+/// order. With the tickets of the process that is gone still on file it
+/// would go to them, and stand booked for nobody until their turns ended
+/// as abandoned.
 ///
 /// `replaced` says whether a newer session of the gateway took the place
-/// of the one that said the word. It is asked behind the read of the
-/// file and ahead of each release, and a session that was replaced
-/// releases nothing more. A lease that the newer session dispatched
-/// stands in the read only where that session took the place first, so
-/// no release here ends such a lease.
+/// of the one that said the word. It is asked behind each read of a file
+/// and ahead of what that read lets go, and a session that was replaced
+/// lets nothing more go. A ticket that the newer session's ask took, and
+/// a lease that it dispatched, stand in a read only where that session
+/// took the place first, so nothing of the newer session ends here.
 pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn() -> bool) {
+    store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
     for (lease, side) in store.dispatched_sides(hand.gateway(), true) {
         if replaced() {
             return;

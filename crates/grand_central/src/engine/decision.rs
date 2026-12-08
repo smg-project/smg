@@ -1,4 +1,4 @@
-//! The typed decision (design 4.2): an ordered list of targets the host walks
+//! The typed decision (design 5.5): an ordered list of targets the host walks
 //! at dispatch, a shed with its reason and the stage it is named by, or a
 //! queue ticket. A busy answer is not a decision: a remote decider gives it
 //! on its stream and the host's fallback takes over at once, so the enum
@@ -216,7 +216,8 @@ impl Targets {
     /// States what the first target holds of the request. A list led anew
     /// ([`Self::lead`]) says nothing of its new first target. A file of
     /// leases states it too, on the pick it lends with a dispatch whose
-    /// record kept the statement (`Sides::with_held_single`).
+    /// record kept the statement, and with a single's end behind that
+    /// dispatch (`Sides::with_held_single`).
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
     }
@@ -1255,6 +1256,44 @@ impl Decision {
             Self::Pick(pick) => &pick.trace,
             Self::Shed(shed) => &shed.trace,
             Self::Queue(queue) => &queue.trace,
+        }
+    }
+
+    /// The answer of a road that makes no decision for a host that asks to
+    /// be asked again ([`AffinityRows::asks_again`]): a pick of no target,
+    /// made ahead of every profile. No filter was asked about a holder. It
+    /// never leaves the engine: the host that asked names the request's
+    /// holders again and asks once more.
+    ///
+    /// [`AffinityRows::asks_again`]: super::AffinityRows::asks_again
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again() -> Self {
+        Self::Pick(Pick::default())
+    }
+
+    /// [`Self::again`] from a draw of the profile at `profile`, whose
+    /// filters were asked about each holder named and kept none: the pick
+    /// of no target names that profile in its trace
+    /// ([`Trace::made_under`]). The host then names past those holders and
+    /// asks none of them again.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again_under(profile: u16) -> Self {
+        let mut pick = Pick::default();
+        pick.trace.profile = profile;
+        Self::Pick(pick)
+    }
+
+    /// Whether a road made no decision and asks to be asked again
+    /// ([`Self::again`]), and then whether a draw's filters refused each
+    /// holder named ([`Self::again_under`]). `None` for a decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn asks_again(&self) -> Option<bool> {
+        match self {
+            Self::Pick(pick) if pick.targets.is_empty() => Some(pick.trace.made_under().is_some()),
+            Self::Pick(_) | Self::Shed(_) | Self::Queue(_) => None,
         }
     }
 

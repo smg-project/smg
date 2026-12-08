@@ -5,8 +5,9 @@
 //! Every replica runs the controller and serves from its own compiled
 //! state; only status writes wait on [`Leadership`]. The controller needs
 //! `get`, `list` and `watch` on `gatewayclasses`, `gateways`, `httproutes`
-//! and `inferencepools` (and `namespaces` when
-//! [`GatewayControllerConfig::watch_namespace_labels`] is set), and `patch`
+//! and `inferencepools`, on `referencegrants` when watching every namespace,
+//! and on `namespaces` when
+//! [`GatewayControllerConfig::watch_namespace_labels`] is set, and `patch`
 //! on their `status` subresources.
 //!
 //! No state is published until every watch has listed once, so a replica
@@ -38,7 +39,9 @@ use futures::{
     FutureExt, StreamExt,
 };
 use k8s_openapi::{
-    api::core::v1::Namespace, apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp,
+    api::core::v1::{ConfigMap, Namespace, Secret},
+    apimachinery::pkg::apis::meta::v1::Time,
+    jiff::Timestamp,
 };
 use kube::{
     api::{Api, Patch, PatchParams},
@@ -53,8 +56,12 @@ use tokio::time::{sleep_until, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::{
-    compiler::{compile, CompiledGatewayState, CompilerConfig, GatewayInputs},
-    crds::{Gateway, GatewayClass, HTTPRoute, InferencePool},
+    compiler::{
+        compile,
+        tls::{config_map_ca_bytes, secret_bytes},
+        CompiledGatewayState, CompilerConfig, GatewayInputs,
+    },
+    crds::{BackendTLSPolicy, Gateway, GatewayClass, HTTPRoute, InferencePool, ReferenceGrant},
     snapshot::{snapshot_channel, GatewaySnapshotHandle, GatewaySnapshotPublisher, Leadership},
     status, ObjectKey,
 };
@@ -65,7 +72,10 @@ pub struct GatewayControllerConfig {
     /// The compiler's settings, including the controller name.
     pub compiler: CompilerConfig,
     /// The namespace to watch Gateways, HTTPRoutes and InferencePools in;
-    /// every namespace when unset. GatewayClasses are cluster-scoped.
+    /// every namespace when unset. GatewayClasses are cluster-scoped. When
+    /// set, `ReferenceGrant`s are not watched and every cross-namespace
+    /// reference is refused (`RefNotPermitted`), since the target of such a
+    /// reference lies outside the watched namespace.
     pub namespace: Option<String>,
     /// Optional target Gateway served by this instance (`--gateway-name`).
     /// When set, only that Gateway is compiled into the data plane and only
@@ -77,6 +87,20 @@ pub struct GatewayControllerConfig {
     /// namespace selector. Without it such listeners admit no route from
     /// another namespace.
     pub watch_namespace_labels: bool,
+    /// Whether to watch `BackendTLSPolicy` resources and patch their status
+    /// when leading (opt-in so minimal RBAC deployments do not hit 403s).
+    pub watch_backend_tls_policies: bool,
+    /// Whether to watch `Secret` resources for listener certificates, Gateway
+    /// backend client certificates, and `BackendTLSPolicy` CA refs (opt-in for
+    /// RBAC safety). Automatically enables `compiler.require_secret_objects`.
+    /// Note this reflects every Secret in scope into memory, so prefer a
+    /// namespace-scoped controller in clusters with many unrelated Secrets.
+    pub watch_tls_secrets: bool,
+    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` CA refs
+    /// (opt-in for RBAC safety). Automatically enables
+    /// `compiler.config_maps_watched`; without it a policy's ConfigMap CA ref
+    /// reports that ConfigMaps are not watched (and its targets fail closed).
+    pub watch_config_maps: bool,
     /// How long to wait after a change for more before recompiling.
     pub debounce: Duration,
     /// How often to recompile and rewrite status regardless of changes, so
@@ -92,6 +116,9 @@ impl Default for GatewayControllerConfig {
             namespace: None,
             gateway: None,
             watch_namespace_labels: false,
+            watch_backend_tls_policies: false,
+            watch_tls_secrets: false,
+            watch_config_maps: false,
             debounce: Duration::from_millis(200),
             resync_period: Duration::from_secs(30),
         }
@@ -144,6 +171,10 @@ struct Stores {
     gateways: Store<Gateway>,
     routes: Store<HTTPRoute>,
     pools: Store<InferencePool>,
+    grants: Store<ReferenceGrant>,
+    backend_tls_policies: Option<Store<BackendTLSPolicy>>,
+    secrets: Option<Store<Secret>>,
+    config_maps: Option<Store<ConfigMap>>,
     namespaces: Option<Store<Namespace>>,
 }
 
@@ -170,14 +201,30 @@ impl Stores {
             gateways,
             http_routes: self.routes.state(),
             inference_pools: self.pools.state(),
+            reference_grants: self.grants.state(),
+            backend_tls_policies: self
+                .backend_tls_policies
+                .as_ref()
+                .map(Store::state)
+                .unwrap_or_default(),
+            secrets: self.secrets.as_ref().map(Store::state).unwrap_or_default(),
+            config_maps: self
+                .config_maps
+                .as_ref()
+                .map(Store::state)
+                .unwrap_or_default(),
             namespace_labels,
         }
     }
 }
 
-/// A digest of what the compiled state depends on: each object's identity
-/// and generation, and namespace labels. Status writes change neither, so
-/// they do not republish the state.
+/// A digest of what the compiled state depends on: each custom resource's
+/// identity and generation (the API server bumps a custom resource's
+/// `generation` on every change outside `metadata`, `ReferenceGrant`
+/// included), each `Secret`'s and `ConfigMap`'s identity and TLS content (not
+/// its `resourceVersion`, so unrelated writes do not republish), and namespace
+/// labels.
+/// Status writes change none of these, so they do not republish the state.
 pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     fn add<K: Resource>(hasher: &mut DefaultHasher, tag: u8, objects: &[Arc<K>]) {
         let mut ids: Vec<_> = objects
@@ -200,6 +247,47 @@ pub fn inputs_fingerprint(inputs: &GatewayInputs) -> u64 {
     add(&mut hasher, 1, &inputs.gateways);
     add(&mut hasher, 2, &inputs.http_routes);
     add(&mut hasher, 3, &inputs.inference_pools);
+    add(&mut hasher, 4, &inputs.reference_grants);
+    add(&mut hasher, 5, &inputs.backend_tls_policies);
+    let mut secret_keys: Vec<_> = inputs
+        .secrets
+        .iter()
+        .map(|s| {
+            let meta = s.meta();
+            let mut content = blake3::Hasher::new();
+            for key in ["tls.crt", "tls.key", "ca.crt"] {
+                if let Some(bytes) = secret_bytes(s, key) {
+                    content.update(key.as_bytes());
+                    content.update(&(bytes.len() as u64).to_le_bytes());
+                    content.update(&bytes);
+                }
+            }
+            (
+                meta.namespace.clone(),
+                meta.name.clone(),
+                meta.uid.clone(),
+                *content.finalize().as_bytes(),
+            )
+        })
+        .collect();
+    secret_keys.sort();
+    (6u8, secret_keys).hash(&mut hasher);
+    let mut cm_keys: Vec<_> = inputs
+        .config_maps
+        .iter()
+        .map(|cm| {
+            let meta = cm.meta();
+            let ca_hash = config_map_ca_bytes(cm).map(|b| *blake3::hash(&b).as_bytes());
+            (
+                meta.namespace.clone(),
+                meta.name.clone(),
+                meta.uid.clone(),
+                ca_hash,
+            )
+        })
+        .collect();
+    cm_keys.sort();
+    (7u8, cm_keys).hash(&mut hasher);
     inputs.namespace_labels.hash(&mut hasher);
     hasher.finish()
 }
@@ -511,6 +599,7 @@ impl GatewayController {
         let (gateways, gateway_writer) = reflector::store();
         let (routes, route_writer) = reflector::store();
         let (pools, pool_writer) = reflector::store();
+        let (grants, grant_writer) = reflector::store();
         let mut watches = vec![
             watch_stream(
                 0,
@@ -521,10 +610,46 @@ impl GatewayController {
             watch_stream(2, self.scoped::<HTTPRoute>(), route_writer),
             watch_stream(3, self.scoped::<InferencePool>(), pool_writer),
         ];
+        // A grant lives in its target's namespace, and when scoped every
+        // referrer and target share the one watched namespace, so no grant
+        // could ever authorize anything: skip the watch (and its RBAC) and
+        // leave the store empty.
+        if self.config.namespace.is_none() {
+            watches.push(watch_stream(
+                watches.len(),
+                Api::<ReferenceGrant>::all(self.client.clone()),
+                grant_writer,
+            ));
+        } else {
+            drop(grant_writer);
+        }
+        let backend_tls_policies = self.config.watch_backend_tls_policies.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(
+                watches.len(),
+                self.scoped::<BackendTLSPolicy>(),
+                writer,
+            ));
+            store
+        });
+        let secrets = self.config.watch_tls_secrets.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(watches.len(), self.scoped::<Secret>(), writer));
+            store
+        });
+        let config_maps = self.config.watch_config_maps.then(|| {
+            let (store, writer) = reflector::store();
+            watches.push(watch_stream(
+                watches.len(),
+                self.scoped::<ConfigMap>(),
+                writer,
+            ));
+            store
+        });
         let namespaces = self.config.watch_namespace_labels.then(|| {
             let (store, writer) = reflector::store();
             watches.push(watch_stream(
-                4,
+                watches.len(),
                 Api::<Namespace>::all(self.client.clone()),
                 writer,
             ));
@@ -535,6 +660,10 @@ impl GatewayController {
             gateways,
             routes,
             pools,
+            grants,
+            backend_tls_policies,
+            secrets,
+            config_maps,
             namespaces,
         };
         let watch_count = watches.len();
@@ -588,11 +717,10 @@ impl GatewayController {
         changed: bool,
         write: bool,
     ) -> Vec<StatusWrite> {
-        let state = Arc::new(compile(
-            &self.config.compiler,
-            inputs,
-            &Time(Timestamp::now()),
-        ));
+        let mut compiler = self.config.compiler.clone();
+        compiler.require_secret_objects |= self.config.watch_tls_secrets;
+        compiler.config_maps_watched |= self.config.watch_config_maps;
+        let state = Arc::new(compile(&compiler, inputs, &Time(Timestamp::now())));
         if changed {
             *fingerprint = Some(digest);
             let version = self.publisher.publish(state.clone());
@@ -692,6 +820,38 @@ impl GatewayController {
                 writes.push(StatusWrite::patch(
                     Api::<InferencePool>::namespaced(self.client.clone(), &key.namespace),
                     &*pool,
+                    update,
+                ));
+            }
+        }
+        let watch_namespace = self.config.namespace.as_deref();
+        for policy in stores.backend_tls_policies.iter().flat_map(Store::state) {
+            let key = ObjectKey::new(policy.namespace().unwrap_or_default(), policy.name_any());
+            let desired = state
+                .status
+                .backend_tls_policies
+                .get(&key)
+                .map_or(&[][..], Vec::as_slice);
+            let merge = status::backend_tls_policy_status(
+                policy.status.as_ref(),
+                controller,
+                &key.namespace,
+                watch_namespace,
+                target_gateway,
+                desired,
+            );
+            if !merge.overflowed_ancestors.is_empty() {
+                warn!(
+                    policy = %key,
+                    limit = crate::compiler::MAX_POLICY_STATUS_ANCESTORS,
+                    overflowed = merge.overflowed_ancestors.len(),
+                    "BackendTLSPolicy reached the ancestor status limit; excess Gateway ancestor statuses could not be written"
+                );
+            }
+            if let Some(update) = merge.status {
+                writes.push(StatusWrite::patch(
+                    Api::<BackendTLSPolicy>::namespaced(self.client.clone(), &key.namespace),
+                    &*policy,
                     update,
                 ));
             }
@@ -1076,6 +1236,7 @@ mod tests {
         let (gateways, mut gateway_writer) = reflector::store();
         let (routes, _route_writer) = reflector::store();
         let (pools, _pool_writer) = reflector::store();
+        let (grants, _grant_writer) = reflector::store();
 
         let gc = GatewayClass::new(
             "smg",
@@ -1110,6 +1271,10 @@ mod tests {
             gateways,
             routes,
             pools,
+            grants,
+            backend_tls_policies: None,
+            secrets: None,
+            config_maps: None,
             namespaces: None,
         };
         let gw_a = ObjectKey::new("ml", "gw-a");
@@ -1148,5 +1313,91 @@ mod tests {
         let compiled = compile(&CompilerConfig::default(), &scoped, &now);
         assert!(!compiled.status.gateways.contains_key(&gw_a));
         assert_eq!(programmed(&compiled, &gw_b), "True");
+    }
+
+    #[test]
+    fn fingerprint_tracks_reference_grant_generation_and_deletion() {
+        use crate::crds::{ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo};
+
+        let mut grant = ReferenceGrant::new(
+            "allow",
+            ReferenceGrantSpec {
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_owned(),
+                    kind: "HTTPRoute".to_owned(),
+                    namespace: "ml".to_owned(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".to_owned(),
+                    name: Some("svc-a".to_owned()),
+                }],
+            },
+        );
+        grant.metadata.namespace = Some("shared".to_owned());
+        grant.metadata.generation = Some(1);
+        let mut inputs = GatewayInputs {
+            reference_grants: vec![Arc::new(grant.clone())],
+            ..Default::default()
+        };
+        let first = inputs_fingerprint(&inputs);
+
+        // A spec edit bumps `generation`, which changes the fingerprint.
+        grant.spec.to[0].name = Some("svc-b".to_owned());
+        grant.metadata.generation = Some(2);
+        inputs.reference_grants = vec![Arc::new(grant)];
+        let second = inputs_fingerprint(&inputs);
+        assert_ne!(second, first);
+
+        // Deleting the grant changes it too.
+        inputs.reference_grants.clear();
+        assert_ne!(inputs_fingerprint(&inputs), second);
+    }
+
+    #[test]
+    fn fingerprint_detects_secret_and_config_map_tls_changes() {
+        let mut secret = Secret::default();
+        secret.metadata.namespace = Some("ml".to_owned());
+        secret.metadata.name = Some("tls-cert".to_owned());
+        secret.string_data = Some(BTreeMap::from([
+            ("tls.crt".to_owned(), "CERT-A".to_owned()),
+            ("tls.key".to_owned(), "KEY-A".to_owned()),
+        ]));
+        let mut cm = ConfigMap::default();
+        cm.metadata.namespace = Some("ml".to_owned());
+        cm.metadata.name = Some("ca".to_owned());
+        cm.data = Some(BTreeMap::from([("ca.crt".to_owned(), "CA-A".to_owned())]));
+
+        let mut inputs = GatewayInputs {
+            secrets: vec![Arc::new(secret.clone())],
+            config_maps: vec![Arc::new(cm.clone())],
+            ..Default::default()
+        };
+        let first = inputs_fingerprint(&inputs);
+
+        // An unrelated write (only resourceVersion moves) republishes nothing.
+        secret.metadata.resource_version = Some("2".to_owned());
+        cm.metadata.resource_version = Some("3".to_owned());
+        inputs.secrets = vec![Arc::new(secret.clone())];
+        inputs.config_maps = vec![Arc::new(cm.clone())];
+        assert_eq!(inputs_fingerprint(&inputs), first);
+
+        // Rotating Secret cert changes fingerprint even without resourceVersion bump.
+        secret
+            .string_data
+            .as_mut()
+            .unwrap()
+            .insert("tls.crt".to_owned(), "CERT-B".to_owned());
+        inputs.secrets = vec![Arc::new(secret)];
+        let second = inputs_fingerprint(&inputs);
+        assert_ne!(second, first);
+
+        // Rotating ConfigMap ca.crt changes fingerprint.
+        cm.data
+            .as_mut()
+            .unwrap()
+            .insert("ca.crt".to_owned(), "CA-B".to_owned());
+        inputs.config_maps = vec![Arc::new(cm)];
+        assert_ne!(inputs_fingerprint(&inputs), second);
     }
 }

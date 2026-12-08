@@ -432,7 +432,7 @@ pub(super) fn labelled_charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.charges_labelled && !own.document.leases_or_samples,
+        own.document.first_ask.charges_labelled && !own.document.leases_or_samples,
         "asked under a document that charges a labelled place ahead of its pick"
     );
     labelled_by(own, members, Some(word), |state| state.eligible())
@@ -509,7 +509,7 @@ pub(super) fn charged(
     members: &PoolMembers,
 ) -> Option<AlonePick> {
     debug_assert!(
-        own.document.picks_charged || own.document.notes_charged,
+        own.document.first_ask.picks_charged || own.document.first_ask.notes_charged,
         "asked under a document one pick decides a charged place of"
     );
     let position = own.pick_ahead(profile, members, |state| state.eligible())?;
@@ -696,6 +696,18 @@ pub(super) trait WholeDecision {
     /// the model's, with no word of the document read.
     const BY_REQUEST: bool = false;
 
+    /// Whether the lookup that names a request's holders may ask the
+    /// form's decision again ([`overlap::Again`]). Of a naming that says
+    /// its cap it then asks the records' decision that may answer so
+    /// ([`records::decide_or_again`]) in the place of [`Self::decide`],
+    /// and a naming whose holder the pass keeps costs no test of its own.
+    /// A form says so where its own decision is the records' plain one
+    /// ([`records::decide`]) and nothing runs with it: no step, no canary
+    /// and no second profile. A constant of the form: under a form that
+    /// says nothing, a full naming is held to the pass's test ahead of the
+    /// decision, as it was.
+    const ASKS_AGAIN: bool = false;
+
     /// The rows the request is named who holds its prompt from, where a
     /// binding of its phase reads them ([`Engine::names_holders`]): zero
     /// for a request that is named none, one for the list's own table,
@@ -768,6 +780,7 @@ pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
     const TURNS_RETRIES: bool = true;
+    const ASKS_AGAIN: bool = true;
 
     #[inline(always)]
     fn decide(
@@ -798,6 +811,7 @@ pub(super) struct ByRequest(pub(super) u16);
 impl WholeDecision for ByRequest {
     const TURNS_RETRIES: bool = true;
     const BY_REQUEST: bool = true;
+    const ASKS_AGAIN: bool = true;
 
     #[inline(always)]
     fn rows(&self) -> u16 {
@@ -865,6 +879,8 @@ impl WholeDecision for SecondByRequest {
 pub(super) struct Unmade;
 
 impl WholeDecision for Unmade {
+    const ASKS_AGAIN: bool = true;
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -1321,7 +1337,9 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         None if W::KEYED_BEHIND && engine.may_key(facts) => {
             let mut ahead = *facts;
             let named = (rows, W::BY_REQUEST);
-            looked_up(
+            // A step and the keyed entry run inside this decision: it is
+            // asked once.
+            looked_up::<overlap::Never>(
                 own,
                 members,
                 records,
@@ -1332,7 +1350,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                 late,
                 now,
                 named,
-                |facts| {
+                |facts, _| {
                     if RETRY && turns_retries(&whole) {
                         records::decide_retried(engine, records, workers, live, facts, cx)
                     } else {
@@ -1346,7 +1364,22 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         }
         None => {
             let named = (rows, W::BY_REQUEST);
-            looked_up(
+            // The lookup may ask this decision again where the road says
+            // so ([`Road`]), a constant. It then says beside the facts
+            // whether their naming says its cap (`capped`), and such a
+            // naming is the records' decision that may answer so. Every
+            // other naming is the form's plain decision, as under any
+            // other word of the road: the code it was.
+            //
+            // The lookup says that word as a constant at each ask it makes
+            // ahead of its table, so the decision is one call there. It
+            // holds the decision in line at each ask, two of them in the
+            // guarded pass of a host's own entry, and that pass is built
+            // into its caller only while the compiler counts it small
+            // enough: a test of the naming here, with a second call behind
+            // it, put it out of line and cost every decision 89 to 121
+            // instructions by that entry, counted with Callgrind.
+            looked_up::<(W, Road<RETRY>)>(
                 own,
                 members,
                 records,
@@ -1357,9 +1390,11 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                 late,
                 now,
                 named,
-                |facts| {
+                |facts, capped| {
                     if RETRY && turns_retries(&whole) {
                         records::decide_retried(engine, records, workers, live, facts, cx)
+                    } else if <(W, Road<RETRY>) as overlap::Again>::ASKS && capped {
+                        records::decide_or_again(engine, records, workers, live, facts, cx)
                     } else {
                         whole.decide(engine, records, workers, live, facts, cx)
                     }
@@ -1369,22 +1404,38 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     }
 }
 
+/// The road of [`by_facts`] that a form's plain decision is asked on, for
+/// the word of that decision ([`overlap::Again`]): a first attempt's
+/// instance, or a retry's (`RETRY`). No value of it is made.
+enum Road<const RETRY: bool> {}
+
+/// A form's plain decision may be asked again where the form says so
+/// ([`WholeDecision::ASKS_AGAIN`]), but on a retry's road under a form
+/// that asks the records' decision of a retry
+/// ([`WholeDecision::TURNS_RETRIES`]): that decision answers a full naming
+/// as it stands.
+impl<W: WholeDecision, const RETRY: bool> overlap::Again for (W, Road<RETRY>) {
+    const ASKS: bool = W::ASKS_AGAIN && !(RETRY && W::TURNS_RETRIES);
+}
+
 /// [`by_facts`]'s decision through the lookup that names a request's holders
 /// ([`overlap::decide_hashed`]): `decide` makes the decision over the facts
 /// that the lookup hands it. `named` is the form's two words of the naming:
 /// the rows a request is named its holders from ([`WholeDecision::rows`]),
 /// and whether the request's own profile is asked where profiles read rows
-/// of their own ([`WholeDecision::BY_REQUEST`]).
+/// of their own ([`WholeDecision::BY_REQUEST`]). `A` says whether the
+/// lookup may ask `decide` again ([`overlap::Again`]), and the lookup
+/// tells `decide` beside the facts whether their naming says its cap.
 ///
 /// In line at both arms of [`by_facts`] that ask it, which differ by the
-/// decision they hand and by nothing else: each arm runs what the one call
-/// ran there.
+/// decision they hand, by that word of it and by nothing else: each arm
+/// runs what the one call ran there.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "what `by_facts` takes, the form's two words of the naming, and the decision"
 )]
-fn looked_up(
+fn looked_up<A: overlap::Again>(
     own: Loaded<'_, '_>,
     members: &PoolMembers,
     records: &PoolRecords,
@@ -1395,11 +1446,11 @@ fn looked_up(
     late: Option<&Made<'_, '_>>,
     now: Instant,
     (rows, by_request): (u16, bool),
-    decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
-    overlap::decide_hashed(
+    overlap::decide_hashed::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
         spec,
@@ -1411,22 +1462,28 @@ fn looked_up(
         || maker.text_key(),
         |target| maker.sends_to(target),
         || late?.hashed_whole(spec),
-        // The test the whole pass asks of a row, for the holders a lent
-        // placement map names: asked of a holder's record as a read of one
-        // worker writes it. A head stands by a holder every filter keeps.
-        // Where none of its named holders is one, the head's word is said
-        // out of line (`refused`). The test is made anew for each head
-        // asked: one more lookup of the request's binding. The form says,
-        // as a constant, whether the request's own profile is asked where
-        // profiles read rows of their own.
-        &|facts, holders| {
+        // The test the whole pass asks of a row, for the holders a naming
+        // names: asked of each holder's record as a read of one worker
+        // writes it, up to the first that every filter keeps. A lent
+        // placement map asks it of each head (`head`), and a naming that
+        // fills its cap asks it of the holders named, but where the
+        // decision's own draw asked its filters about them
+        // ([`overlap::Again`]). A head stands by a
+        // holder every filter keeps. Where none of its named holders is
+        // one, the head's word is said out of line (`refused`). The test
+        // is made anew for each ask: one more lookup of the request's
+        // binding. The form says, as a constant, whether the request's own
+        // profile is asked where profiles read rows of their own.
+        &|facts, holders, head| {
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
             let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
-            if holders.iter().any(|holder| keeps(holder.row)) {
-                return Some(true);
+            let first = holders.iter().position(|holder| keeps(holder.row));
+            if first.is_some() || !head {
+                return Some(first);
             }
-            refused(&test, holders, cx.places, records, workers, live)
+            let stands = refused(&test, holders, cx.places, records, workers, live);
+            stands.map(|kept| kept.then_some(0))
         },
         || now,
         decide,
@@ -1630,6 +1687,10 @@ fn held<'a>(
 /// the demands, it is held to no more than its host said. Where none does,
 /// the answer is the demand that took the last worker.
 ///
+/// A list whose own entry meets the demands is not walked: every worker of
+/// it meets them, the demand is judged once for the list
+/// ([`PoolRecords::all_meet`]), and `kept` stands as it was.
+///
 /// The places are written into `kept`, a list its caller keeps: a single
 /// request's is its thread's ([`held`]), and each side of a pair has its
 /// own, judged by what that side's role is held to ([`super::pair`]).
@@ -1638,6 +1699,11 @@ pub(super) fn held_in<'a>(
     cx: Constraints<'a>,
     kept: &'a mut Vec<u32>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
+    // Every worker of the list meets the demands, by the list's own
+    // entry: no row is judged, and `kept` stands as it was.
+    if records.all_meet(cx.demands) {
+        return Ok(cx);
+    }
     match records.meeting(cx.demands, cx.places, kept) {
         None => Ok(cx),
         Some(unmet) if kept.is_empty() => Err(unmet),
@@ -1840,7 +1906,7 @@ fn leased_by<const KEPT: bool>(
 ///
 /// Under a document where the counts of sends, with the load limits of an
 /// admission where a binding turns one on, are all that take a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// lease, and that keeps no sample ([`FirstAsk::owes_sends_unadmitted`]),
 /// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
@@ -1861,7 +1927,7 @@ fn leased_by<const KEPT: bool>(
 /// state of it, the two a lease would carry ([`Dated`]): the placement's
 /// send reads them there.
 ///
-/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
+/// [`FirstAsk::owes_sends_unadmitted`]: super::first_ask::FirstAsk
 /// [`Dated`]: super::made::Dated
 #[inline(always)]
 pub(super) fn issued_bare(
@@ -1872,7 +1938,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_unadmitted {
+    if !own.document.first_ask.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     made.dated.keep(now, request.facts.now_micros);

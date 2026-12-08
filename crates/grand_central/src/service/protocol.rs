@@ -19,8 +19,8 @@ use crate::{engine::view, store::GatewayId};
 
 /// The newest protocol version this build speaks: the top of the range its
 /// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
-/// picks (design 5.2). A change a peer must know its controller reads
-/// raises it, and every other additive change within the package keeps
+/// picks (the contract's header). A change a peer must know its controller
+/// reads raises it, and every other additive change within the package keeps
 /// it. The rule binds from the first shipped release that carries the
 /// contract, as the contract's header says. Version 2 is the first whose
 /// frames state a request's hard demands (`DecideRequest.demands`).
@@ -56,6 +56,13 @@ pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 /// `ABORTED` for other ends too, in other words.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
+
+/// The message of the `ABORTED` status a controller ends a worker watch
+/// with where it no longer leads under the watch's term. A gateway's link
+/// keeper reads its watch's end against it: a controller answers `ABORTED`
+/// for other ends too, in other words.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const WATCH_LEAD_LOST: &str = "this replica no longer leads under the watch's term";
 
 /// The first protocol version whose sessions take the pages behind a
 /// `Hello`: a gateway's link sends them to a controller that offers it,

@@ -13,12 +13,13 @@ use super::{
     conditions::{condition, reasons, types},
     listeners::{AllowedFrom, GatewayPlan},
     pools::PoolPlan,
+    reference_grants::ReferenceGrantIndex,
     rule::{self, RuleError},
 };
 use crate::{
     crds::{
-        HTTPBackendRef, HTTPRoute, ParentReference, RouteParentStatus, CORE_GROUP,
-        GATEWAY_API_GROUP, INFERENCE_API_GROUP,
+        BackendObjectReference, HTTPBackendRef, HTTPRoute, HTTPRouteFilterType, ParentReference,
+        RouteParentStatus, CORE_GROUP, GATEWAY_API_GROUP, INFERENCE_API_GROUP,
     },
     matcher::{
         hostname, BackendTarget, CompiledRule, RequestMatcher, RouteEntry, RouteFilter,
@@ -30,14 +31,24 @@ use crate::{
 /// The largest weight a backend reference may carry.
 const MAX_WEIGHT: i32 = 1_000_000;
 
+/// `(group, kind, namespace, name)` identity of a resolved backend.
+pub(crate) type BackendIdentity = (String, String, String, String);
+
 /// What route attachment reads and updates.
 pub(crate) struct RouteContext<'a> {
     pub controller_name: &'a str,
     pub gateways: &'a mut BTreeMap<ObjectKey, GatewayPlan>,
     pub pools: &'a BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    pub grants: &'a ReferenceGrantIndex,
     pub namespace_labels: &'a BTreeMap<String, BTreeMap<String, String>>,
     /// The Gateways each pool is routed to from, filled in by attachment.
     pub pool_parents: &'a mut BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
+    /// The Gateways each backend (Service or InferencePool) is routed to from,
+    /// used to compute `BackendTLSPolicy` ancestors.
+    pub backend_gateways: &'a mut BTreeMap<BackendIdentity, BTreeSet<ObjectKey>>,
+    /// The attached routes reaching each `(Gateway, backend)` pair, used to
+    /// signal `BackendTLSPolicy` ancestor-limit overflow on affected routes.
+    pub backend_routes: &'a mut BTreeMap<(ObjectKey, BackendIdentity), BTreeSet<ObjectKey>>,
     pub now: &'a Time,
 }
 
@@ -52,20 +63,57 @@ type Rules = Vec<(Arc<CompiledRule>, Vec<RequestMatcher>)>;
 struct RouteRefs {
     /// The first backend reference that did not resolve.
     unresolved: Option<RefError>,
-    /// The pools the route sends traffic to, in its own namespace.
+    /// The pools the route sends traffic to (same-namespace or ReferenceGrant-permitted).
     pools: BTreeSet<ObjectKey>,
+    /// The backends (Services and InferencePools) the route sends traffic to
+    /// (weight > 0); feeds `BackendTLSPolicy` ancestors and client-cert merges.
+    backends: BTreeSet<BackendIdentity>,
+}
+
+#[derive(Clone, Copy)]
+struct BackendRefView<'a> {
+    group: Option<&'a str>,
+    kind: Option<&'a str>,
+    name: &'a str,
+    namespace: Option<&'a str>,
+    port: Option<i32>,
+}
+
+impl<'a> From<&'a HTTPBackendRef> for BackendRefView<'a> {
+    fn from(b: &'a HTTPBackendRef) -> Self {
+        Self {
+            group: b.group.as_deref(),
+            kind: b.kind.as_deref(),
+            name: &b.name,
+            namespace: b.namespace.as_deref(),
+            port: b.port,
+        }
+    }
+}
+
+impl<'a> From<&'a BackendObjectReference> for BackendRefView<'a> {
+    fn from(b: &'a BackendObjectReference) -> Self {
+        Self {
+            group: b.group.as_deref(),
+            kind: b.kind.as_deref(),
+            name: &b.name,
+            namespace: b.namespace.as_deref(),
+            port: b.port,
+        }
+    }
 }
 
 fn resolve_backend(
-    backend: &HTTPBackendRef,
+    backend: BackendRefView<'_>,
     namespace: &str,
     pools: &BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    grants: &ReferenceGrantIndex,
     filters: Arc<[RouteFilter]>,
-    register_pool: bool,
-    referenced_pools: &mut BTreeSet<ObjectKey>,
+    register_traffic: bool,
+    out: &mut RouteRefs,
 ) -> Result<BackendTarget, RefError> {
-    let group = backend.group.as_deref().unwrap_or(CORE_GROUP);
-    let kind = backend.kind.as_deref().unwrap_or("Service");
+    let group = backend.group.unwrap_or(CORE_GROUP);
+    let kind = backend.kind.unwrap_or("Service");
     let is_service = group == CORE_GROUP && kind == "Service";
     let is_pool = group == INFERENCE_API_GROUP && kind == "InferencePool";
     if !is_service && !is_pool {
@@ -74,10 +122,17 @@ fn resolve_backend(
             format!("backend kind {group}/{kind} is not supported"),
         ));
     }
-    if let Some(other) = backend.namespace.as_deref().filter(|ns| *ns != namespace) {
+    let target_ns = backend.namespace.unwrap_or(namespace);
+    if !grants.is_allowed(
+        (GATEWAY_API_GROUP, "HTTPRoute", namespace),
+        (group, kind, target_ns, backend.name),
+    ) {
         return Err((
             reasons::REF_NOT_PERMITTED,
-            format!("backend {other}/{} is in another namespace", backend.name),
+            format!(
+                "backend {target_ns}/{} is in another namespace without a matching ReferenceGrant",
+                backend.name
+            ),
         ));
     }
     if is_service {
@@ -91,30 +146,48 @@ fn resolve_backend(
                 format!("Service {} needs a valid port", backend.name),
             ));
         };
+        if register_traffic {
+            out.backends.insert((
+                CORE_GROUP.to_owned(),
+                "Service".to_owned(),
+                target_ns.to_owned(),
+                backend.name.to_owned(),
+            ));
+        }
         return Ok(BackendTarget::Service {
-            namespace: namespace.to_owned(),
-            name: backend.name.clone(),
+            namespace: target_ns.to_owned(),
+            name: backend.name.to_owned(),
             port,
             filters,
         });
     }
-    let key = ObjectKey::new(namespace, &backend.name);
+    let key = ObjectKey::new(target_ns, backend.name);
     match pools.get(&key) {
         None => Err((
             reasons::BACKEND_NOT_FOUND,
             format!("InferencePool {key} does not exist"),
         )),
         Some((plan, _)) => {
-            if register_pool {
-                referenced_pools.insert(key.clone());
+            if register_traffic {
+                out.pools.insert(key.clone());
             }
             match plan {
-                PoolPlan::Native(pool) => Ok(BackendTarget::InferencePool {
-                    namespace: key.namespace,
-                    name: key.name,
-                    app_protocol: pool.app_protocol,
-                    filters,
-                }),
+                PoolPlan::Native(pool) => {
+                    if register_traffic {
+                        out.backends.insert((
+                            INFERENCE_API_GROUP.to_owned(),
+                            "InferencePool".to_owned(),
+                            key.namespace.clone(),
+                            key.name.clone(),
+                        ));
+                    }
+                    Ok(BackendTarget::InferencePool {
+                        namespace: key.namespace,
+                        name: key.name,
+                        app_protocol: pool.app_protocol,
+                        filters,
+                    })
+                }
                 PoolPlan::Rejected { reason, message } => {
                     Err((reason, format!("InferencePool {key}: {message}")))
                 }
@@ -154,12 +227,13 @@ fn compile_route(
                 }
             };
             let target = match resolve_backend(
-                backend,
+                BackendRefView::from(backend),
                 &key.namespace,
                 ctx.pools,
+                ctx.grants,
                 filters,
                 weight > 0,
-                &mut out.pools,
+                &mut out,
             ) {
                 Ok(target) => Some(target),
                 Err(e) => {
@@ -172,9 +246,44 @@ fn compile_route(
                 target,
             });
         }
+        // Resolve mirror targets up front, like `backendRefs`, so a missing
+        // or unauthorized mirror shows in `ResolvedRefs` even when the rule
+        // fails for another reason.
+        let mirrors: Vec<_> = r
+            .filters
+            .iter()
+            .flatten()
+            .filter(|f| f.type_ == HTTPRouteFilterType::RequestMirror)
+            .filter_map(|f| f.request_mirror.as_ref())
+            .map(|mirror| {
+                let receives_traffic = mirror.percent != Some(0)
+                    && mirror.fraction.as_ref().is_none_or(|f| f.numerator != 0);
+                let target = match resolve_backend(
+                    BackendRefView::from(&mirror.backend_ref),
+                    &key.namespace,
+                    ctx.pools,
+                    ctx.grants,
+                    Arc::from(Vec::new()),
+                    receives_traffic,
+                    &mut out,
+                ) {
+                    Ok(target) => Some(target),
+                    Err(e) => {
+                        out.unresolved.get_or_insert(e);
+                        None
+                    }
+                };
+                (mirror, target)
+            })
+            .collect();
         let compiled = (|| {
             let matchers = rule::compile_matches(r.matches.as_deref())?;
-            let filters = rule::compile_filters(r.filters.as_deref())?;
+            let filters = rule::compile_rule_filters(r.filters.as_deref(), |mirror| {
+                mirrors
+                    .iter()
+                    .find(|(m, _)| std::ptr::eq(*m, mirror))
+                    .and_then(|(_, target)| target.clone())
+            })?;
             let has_redirect = filters
                 .iter()
                 .any(|f| matches!(f, RouteFilter::RequestRedirect(_)));
@@ -185,10 +294,11 @@ fn compile_route(
             }
             rule::check_prefix_replacement(&matchers, &filters)?;
             let timeouts = rule::compile_timeouts(r.timeouts.as_ref())?;
-            Ok::<_, RuleError>((matchers, filters, timeouts))
+            let retry = rule::compile_retry(r.retry.as_ref())?;
+            Ok::<_, RuleError>((matchers, filters, timeouts, retry))
         })();
         match compiled {
-            Ok((matchers, filters, timeouts)) => rules.push((
+            Ok((matchers, filters, timeouts, retry)) => rules.push((
                 Arc::new(CompiledRule {
                     route: key.clone(),
                     route_created: route.metadata.creation_timestamp.clone(),
@@ -197,6 +307,7 @@ fn compile_route(
                     filters,
                     backends: WeightedBackends::new(backends),
                     timeouts,
+                    retry,
                 }),
                 matchers,
             )),
@@ -341,6 +452,16 @@ pub(crate) fn attach_route(
                                 .entry(pool.clone())
                                 .or_default()
                                 .insert(gateway_key.clone());
+                        }
+                        for backend in &compiled.backends {
+                            ctx.backend_gateways
+                                .entry(backend.clone())
+                                .or_default()
+                                .insert(gateway_key.clone());
+                            ctx.backend_routes
+                                .entry((gateway_key.clone(), backend.clone()))
+                                .or_default()
+                                .insert(key.clone());
                         }
                         condition(
                             types::ACCEPTED,

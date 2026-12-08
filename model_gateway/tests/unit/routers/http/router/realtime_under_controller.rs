@@ -16,6 +16,8 @@
 //! A set-up that an admission holds waits in its route under a
 //! controller's address too, and one that its controller's admission
 //! holds waits for the turn it tells.
+//! A gateway that starts again under its name gives its controller's load
+//! limit back the session that its process before left.
 //!
 //! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -41,7 +43,8 @@ use super::*;
 use crate::{
     app_context::worker_follower_tests::{
         binding_the_tenant_alone, controller_config, gateway_no_controller_answers,
-        kept_by_the_controller, link, until, until_one_waits, MODEL, PUSHED,
+        kept_by_the_controller, link, proven_from_its_first_lead, until, until_one_waits, MODEL,
+        PUSHED,
     },
     config::types::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
@@ -92,11 +95,31 @@ pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,
     cases: impl FnOnce(Served) -> Cases,
 ) {
+    under_a_controller_behind(spec, |_| {}, cases).await;
+}
+
+/// [`under_a_controller`] for a controller whose list of workers is proven
+/// from its first lead ([`proven_from_its_first_lead`]).
+async fn under_a_proven_controller<Cases: Future<Output = ()>>(
+    spec: &str,
+    cases: impl FnOnce(Served) -> Cases,
+) {
+    under_a_controller_behind(spec, proven_from_its_first_lead, cases).await;
+}
+
+/// [`under_a_controller`] behind `ahead`, which is handed the controller
+/// once it is bound, before it serves.
+async fn under_a_controller_behind<Cases: Future<Output = ()>>(
+    spec: &str,
+    ahead: fn(&Controller),
+    cases: impl FnOnce(Served) -> Cases,
+) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), spec).expect("the spec is written");
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    ahead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");
@@ -508,7 +531,10 @@ async fn a_model_with_no_realtime_worker_at_the_controller_is_shed_under_the_dem
 /// controller sheds inside the wait is refused as a pool that is down,
 /// with its retry hint, and the gateway's own engine is not asked. One
 /// whose answer came behind the wait is decided here and lands on that
-/// worker, so the case asks until one is shed.
+/// worker, so the case asks until one is shed. The controller's list is
+/// proven from its first lead ([`under_a_proven_controller`]): under an
+/// unproven list it would answer `Busy`, and shed nothing for want of a
+/// worker.
 #[tokio::test]
 async fn a_controllers_shed_is_a_set_ups_answer() {
     let case = |served: Served| async move {
@@ -537,7 +563,7 @@ async fn a_controllers_shed_is_a_set_ups_answer() {
         let hint = shed.headers().get(RETRY_AFTER);
         assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("1"));
     };
-    under_a_controller(TURNS, case).await;
+    under_a_proven_controller(TURNS, case).await;
 }
 
 /// A set-up asked of a controller states its caller, at the ask and where
@@ -682,6 +708,90 @@ async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
         until("every lease to leave the controller's file", left).await;
     };
     under_a_controller(TURNS_ISSUING, case).await;
+}
+
+/// A gateway that starts again under its name gives its controller's load
+/// limit back the session that the process before left. The controller's
+/// spec holds a request behind one send on a worker ([`holding_spec`]). A
+/// first gateway's set-up is placed, and its handle is kept: the session's
+/// lease stands dispatched on the controller's file ([`dispatched`]), as
+/// the first case of this file tells. A second gateway's set-up then waits
+/// on the controller's ticket, behind that send.
+///
+/// The first gateway goes with no word: the address it dialed ends its
+/// streams ([`front_that_ends`]), so the controller hears no end of its
+/// session. Inside the grace period a link keeper says `Hello` under the
+/// name the first gateway stated ([`keeper_under`]). It holds nothing, and
+/// its `Hello` says so. The controller releases the lease that the process
+/// before left, which ends its send: the set-up that waited is told its
+/// turn and is placed, while the case still keeps the first handle.
+///
+/// Each gateway asks behind the controller's spec in force there, so the
+/// controller alone places a set-up: one whose ask got no answer in time
+/// waits on a ticket of the gateway's own and asks again.
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left() {
+    use crate::app_context::worker_follower_tests::{front_that_ends, keeper_under};
+
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let spec = serde_json::to_string(&spec).expect("the spec's text");
+    let case = |served: Served| async move {
+        let told = tell(&served, LABELLED, true);
+        let took = |app: &AppContext| {
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            engine.spec().digest() == Some(pushed)
+        };
+
+        // The process before: its session's lease stands dispatched. A
+        // set-up whose dispatch had not crossed the link at the sweep is
+        // passed over, and the next one asked.
+        let (front, end) = front_that_ends(served.address).await;
+        let (before, router) = gateway(front, 1).await;
+        until("the spec at the first gateway", || took(&before)).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let stands = async {
+            loop {
+                let answer = router.select_realtime_worker(MODEL, None, || None).await;
+                let handle = answer.expect("a realtime worker");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if dispatched(&served, told) == 1 {
+                    break handle;
+                }
+                drop(handle);
+                let left = || booked(&served, told) == 0;
+                until("a set-up passed over to leave the controller's file", left).await;
+            }
+        };
+        let handle = tokio::time::timeout(WITHIN, stands).await;
+        let handle = handle.expect("the session's lease, dispatched");
+
+        // Another gateway's set-up waits behind that send. Under port 0
+        // that gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let (other, asked) = Box::pin(gateway_of(settings, served.address, 1)).await;
+        until("the spec at the second gateway", || took(&other)).await;
+        let set_up = || Box::pin(asked.select_realtime_worker(MODEL, None, || None));
+        let (ahead, held) = until_one_waits(set_up).await;
+        assert!(ahead.is_empty(), "the set-up waits behind the session");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let again = keeper_under(served.address, name).await;
+
+        // The controller released the lease that the process before left:
+        // the set-up that waited is told its turn, and is placed.
+        let placed = tokio::time::timeout(WITHIN, held).await;
+        let placed = placed.expect("the controller tells the turn");
+        assert!(placed.is_ok(), "the set-up is placed at its turn");
+        drop(handle);
+        again.stop().await;
+    };
+    Box::pin(under_a_controller(&spec, case)).await;
 }
 
 /// A set-up its controller's admission holds waits in its route, ahead of

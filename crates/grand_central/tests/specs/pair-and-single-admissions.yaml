@@ -1,6 +1,6 @@
-# One model served two ways, each binding with an admission of its own: the
-# pair's reads the pools of its two sides, and the single worker's reads its
-# one pool. Both admissions are off.
+# One model served two ways, beside two admissions that no binding names:
+# one reads the pools of a pair's two sides, and the other a single
+# worker's one pool. Both admissions are off.
 apiVersion: smg.policy/v1
 generation: 1
 view:
@@ -25,25 +25,29 @@ admissions:
     load_limits:
       - pool: prefill
         used: { load.queued: 1, sent.requests: 1 }
-        capacity: 4
+        capacity_per_worker: 4
       - pool: decode
         used: { sent.requests: 1 }
-        capacity: 8
-    queue_timeout_ms: 60000
-    queue_size: 500
-    retry_after_s: { min: 10, max: 30 }
+        capacity_per_worker: 8
+    scheduler:
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { max: -1 }
+          size: 500
+          timeout_ms: 60000
   singles:
     load_limits:
       - used: { load.queued: 1, sent.requests: 1 }
-        capacity: 4
-    queue_timeout_ms: 30000
-    queue_size: 100
-    retry_after_s: { min: 5, max: 15 }
+        capacity_per_worker: 4
+    scheduler:
+      retry_after_s: { min: 5, max: 15 }
+      queues:
+        - priority: { max: -1 }
+          size: 100
+          timeout_ms: 30000
 bindings:
   - match: { model: "*", phase: [prefill, decode] }
     plan: pd-pair
     profiles: { prefill: prefill, decode: decode }
-    admission: pairs
   - match: { model: "*" }
     profile: single
-    admission: singles

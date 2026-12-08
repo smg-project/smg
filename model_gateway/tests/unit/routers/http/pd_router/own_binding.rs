@@ -3,7 +3,8 @@
 //! key each, beside a match on the request, a pair is decoded by the key of
 //! its own binding. Under a spec whose two bindings the estimate of a
 //! prompt's uncached tokens tells apart, a generate request of token ids,
-//! and one of text, takes the binding its estimate names.
+//! and one of text, takes the binding its estimate names. So does a pair
+//! that names its profile, under a last binding that takes a name.
 
 use std::{collections::BTreeSet, sync::PoisonError, time::Duration};
 
@@ -31,6 +32,7 @@ use crate::{
         },
         EngineCaches,
     },
+    routers::common::place_request::PROFILE_HEADER,
     tenant::TenantKey,
 };
 
@@ -160,7 +162,11 @@ impl Scorer for SaysProfile {
 /// tokens or more takes the first binding, whose prefill profile says
 /// `cold`. Every other pair takes the second, whose prefill profile says
 /// `warm`. The spec is checked as a gateway checks the one it hosts, over
-/// its own table with those two scorers more.
+/// its own table with those scorers more.
+///
+/// With `named` the last binding lets a request name its profile
+/// (`override: allowed`). The spec holds a third profile for such a name,
+/// whose scorer says `named`: one name decides both sides of a pair.
 ///
 /// The registry is the one a gateway makes where Grand Central places its
 /// requests: its pair sides answer what the spec in force reads of a
@@ -170,10 +176,10 @@ impl Scorer for SaysProfile {
 /// which keeps the model's index and its block size. The index is handed
 /// back with what the two profiles said and the four workers' addresses,
 /// the two prefills first.
-async fn estimating_router() -> (PDRouter, Said, Arc<KvIndex>, [String; 4]) {
+async fn estimating_router(named: bool) -> (PDRouter, Said, Arc<KvIndex>, [String; 4]) {
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
-    for word in ["cold", "warm"] {
+    for word in ["cold", "warm", "named"] {
         let heard = Arc::clone(&said);
         let says = move || -> Box<dyn Scorer> { Box::new(SaysProfile(Arc::clone(&heard), word)) };
         stages.scorer(word, says).expect("a free name");
@@ -181,14 +187,20 @@ async fn estimating_router() -> (PDRouter, Said, Arc<KvIndex>, [String; 4]) {
     let sides = |prefill: &str| {
         format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
     };
+    let takes_a_name = if named {
+        r#","override":"allowed""#
+    } else {
+        ""
+    };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"cold":{{"score":["cold"],"pick":"best"}},
                          "warm":{{"score":["warm"],"pick":"best"}},
+                         "named":{{"score":["named"],"pick":"best"}},
                          "second":{{"pick":"round-robin"}}}},
             "bindings":[
                 {{"match":{{"model":"*","uncached_tokens":{{"min":{BOUND}}}}},{cold}}},
-                {{"match":{{"model":"*"}},{warm}}}]}}"#,
+                {{"match":{{"model":"*"}},{warm}{takes_a_name}}}]}}"#,
         cold = sides("cold"),
         warm = sides("warm"),
     );
@@ -256,12 +268,18 @@ fn stores_first_block(index: &KvIndex, url: &str) {
 /// machine may take longer.
 const READ_WITHIN: Duration = Duration::from_secs(10);
 
-/// The prefill profile that decides one generate request of `body`
-/// through the pair route, answered whole.
-async fn decided_by(router: &PDRouter, said: &Said, body: Value) -> Vec<String> {
+/// The profiles that say a word for one generate request of `body`
+/// through the pair route, answered whole. The request carries `stated`,
+/// its headers.
+async fn decided_by(
+    router: &PDRouter,
+    said: &Said,
+    stated: Option<&HeaderMap>,
+    body: Value,
+) -> Vec<String> {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body: GenerateRequest = serde_json::from_value(body).expect("a generate request");
-    let answered = router.route_generate(None, &tenant, body, UNKNOWN_MODEL_ID);
+    let answered = router.route_generate(stated, &tenant, body, UNKNOWN_MODEL_ID);
     let answered = answered.await;
     assert_eq!(answered.status(), StatusCode::OK);
     let whole = axum::body::to_bytes(answered.into_body(), usize::MAX).await;
@@ -289,14 +307,16 @@ async fn decided_by(router: &PDRouter, said: &Said, body: Value) -> Vec<String> 
 /// index holds blocks of token ids.
 #[tokio::test]
 async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
-    let (router, said, index, workers) = estimating_router().await;
+    let (router, said, index, workers) = estimating_router(false).await;
     let ids = |tokens: usize| json!({ "input_ids": vec![7; tokens] });
     let text = |bytes: usize| json!({ "text": "x".repeat(bytes) });
-    let decided = |body| decided_by(&router, &said, body);
+    let decided = |body| decided_by(&router, &said, None, body);
     // No prefill holds a block: a prompt is estimated whole.
     assert_eq!(decided(ids(BOUND)).await, ["cold"], "no block is held");
     assert_eq!(decided(ids(BOUND - 1)).await, ["warm"], "no block is held");
-    // A decode's events store the first block: nothing is read of it.
+    // A decode's events store the first block: nothing is read of it. The
+    // model's first block reads the list's table again at once, so this
+    // ask reads a fresh table and needs no wait.
     stores_first_block(&index, &workers[2]);
     assert_eq!(decided(ids(BOUND)).await, ["cold"], "a decode holds it");
     // A prefill's events store it: the estimate lies past the block, once
@@ -323,4 +343,25 @@ async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
     assert_eq!(at_bound, ["cold"], "text at the bound");
     let under = decided(text(4 * BOUND - 1)).await;
     assert_eq!(under, ["warm"], "text under it");
+}
+
+/// A pair that names its profile is placed under the binding its estimate
+/// names. The last binding lets a request name its profile, and the first
+/// takes no name. A prompt at the bound is the first binding's: its prefill
+/// profile says `cold`, whatever the request names. A shorter prompt is the
+/// last binding's, and the profile it names decides both of its sides. With
+/// no name that binding's own prefill profile says `warm`.
+#[tokio::test]
+async fn a_pair_that_names_its_profile_takes_the_binding_its_estimate_names() {
+    let (router, said, _index, _workers) = estimating_router(true).await;
+    let mut naming = HeaderMap::new();
+    naming.insert(PROFILE_HEADER.clone(), HeaderValue::from_static("named"));
+    let ids = |tokens: usize| json!({ "input_ids": vec![7; tokens] });
+    let decided = |stated, body| decided_by(&router, &said, stated, body);
+    let at_bound = decided(Some(&naming), ids(BOUND)).await;
+    assert_eq!(at_bound, ["cold"], "the first binding takes no name");
+    let under = decided(Some(&naming), ids(BOUND - 1)).await;
+    assert_eq!(under, ["named"], "the last binding takes the name");
+    let unnamed = decided(None, ids(BOUND - 1)).await;
+    assert_eq!(unnamed, ["warm"], "no name under the last binding");
 }

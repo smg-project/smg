@@ -22,11 +22,14 @@ use crate::{
 
 mod aged;
 mod bands;
+mod best_fit;
 mod estimate;
+mod exits;
 mod gateways;
 mod host_calls;
 mod leader_terms;
 mod order;
+mod pass;
 mod ticket_ends;
 mod turned;
 
@@ -46,6 +49,21 @@ const PART: Part = Part {
     tokens: 8,
     uncached: 0,
 };
+
+impl Turned {
+    /// Lists the number `id` at this instant: the way of a session's
+    /// case, for a number that stands for no ticket on file.
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell(&self, id: u64) {
+        self.list((Instant::now(), Reverse(0), id));
+    }
+
+    /// [`Self::take_unless`] with no word asked: a case's read of the
+    /// list.
+    pub(crate) fn take(&self) -> Vec<u64> {
+        self.take_unless(|| false).unwrap_or_default()
+    }
+}
 
 /// Room may have opened in `admission`'s load limits for `model`: a case wakes
 /// one order by the file's own call. The engine wakes every order that
@@ -69,11 +87,19 @@ static ROOMS: AtomicU64 = AtomicU64::new(0);
 struct Pool {
     free: Cell<u32>,
     booked: Cell<u32>,
+    /// Whether the load limit counts tokens: `free` and `booked` are then
+    /// tokens, and a part asks its own. Requests, but in the cases of an
+    /// order that reads a part's size.
+    by_tokens: Cell<bool>,
     /// The most tokens a part may state and still fit: every part's, but
     /// in the cases of a ticket that room opens for and that does not fit.
     largest: Cell<u32>,
     /// The looks taken at a part so far ([`Room::candidate`]).
     looks: Cell<u32>,
+    /// Whether a look sees no room, whatever fits, and is not counted:
+    /// the entry's own order then finds no ticket to give. Not so, but in
+    /// the cases of a pass that an order of their own makes.
+    blind: Cell<bool>,
     /// How many bookings fail next, whatever fits: the room a look saw
     /// went to another request. None, but in the cases of such a look.
     loses: Cell<u32>,
@@ -96,8 +122,10 @@ impl Pool {
         Self {
             free: Cell::new(free),
             booked: Cell::new(0),
+            by_tokens: Cell::new(false),
             largest: Cell::new(u32::MAX),
             looks: Cell::new(0),
+            blind: Cell::new(false),
             loses: Cell::new(0),
             unstaffed: Cell::new(false),
             unlisted: Cell::new(false),
@@ -110,13 +138,28 @@ impl Pool {
         }
     }
 
+    /// What `part` asks of the load limit: one request, or its tokens
+    /// where the load limit counts tokens.
+    fn asks(&self, part: Part) -> u32 {
+        if self.by_tokens.get() {
+            part.tokens
+        } else {
+            1
+        }
+    }
+
     /// Whether a part of `band` fits now: under the band's own ceiling,
     /// the room less the reserves of the entries over the band, and no
-    /// larger than the largest part the room takes.
+    /// larger than the largest part the room takes. A load limit that
+    /// counts tokens holds the part's own beside what is booked.
     fn fits(&self, part: Part, band: i32) -> bool {
         let level = self.entries.level_of(band);
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        let room = f64::from(self.booked.get()) < ceiling;
+        let room = if self.by_tokens.get() {
+            f64::from(self.booked.get() + part.tokens) <= ceiling
+        } else {
+            f64::from(self.booked.get()) < ceiling
+        };
         room && part.tokens <= self.largest.get()
     }
 }
@@ -133,18 +176,37 @@ impl Room for Pool {
         }
         let fits = self.fits(part, band);
         if fits {
-            self.booked.set(self.booked.get() + 1);
+            self.booked.set(self.booked.get() + self.asks(part));
         }
         fits
     }
 
     fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
+        if self.blind.get() {
+            return false;
+        }
         self.looks.set(self.looks.get() + 1);
         self.fits(part, band)
     }
 
-    fn unbook(&self, _: Part, _: u8) {
-        self.booked.set(self.booked.get() - 1);
+    /// The room's one load limit: its ceiling for the band less what is
+    /// booked, in requests or in tokens, as the load limit counts.
+    fn measure(&self, band: i32) -> Measure {
+        let level = self.entries.level_of(band);
+        let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
+        let by_tokens = self.by_tokens.get();
+        Measure {
+            room: ceiling - f64::from(self.booked.get()),
+            whole: ceiling,
+            request: if by_tokens { 0.0 } else { 1.0 },
+            token: if by_tokens { 1.0 } else { 0.0 },
+            uncached: 0.0,
+            pool: 1,
+        }
+    }
+
+    fn unbook(&self, part: Part, _: u8) {
+        self.booked.set(self.booked.get() - self.asks(part));
     }
 
     fn unstaffed(&self) -> bool {
@@ -392,7 +454,8 @@ fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
         assert_eq!(
             full,
             Admitted::Full {
-                retry_after_secs: hint
+                retry_after_secs: hint,
+                band_alone: false,
             }
         );
     }
@@ -493,7 +556,8 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(
         refused,
         Admitted::Full {
-            retry_after_secs: 4
+            retry_after_secs: 4,
+            band_alone: false,
         }
     );
     assert!(!spec.pool().waits.get(), "no ticket waits");
@@ -504,7 +568,8 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(
         behind,
         Admitted::Full {
-            retry_after_secs: 3
+            retry_after_secs: 3,
+            band_alone: false,
         }
     );
     assert!(spec.pool().waits.get(), "the one ticket still waits");

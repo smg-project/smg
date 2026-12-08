@@ -344,9 +344,6 @@ pub(super) struct File {
     /// The thread that holds the turn; 0 for none.
     #[cfg(debug_assertions)]
     holder: AtomicUsize,
-    /// Takes of this file's turn, for cases that assert a path avoided it.
-    #[cfg(test)]
-    takes: AtomicUsize,
 }
 
 impl File {
@@ -366,14 +363,12 @@ impl File {
             name,
             #[cfg(debug_assertions)]
             holder: AtomicUsize::new(0),
-            #[cfg(test)]
-            takes: AtomicUsize::new(0),
         }
     }
 
     /// Whether this file may hold work for a sweep at `now`: its deadline
     /// hint is reached, or its ring holds a frame. Read with no turn held
-    /// ([`MemoryStore::sweep_turn`]).
+    /// ([`MemoryStore::sweep_asked`]).
     fn sweep_needed(&self, now: Instant) -> bool {
         self.next_due.reached(now) || self.shown.hands.waits()
     }
@@ -382,9 +377,6 @@ impl File {
     /// read, which no handed frame changes, and an operator's snapshot of
     /// the leases, which tells the file as its last holder left it.
     pub(super) fn take(&self) -> Turn<'_> {
-        // A case's count of takes, made ahead of the wait for the turn.
-        #[cfg(test)]
-        self.takes.fetch_add(1, SeqCst);
         #[cfg(debug_assertions)]
         assert_ne!(
             self.holder.load(SeqCst),
@@ -452,6 +444,18 @@ impl File {
 fn me() -> usize {
     thread_local!(static CELL: u8 = const { 0 });
     CELL.with(|cell| std::ptr::from_ref(cell).addr())
+}
+
+/// The yes of a sweep's first read of one file
+/// ([`MemoryStore::sweep_asked`]). Its loads, one behind the other, said
+/// that the file may hold work for the sweep and that no other thread was
+/// at work there. The value holds no turn and no lock: either may have
+/// changed since, and the second step reads who is at work again under
+/// the turn ([`MemoryStore::sweep_taken`]).
+#[must_use]
+struct SweepAsked<'a> {
+    file: &'a File,
+    at: usize,
 }
 
 /// The turn, held.
@@ -978,24 +982,40 @@ impl MemoryStore {
     }
 
     /// The turn of the file at `at` for a sweep at `now`, with everything
-    /// handed applied: the sweep's whole admission to a file. `None` where
-    /// the sweep passes the file.
-    ///
-    /// It passes a file that holds no work for it ([`File::sweep_needed`]),
-    /// and one whose decider works ([`File::may_act`]). That is read first
-    /// with no turn held, so the sweep waits for no turn of a thread at
-    /// work, and again under the turn ([`Self::applied`]). The file's
-    /// deadline is shown under the turn ahead of that second read
-    /// ([`Leases::show_due`]): a file passed there is asked again at its
-    /// deadline, not at every pass.
+    /// handed applied: the sweep's whole admission to a file, its two steps
+    /// one behind the other ([`Self::sweep_asked`], [`Self::sweep_taken`]).
+    /// `None` where either step passes the file.
     pub(super) fn sweep_turn(&self, at: usize, now: Instant) -> Option<Turn<'_>> {
+        let asked = self.sweep_asked(at, now)?;
+        self.sweep_taken(asked)
+    }
+
+    /// The first step of a sweep's admission to the file at `at`: its read
+    /// with no turn held, so that the sweep takes no turn of a file where
+    /// it finds another thread at work. `None` where the file's hint and
+    /// ring say that it holds no work for a sweep at `now`
+    /// ([`File::sweep_needed`]), or another thread is at work there
+    /// ([`File::may_act`]).
+    fn sweep_asked(&self, at: usize, now: Instant) -> Option<SweepAsked<'_>> {
         let file = &self.files[at];
         if !file.sweep_needed(now) || !file.may_act() {
             return None;
         }
-        let mut turn = file.take();
+        Some(SweepAsked { file, at })
+    }
+
+    /// The second step, behind the first read's yes. It takes the file's
+    /// turn, waiting where another thread holds it, writes the file's hint
+    /// under it ([`Leases::show_due`]), and applies what was handed
+    /// ([`Self::applied`]). `None` where that apply's read under the turn
+    /// finds another thread at work: the file is that thread's. The hint
+    /// is written ahead of that read: a file passed there shows its first
+    /// deadline, or none, where the mark of a new first place reads as
+    /// reached at every pass ([`super::NextDue`]).
+    fn sweep_taken<'a>(&'a self, asked: SweepAsked<'a>) -> Option<Turn<'a>> {
+        let mut turn = asked.file.take();
         turn.show_due();
-        self.applied(at, &mut turn).then_some(turn)
+        self.applied(asked.at, &mut turn).then_some(turn)
     }
 
     /// Applies what waits at the file at `at`, under its turn, where the

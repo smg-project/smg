@@ -14,7 +14,7 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
-use super::{vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
@@ -59,6 +59,57 @@ pub(crate) fn pick_drawn(
     })
 }
 
+/// [`pick_drawn`] for a plain request that states a rule of its route
+/// (`takes`): the first target of the profile's draw of two, made among
+/// the workers the rule takes ([`Engine::pick_drawn_admitted`]). The rule
+/// is asked of a worker where a draw lands on its row, ahead of the
+/// record's write: of the rows drawn and of no other, and a worker it
+/// refuses is written no record. `None` where the draws hold no two rows
+/// before their bound of refused rows: the caller asks the rule of the
+/// list, and decides among the workers it takes. Its caller asks it of a
+/// list of sixteen rows or more that holds no engine's ranks, under a
+/// picker that draws two rows: there a draw is made again behind a
+/// refused row, by a test as by the rule, so no worker of the list need
+/// stand.
+pub(crate) fn pick_drawn_ruled(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    takes: &impl Fn(&dyn Worker) -> bool,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+            let worker = workers.get(fixed.position as usize);
+            let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
+            if taken {
+                singly.write(fixed, row);
+            }
+            taken
+        };
+        let target = engine.pick_drawn_admitted(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
+
 impl PoolRecords {
     /// [`decide`]'s plain draw over the list ([`Engine::decide_drawn`]):
     /// the engine draws over the list's fixed rows, and a worker's record
@@ -71,6 +122,10 @@ impl PoolRecords {
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
+    ///
+    /// `AGAIN` is the word of [`decide_or_again`]'s draw, handed on to the
+    /// engine's: a parameter of the type, so [`decide`]'s draw is the code
+    /// it was.
     // In line at its one caller: a plain draw's decision pays no call for
     // it.
     #[inline(always)]
@@ -78,7 +133,7 @@ impl PoolRecords {
         clippy::too_many_arguments,
         reason = "one decision's inputs and the calling thread's two buffers"
     )]
-    fn draw(
+    fn draw<const AGAIN: bool>(
         &self,
         engine: &Engine,
         drawn: Drawn,
@@ -96,7 +151,7 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let decision = engine.decide_drawn(
+        let decision = engine.decide_drawn::<AGAIN>(
             drawn,
             facts,
             unsaid,
@@ -163,9 +218,10 @@ impl PoolRecords {
     /// profile that draws and whose filters the engine folds into its one
     /// test of a row, as its caller has asked ([`Engine::folds`]). The
     /// records at the places alone are written ([`Self::write_held`]). The
-    /// pass opens its set with the places, and what its looks at every row
-    /// of the list read of a row at no place moves no answer under such a
-    /// profile. The engine's whole decision then runs over the rows as it
+    /// pass asks its one test of the rows at the places, or opens its
+    /// stages' set with them, and its looks at the list read the rows at
+    /// the places alone: under such a profile none of them reads a row at
+    /// no place. The engine's whole decision then runs over the rows as it
     /// does behind the whole write ([`Self::pass`]).
     ///
     /// Out of line, and handed the thread's buffers whole as [`decide`]
@@ -359,11 +415,10 @@ impl PoolRecords {
 /// places are a third of the list or fewer, the records at the places
 /// alone are written, over the rows the thread's last whole write of the
 /// list left: a row at no place keeps what a worker object said then.
-/// The decision still looks at every row in two places. Its rule for a
-/// list a hard filter leaves nobody of asks whether any row is over its
-/// thresholds or doubted, and a caller that reads the first target alone
-/// is answered by rank where every row's report is current. An older row
-/// moves neither answer under such a profile. Every other request held
+/// The decision's two looks at the list read no such row. Its rule for a
+/// list a hard filter leaves nobody of asks whether a row at a place is
+/// over its thresholds or doubted, and the decision is taken by rank
+/// where every report at a place is current. Every other request held
 /// to places is handed every record at once.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
@@ -393,7 +448,54 @@ pub fn decide(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    decide_as::<false, false>(engine, pool, workers, live, facts, cx)
+    decide_as::<false, false, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a host that may ask to be asked again
+/// ([`AffinityRows::asks_again`]): the engine's decision of a single
+/// request in a host's own process, where it names the request's holders.
+/// The decision is [`decide`]'s, target for target and in its trace.
+///
+/// What differs is the answer to a naming that fills its cap. The draw
+/// holds the holders named to its filters where they join it, and where it
+/// keeps none it makes no decision ([`Engine::decide_drawn`]). Every other
+/// road of [`decide`] would decide by that naming as it stands, so here a
+/// full naming is answered ahead of each of them, before a record is
+/// written ([`Decision::again`]). The host then asks the pass's test of
+/// its holders itself, as it does ahead of a decision that it asks by
+/// [`decide`], and asks here once more
+/// ([`AffinityRows::asked_again`]). That ask's draw is the one the answer
+/// left: no value of the seed is drawn twice. Where a decision was made
+/// on the thread's buffers between the two asks, as by a filter that the
+/// host's test asks, the draw is dropped ([`keep_left`]) and that ask
+/// draws for itself by the same seed.
+///
+/// A request that names no row, or a naming that says nothing of its cap,
+/// is [`decide`]'s own and never comes here: the host's lookup knows which
+/// naming it hands, and asks [`decide`] itself. So [`decide`] holds none of
+/// this and no test for it, and neither decision pays a test of the word.
+///
+/// [`AffinityRows::asks_again`]: crate::engine::AffinityRows::asks_again
+/// [`AffinityRows::asked_again`]: crate::engine::AffinityRows::asked_again
+pub(crate) fn decide_or_again(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    debug_assert!(
+        facts.named.is_some_and(|named| named.says_cap()),
+        "a naming that says nothing of its cap is asked the plain decision"
+    );
+    // The ask behind an answer takes the draw up only where the thread's
+    // buffers were lent to nobody since: a decision made on them between
+    // the two asks wrote the rows and the records the draw left.
+    if facts.named.is_some_and(|named| named.asked_again()) {
+        keep_left();
+    }
+    decide_as::<false, false, true>(engine, pool, workers, live, facts, cx)
 }
 
 /// [`decide`] for a retry that names a worker it tried, as the engine's
@@ -425,7 +527,7 @@ pub(crate) fn decide_retried(
         !facts.tried.is_empty(),
         "a retry that comes here names a worker it tried"
     );
-    decide_as::<false, true>(engine, pool, workers, live, facts, cx)
+    decide_as::<false, true, false>(engine, pool, workers, live, facts, cx)
 }
 
 /// [`decide`] for a request whose binding's canary is asked where the
@@ -448,14 +550,15 @@ pub(crate) fn decide_by_request(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    decide_as::<true, false>(engine, pool, workers, live, facts, cx)
+    decide_as::<true, false, false>(engine, pool, workers, live, facts, cx)
 }
 
-/// The body of [`decide`], of [`decide_by_request`] under `ASKED` and of
-/// [`decide_retried`] under `RETRY`. Each form is a parameter of the
-/// type, so [`decide`] holds no test of either.
+/// The body of [`decide`], of [`decide_by_request`] under `ASKED`, of
+/// [`decide_retried`] under `RETRY` and of [`decide_or_again`] under
+/// `AGAIN`. Each form is a parameter of the type, so [`decide`] holds no
+/// test of any.
 #[inline(always)]
-fn decide_as<const ASKED: bool, const RETRY: bool>(
+fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     engine: &Engine,
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
@@ -530,9 +633,27 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             None
         } else if ASKED {
             engine.drawn_by_request(facts, &unsaid, pool.len())
+        } else if AGAIN {
+            // The same question by an entry of this form's own: the plain
+            // form's stays the one caller of its entry.
+            engine.drawn_or_again(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
+        // A host that asks to be asked again is answered here on every
+        // road but the draw that claims nothing, over a request held to no
+        // places: that draw holds the holders named to its filters where
+        // they join it, and answers for itself. No draw stands behind the
+        // answer made here, and the scratch is told so: the ask that
+        // follows takes up none. The form is [`decide_or_again`]'s: no
+        // other form holds this test.
+        if AGAIN
+            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && facts.named.is_some_and(|named| named.asks_again())
+        {
+            scratch.forget_draw();
+            return Decision::again();
+        }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
             // A request held to places is asked no draw at any size of its
             // list: the whole pass opens its set with the places, so no
@@ -540,7 +661,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             // by one on its way there. The test stands here for the draw's
             // own, which asks none ([`Engine::decide_drawn`]).
             if cx.places.is_none() {
-                return pool.draw(
+                return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
             }
@@ -549,8 +670,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             // written when they are asked about. The pass opens its set
             // with the places, so their records alone are written where
             // the engine folds the profile's filters, out of line
-            // ([`PoolRecords::held`]): the pass's looks at every row of
-            // the list then move no answer. The call takes the buffers
+            // ([`PoolRecords::held`]): the pass's looks at the list read
+            // the rows at the places alone. The call takes the buffers
             // whole and reads the places itself: the draw above computes
             // nothing for it. Under any other profile the request is
             // written whole below, as one held to no places is.

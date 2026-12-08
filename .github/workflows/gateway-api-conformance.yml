@@ -1,0 +1,111 @@
+name: Gateway API Conformance
+
+# Opt-in manual conformance run against upstream Kubernetes Gateway API + GAIE
+# CRDs on an ephemeral kind cluster. Strictly workflow_dispatch: never triggers
+# automatically on pull requests or pushes to main. Requires the `gateway-api`
+# Cargo feature, Helm `router.gatewayApi` templates (#9955), and Gateway API
+# controller runtime (#9978) on the branch under test.
+on:
+  workflow_dispatch:
+    inputs:
+      conformance_version:
+        description: Upstream Gateway API release tag for CRDs and conformance suite
+        required: false
+        default: v1.5.0
+        type: string
+      gaie_version:
+        description: Upstream Gateway API Inference Extension (GAIE) release tag
+        required: false
+        default: v1.5.0
+        type: string
+      conformance_profiles:
+        description: Comma-separated Gateway API conformance profiles
+        required: false
+        default: GATEWAY-HTTP
+        type: string
+      supported_features:
+        description: Comma-separated extended features (empty for profile core only)
+        required: false
+        default: BackendTLSPolicy
+        type: string
+      test_regex:
+        description: Go test -run regex filter
+        required: false
+        default: TestConformance
+        type: string
+      runner:
+        description: Runner label (needs Docker and glibc <= Ubuntu 24.04)
+        required: false
+        default: ubuntu-24.04
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-api-conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  conformance:
+    name: Gateway API conformance (${{ inputs.conformance_profiles || 'GATEWAY-HTTP' }})
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      KIND_VERSION: v0.29.0
+      KUBECTL_VERSION: v1.33.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: gateway-api-conformance
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.17.0
+
+      - name: Install kind and kubectl
+        run: |
+          mkdir -p "${RUNNER_TEMP}/bin"
+          bash scripts/ci_retry.sh 3 15 curl -fsSL -o "${RUNNER_TEMP}/bin/kind" \
+            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          bash scripts/ci_retry.sh 3 15 curl -fsSL -o "${RUNNER_TEMP}/bin/kubectl" \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          chmod +x "${RUNNER_TEMP}/bin/kind" "${RUNNER_TEMP}/bin/kubectl"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Build smg with gateway-api feature
+        run: |
+          source "${HOME}/.cargo/env"
+          cargo build -p smg --features gateway-api
+          strip --strip-debug target/debug/smg
+
+      - name: Run Gateway API conformance suite
+        env:
+          SMG_BINARY: target/debug/smg
+          CONFORMANCE_VERSION: ${{ inputs.conformance_version || 'v1.5.0' }}
+          GAIE_VERSION: ${{ inputs.gaie_version || 'v1.5.0' }}
+          CONFORMANCE_PROFILES: ${{ inputs.conformance_profiles || 'GATEWAY-HTTP' }}
+          SUPPORTED_FEATURES: ${{ inputs.supported_features }}
+          CONFORMANCE_TEST_REGEX: ${{ inputs.test_regex || 'TestConformance' }}
+          REPORT_OUTPUT: ${{ runner.temp }}/gateway-api-conformance-report.yaml
+        run: bash scripts/gateway_api_conformance.sh
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-api-conformance-report
+          path: ${{ runner.temp }}/gateway-api-conformance-report.yaml
+          if-no-files-found: ignore
+          retention-days: 7

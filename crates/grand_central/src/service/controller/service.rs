@@ -66,7 +66,6 @@ use super::{
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
-    membership::MembershipCalls,
     policy::generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
@@ -81,9 +80,13 @@ use super::{
     },
     session,
     snapshot::{self, SnapshotQuery},
-    watch_regime::{self, Regimes, Seats},
-    watch_workers::{self, Feed, Readers, Source, Start, Watching},
-    wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    wire,
+    workers::{
+        membership::MembershipCalls,
+        watch_regime::{self, Regimes, Seats},
+        watch_workers::{self, Feed, Readers, Source, Start, Watching},
+    },
+    PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::{
     document::{
@@ -1418,19 +1421,20 @@ impl GrandCentral for Service {
     }
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
-    /// slices this build serves, redacted, under the term of this
-    /// replica's store ([`Service::told_under`]). The leader serves each of
-    /// them. A standby that is synced with its leader's log serves three:
-    /// the worker rows and the spec's status as the log told them, and its
-    /// own cache index's summary. One that is not synced refuses the call
-    /// as it refuses a watch's open ([`Service::followed`]).
+    /// contract's slices, redacted, under the term of this replica's
+    /// store ([`Service::told_under`]). The leader serves each of them. A
+    /// standby that is synced with its leader's log serves four: the
+    /// worker rows and the spec's status as the log told them, and its own
+    /// plugins and cache index's summary. One that is not synced refuses
+    /// the call as it refuses a watch's open ([`Service::followed`]).
     ///
     /// The request's own rules come behind that, each field refused by its
     /// name, the spec slice of a controller with no spec source among
-    /// them. Behind them a standby refuses a request that names a slice of
+    /// them. Behind them a standby refuses a request that asks a slice of
     /// its leader's own state, whole and by the slices' names
     /// ([`SnapshotQuery::refused_by_a_standby`]): `UNAVAILABLE`, with the
-    /// leader it knows. A refused request takes no turn.
+    /// leader it knows. A request that names no slice asks every one, so
+    /// both refusals meet it too. A refused request takes no turn.
     ///
     /// One snapshot is taken at a time, off the runtime's workers
     /// ([`snapshot::in_turn`]), and its rows come by one of the roads of

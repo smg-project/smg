@@ -735,13 +735,45 @@ impl DispatchCredit {
         side: Side,
         held: u32,
     ) {
+        let decided = (lease.generation, lease.issued_micros);
+        self.ended_under(teller, rank, decided, || self.took(lease, side, held));
+    }
+
+    /// [`Self::send_ended`] for a send that no lease states
+    /// ([`Self::sent_from`]): `sent` names the rank, the send's issue and
+    /// its size, and `held` what its worker held of its prompt, as its
+    /// send stated them. The count took the send under the generation
+    /// `teller`, the engine's that tells its end: its placement tells the
+    /// end while the document that counted its send stands, and under no
+    /// other (`InProcess::sent_ended`).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent_ended(&self, teller: u64, sent: RankSend, held: u32) {
+        let took = || self.remainder(Side::Single, sent.size, held).read();
+        self.ended_under(teller, sent.rank, (teller, sent.at_micros), took);
+    }
+
+    /// The body of an end ([`Self::send_ended`], [`Self::sent_ended`]):
+    /// `decided` is the generation the end is reckoned by, a lease's own
+    /// or the one that counted a send no lease states, and the instant of
+    /// the send's issue. `took` reads the tokens this count took of it,
+    /// asked where the count takes the end. Built into each caller.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn ended_under(
+        &self,
+        teller: u64,
+        rank: (WorkerId, u16),
+        decided: (u64, u64),
+        took: impl FnOnce() -> u32,
+    ) {
+        let (generation, issued) = decided;
         let credits = self.credits();
         let unmarked = || credits.copied.load(Ordering::Relaxed) == 0;
-        if !self.takes_ends() || (lease.generation < self.ends_since() && unmarked()) {
+        if !self.takes_ends() || (generation < self.ends_since() && unmarked()) {
             return;
         }
-        let (took, issued) = (self.took(lease, side, held), lease.issued_micros);
-        let takes = move |count: &Self| lease.generation >= count.ends_since();
+        let took = took();
+        let takes = move |count: &Self| generation >= count.ends_since();
         let tally = credits.tally.load();
         let copied = tally.get(&rank).map_or(0, |row| {
             row.send_ended(took, issued, || takes(self), &credits.copied)

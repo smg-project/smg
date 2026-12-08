@@ -479,6 +479,27 @@ impl GossipController {
         }
     }
 
+    /// The entry a failed probe of `probed` broadcasts, made from `entry`,
+    /// the member's entry as the table holds it behind the probe:
+    /// `Suspected`, or `Down` where the probe read it `Suspected`, one
+    /// version past the entry the probe read. `None` where `entry` no
+    /// longer stands at the version and status the probe read: a word the
+    /// table took while the probe ran (the member's own leave, a later word
+    /// of its own, another member's verdict) stands, and the next round
+    /// probes the member again while it is still one to probe.
+    fn probe_verdict(mut entry: NodeState, probed: &NodeState) -> Option<NodeState> {
+        if entry.version != probed.version || entry.status != probed.status {
+            return None;
+        }
+        if entry.status == NodeStatus::Suspected as i32 {
+            entry.status = NodeStatus::Down as i32;
+        } else {
+            entry.status = NodeStatus::Suspected as i32;
+        }
+        entry.version += 1;
+        Some(entry)
+    }
+
     async fn connect_to_peer(&self, peer: NodeState) -> Result<()> {
         log::debug!("Connecting to peer {} at {}", peer.name, peer.address);
 
@@ -549,14 +570,10 @@ impl GossipController {
                     let mut target = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
-                    if let Some(mut unreachable_node) = target.remove(&peer_name) {
-                        if unreachable_node.status == NodeStatus::Suspected as i32 {
-                            unreachable_node.status = NodeStatus::Down as i32;
-                        } else {
-                            unreachable_node.status = NodeStatus::Suspected as i32;
-                        }
-                        unreachable_node.version += 1;
-
+                    if let Some(unreachable_node) = target
+                        .remove(&peer_name)
+                        .and_then(|entry| Self::probe_verdict(entry, &peer))
+                    {
                         // Broadcast target nodes should include self.
                         let target_nodes: Vec<NodeState> = target
                             .values()

@@ -7,10 +7,10 @@
 //! first takes a turn, where its part fits every load limit. The turn books
 //! that part in the same step ([`Room::book`]), so the room a load report
 //! opens is handed out once. One ticket goes ahead of that order: the first
-//! of an entry of `bands` that waited the age the entry states, a starved
+//! of an entry that waited the age the entry states, a starved
 //! one ([`File::starved`]). And where the order's first ticket does not
 //! fit, an entry whose order is `first-fit` lets the earliest ticket of its
-//! band that fits go ([`File::fits_first`]).
+//! band that fits go ([`File::chosen`]).
 //!
 //! Under a controller the request's host is a gateway, and nobody waits on
 //! the ticket here. Its turn is listed for the gateway that holds it
@@ -72,14 +72,20 @@ use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 use tracing::info;
 
+use self::{
+    best_fit::BestFit,
+    first_fit::FirstFit,
+    order::{Asks, Chooses, Look, Order},
+};
 use super::{document::InForce, unplaced::Turn, InProcess};
 #[cfg(feature = "follower")]
 use crate::tracking::lease::ReleaseReason;
 use crate::{
+    document::spec::QueueOrder,
     engine::{
         framework::admission::{
-            booked::{Left, Under},
-            BandEntries, LoadLimits, Part, TicketEnd, DECODES,
+            booked::{Booked, Left, Measure, Under},
+            BandEntries, BandTerms, LoadLimits, Part, TicketEnd, DECODES,
         },
         view::Phase,
     },
@@ -89,6 +95,15 @@ use crate::{
 
 #[cfg(feature = "follower")]
 mod asked;
+mod best_fit;
+mod first_fit;
+mod order;
+#[cfg(feature = "follower")]
+pub(in crate::engine::in_process) use asked::Again;
+
+// An order's type and the entries say one thing of its turns.
+const _: () = assert!(FirstFit::EVERY_TURN == BandTerms::every_turn(QueueOrder::FirstFit));
+const _: () = assert!(BestFit::EVERY_TURN == BandTerms::every_turn(QueueOrder::BestFit));
 
 /// One admission's load limits over one model's pools, as the document in force
 /// keeps them, and what that document says of the admission's tickets.
@@ -104,11 +119,16 @@ pub(crate) trait Room {
     /// Whether `part` would stand booked on the load limits of `pools`
     /// now, with no sum written: the look that a turn takes at a ticket
     /// which may pass an earlier one. `band` is the band of the part's
-    /// request, as [`Self::book`] reads it. A room that takes no such look
-    /// says no.
-    fn candidate(&self, _part: Part, _pools: u8, _band: i32) -> bool {
-        false
-    }
+    /// request, as [`Self::book`] reads it. Every room answers it itself:
+    /// a look that said no by default would turn `first-fit` into `fifo`
+    /// with no word.
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// The measure of a turn of `band`: the tightest load limit that sizes
+    /// a request, as the turn finds it, with its room for a part of the
+    /// band ([`Measure`]). The pass of a band that says `best-fit` reads
+    /// it once a turn, and sets each candidate's part against it. It
+    /// writes no sum. Every room answers it itself, as it answers a look.
+    fn measure(&self, band: i32) -> Measure;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
     /// Whether a pool of the load limits holds no worker at all.
@@ -123,10 +143,10 @@ pub(crate) trait Room {
     fn waits(&self, any: bool);
     /// The admission's longest wait, its cap and its retry range.
     fn terms(&self) -> Terms;
-    /// What the entries of the admission's `bands` say of their bands'
+    /// What the entries of the admission's hold say of their bands'
     /// tickets: a band's own longest wait, its own cap, and the age at
-    /// which its first ticket is starved. None where the document lists
-    /// no entry.
+    /// which its first ticket is starved. None where the document's queues
+    /// give no entry.
     fn entries(&self) -> &BandEntries {
         &BandEntries::NONE
     }
@@ -147,6 +167,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).candidate(part, pools, band)
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        (**self).measure(band)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -189,45 +213,17 @@ impl Room for LoadLimits {
     }
 
     fn book(&self, part: Part, pools: u8, band: i32) -> bool {
-        // A band that an entry's reserve lies over books under its own
-        // ceiling. An admission that reserves nothing pays this one test.
-        let entries = &self.hold().entries;
-        if entries.reserves() {
-            let level = entries.level_of(band);
-            return if self.sized() {
-                let part = Left(part);
-                Self::book(self, Under { part, level }, pools)
-            } else {
-                Self::book(self, Under { part, level }, pools)
-            };
-        }
-        // The load limits say which kind of part a ticket's is. One that
-        // load limits of another term issued, kept across a pushed
-        // document, states no tokens left to prefill: such load limits
-        // count it whole.
-        if self.sized() {
-            return Self::book(self, Left(part), pools);
-        }
-        Self::book(self, part, pools)
+        counted::<Books>(self, part, pools, band)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
-        // A ticket's part is judged as its booking counts it: under its
-        // band's own ceiling where an entry's reserve lies over the band.
-        let entries = &self.hold().entries;
-        if entries.reserves() {
-            let level = entries.level_of(band);
-            return if self.sized() {
-                let part = Left(part);
-                Self::candidate(self, Under { part, level }, pools)
-            } else {
-                Self::candidate(self, Under { part, level }, pools)
-            };
-        }
-        if self.sized() {
-            return Self::candidate(self, Left(part), pools);
-        }
-        Self::candidate(self, part, pools)
+        counted::<Looks>(self, part, pools, band)
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        // The band's own ceiling, as a look judges a part under it: the
+        // level is zero where no entry reserves.
+        Self::measure(self, self.hold().entries.level_of(band))
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -268,6 +264,57 @@ impl Room for LoadLimits {
     }
 }
 
+/// What judges a ticket's part once [`counted`] said which kind of part it
+/// is: the booking, or the look that writes no sum.
+trait Judges {
+    /// Whether `part` holds on the load limits of `pools`.
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool;
+}
+
+/// The booking ([`LoadLimits::book`]).
+struct Books;
+
+impl Judges for Books {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.book(part, pools)
+    }
+}
+
+/// The look ([`LoadLimits::candidate`]).
+struct Looks;
+
+impl Judges for Looks {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.candidate(part, pools)
+    }
+}
+
+/// Has `J` judge a ticket's `part` as `load_limits` count it for a request
+/// of `band`. The room's booking and its look share this one dispatch, so
+/// a look judges a part as the booking behind it counts it.
+fn counted<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8, band: i32) -> bool {
+    // A band that an entry's reserve lies over is counted under its own
+    // ceiling. An admission that reserves nothing pays this one test.
+    let entries = &load_limits.hold().entries;
+    if entries.reserves() {
+        let level = entries.level_of(band);
+        return if load_limits.sized() {
+            let part = Left(part);
+            J::judge(load_limits, Under { part, level }, pools)
+        } else {
+            J::judge(load_limits, Under { part, level }, pools)
+        };
+    }
+    // The load limits say which kind of part a ticket's is. One that
+    // load limits of another term issued, kept across a pushed
+    // document, states no tokens left to prefill: such load limits
+    // count it whole.
+    if load_limits.sized() {
+        return J::judge(load_limits, Left(part), pools);
+    }
+    J::judge(load_limits, part, pools)
+}
+
 /// The document in force, as the file asks it for an order's room.
 pub(crate) trait Rooms {
     /// The room as the document lends it.
@@ -297,11 +344,12 @@ pub(crate) trait Rooms {
 /// What an admission says of its tickets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Terms {
-    /// The longest a ticket waits (`queue_timeout_ms`).
+    /// The longest a ticket waits (a queue's `timeout_ms`).
     pub queue_timeout: Duration,
-    /// The most tickets the admission holds in one host (`queue_size`).
+    /// The most tickets the admission holds in one host (the scheduler's cap).
     pub queue_size: u16,
-    /// The range a refusal's retry hint is drawn from (`retry_after_s`).
+    /// The range a refusal's retry hint is drawn from (the scheduler's
+    /// `retry_after_s`).
     pub retry_after: (u16, u16),
 }
 
@@ -446,10 +494,20 @@ pub(crate) enum Admitted {
         /// was filed.
         filed: bool,
     },
-    /// The admission holds its `queue_size` tickets.
+    /// The admission holds as many tickets as its cap, or the entry of the
+    /// request's band holds its own. The request is refused alike under
+    /// either cap.
     Full {
         /// The refusal's retry hint.
         retry_after_secs: u16,
+        /// Whether the band's entry refused alone: its own `queue_size`
+        /// tickets wait while the admission's hold has room, and the
+        /// request's host holds requests. The hold counts such a refusal
+        /// by itself
+        /// ([`Judged::BandFull`](crate::engine::framework::admission::Judged::BandFull)).
+        /// `false` where the admission's cap stands reached too: a larger
+        /// cap of the entry's would not have held the request.
+        band_alone: bool,
     },
     /// The step is closed.
     Closed {
@@ -576,13 +634,6 @@ impl Turned {
         self.wake.notify_one();
     }
 
-    /// Lists the number `id` at this instant: the way of a session's
-    /// case, for a number that stands for no ticket on file.
-    #[cfg(all(test, feature = "controller"))]
-    pub(crate) fn tell(&self, id: u64) {
-        self.list((Instant::now(), Reverse(0), id));
-    }
-
     /// Ends where a turn was listed since the last wait ended.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) async fn told(&self) {
@@ -607,13 +658,6 @@ impl Turned {
         }
         let taken = std::mem::take(&mut *listed);
         Some(taken.into_iter().map(|(.., id)| id).collect())
-    }
-
-    /// [`Self::take_unless`] with no word asked: a case's read of the
-    /// list.
-    #[cfg(test)]
-    pub(crate) fn take(&self) -> Vec<u64> {
-        self.take_unless(|| false).unwrap_or_default()
     }
 
     /// Lists each turn of `standing` that is not listed, in its place
@@ -775,10 +819,10 @@ struct Held {
     /// How many wait, over every model: what the cap bounds.
     waiting: u32,
     /// Each model's order: the higher band first, then the lower number.
-    orders: FxHashMap<Arc<str>, BTreeSet<(Reverse<i32>, u64)>>,
+    orders: FxHashMap<Arc<str>, Order>,
 }
 
-/// What the entries of an admission's `bands` say of the next ticket of
+/// What the entries of an admission's hold say of the next ticket of
 /// one band ([`Held::of_entry`]).
 #[derive(Clone, Copy, Debug)]
 enum OfEntry {
@@ -803,10 +847,10 @@ impl Held {
     ///
     /// So the entries of the document that decides count every ticket on
     /// file by its band, whichever document filed it. A later document
-    /// that lists other entries, or moves a band to another one, puts no
-    /// ticket out.
+    /// whose queues give other entries, or move a band to another one, puts
+    /// no ticket out.
     ///
-    /// Out of line: a document that lists no entry runs none of it.
+    /// Out of line: a document whose queues give no entry runs none of it.
     #[cold]
     #[inline(never)]
     fn of_entry(held: Option<&Self>, band: i32, entries: &BandEntries) -> OfEntry {
@@ -871,17 +915,21 @@ impl File {
     /// others wait. So it is on load limits no request asked yet, where a
     /// ticket waits across a pushed document ([`Tickets::applied`]).
     ///
-    /// Under a document whose entries of `bands` age, the starved tickets
+    /// Under a document whose queues age, the starved tickets
     /// are tried ahead of the order ([`Self::starved`]), where a turn
     /// books its part: a turn with nothing booked is no starved ticket's.
     /// `ages` is that word of the room's entries ([`BandEntries::ages`]).
     /// The caller reads it off the room it holds by its type: read here
     /// it is a call through the room's table at every turn.
-    /// Where an entry says `first-fit`, that pass goes on: the order's
-    /// first tickets take their turns there too, with the tickets that
-    /// may pass the first one that does not fit ([`Self::fits_ahead`]).
-    /// The turns below then find a first ticket that does not fit, or
-    /// none.
+    /// Where an entry says an order other than `fifo`
+    /// ([`BandEntries::chooses`]), that pass goes on: the order's first
+    /// tickets take their turns there too, with the tickets that may pass
+    /// the first one that does not fit ([`Self::fits_ahead`]). The turns
+    /// below then find a first ticket that does not fit, or none. Behind
+    /// the pass of an order that gives its band's every turn
+    /// ([`Self::turns_ahead`]), they give the band's earliest ticket its
+    /// turn by arrival where it fits, where that band is the order's
+    /// last: they go on from band to band by arrival.
     ///
     /// `lent` is the number of the document that lends `room`. An order
     /// is woken on the rooms of the document the file last heard put in
@@ -913,7 +961,8 @@ impl File {
         }
         while let Some(&(_, id)) = order.first() {
             let mut turned = false;
-            if let Some(ticket) = self.tickets.get_mut(&id) {
+            let mut filed = self.tickets.get_mut(&id);
+            if let Some(ticket) = filed.as_deref_mut() {
                 let free = unstaffed || unlisted;
                 let booked = !free && room.book(ticket.part, ticket.pools, ticket.band);
                 if !free && !booked {
@@ -923,7 +972,7 @@ impl File {
                 Self::tell(&mut self.turned, ticket, id);
                 turned = true;
             }
-            order.pop_first();
+            order.leave_first(filed.as_deref());
             held.waiting = held.waiting.saturating_sub(1);
             if unlisted && turned {
                 break;
@@ -933,7 +982,7 @@ impl File {
     }
 
     /// Gives the starved tickets of an order their turns, ahead of the
-    /// order: what the entries of `bands` that age say of it
+    /// order: what the entries that age say of it
     /// ([`BandEntries::ageing`]). `waiting` is the order, and the count of
     /// its admission's waiting tickets.
     ///
@@ -951,12 +1000,22 @@ impl File {
     /// events is tried at the upkeep's next pass ([`Tickets::sweep`]).
     ///
     /// `TURN` says that the pass is a turn's ([`Self::wake`]). There,
-    /// under a document one of whose entries says `first-fit`
-    /// ([`BandEntries::chooses`]), the pass goes on with the tickets that
-    /// fit ([`Self::fits_ahead`]): it holds the entries, and a turn that
-    /// asked the room for them would pay a call through its table. An
-    /// arrival's pass ([`Self::starved_ahead`]) does not go on: the
-    /// arrival files a ticket, and its order may then choose it.
+    /// under a document whose entries say an order other than `fifo`,
+    /// each of which walks its band by arrival ([`BandEntries::walks`]),
+    /// the pass goes on with the tickets that fit ([`Self::fits_ahead`]):
+    /// it holds the entries, and a turn that asked the room for them
+    /// would pay a call through its table. Under a document one of whose
+    /// orders gives every turn ([`BandEntries::every_turn`]), the turn's
+    /// pass ends with the turns of such a document
+    /// ([`Self::turns_ahead`]): one test of the entries at its end, which
+    /// a turn under entries that age pays. An arrival's pass
+    /// ([`Self::starved_ahead`]) does not go on: the arrival files a
+    /// ticket, and its order may then choose it.
+    ///
+    /// The pass's rows stand in this function alone, once for each word
+    /// of `TURN`. Laid in line at a third place, the compiler kept one
+    /// copy of them out of line, and each pass paid about fifty
+    /// instructions for the call, counted with Callgrind.
     ///
     /// Out of line: an order under a document whose entries do not age
     /// runs none of it.
@@ -965,20 +1024,30 @@ impl File {
     fn starved<const TURN: bool>(
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
-        (order, waiting): (&mut BTreeSet<(Reverse<i32>, u64)>, &mut u32),
+        (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
     ) {
-        let entries = *room.entries();
-        if TURN && entries.chooses() {
+        let entries = room.entries();
+        if TURN && entries.walks() {
             return Self::fits_ahead(tickets, turned, (order, waiting), room, now);
         }
         let mut went = true;
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
-                let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
-                let first = order.range(run).next().copied();
+                // The order stands the higher band first, so its first
+                // ticket answers for an entry whose bands hold it, and for
+                // one whose bands all lie over it: no ticket of that entry
+                // waits. Only under a higher band's ticket is the entry's
+                // run of the order searched.
+                let first = match order.first().copied() {
+                    Some((Reverse(band), _)) if band > highest => {
+                        let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
+                        order.range(run).next().copied()
+                    }
+                    first => first.filter(|&(Reverse(band), _)| band >= lowest),
+                };
                 let Some((band, id)) = first else {
                     return false;
                 };
@@ -996,10 +1065,13 @@ impl File {
                 ticket.counts = Counts::Aged;
                 ticket.turn(now, Some(room.number()));
                 Self::tell(turned, ticket, id);
-                order.remove(&(band, id));
+                order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
                 true
             });
+        }
+        if TURN && entries.every_turn() {
+            Self::turns_ahead(tickets, turned, (order, waiting), room, now);
         }
     }
 
@@ -1029,15 +1101,16 @@ impl File {
         let Some(held) = self.held.get_mut(asked.admission) else {
             return (Held::of_entry(None, asked.band, entries), false, None);
         };
-        if lent == self.under {
-            if let Some(order) = held.orders.get_mut(asked.model) {
-                let waiting = (order, &mut held.waiting);
+        // One lookup of the order serves the pass and the read behind it.
+        let mut first = None;
+        if let Some(order) = held.orders.get_mut(asked.model) {
+            if lent == self.under {
+                let waiting = (&mut *order, &mut held.waiting);
                 Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
             }
+            first = order.first().copied();
         }
         let full = held.waiting >= u32::from(cap);
-        let order = held.orders.get_mut(asked.model);
-        let first = order.and_then(|order| order.first().copied());
         (
             Held::of_entry(Some(&*held), asked.band, entries),
             full,
@@ -1045,27 +1118,29 @@ impl File {
         )
     }
 
-    /// What goes ahead of an order's own turns under a document that says
-    /// `first-fit`: the starved tickets ([`Self::starved`]), then the
-    /// order's first tickets, each while it fits, and where one does not
-    /// fit the tickets that its band's order lets pass it
-    /// ([`Self::fits_first`]). `waiting` is the order, and the count of its
-    /// admission's waiting tickets.
+    /// What goes ahead of an order's own turns under a document whose
+    /// entries say an order other than `fifo`, each of which walks its
+    /// band by arrival ([`BandEntries::walks`]): the starved tickets
+    /// ([`Self::starved`]), then the order's first tickets, each while it
+    /// fits, and where one does not fit the tickets that its band's order
+    /// lets pass it ([`Self::chosen`]). `waiting` is the order, and the
+    /// count of its admission's waiting tickets.
     ///
     /// The first tickets take their turns here, ahead of the pass, and
     /// not in the turns that follow this call: a ticket that passes books
     /// room, and a ticket ahead of it that fits is owed that room first.
     /// So bands stay strict, and the pass is the band's where the order
-    /// stops. An entry that says `first-fit` ages: the validator refuses
+    /// stops. An entry that says such an order ages: the validator refuses
     /// one that states no threshold.
     ///
-    /// Out of line: a document that does not say the word runs none of it.
+    /// Out of line: a document whose entries all say `fifo` runs none of
+    /// it.
     #[cold]
     #[inline(never)]
     fn fits_ahead(
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
-        (order, waiting): (&mut BTreeSet<(Reverse<i32>, u64)>, &mut u32),
+        (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
     ) {
@@ -1079,90 +1154,183 @@ impl File {
             }
             ticket.turn(now, Some(room.number()));
             Self::tell(turned, ticket, id);
-            order.pop_first();
+            order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
-        Self::fits_first(tickets, turned, (order, waiting), room, now);
+        Self::chosen(tickets, turned, (order, waiting), room, now);
     }
 
-    /// The most tickets of one band that a pass of `first-fit` reads
-    /// ([`Self::fits_first`]): the band's reach.
-    const REACH: usize = 32;
+    /// What goes ahead of an order's own turns under a document one of
+    /// whose orders gives every turn of its bands
+    /// ([`BandEntries::every_turn`]), behind the starved tickets
+    /// ([`Self::starved`]). `waiting` is the order, and the count of its
+    /// admission's waiting tickets.
+    ///
+    /// A band whose order gives its every turn ([`BandTerms::every_turn`])
+    /// gives its earliest ticket none by arrival ahead of its pass: the
+    /// pass goes first, once, and chooses among the band's tickets
+    /// ([`Self::chosen`]). Where a ticket of the band waits on behind
+    /// that pass, no lower band goes, and the order's own turns follow as
+    /// under any order ([`Self::wake`]). So the order goes first, and
+    /// then the band's earliest ticket, by arrival, where it fits. A band
+    /// of any other order takes its turns as under [`Self::fits_ahead`]:
+    /// its first tickets while each fits, then its pass.
+    ///
+    /// The order's own turns go on from band to band by arrival. So where
+    /// a lower band waits behind a band of such an order, that band's
+    /// turns by arrival are given here, behind its pass, while each ticket
+    /// fits: the lower band then takes its turns by its own order. Given
+    /// by the order's own turns, they went on into the lower band ahead of
+    /// its pass.
+    ///
+    /// Out of line: a document none of whose orders gives every turn runs
+    /// none of it.
+    #[cold]
+    #[inline(never)]
+    fn turns_ahead(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        (order, waiting): (&mut Order, &mut u32),
+        room: &dyn Room,
+        now: Instant,
+    ) {
+        let entries = room.entries();
+        // The band whose pass went: it goes once a band.
+        let mut passed = None;
+        while let Some(&(Reverse(band), id)) = order.first() {
+            let every = BandTerms::every_turn(entries.order_of(band).0);
+            if every && passed != Some(band) {
+                passed = Some(band);
+                Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now);
+                // The pass may have given the first ticket its turn.
+                continue;
+            }
+            // The order's last band: its turns by arrival are the order's
+            // own, and no band stands behind it for them to go on into.
+            // The order's last ticket says so, with no search of the tree.
+            if every && order.last().is_some_and(|at| at.0 == Reverse(band)) {
+                return;
+            }
+            let Some(ticket) = tickets.get_mut(&id) else {
+                break;
+            };
+            if !room.book(ticket.part, ticket.pools, ticket.band) {
+                if every {
+                    return;
+                }
+                break;
+            }
+            ticket.turn(now, Some(room.number()));
+            Self::tell(turned, ticket, id);
+            order.leave_first(Some(ticket));
+            *waiting = waiting.saturating_sub(1);
+        }
+        Self::chosen(tickets, turned, (order, waiting), room, now);
+    }
 
-    /// Gives the tickets that fit their turns, where the first ticket of
-    /// an order does not fit and its band's entry says `first-fit`
-    /// ([`BandEntries::first_fit`]). `waiting` is the order, and the count
-    /// of its admission's waiting tickets.
+    /// Gives the tickets that a band's order chooses their turns: the
+    /// band is the order's first ticket's, and its entry says an order
+    /// other than `fifo` ([`BandEntries::order_of`]). `waiting` is the
+    /// order, and the count of its admission's waiting tickets.
     ///
-    /// The pass reads that band's first tickets in their order, 32 at the
-    /// most ([`Self::REACH`]). It takes a look at each one's part
-    /// ([`Room::candidate`]), which writes no sum, and books the part of
-    /// one that would fit. The booking judges again: a look whose room
-    /// went to another request books nothing, and the pass goes on. A
-    /// ticket that books takes its turn and leaves the order by its key,
-    /// as any turn does. So the earliest ticket that fits goes first, and
-    /// then the next one, while room lasts.
-    ///
-    /// Nobody passes a starved ticket: the pass ends at the first ticket
-    /// that waited its entry's `starvation_threshold_ms`. Past that age
-    /// the band is `fifo` again. Bands stay strict: only the band of the
-    /// order's first ticket is read, and where none of its tickets fits,
-    /// no lower band goes.
+    /// One arm an order, which names the type that answers for it
+    /// ([`Chooses`]). Bands stay strict: only the band of the order's
+    /// first ticket is read, and where none of its tickets goes, no lower
+    /// band goes.
     ///
     /// The filing of a ticket runs the same pass, where the new ticket's
     /// part would fit ([`Self::fits_behind`]).
     ///
-    /// Out of line: a document that does not say `first-fit` runs none of
+    /// Out of line: a document whose entries all say `fifo` runs none of
     /// it.
     #[cold]
     #[inline(never)]
-    fn fits_first(
+    fn chosen(
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
-        (order, waiting): (&mut BTreeSet<(Reverse<i32>, u64)>, &mut u32),
+        waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
     ) {
-        let Some(&(Reverse(band), _)) = order.first() else {
+        let Some(&(Reverse(band), _)) = waiting.0.first() else {
             return;
         };
-        let Some(threshold) = room.entries().first_fit(band) else {
-            return;
-        };
-        let threshold = Duration::from_millis(threshold.into());
-        // The band's reach, read ahead of its turns: a turn takes its key
-        // out of the order.
-        let of_band = (Reverse(band), u64::MIN)..=(Reverse(band), u64::MAX);
-        let mut reach = [None; Self::REACH];
-        for (kept, at) in reach.iter_mut().zip(order.range(of_band)) {
-            *kept = Some(*at);
-        }
-        for at in reach.into_iter().flatten() {
-            let Some(ticket) = tickets.get_mut(&at.1) else {
-                continue;
-            };
-            if now.saturating_duration_since(ticket.issued) >= threshold {
-                break;
-            }
-            // Each is judged under its band's own ceiling, as its turn
-            // would judge it.
-            let (part, pools) = (ticket.part, ticket.pools);
-            if room.candidate(part, pools, band) && room.book(part, pools, band) {
-                ticket.turn(now, Some(room.number()));
-                Self::tell(turned, ticket, at.1);
-                order.remove(&at);
-                *waiting = waiting.saturating_sub(1);
-            }
+        let (by, threshold) = room.entries().order_of(band);
+        let asks = (band, now, Duration::from_millis(threshold.into()));
+        match by {
+            QueueOrder::FirstFit => Self::pass::<FirstFit>(tickets, turned, waiting, room, asks),
+            QueueOrder::BestFit => Self::pass::<BestFit>(tickets, turned, waiting, room, asks),
+            // No pass: the band's first ticket goes first, and alone.
+            QueueOrder::Fifo => {}
+            // Not built: the validator refuses the word.
+            QueueOrder::SmallestFirst => {}
+            // Not built: the validator refuses the word.
+            QueueOrder::TenantFair => {}
         }
     }
 
-    /// [`Self::fits_first`] over the order that the ticket of `asked` just
-    /// joined, behind its filing ([`Tickets::admit_choosing`]). An arrival
-    /// passes no waiting ticket of its band, so it takes a ticket, and its
-    /// order may then choose it. The pass gives the earliest tickets that
-    /// fit their turns: the new one among them, where it stands inside its
-    /// band's reach and behind no starved one. Its request reads the
-    /// ticket, and then that turn.
+    /// One pass of the order `C` over the band of `asks`, which is the
+    /// band of the order's first ticket. `waiting` is the order, and the
+    /// count of its admission's waiting tickets.
+    ///
+    /// The pass asks `C` for the band's next ticket, one look after
+    /// another ([`Chooses::next`]), and books the part of each one it is
+    /// given. The booking judges again: a look whose room went to another
+    /// request books nothing, and the pass goes on. A ticket that books
+    /// takes its turn and leaves the order by its key, as any turn does.
+    /// The order hears what became of each ticket it gave
+    /// ([`Chooses::went`]).
+    ///
+    /// Nobody passes a starved ticket. Under an order that gives its
+    /// band's every turn, the band's earliest ticket is asked its age
+    /// here, once a pass: one that waited its entry's
+    /// `starvation_threshold_ms` ends the pass, and the band is `fifo`
+    /// until none is starved.
+    ///
+    /// In line in its one caller: an order's pass is that order's own
+    /// rows, as if it stood there.
+    #[inline(always)]
+    fn pass<C: Chooses>(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        (order, waiting): (&mut Order, &mut u32),
+        room: &dyn Room,
+        asks: Asks,
+    ) {
+        let (band, now, threshold) = asks;
+        if C::EVERY_TURN {
+            let first = order.first().and_then(|at| tickets.get(&at.1));
+            let starved = |first: &Ticket| now.saturating_duration_since(first.issued) >= threshold;
+            if first.is_some_and(starved) {
+                return;
+            }
+        }
+        let mut by = C::start(order, band);
+        loop {
+            let (at, ticket) = match by.next(order, tickets, room, asks) {
+                Look::Take(at, ticket) => (at, ticket),
+                Look::Past => continue,
+                Look::End => break,
+            };
+            let booked = room.book(ticket.part, ticket.pools, band);
+            if booked {
+                ticket.turn(now, Some(room.number()));
+                Self::tell(turned, ticket, at.1);
+                order.leave(&at, ticket);
+                *waiting = waiting.saturating_sub(1);
+            }
+            by.went(order, at, booked);
+        }
+    }
+
+    /// [`Self::chosen`] over the order that the ticket of `asked` just
+    /// joined, behind its filing and under the filing's own hold of the
+    /// file's lock ([`Tickets::admit`]). An arrival passes no waiting
+    /// ticket of its band, so it takes a ticket, and its order may then
+    /// choose it. The pass gives the earliest tickets that fit their turns:
+    /// the new one among them, where it stands inside its band's reach and
+    /// behind no starved one. Its request reads the ticket, and then that
+    /// turn.
     ///
     /// A look at the new part comes first: a ticket that would not fit
     /// asks no pass. On the room of the document in force alone, as an
@@ -1181,7 +1349,7 @@ impl File {
             return;
         };
         let waiting = (&mut *order, &mut held.waiting);
-        Self::fits_first(&mut self.tickets, &mut self.turned, waiting, room, now);
+        Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now);
         room.waits(!order.is_empty());
     }
 
@@ -1208,7 +1376,7 @@ impl File {
         if ticket.stands == Stands::Waiting {
             if let Some(held) = self.held.get_mut(&*ticket.admission) {
                 if let Some(order) = held.orders.get_mut(&*ticket.model) {
-                    order.remove(&(Reverse(ticket.band), id));
+                    order.leave(&(Reverse(ticket.band), id), &ticket);
                 }
                 held.waiting = held.waiting.saturating_sub(1);
             }
@@ -1260,6 +1428,26 @@ impl File {
             rooms.number(),
             now,
         );
+    }
+
+    /// The numbers of the tickets that `gateway` holds, whatever their
+    /// state.
+    #[cfg(any(test, feature = "controller"))]
+    fn held_by(&self, gateway: GatewayId) -> Vec<u64> {
+        let theirs = |(&id, ticket): (&u64, &Ticket)| (ticket.gateway == gateway).then_some(id);
+        self.tickets.iter().filter_map(theirs).collect()
+    }
+
+    /// Takes each ticket of `gone` off the file as its host's give-up
+    /// ([`TicketEnd::Client`]): nobody waits on it more. A turn that stood
+    /// booked ends its booking, and each order a ticket left is woken.
+    #[cfg(any(test, feature = "controller"))]
+    fn leave_as_given_up(&mut self, gone: Vec<u64>, rooms: &impl Rooms, now: Instant) {
+        for id in gone {
+            if let Some(ticket) = self.leave(id) {
+                self.left(&ticket, (TicketEnd::Client, now), rooms, now);
+            }
+        }
     }
 
     /// The orders that hold a ticket, by their two names and the pools
@@ -1356,7 +1544,7 @@ impl Tickets {
     /// ([`Asked::holds`]) is refused where it would take a ticket, as at
     /// the cap.
     ///
-    /// A band that an entry of the admission's `bands` names reads the
+    /// A band that an entry of the admission's hold names reads the
     /// entry's own two words ([`Held::of_entry`]). Its ticket waits the
     /// entry's longest wait. And it takes a ticket up to the entry's cap,
     /// counted over the entry's bands alone, beside the admission's cap
@@ -1389,6 +1577,13 @@ impl Tickets {
     /// that states a ticket. A ticket's answer says whether the file
     /// filed it at this ask ([`Admitted::Held`]): the hold counts a held
     /// request there, under a number it kept as under a new one.
+    ///
+    /// Under an entry that says an order other than `fifo`, the order may
+    /// choose a ticket filed at this ask at once ([`File::fits_behind`]),
+    /// under the same hold of the file's lock: the answer is the ticket
+    /// all the same, and its request reads it, then the turn that came. An
+    /// ask that states its waiting ticket again files nothing, and runs no
+    /// pass.
     ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
@@ -1474,11 +1669,13 @@ impl Tickets {
         let mut full = held.is_some_and(|held| held.waiting >= u32::from(terms.queue_size));
         let mut first = held
             .and_then(|held| held.orders.get(asked.model))
-            .and_then(BTreeSet::first)
+            .and_then(Order::first)
             .copied();
-        // A band's own words, where the admission's `bands` lists an
+        // A band's own words, where the admission's hold keeps an
         // entry: its ticket's longest wait, and its entry's cap, which
-        // refuses as the admission's does.
+        // refuses as the admission's does. The answer says where the
+        // entry's cap refused alone, with room left in the admission's.
+        let mut band_alone = false;
         let entries = room.entries();
         if !entries.is_empty() {
             // The tickets that an entry has tried first go ahead of a new
@@ -1498,7 +1695,10 @@ impl Tickets {
                 OfEntry::Waits(millis) => {
                     terms.queue_timeout = Duration::from_millis(millis.into());
                 }
-                OfEntry::Full => full = true,
+                OfEntry::Full => {
+                    band_alone = !full;
+                    full = true;
+                }
             }
         }
         // A kept number stands where its order has it: behind a higher
@@ -1522,7 +1722,12 @@ impl Tickets {
             return if file.closed {
                 Admitted::Closed { retry_after_secs }
             } else {
-                Admitted::Full { retry_after_secs }
+                // A request of a host that holds none is refused as at
+                // the admission's cap, whatever its band's entry says.
+                Admitted::Full {
+                    retry_after_secs,
+                    band_alone: band_alone && asked.holds,
+                }
             };
         }
         let id = kept.unwrap_or_else(|| {
@@ -1542,7 +1747,7 @@ impl Tickets {
         held.orders
             .entry(Arc::clone(&model))
             .or_default()
-            .insert((Reverse(asked.band), id));
+            .join((Reverse(asked.band), id), asked);
         let wait = asked
             .wait_left
             .map_or(terms.queue_timeout, |left| left.min(terms.queue_timeout));
@@ -1571,37 +1776,16 @@ impl Tickets {
                 waiter,
             },
         );
+        // The filing's pass, under this hold and out of line: a document
+        // whose entries all say `fifo` runs none of it.
+        if entries.chooses() {
+            file.fits_behind(asked, room, rooms.number(), now);
+        }
         Admitted::Held {
             id,
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
             filed: true,
         }
-    }
-
-    /// [`Self::admit`] under a document whose entries say `first-fit`.
-    /// Where the ask filed a ticket, its order may choose it at once
-    /// ([`File::fits_behind`]): the answer is the ticket all the same, and
-    /// its request reads it, then the turn that came. An ask that states
-    /// its waiting ticket again files nothing, and runs no pass.
-    ///
-    /// Out of line and apart from [`Self::admit`], which keeps its own
-    /// rows: the pass takes the file's lock again behind it, and a
-    /// document that does not say the word runs none of this.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn admit_choosing(
-        &self,
-        asked: &Asked<'_>,
-        room: &dyn Room,
-        rooms: &impl Rooms,
-        now: Instant,
-    ) -> Admitted {
-        let answer = self.admit(asked, room, rooms, now);
-        if let Admitted::Held { filed: true, .. } = answer {
-            let mut file = self.file.lock();
-            file.fits_behind(asked, room, rooms.number(), now);
-        }
-        answer
     }
 
     /// What the host of ticket `id` waits on: `None` where the ticket is
@@ -1825,21 +2009,50 @@ impl Tickets {
         if rooms.number() < file.under {
             return false;
         }
-        let theirs = |ticket: &Ticket| ticket.gateway == gateway;
-        let gone: Vec<u64> = file
-            .tickets
-            .iter()
-            .filter(|(_, ticket)| theirs(ticket))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            if let Some(ticket) = file.leave(id) {
-                file.left(&ticket, (TicketEnd::Client, now), rooms, now);
-            }
-        }
+        let gone = file.held_by(gateway);
+        file.leave_as_given_up(gone, rooms, now);
         // The list goes last. A ticket that leaves can give the next
         // turn to another of the gateway's, listed until its own leave.
         file.turned.remove(&gateway);
+        true
+    }
+
+    /// [`Self::let_go`] for a gateway that stays: a session of it says
+    /// that the gateway holds nothing, as a process that started again
+    /// under the gateway's name holds nothing. Its tickets are those of
+    /// requests that are gone, and each leaves as where the gateway goes.
+    ///
+    /// The list of the gateway's turns stays, as the gateway does. Each
+    /// ticket that leaves takes its own place off it ([`File::leave`]), so
+    /// the list holds none of them behind the call. A session of the
+    /// gateway is told the turns of its later tickets through that list,
+    /// whether it took the list ahead of this call or behind it
+    /// ([`Self::turned_of`]).
+    ///
+    /// `replaced` says whether a newer session of the gateway took the
+    /// place of the one that said so. A session that was replaced takes
+    /// nothing off. The word is asked under the file's lock, behind the
+    /// read of the gateway's tickets and ahead of the first that leaves.
+    /// A ticket that an ask of the newer session took stands in that read
+    /// only where that session took the place first, so no ticket of the
+    /// newer session leaves here.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn let_go_unless(
+        &self,
+        gateway: GatewayId,
+        rooms: &impl Rooms,
+        now: Instant,
+        replaced: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut file = self.file.lock();
+        if rooms.number() < file.under {
+            return false;
+        }
+        let gone = file.held_by(gateway);
+        if replaced() {
+            return true;
+        }
+        file.leave_as_given_up(gone, rooms, now);
         true
     }
 
@@ -1902,9 +2115,14 @@ impl Tickets {
                 room.waits(false);
             }
         }
+        // No ticket waits behind the close: each leaves its order by its
+        // record, as a pushed document's turned tickets do.
+        let tickets = &file.tickets;
         for held in file.held.values_mut() {
             held.waiting = 0;
-            held.orders.values_mut().for_each(BTreeSet::clear);
+            for order in held.orders.values_mut() {
+                order.keep_waiting(tickets);
+            }
         }
         first.then_some(ended)
     }
@@ -1954,13 +2172,7 @@ impl Tickets {
         let tickets = &file.tickets;
         for held in file.held.values_mut() {
             for order in held.orders.values_mut() {
-                let before = order.len();
-                order.retain(|(_, id)| {
-                    tickets
-                        .get(id)
-                        .is_some_and(|ticket| ticket.stands == Stands::Waiting)
-                });
-                let left = u32::try_from(before - order.len()).unwrap_or(u32::MAX);
+                let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
                 held.waiting = held.waiting.saturating_sub(left);
             }
         }
@@ -2166,6 +2378,19 @@ impl InProcess {
     pub(crate) fn let_go(&self, gateway: GatewayId) {
         let now = Instant::now();
         once_more(|| self.tickets.let_go(gateway, &*self.in_force(), now));
+    }
+
+    /// Drops every ticket of `gateway` behind the word of a session that
+    /// says its gateway holds nothing ([`Tickets::let_go_unless`]), and
+    /// none where `replaced` says that a newer session took that
+    /// session's place. It asks once more as [`Self::let_go`] does.
+    #[cfg(feature = "controller")]
+    pub(crate) fn let_go_unless(&self, gateway: GatewayId, replaced: impl Fn() -> bool) {
+        let now = Instant::now();
+        once_more(|| {
+            self.tickets
+                .let_go_unless(gateway, &*self.in_force(), now, &replaced)
+        });
     }
 
     /// [`InProcess::close_admission`]. The close that closes the step

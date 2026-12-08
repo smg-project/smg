@@ -5,7 +5,8 @@
 //! requests are asked their decision as under any document. The cases of
 //! a document that matches by a fact of the request stand apart
 //! ([`by_request`]): there the draw is under the binding a request's own
-//! facts find.
+//! facts find. So do the cases of a plain request that states a route's
+//! rule ([`ruled`]): its place is drawn among the workers the rule takes.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +23,7 @@ use crate::{
 };
 
 mod by_request;
+mod ruled;
 
 /// The `power_of_two` preset as it stands, for a case to edit: its picker
 /// draws two rows for every request, and its count of sends is all that
@@ -546,9 +548,10 @@ fn a_request_of_a_model_with_no_place_is_declined_under_its_binding() {
     assert_eq!((reason, emptied_by), (ShedReason::PolicyDeclined, BINDING));
 }
 
-/// A request that states a rule of its route, and one that is not plain,
-/// are asked their decision under such a document as under any: the rule is
-/// asked, and a retry leaves the workers it tried.
+/// A request that states a rule of its route over a list under sixteen
+/// workers, and one that is not plain, are asked their decision under such
+/// a document as under any: the rule is asked, and a retry leaves the
+/// workers it tried.
 #[test]
 fn a_request_with_a_rule_or_a_retry_is_asked_its_decision() {
     let engine = hosted(engine_of(&stock()));

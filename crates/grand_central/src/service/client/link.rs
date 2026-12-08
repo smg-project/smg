@@ -3,15 +3,15 @@
 //! the same channel in a stream of its own.
 
 use std::{
-    collections::{hash_map::Entry, VecDeque},
-    sync::{atomic::Ordering, Arc},
+    collections::{hash_map::Entry, BTreeSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{timeout_at, Instant},
+    time::Instant,
 };
 use tonic::{transport::Endpoint, Code};
 use tracing::warn;
@@ -101,8 +101,17 @@ const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
 
 /// The turns a link keeps of tickets nobody waits on yet, at most
 /// ([`State::turn`]), and the tickets it remembers that it let go
-/// ([`Link::lets_go`]).
+/// ([`Link::lets_go`]). As many tickets it names that their askers were
+/// handed and no waiter is filed under yet ([`State::answered`]).
 const TURNS: usize = 1_024;
+
+/// How long behind a ticket's longest wait a link counts a ticket that no
+/// waiter is filed under ([`State::answered`]): as long as its controller
+/// can hold it. A controller ends a ticket that nobody takes up one
+/// dispatch deadline behind that wait, and a turn told by then one more
+/// behind the turn, each at a pass a second. Three cover both and the
+/// passes.
+const TICKET_KEPT: Duration = Duration::from_secs(3 * DISPATCH_TTL.as_secs());
 
 /// The workers one generation of the keys of those that left holds at most
 /// ([`Keys`]): as many keys as a store files as gone.
@@ -267,7 +276,7 @@ impl Link {
         // One open at a time: a later dial's hello leaves after an earlier
         // one's welcome, so the controller and the link keep the same
         // session.
-        let _turn = shared.dialing.lock().await;
+        let _turn = shared.turn().await;
         let endpoint = kept_alive(endpoint);
         let (mut stub, floor, offered) =
             dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
@@ -276,14 +285,14 @@ impl Link {
         // Dropped ahead of the session's start, by an open that failed or
         // by a caller that left, the seat lets its session go.
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
-        let session = seat.session;
+        let session = seat.session();
         let first = shared.hello(gateway_id, floor, offered);
         let frames = shared.session_frames(session, first, reports);
         // A controller that refuses the pages ahead of its welcome is sent
         // none by the next hello.
         let (controller, welcome, term) = Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
             .await
-            .inspect_err(|why| shared.state.lock().refused(why))?;
+            .inspect_err(|why| shared.state().refused(why))?;
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -296,7 +305,7 @@ impl Link {
     /// that never had a session answers a welcome that states nothing:
     /// every field reads zero, its protocol among them.
     pub fn welcome(&self) -> Arc<Welcome> {
-        Arc::clone(&self.shared.state.lock().welcome)
+        Arc::clone(&self.shared.state().welcome)
     }
 
     /// Whether a frame asked over this link states the later decode its
@@ -313,7 +322,7 @@ impl Link {
     /// under. It need not. A controller that predates the word issues both
     /// sides, and the answer is read for either shape.
     pub(crate) fn states_later(&self, later: bool) -> bool {
-        later && reads_demands(self.shared.state.lock().welcome.protocol)
+        later && reads_demands(self.shared.state().welcome.protocol)
     }
 
     /// Whether a session and its decide stream stand.
@@ -330,20 +339,20 @@ impl Link {
     /// link has no room to keep or the link's next dial
     /// ([`Error::Redialed`]) can also end a session.
     pub fn ended(&self) -> Option<Arc<Error>> {
-        self.shared.state.lock().ended.clone()
+        self.shared.state().ended.clone()
     }
 
     /// Waits for the end of the session that stands, or of one whose
     /// welcome has not come. Returns at once where there is neither.
     pub async fn closed(&self) {
-        let mut stopped = self.shared.state.lock().stopped.clone();
+        let mut stopped = self.shared.state().stopped.clone();
         let _ = stopped.changed().await;
     }
 
     /// The reports the line dropped at its bound, each the oldest of a
     /// full line ([`Self::queue_frame`]).
     pub fn frames_dropped(&self) -> usize {
-        self.shared.state.lock().dropped
+        self.shared.state().dropped
     }
 
     /// The documents the controller pushes over this link, for its holder.
@@ -351,7 +360,7 @@ impl Link {
     /// one came ahead of it. The welcome states the generation that stands
     /// at the controller ([`Self::welcome`]).
     pub fn spec_pushes(&self) -> SpecPushes {
-        let mut last = self.shared.spec.subscribe();
+        let mut last = self.shared.spec_pushes();
         if last.borrow().is_some() {
             last.mark_changed();
         }
@@ -389,8 +398,7 @@ impl Link {
     pub async fn watch_workers(&self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         let stub = self
             .shared
-            .state
-            .lock()
+            .state()
             .open
             .as_ref()
             .map(|open| open.stub.clone());
@@ -402,14 +410,14 @@ impl Link {
 
     /// The highest term an answer carried.
     pub fn term_floor(&self) -> u64 {
-        self.shared.state.lock().floor
+        self.shared.state().floor
     }
 
     /// The block hashes the link cut from the tails of the asks it queued,
     /// each cut to fit its ask in a frame: the count the contract has a
     /// sender keep on its own side.
     pub fn hashes_cut(&self) -> usize {
-        self.shared.state.lock().cut
+        self.shared.state().cut
     }
 
     /// Sends one ask if the stream holds credit and waits up to `budget`
@@ -538,22 +546,11 @@ impl Link {
         };
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
-        let (session, id, answer) = self.shared.queued(request, registered, cut)?;
         // The asker does not leave at `budget`: its record holds the
         // link's state by count and outlives this wait, which reads the
         // record's end by reference.
-        let mut pending = Pending {
-            shared: Arc::clone(&self.shared),
-            session,
-            id,
-            deadline: registered,
-            answer,
-        };
-        let end = &mut pending.answer;
-        let answer = match now.checked_add(budget) {
-            Some(at) => timeout_at(at, end).await,
-            None => Ok(end.await),
-        };
+        let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
             Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
@@ -745,13 +742,13 @@ impl Link {
     /// session as the crate's does. The liveness kind stays the host's
     /// own, and every hello lists it.
     pub fn say_breaker_vetoes(&self) {
-        self.shared.says_breaker.store(true, Ordering::Relaxed);
+        self.shared.say_breaker();
     }
 
     /// Whether the host turned the saying of its breaker vetoes on
     /// ([`Self::say_breaker_vetoes`]): one relaxed load, and no lock.
     pub(crate) fn says_breaker_vetoes(&self) -> bool {
-        self.shared.says_breaker.load(Ordering::Relaxed)
+        self.shared.says_breaker()
     }
 
     /// Says the host's veto of the breaker's kind on `worker` for `left`,
@@ -796,7 +793,7 @@ impl Link {
     /// kind stands, and the controller answers the host no such worker.
     /// One lock and one lookup a kind, asked where a target is passed over.
     pub(crate) fn vetoed(&self, worker: WorkerId) -> bool {
-        self.shared.state.lock().vetoed(worker, Instant::now())
+        self.shared.state().vetoed(worker, Instant::now())
     }
 
     /// The store's key of the gateway this link is at its controller
@@ -813,7 +810,7 @@ impl Link {
     /// filter. Nothing a dial states makes the key, and a dial that fails
     /// moves none.
     pub(crate) fn gateway(&self) -> Option<GatewayId> {
-        self.shared.state.lock().gateway()
+        self.shared.state().gateway()
     }
 
     /// The session that stands, by its number, beside the key of the
@@ -823,7 +820,7 @@ impl Link {
     /// stands. From a session's end to the next one's welcome the link
     /// keeps the welcome of the last one, and nothing is counted by it.
     pub(crate) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
-        let state = self.shared.state.lock();
+        let state = self.shared.state();
         let stands = state.open.is_some();
         stands.then(|| (state.session, state.gateway()))
     }
@@ -836,7 +833,7 @@ impl Link {
     /// of the link's vetoes. A link that holds none builds no list.
     pub(crate) fn breaker_vetoes(&self) -> Vec<WorkerId> {
         let now = Instant::now();
-        let state = self.shared.state.lock();
+        let state = self.shared.state();
         let stands = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
             (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
         };
@@ -851,19 +848,31 @@ impl Link {
     /// other stream, or the waiter before this one had ended. So is the
     /// word of a session that stood while that waiter had ended. A waiter
     /// filed again under its number takes the place of the one before.
+    ///
+    /// The link has counted the ticket since it read the answer
+    /// ([`State::answered`]). The waiter stands for it from here.
     pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
-        let mut state = self.shared.state.lock();
-        let early = state.turned.iter().position(|(told, _)| *told == id);
-        if let Some(early) = early {
-            state.turned.swap_remove(early);
-        }
-        let filed = Filed {
-            waiter: Arc::clone(waiter),
-            turned: false,
-        };
-        let before = state.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
+        let mut state = self.shared.state();
+        state.unfiled.retain(|(read, _)| *read != id);
+        state.files(id, waiter);
+        state.roomless.remove(&id);
+    }
+
+    /// [`Self::holds`] for a ticket its host minted itself, whose ask
+    /// found the stream with no credit: the waiter is told to ask again
+    /// as soon as the link has room, at the credit its controller grants
+    /// ([`State::has_room`]). Where the stream holds credit by now, its
+    /// grant came between that ask and this call, and the waiter is told
+    /// here. No answer named such a ticket, so the link counted none to
+    /// clear here ([`State::answered`]).
+    pub(crate) fn holds_for_room(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.shared.state();
+        state.files(id, waiter);
+        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+            state.roomless.remove(&id);
             waiter.turned();
+        } else {
+            state.roomless.insert(id);
         }
     }
 
@@ -883,7 +892,9 @@ impl Link {
     /// remembers as let go are those of its controller
     /// ([`Self::lets_go`]), and this one takes no place among them.
     pub(crate) fn forgets(&self, id: u64) {
-        self.shared.state.lock().tickets.remove(&id);
+        let mut state = self.shared.state();
+        state.tickets.remove(&id);
+        state.roomless.remove(&id);
     }
 
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
@@ -896,7 +907,7 @@ impl Link {
     pub(crate) fn key_row(&self, left: Option<WorkerId>, laid: Option<(WorkerId, u64)>) {
         let left = left.map(|left| left.0);
         let laid = laid.map(|(laid, key)| (laid.0, key));
-        self.shared.keys.lock().row(left, laid);
+        self.shared.key_row(left, laid);
     }
 
     /// The keeper's word of a snapshot its watch laid ([`Keys`]): `rows`
@@ -908,7 +919,7 @@ impl Link {
     /// [`Keys`]: records::Keys
     pub(crate) fn key_rows(&self, rows: Vec<(WorkerId, u64)>) {
         let listed = rows.into_iter().map(|(row, key)| (row.0, key)).collect();
-        self.shared.keys.lock().rows(listed);
+        self.shared.key_rows(listed);
     }
 
     /// Whether a request of the host waits on the ticket of number `id`:
@@ -1020,11 +1031,22 @@ struct State {
     // Who waits for the turn of each ticket the controller's answers
     // queued this host's requests under, by the ticket's number.
     tickets: FxHashMap<u64, Filed>,
+    // The tickets of the queues that askers of this host were handed and
+    // that no waiter is filed under yet, in the order their answers were
+    // read, each with the instant behind which its controller holds it
+    // no more ([`State::answered`]): [`TURNS`] of them at most.
+    unfiled: VecDeque<(u64, Instant)>,
+    // The latest of those instants of the tickets that left that list
+    // for a newer one, while it is ahead.
+    unfiled_until: Option<Instant>,
     // The turns told of tickets nobody waits on yet, each with the
     // instant it was told.
     turned: Vec<(u64, Instant)>,
     // The tickets the host let go last, the newest first.
     gone: VecDeque<u64>,
+    // The tickets whose waiters wait for the link's room, by number: the
+    // ask of each found the stream with no credit.
+    roomless: BTreeSet<u64>,
 }
 
 /// A ticket on the link's file: who waits for its turn, and whether a
@@ -1123,6 +1145,79 @@ impl State {
         for (_, filed) in held {
             filed.turned |= !filed.waiter.turned();
         }
+        // A waiter that waited for room is told with the rest.
+        self.roomless.clear();
+    }
+
+    /// Files `waiter` for the ticket of number `id` ([`Link::holds`]). A
+    /// turn kept for the ticket is told it, and so is a word told of the
+    /// ticket behind the end of the waiter before.
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+        let early = self.turned.iter().position(|(told, _)| *told == id);
+        if let Some(early) = early {
+            self.turned.swap_remove(early);
+        }
+        let filed = Filed {
+            waiter: Arc::clone(waiter),
+            turned: false,
+        };
+        let before = self.tickets.insert(id, filed);
+        if early.is_some() || before.is_some_and(|before| before.turned) {
+            waiter.turned();
+        }
+    }
+
+    /// The stream holds credit again: the waiters that wait for the
+    /// link's room are told to ask again, the lowest number first, one
+    /// for each credit the stream holds ([`Link::holds_for_room`]). A
+    /// waiter told so whose ask finds no credit after all waits for room
+    /// again. One that ended already takes no word and no room: its host
+    /// asks by itself. A waiter past the stream's credit waits for the
+    /// next grant, and asks at its own pause's end at the latest.
+    fn has_room(&mut self) {
+        let mut room = self.open.as_ref().map_or(0, |open| open.credit);
+        while room > 0 {
+            let Some(id) = self.roomless.pop_first() else {
+                return;
+            };
+            let told = |filed: &Filed| filed.waiter.turned();
+            room -= u32::from(self.tickets.get(&id).is_some_and(told));
+        }
+    }
+
+    /// An asker of this host was handed a queue under the ticket of number
+    /// `id`: a request of the host has that ticket from here, though no
+    /// waiter is filed under it yet. A hello made while the entry stands
+    /// does not say that it states all the link holds ([`Self::listed`]):
+    /// said there, the word would have its controller drop the ticket.
+    ///
+    /// The entry leaves where the asker files a waiter under the ticket
+    /// ([`Link::holds`]) or lets it go ([`Link::lets_go`]). It stands no
+    /// longer than `until`, which its reader sets [`TICKET_KEPT`] behind
+    /// the end of the ticket's longest wait as the answer stated it. A
+    /// turn told inside that wait stands at the controller behind it, so
+    /// no entry ends while its controller can hold the ticket. A host
+    /// that reads its answers off the link itself says neither word, and
+    /// its entry ends there. An entry whose time has ended leaves at the
+    /// next queue read so, the oldest first, and at the next hello. A
+    /// ticket that a waiter is filed under is its request's already,
+    /// which asked again with it, and gets no entry.
+    ///
+    /// The list names [`TURNS`] tickets at most. Past that the oldest
+    /// leaves for the new one, and its `until` stays: a hello says no
+    /// word until then, as that ticket may be its request's still.
+    fn answered(&mut self, id: u64, until: Instant, now: Instant) {
+        while self.unfiled.front().is_some_and(|(_, end)| *end <= now) {
+            self.unfiled.pop_front();
+        }
+        if self.tickets.contains_key(&id) {
+            return;
+        }
+        if self.unfiled.len() == TURNS {
+            let oldest = self.unfiled.pop_front().map(|(_, end)| end);
+            self.unfiled_until = self.unfiled_until.max(oldest);
+        }
+        self.unfiled.push_back((id, until));
     }
 
     /// Whether the session `session` is seated or stands.
@@ -1177,18 +1272,14 @@ impl State {
     /// nothing is entered under a lease whose decode does not.
     fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
         let Some(own) = own else {
-            let chosen = |held: &&mut Decode| held.side.stands_chosen();
-            if let (Some(called), Some(held)) =
-                (decode, self.decodes.get_mut(&lease).filter(chosen))
-            {
-                held.side = called;
+            if let (Some(called), Some(held)) = (decode, self.decodes.get_mut(&lease)) {
+                held.called(called);
             }
             return;
         };
         self.leases.insert(lease, own);
         if let Some(side) = decode {
-            let named = side.named();
-            self.decodes.insert(lease, Decode { side, named });
+            self.decodes.insert(lease, Decode::of(side));
         }
     }
 
@@ -1230,11 +1321,8 @@ impl State {
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
-                    let held = &mut decode.get_mut().side;
-                    if held.stands_chosen() {
+                    if !decode.get_mut().stays_behind_its_prefill() {
                         decode.remove();
-                    } else {
-                        held.dated_anew();
                     }
                 }
             }
@@ -1285,17 +1373,22 @@ impl State {
     /// the controller free the sides it left out, and so would pages that
     /// list pins alone.
     ///
-    /// The last word says whether the list is whole: it states all the
-    /// link holds, which may be nothing. The hello says that word
+    /// The last word says whether the hello states all the link holds,
+    /// which may be nothing: its list is whole, and no request of the
+    /// host has a ticket. A request has one from the read of the queue
+    /// that names it ([`Self::answered`]), and waits on it once its
+    /// waiter is filed ([`Link::holds`]). The hello says that word
     /// (`Hello.resume`), and a controller that reads it on a hello which
-    /// counts nothing releases what it holds of the gateway. A list cut
-    /// short for one of the three reasons is not whole.
+    /// counts nothing lets go what it holds of the gateway: its
+    /// dispatched sides and its tickets. A list cut short for one of the
+    /// three reasons is not whole. A hello counts no ticket, so a link
+    /// that holds one says no word, whatever it lists: its controller
+    /// then keeps the gateway's tickets, as a live request's place asks.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
         self.decodes
-            .retain(|lease, decode| own.contains_key(lease) || !decode.side.lapsed(now));
-        let decodes = self.decodes.values().map(|decode| &decode.side);
+            .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
         let held = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && held > HELLO_LEASES {
@@ -1304,11 +1397,16 @@ impl State {
         let whole = read && held <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if whole {
-            leases = self.leases.values().chain(decodes).cloned().collect();
+            let decodes = self.decodes.values().map(Decode::listed);
+            leases = self.leases.values().cloned().chain(decodes).collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
-        (leases, pins, whole)
+        self.unfiled.retain(|(_, end)| *end > now);
+        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
+        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        let no_ticket = self.tickets.is_empty() && none_unfiled;
+        (leases, pins, whole && no_ticket)
     }
 }
 
@@ -1372,19 +1470,7 @@ impl Kept {
     /// it: one that comes later is given back as late, as behind any
     /// ask's time. The id stays taken until that answer arrives.
     pub(crate) fn held_to(&mut self, left: Duration) {
-        let Some(by) = Instant::now().checked_add(left) else {
-            return;
-        };
-        let held = self.0.deadline.map_or(by, |at| at.min(by));
-        self.0.deadline = Some(held);
-        let mut state = self.0.shared.state.lock();
-        // A later session's table holds nothing of this ask.
-        let own = state.session == self.0.session;
-        let open = state.open.as_mut().filter(|_| own);
-        let waiting = open.and_then(|open| open.pending.get_mut(self.0.id.as_slice()));
-        if let Some(waiting) = waiting {
-            waiting.deadline = Some(held);
-        }
+        self.0.held_to(left);
     }
 
     /// Waits for the kept ask's answer, to the deadline the ask was

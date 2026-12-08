@@ -92,7 +92,10 @@ impl InProcess {
     /// of whose decodes can be sent to answers [`Unplaced::NoWorkers`], and
     /// the side it issued is given up by name. After each of them the
     /// guard stands as it stood before the call. A call out of turn is
-    /// refused by the guard's word, with no decision made.
+    /// refused by the guard's word, with no decision made. A shed of this
+    /// call counts nothing among the refusals a scrape reads
+    /// ([`Self::render_series`]): the guard stands as it stood, so the
+    /// call refused no request.
     pub(crate) fn decode_placed<'a>(
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'a>,

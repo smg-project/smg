@@ -26,7 +26,7 @@ use super::{
     list_order, naming, Refuses, MISSED,
 };
 use crate::{
-    document::spec::{OverloadSpec, PolicySpec},
+    document::spec::{AppliedSpec, OverloadSpec, PolicySpec},
     engine::{
         decision::{Decision, PairSide, ShedReason},
         framework::Filter,
@@ -713,6 +713,17 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     use super::super::PAIRED;
 
     let builtin = StageRegistry::builtin();
+    // The sides a frame of the paired model reads its number on under a
+    // spec. One binding takes the model whole, so no binding is found by
+    // the frame's own facts: the find is not asked, and no list of the
+    // frame is read for it.
+    let sides_of = |spec: &AppliedSpec| {
+        let frame = Checked::new(pair_frame(1, Some(1))).expect("a frame the record holds");
+        assert_eq!(frame.model(), PAIRED);
+        let (sides, taken) = sides_named(spec, &frame, || panic!("the model's own lookup answers"));
+        assert_eq!(taken, None, "the model's own lookup answers");
+        sides
+    };
     // The sides read under the stock pair of two presets: as the presets
     // make its document, or with the target source taken out of its block.
     let read = |(prefill, decode): (&str, &str), stock: bool| {
@@ -722,7 +733,7 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
         if !stock {
             without_target(&mut document);
         }
-        sides_named(&staged(&document, &builtin), PAIRED)
+        sides_of(&staged(&document, &builtin))
     };
     assert_eq!(read((RING, RING), true), [true, true]);
     assert_eq!(read((RING, TURNS), true), [true, false]);
@@ -741,7 +752,7 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     assert!(!turning(|_| {}).names_target(), "the presets name none");
     let sourced = turning(with_target);
     assert!(sourced.names_target(), "the edit's target source");
-    assert_eq!(sides_named(&sourced, PAIRED), [false, false]);
+    assert_eq!(sides_of(&sourced), [false, false]);
 }
 
 /// Where the decode's side alone is the plain hash ring, the prefill is

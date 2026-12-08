@@ -63,7 +63,7 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             .state
             .provider
             .unwrap_or_else(|| ProviderProfile::for_model(&chat_request.model));
-        let (plan, stamp, _) = build_chat_backed_plan(
+        let (plan, stamp) = build_chat_backed_plan(
             ctx,
             &chat_request,
             provider,

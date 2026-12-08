@@ -3,7 +3,8 @@
 //! is taken over the prefill list of the request's three, once a call, for
 //! a request that states an item and for one that states none. A decode
 //! decided again on the placement takes none: it states the count its
-//! request's first call took.
+//! request's first call took. A canary of the binding the estimate names
+//! is asked of the request, and its decode decided again follows it.
 
 use std::cell::Cell;
 
@@ -11,7 +12,10 @@ use kv_index::ChainIndex;
 use serde_json::json;
 
 use super::{
-    super::request_match::{Hands, StoresAtItsSecondRead},
+    super::{
+        request_match::{Hands, StoresAtItsSecondRead},
+        target::TARGET,
+    },
     admitted::load_limited,
     *,
 };
@@ -211,6 +215,118 @@ fn an_encode_requests_decode_decided_again_states_the_estimate_its_first_call_to
     }
 }
 
+/// A canary on an `epd` binding stands beside a match by the estimate, in
+/// a host of the placing calls: an encode request is asked the canary of
+/// the binding its estimate names. Here the first binding's canary takes
+/// every request of its binding and names the decode profile `next-decode`,
+/// which takes the first decode its binding's label keeps. That decode
+/// holds a request, so the binding's own decode profile takes the second,
+/// and so does the stock binding's.
+///
+/// A request first placed while no prefill held its prompt is the first
+/// binding's, and so its canary's: the placement names `next-decode` and
+/// the first decode. Its own prefill's events store the prompt behind the
+/// send. Its decode decided again states the count of its first call, so
+/// it finds that binding again and follows its pair: the canary's profile
+/// takes the first decode again. A request first placed on a held prompt
+/// is the stock binding's, which names no canary, at both calls.
+#[test]
+fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
+    let mut document = cold_prompts_document();
+    let mut next = document.profiles["decode"].clone();
+    next.pick = "passthrough".into();
+    document.profiles.insert("next-decode".to_owned(), next);
+    let canary = r#"{ "profiles": { "decode": "next-decode" }, "percent": 100 }"#;
+    document.bindings[0].canary = serde_json::from_str(canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let (engine, index) = over_an_index(&document);
+    let three = named::gold_lists([&[true], &[true, true], &[true]]);
+    let said: Said<'_> = (&[PLAIN], &[1]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let (prefill, loaded) = (three.workers[0][0].as_ref(), &three.workers[1][0]);
+    let held: Vec<u32> = (10_000..11_600).collect();
+    prompt_entry::stores(engine, &index, prefill, &held);
+    let unheld: Vec<u32> = (0..1_600).collect();
+    loaded.increment_load();
+    // A prompt, whether its prefill's events store it behind the send,
+    // then the label and the decode of both calls.
+    for (tokens, learned, label, decode) in [
+        (&unheld, true, "next-decode", 0),
+        (&held, false, "decode", 1),
+    ] {
+        let mut request = asked(three.lists(said), Some(items), tokens);
+        request.decode_again = true;
+        let mut placement = engine.place(&request).expect("a placement");
+        let shown = |placement: &Placement<'_>| {
+            let (_, decode, _) = three.places(placement);
+            (placement.decode_profile, decode)
+        };
+        assert_eq!(shown(&placement), (Some(label), decode), "{label}");
+        placement.sent(Side::Prefill);
+        if learned {
+            prompt_entry::stores(engine, &index, prefill, tokens);
+        }
+        assert_eq!(placement.decode_again(&request), Ok(()), "{label}");
+        assert_eq!(shown(&placement), (Some(label), decode), "{label}, again");
+    }
+    loaded.decrement_load();
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// An encode request that names its worker takes no estimate: its pair is
+/// counted and decided under the binding that its whole prompt finds. Here
+/// the hash ring picks both sides of the pair, so both bindings name the
+/// ring's key with its target source. The first binding takes the requests
+/// of 512 estimated uncached tokens or more, and names the decode profile
+/// `cold-decode`, a copy of `decode`. A prefill holds the prompt whole. A
+/// request that names no worker is estimated at nothing, and the stock
+/// binding places it. The same request with a number goes to the pair its
+/// number counts, under the first binding, with an item and with none.
+#[test]
+fn an_encode_request_that_names_its_worker_takes_no_estimate() {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    let decode = document.profiles["decode"].clone();
+    document.profiles.insert("cold-decode".to_owned(), decode);
+    let mut cold = document.bindings[0].clone();
+    cold.matcher.uncached_tokens = Some(BOUND);
+    cold.profiles
+        .insert("decode".to_owned(), "cold-decode".to_owned());
+    document.bindings.insert(0, cold);
+    let (engine, index) = over_an_index(&document);
+    assert!(engine.spec().names_target());
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN], &[1; 2]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let held: Vec<u32> = (10_000..11_600).collect();
+    prompt_entry::stores(engine, &index, three.workers[0][0].as_ref(), &held);
+    let numbered = [(TARGET, "1")];
+    for encode in [Some(items), None] {
+        let placed_by = |headers: &dyn HeaderRead| {
+            let mut request = asked(three.lists(said), encode, &held);
+            request.headers = headers;
+            let placement = engine.place(&request).expect("a placement");
+            let (prefill, decode, _) = three.places(&placement);
+            ((prefill, decode), placement.decode_profile)
+        };
+        let carries = encode.is_some();
+        assert_eq!(placed_by(&()).1, Some("decode"), "an item: {carries}");
+        let named = ((1, 1), Some("cold-decode"));
+        assert_eq!(placed_by(&numbered), named, "an item: {carries}");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// An encode request that names its profile goes by one estimate: the one
 /// that the lookup of its name's binding took. Here the first binding lets
 /// a request name its profile and the stock binding is locked. A prefill's
@@ -238,8 +354,8 @@ fn a_named_encode_request_goes_by_one_estimate() {
             // The prefills' counts sends against a capacity the case does
             // not reach, and the encoders' reads the requests that wait.
             let limits = json!([
-                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-                { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+                { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
             ]);
             let admission = serde_json::from_value(load_limited(limits));
             let admission = admission.expect("a well-formed admission");
@@ -335,7 +451,7 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
 fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names() {
     let mut document = cold_pairs_document();
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
-    let admission = serde_json::from_value(json!({ "enabled": true, "rate_limits": limits }));
+    let admission = serde_json::from_value(json!({ "rate_limits": limits }));
     let admission = admission.expect("a well-formed admission");
     document.admissions.insert("cold".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("cold".to_owned()));

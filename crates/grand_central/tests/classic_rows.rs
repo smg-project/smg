@@ -95,7 +95,9 @@
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
 //! module holds a row on which the gateway sets no rank to a rank of the
-//! worker for every request.
+//! worker for every request. The bucket module holds a row on which a
+//! worker serves its model again behind a registration it missed to the
+//! outcome its entry gives: the worker is listed at once here.
 //! The overload module replays a row of several ranks a second time with
 //! one worker object for each rank, where the load monitor judges each
 //! object by its own rank's figures, and holds the rows that answer apart
@@ -318,7 +320,8 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// rows ([`replay_sheets`]): a module added here has both. The pair
 /// index's rows pick nothing, so its module brings its own replay and its
 /// own rule for a copied row. The prefix hash module brings its own replay
-/// too, which holds the rows it names apart to its entries. A rank row
+/// too, which holds the rows it names apart to its entries, and so does
+/// the bucket module. A rank row
 /// names a rank or none, so the sticky rank module brings its own replay
 /// as well, and holds a copied row whole ([`whole_row_defects`]), as the
 /// pair-select module does.
@@ -352,7 +355,12 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// whole.
 const MODULES: [Module; 23] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
-    module::<classic::bucket::Row>(classic::bucket::INLINE),
+    Module {
+        policy: classic::bucket::POLICY,
+        inline: classic::bucket::INLINE,
+        replay: classic::bucket::replay_rows,
+        copied: copied_row_defects,
+    },
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
     Module {
         policy: classic::context_window::POLICY,

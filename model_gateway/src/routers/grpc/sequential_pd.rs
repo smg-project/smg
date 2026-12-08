@@ -1181,8 +1181,8 @@ pub(crate) async fn sequential_prefill_side(
             Ok(response) => {
                 if let ProtoResponseVariant::Complete(mut complete) = response.into_response() {
                     cached_tokens.note(&complete);
-                    if let Some(json) = complete.kv_transfer_params_json() {
-                        kv_params = Some(json.to_owned());
+                    if let Some(json) = complete.take_kv_transfer_params_json() {
+                        kv_params = Some(json);
                     }
                     if let Some(identity) = complete.take_media_identity() {
                         media_identity = Some(identity);

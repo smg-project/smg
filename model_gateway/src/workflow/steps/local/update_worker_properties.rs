@@ -166,9 +166,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         validate_parser_overrides(
                             card,
                             worker.url(),
-                            app_context.router_config.parser,
-                            app_context.tool_parser_factory.as_ref(),
-                            app_context.reasoning_parser_factory.as_ref(),
                         )
                         .map_err(|message| WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),

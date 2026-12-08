@@ -38,13 +38,14 @@ pub(super) fn arguments(
         .and_then(Value::as_array)
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let required = Required::from(required);
     let definitions = Definitions::of(parameters);
     Grammar::Sequence(
         properties
             .iter()
             .map(|(key, schema)| {
                 let argument = each(key, schema, definitions);
-                if required.contains(&key.as_str()) {
+                if required.holds(key) {
                     argument
                 } else {
                     Grammar::Optional(Box::new(argument))
@@ -169,6 +170,38 @@ pub(super) fn keyword<'a>(
     schema
         .get(name)
         .or_else(|| target.and_then(|target| target.get(name)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The required names compared to tell whether a property is required, for a test to count.
+    pub(super) static REQUIRED_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names an object schema's `required` list holds, each once and sorted, so whether a
+/// property is required is one search of those names: a list that names a property many times is
+/// read once, not once for every property.
+pub(super) struct Required<'a>(Vec<&'a str>);
+
+impl<'a> From<Vec<&'a str>> for Required<'a> {
+    fn from(mut names: Vec<&'a str>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        Self(names)
+    }
+}
+
+impl Required<'_> {
+    /// Whether the list names `key`.
+    pub(super) fn holds(&self, key: &str) -> bool {
+        self.0
+            .binary_search_by(|name| {
+                #[cfg(test)]
+                REQUIRED_COMPARED.with(|compared| compared.set(compared.get() + 1));
+                name.cmp(&key)
+            })
+            .is_ok()
+    }
 }
 
 /// The type a property's schema pins, by the name the templates write (`integer` as `number`), a
@@ -716,5 +749,37 @@ mod tests {
             definitions.attached_to(&value!({"type": "integer", "description": "d"})),
             value!({"type": "integer"})
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let schema = |required: Vec<&str>| {
+            value!({
+                "type": "object", "properties": {"a": {}, "b": {}, "c": {}}, "required": required,
+            })
+        };
+        let built = |parameters: &Value| {
+            arguments(
+                parameters,
+                |key, _, _| Grammar::ConstString(key.to_owned()),
+                || Grammar::Sequence(Vec::new()),
+            )
+        };
+        let comparisons = || REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = built(&schema(vec!["a"; 64]));
+        assert_eq!(comparisons(), 3, "one comparison a property");
+        let optional =
+            |key: &str| Grammar::Optional(Box::new(Grammar::ConstString(key.to_owned())));
+        assert_eq!(
+            repeated,
+            Grammar::Sequence(vec![
+                Grammar::ConstString("a".to_owned()),
+                optional("b"),
+                optional("c"),
+            ])
+        );
+        assert_eq!(repeated, built(&schema(vec!["a"])));
     }
 }

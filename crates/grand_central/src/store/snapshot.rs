@@ -1,4 +1,4 @@
-//! The store's published world (design 4.1 and 5.5): what the store
+//! The store's published world (design 10.3): what the store
 //! publishes together of one membership.
 //!
 //! One invariant: **a decision reads one publication.** A world is

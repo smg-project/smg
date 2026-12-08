@@ -3,7 +3,12 @@
 
 use std::{ptr, sync::Arc, time::Instant};
 
-use smg_worker::registry::Generation;
+use openai_protocol::model_card::ModelCard;
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder,
+    registry::Generation,
+    worker::{ConnectionMode, RuntimeType, WorkerType},
+};
 
 use super::{
     pairs::{no_runtime_in_title_case, pair_side, state, stray_prefill},
@@ -12,11 +17,11 @@ use super::{
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        Constraints, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, Identity, InProcess,
-        PairLists, Phase, Request, RequestFacts, Role, WorkerId,
+        Constraints, Decision, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, Identity,
+        InProcess, PairLists, Phase, Request, RequestFacts, Role, ShedReason, WorkerId,
     },
     store::{EncodeHandoff, EncodeOffer, Registrant, WorkerFacts},
-    worker_host::OpenAdmission,
+    worker_host::{facts, OpenAdmission},
 };
 
 const ENCODE_1: &str = "http://encode-1:8000";
@@ -314,36 +319,41 @@ fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     assert_eq!(columns.prefill_classes(), [0]);
 }
 
-/// One fleet under the stock encode document, decided over the three lists
-/// the holder lends, with the holder's pair classes and its encode columns
-/// as they are. One encoder states an end, and one prefill states the same:
-/// the decision picks that prefill and places the item on that encoder,
-/// each named by its place in its list and by its row's id.
-#[test]
-fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
-    let replica = Replica::new();
-    let sides = [
-        (PREFILL, Role::Prefill, push(Role::Prefill, "a")),
-        (PREFILL_1, Role::Prefill, push(Role::Prefill, "b")),
-        (DECODE, Role::Decode, EncodeOffer::default()),
-        (ENCODE, Role::Encode, EncodeOffer::default()),
-        (ENCODE_1, Role::Encode, push(Role::Encode, "b")),
-    ];
-    let rows = sides.map(|(url, role, offer)| {
-        let facts = WorkerFacts {
-            max_running: Some(4_096),
-            ..end(url, role, "one", offer)
-        };
-        let written = replica
-            .objects
-            .upsert(&replica.store, facts, Registrant::Control);
-        let id = written.expect("the store takes the write").id();
-        let row = replica.objects.read_row_under(url).expect("a row");
-        replica
-            .objects
-            .connect_row(&replica.store, id, row.revision);
-        id
-    });
+/// A worker's place in its lent list, with its row's id.
+type Place = (u32, WorkerId);
+
+/// Write the row `facts` state through the holder, and tell the holder its
+/// worker connected: the row's id.
+fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
+    let url = facts.key.clone();
+    let written = replica
+        .objects
+        .upsert(&replica.store, facts, Registrant::Control);
+    let id = written.expect("the store takes the write").id();
+    let row = replica.objects.read_row_under(&url).expect("a row");
+    replica
+        .objects
+        .connect_row(&replica.store, id, row.revision);
+    id
+}
+
+/// What the stock encode document decides for one item over the three
+/// lists the holder lends of `replica`'s fleet, with the holder's pair
+/// classes and its encode columns as they are: the prefill it picks, that
+/// prefill's decode and the item's encoders, each named by its place in
+/// its list and by its row's id. `None` where it picks no pair.
+fn item_placed(replica: &Replica) -> Option<(Place, Place, Vec<Place>)> {
+    item_decided(replica, false).ok()
+}
+
+/// What [`item_placed`] answers, for an item whose request forwards an
+/// image to its decode where `decode_images` says so. Where the decision
+/// picks no pair, the stage that shed the request with no endpoint stands
+/// in the pick's stead, and `None` behind any other answer.
+fn item_decided(
+    replica: &Replica,
+    decode_images: bool,
+) -> Result<(Place, Place, Vec<Place>), Option<&'static str>> {
     let preset = "least_load";
     let document = PolicySpec::epd_presets(preset, preset, preset).expect("the stock presets");
     let applied = || AppliedSpec::validate(&document).expect("the stock document");
@@ -384,18 +394,206 @@ fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
+        decode_images,
         ..EncodeItems::default()
     };
     let mut placed = EncodePlaced::new();
     let now = Instant::now();
     let decision = lists.decide(&engine, None, now, &mut request, items, &mut placed);
 
+    let shed = match &decision {
+        Decision::Shed(shed) if shed.reason == ShedReason::NoEndpoints => Some(shed.emptied_by),
+        _ => None,
+    };
     let first = decision.pick().and_then(|pick| pick.targets.iter().next());
-    let first = first.expect("a pick");
-    let pair = first.pair.expect("a pair");
-    assert_eq!((first.position, first.id), (1, rows[1]), "the prefill");
-    assert_eq!((pair.decode_position, pair.decode_id), (0, rows[2]));
+    let (first, pair) = first
+        .and_then(|first| Some((first, first.pair?)))
+        .ok_or(shed)?;
+    let prefill = (first.position, first.id);
+    let decode = (pair.decode_position, pair.decode_id);
     let encoders = placed.encoders().iter();
-    let encoders: Vec<(u32, WorkerId)> = encoders.map(|at| (at.position, at.id)).collect();
-    assert_eq!(encoders, [(1, rows[4])], "the item's encoder");
+    let encoders = encoders.map(|at| (at.position, at.id)).collect();
+    Ok((prefill, decode, encoders))
+}
+
+/// One fleet under the stock encode document, decided over the three lists
+/// the holder lends, with the holder's pair classes and its encode columns
+/// as they are. One encoder states an end, and one prefill states the same:
+/// the decision picks that prefill and places the item on that encoder,
+/// each named by its place in its list and by its row's id.
+#[test]
+fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
+    let replica = Replica::new();
+    let sides = [
+        (PREFILL, Role::Prefill, push(Role::Prefill, "a")),
+        (PREFILL_1, Role::Prefill, push(Role::Prefill, "b")),
+        (DECODE, Role::Decode, EncodeOffer::default()),
+        (ENCODE, Role::Encode, EncodeOffer::default()),
+        (ENCODE_1, Role::Encode, push(Role::Encode, "b")),
+    ];
+    let rows = sides.map(|(url, role, offer)| {
+        let facts = WorkerFacts {
+            max_running: Some(4_096),
+            ..end(url, role, "one", offer)
+        };
+        connected(&replica, facts)
+    });
+    let placed = item_placed(&replica).expect("a pick of a pair");
+    assert_eq!(placed, ((1, rows[1]), (0, rows[2]), vec![(1, rows[4])]));
+}
+
+/// One fleet that a provider found, under the stock encode document. Each
+/// row states what the found reading reads of its worker object
+/// ([`facts`]), and no hand states an end of the encode handoff. The
+/// workers run one runtime, whose encode handoff is a push. One encoder
+/// and one prefill state the two roles of one connector by their labels,
+/// as a gateway's own selection reads them: they are one class, the
+/// decision picks that prefill and it places the item on that encoder.
+#[test]
+fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
+    let replica = Replica::new();
+    // A worker object as a provider builds one of what it found, with its
+    // role on a push connector where it states one.
+    let found = |url: &str, kind: WorkerType, part: Option<(&str, &str)>| {
+        let worker = <BasicWorkerBuilder>::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm);
+        let Some((role, connector)) = part else {
+            return worker.build();
+        };
+        let worker = worker
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", role);
+        worker.label("ec_connector", connector).build()
+    };
+    let sides = [
+        (PREFILL, WorkerType::Prefill, Some(("ec_consumer", "a"))),
+        (PREFILL_1, WorkerType::Prefill, Some(("ec_consumer", "b"))),
+        (DECODE, WorkerType::Decode, None),
+        (ENCODE, WorkerType::Encode, None),
+        (ENCODE_1, WorkerType::Encode, Some(("ec_producer", "b"))),
+    ];
+    let rows = sides.map(|(url, kind, part)| {
+        // A door numbers the row's life, and its host states its room.
+        let read = WorkerFacts {
+            incarnation: 1,
+            max_running: Some(4_096),
+            ..facts(&found(url, kind, part), None)
+        };
+        connected(&replica, read)
+    });
+    let placed = item_placed(&replica);
+    let stated = ((1, rows[1]), (0, rows[2]), vec![(1, rows[4])]);
+    assert_eq!(placed, Some(stated), "the found fleet's item");
+    let generation = replica.generation();
+    let columns = replica.objects.encode_columns(&generation);
+    let classes: Vec<u32> = columns.facts().iter().map(|end| end.class).collect();
+    assert_eq!(classes, [0, 1], "the encoders' classes");
+    assert_eq!(columns.prefill_classes(), [0, 1], "the prefills' classes");
+}
+
+/// A decode is lent with its row's word on images on one runtime alone, the
+/// one a gateway's own encode stage holds to that word: the runtime whose
+/// encode handoff is a push. A decode of every other runtime the worker
+/// crate names is lent as one that takes images, whatever its row says. A
+/// decode whose runtime name that crate reads as none keeps its row's word,
+/// and so does a worker of another role under every name.
+#[test]
+fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
+    use smg_worker::pd::encode::{encode_handoff, EncodeHandoff as Form};
+
+    // What a decode of each runtime is lent as where its row says that it
+    // takes no image. The match names every runtime and no rest: a runtime
+    // added later does not build until its row is decided here.
+    let lent_as = |runtime: RuntimeType| match runtime {
+        RuntimeType::Vllm | RuntimeType::Unspecified => false,
+        RuntimeType::Sglang
+        | RuntimeType::Trtllm
+        | RuntimeType::Mlx
+        | RuntimeType::TokenSpeed
+        | RuntimeType::Generic
+        | RuntimeType::External => true,
+    };
+    let named = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    for runtime in named {
+        // The one runtime held to the word is the one that pushes.
+        let pushes = encode_handoff(runtime) == Some(Form::Push);
+        let held_to_no_word = runtime.is_specified() && !pushes;
+        assert_eq!(lent_as(runtime), held_to_no_word, "{runtime}");
+    }
+    let names = named.map(|runtime| (runtime.as_str().to_string(), lent_as(runtime)));
+    // Two names the worker crate reads as no runtime.
+    let unread = [("one".to_string(), false), (String::new(), false)];
+    let sides = [
+        (DECODE, Role::Decode),
+        (PREFILL, Role::Prefill),
+        (ENCODE, Role::Encode),
+    ];
+    for (name, lent) in names.into_iter().chain(unread) {
+        for says in [false, true] {
+            let replica = Replica::new();
+            for (url, role) in sides {
+                let facts = WorkerFacts {
+                    vision: says,
+                    ..end(url, role, &name, EncodeOffer::default())
+                };
+                state(&replica, facts);
+            }
+            let generation = replica.generation();
+            let lent_of = |role: Role| replica.lent(&generation, role);
+            let decode = [(DECODE, says || lent)];
+            assert_eq!(lent_of(Role::Decode), decode, "a decode of {name:?}");
+            let prefill = [(PREFILL, says)];
+            assert_eq!(lent_of(Role::Prefill), prefill, "a prefill of {name:?}");
+            let encoder = [(ENCODE, says)];
+            assert_eq!(lent_of(Role::Encode), encoder, "an encoder of {name:?}");
+        }
+    }
+}
+
+/// One fleet whose decode says that it takes no image, under the stock
+/// encode document, for an item whose request forwards an image to its
+/// decode. Under a runtime whose decode a gateway's own encode stage holds
+/// to no such word, the decision picks the pair and places the item, as
+/// that stage does. Under the one runtime held to the word no decode takes
+/// the request: it is shed with no endpoint, under the stage of the
+/// decode's images.
+#[test]
+fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to_no_word() {
+    // What is decided over a fleet of `runtime` whose encoder and prefill
+    // state the two ends, beside the pick that names its three workers.
+    let decided = |runtime: RuntimeType, encoder: EncodeOffer, prefill: EncodeOffer| {
+        let replica = Replica::new();
+        let sides = [
+            (PREFILL, Role::Prefill, prefill, true),
+            (DECODE, Role::Decode, EncodeOffer::default(), false),
+            (ENCODE, Role::Encode, encoder, true),
+        ];
+        let rows = sides.map(|(url, role, offer, vision)| {
+            let facts = WorkerFacts {
+                max_running: Some(4_096),
+                vision,
+                ..end(url, role, runtime.as_str(), offer)
+            };
+            connected(&replica, facts)
+        });
+        let placed = ((0, rows[0]), (0, rows[1]), vec![(0, rows[2])]);
+        (item_decided(&replica, true), placed)
+    };
+    let (met, placed) = decided(RuntimeType::TokenSpeed, rendezvous(), rendezvous());
+    assert_eq!(met, Ok(placed), "a decode held to no word");
+    let ends = (push(Role::Encode, "c"), push(Role::Prefill, "c"));
+    let (pushed, _) = decided(RuntimeType::Vllm, ends.0, ends.1);
+    assert_eq!(pushed, Err(Some("decode-vision")), "a decode held to it");
 }

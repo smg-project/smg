@@ -190,14 +190,14 @@ profiles:
       - not-overloaded
       - has-room:
           used: { load.resident_tokens: 1, sent.tokens: 1, request.prompt_tokens: 1 }
-          capacity: 200000
+          capacity_per_worker: 200000
           headroom: 0.05
       - not-tried
     score: [least-load]
     pick: best
 ```
 
-A worker has room when `used` is at most `(1 - headroom) × capacity`.
+A worker has room when `used` is at most `(1 - headroom) × capacity_per_worker`.
 `request.prompt_tokens` adds this request's own size.
 A worker that lacks a named value has no room.
 The filter is soft: where no worker has room, every worker stays, and nothing is refused.

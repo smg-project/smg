@@ -42,8 +42,6 @@ pub(crate) mod admin;
 pub(crate) mod config;
 mod decide;
 mod decision_slots;
-#[cfg(feature = "discovery")]
-mod discovery;
 mod floor;
 mod frame_decision;
 mod frame_loads;
@@ -51,14 +49,10 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod hello_pages;
-#[cfg(test)]
-#[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
-mod kv_feed;
 mod lease_words;
 mod lifecycle;
-mod membership;
 pub(crate) mod metrics;
-mod policy;
+pub(crate) mod policy;
 mod principal;
 pub(crate) mod readiness;
 mod replication;
@@ -68,11 +62,8 @@ mod session;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
-mod watch_regime;
-mod watch_workers;
 pub(crate) mod wire;
-mod worker_objects;
-pub(crate) mod worker_wire;
+pub(crate) mod workers;
 
 use std::{
     convert::Infallible, future::Future, io, net::SocketAddr, path::PathBuf, pin::pin, sync::Arc,
@@ -91,6 +82,8 @@ use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
 pub(crate) use self::admin::VERSION;
+#[cfg(feature = "discovery")]
+use self::workers::{discovery, membership};
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
@@ -101,7 +94,6 @@ pub use self::{
     tls::TlsError,
 };
 use self::{
-    policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
     replication::{
@@ -110,6 +102,7 @@ use self::{
     },
     service::{Service, Shared},
     spec_store::SpecStore,
+    workers::worker_objects,
 };
 // The protocol's two versions and the principal's entry stand in
 // `service::protocol`, where a build with no controller reads them too.
@@ -118,6 +111,7 @@ use self::{
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
+    document::operator::spec_file::SpecFile,
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
     store::MemoryStore,
@@ -756,6 +750,14 @@ impl Controller {
                 .map(Box::new)
             })
             .transpose()?;
+        // A worker that comes into service is asked of the discovery's
+        // queue, which has the worker's source register it again. A
+        // replica with no discovery found no worker, and asks nothing.
+        #[cfg(feature = "discovery")]
+        let prober = match discovery.as_ref().and_then(|discovery| discovery.queue()) {
+            Some(queue) => prober.asking(queue),
+            None => prober,
+        };
         Ok(Self {
             config,
             catalog,

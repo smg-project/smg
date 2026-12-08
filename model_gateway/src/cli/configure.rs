@@ -29,7 +29,7 @@ use crate::{
         validate_mesh_server_name, CacheIndexKind, CircuitBreakerConfig, ConfigError, ConfigResult,
         ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig, HealthCheckConfig,
         HistoryBackend, KubernetesDiscoveryConfig, ManualAssignmentMode, MemoryConfig,
-        MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig, PolicyConfig,
+        MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
         PostgresConfig, ReadinessRoleConfig, RedisConfig, RetryConfig, RouterConfig,
         RouterConfigBuilder, RoutingKeyOverrideConfig, RoutingMode, SchemaConfig,
         SlurmDiscoveryConfig, TokenizerCacheConfig, TraceConfig,
@@ -1269,6 +1269,7 @@ impl CliArgs {
             .header_read_timeout_secs(self.serving.header_read_timeout_secs)
             .idle_connection_timeout_secs(self.serving.idle_connection_timeout_secs)
             .max_connections(self.serving.max_connections)
+            .enable_responses_websocket(self.serving.enable_responses_websocket)
             .admin_max_connections(self.serving.admin_max_connections)
             .request_timeout_secs(self.serving.request_timeout_secs)
             .grpc_request_timeout_secs(self.serving.grpc_request_timeout_secs)
@@ -1362,7 +1363,6 @@ impl CliArgs {
                 l1_max_memory: self.model.tokenizer_cache_l1_max_memory,
             })
             .disable_tokenizer_autoload(self.model.disable_tokenizer_autoload)
-            .parser(ParserChoice::parse(&self.model.parser).unwrap_or_default())
             .history_backend(history_backend)
             .memory_config(MemoryConfig {
                 max_responses: self.model.history_memory_max_responses,

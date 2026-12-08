@@ -585,6 +585,7 @@ struct Router {
     drain_settle_secs: u64,
     enable_igw: bool,
     enable_mesh: bool,
+    enable_responses_websocket: bool,
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
@@ -669,8 +670,6 @@ struct Router {
     overlap_decay: f32,
     overload_token_usage_threshold: f32,
     pairing_protocol_label: String,
-    /// `symphony` (the default) or `legacy`: which parser reads a chat completion's output.
-    parser: String,
     pd_admission_wait_secs: u64,
     pd_disaggregation: bool,
     pd_pairing_mode: String,
@@ -1356,13 +1355,6 @@ impl Router {
             otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
         });
 
-        let parser = config::ParserChoice::parse(&self.parser).ok_or_else(|| {
-            config::ConfigError::InvalidValue {
-                field: "parser".to_string(),
-                value: self.parser.clone(),
-                reason: "expected legacy or symphony".to_string(),
-            }
-        })?;
         let history_backend = match self.history_backend {
             HistoryBackendType::Memory => config::HistoryBackend::Memory,
             HistoryBackendType::None => config::HistoryBackend::None,
@@ -1530,7 +1522,6 @@ impl Router {
                 l1_max_memory: self.tokenizer_cache_l1_max_memory,
             })
             .disable_tokenizer_autoload(self.disable_tokenizer_autoload)
-            .parser(parser)
             .history_backend(history_backend)
             .memory_config(config::MemoryConfig {
                 max_responses: self.history_memory_max_responses,
@@ -1580,6 +1571,7 @@ impl Router {
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
+            .enable_responses_websocket(self.enable_responses_websocket)
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
             .prefill_dp_aware(self.prefill_dp_aware)
@@ -1712,6 +1704,7 @@ impl Router {
         drain_settle_secs = 5,
         enable_igw = false,
         enable_mesh = false,
+        enable_responses_websocket = false,
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
@@ -1794,7 +1787,6 @@ impl Router {
         overlap_decay = 0.0,
         overload_token_usage_threshold = 1.0,
         pairing_protocol_label = String::from("smg.ai/pairing-protocol"),
-        parser = String::from("symphony"),
         pd_admission_wait_secs = 30,
         pd_disaggregation = false,
         pd_pairing_mode = String::from("lenient"),
@@ -1960,6 +1952,7 @@ impl Router {
         drain_settle_secs: u64,
         enable_igw: bool,
         enable_mesh: bool,
+        enable_responses_websocket: bool,
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
@@ -2042,7 +2035,6 @@ impl Router {
         overlap_decay: f32,
         overload_token_usage_threshold: f32,
         pairing_protocol_label: String,
-        parser: String,
         pd_admission_wait_secs: u64,
         pd_disaggregation: bool,
         pd_pairing_mode: String,
@@ -2264,6 +2256,7 @@ impl Router {
             drain_settle_secs,
             enable_igw,
             enable_mesh,
+            enable_responses_websocket,
             enable_rl,
             enable_trace,
             enable_wasm,
@@ -2346,7 +2339,6 @@ impl Router {
             overlap_decay,
             overload_token_usage_threshold,
             pairing_protocol_label,
-            parser,
             pd_admission_wait_secs,
             pd_disaggregation,
             pd_pairing_mode,
@@ -2716,51 +2708,30 @@ fn print_banner(host: &str, port: u16, mode: &str) {
     version::print_banner(host, port, mode);
 }
 
-/// Get the list of available tool call parsers from the Rust factory.
+/// Both format selectors accept the registered tables and the tokenizer's response template.
+fn parser_names() -> Vec<String> {
+    static NAMES: OnceCell<Vec<String>> = OnceCell::new();
+    NAMES
+        .get_or_init(|| {
+            let mut names: Vec<_> = symphony::formats::Table::ALL
+                .iter()
+                .map(|table| table.name().to_owned())
+                .collect();
+            names.push(config::TEMPLATE_PARSER.to_owned());
+            names.sort_unstable();
+            names
+        })
+        .clone()
+}
+
 #[pyfunction]
 fn get_available_tool_call_parsers() -> Vec<String> {
-    static PARSERS: OnceCell<Vec<String>> = OnceCell::new();
-    PARSERS
-        .get_or_init(|| parser_choices(|tools, _| tools.list_parsers()))
-        .clone()
+    parser_names()
 }
 
-/// The choices of one parser flag: the names `legacy` picks from the two legacy registries (the
-/// flag's own kind), Symphony's tables' (`symphony::formats::Table::name`), which `--parser
-/// symphony` reads with when both flags name one, the names a table answers to (the gateway's
-/// `utils::ALIASES`: a legacy parser's name of either kind, an engine's exact parser name for a
-/// family, or a launcher's name for one whose table has no older parser, each of which the
-/// gateway takes in either flag), and `hf`,
-/// the table a model's response template compiles into, sorted, each once.
-fn parser_choices(
-    legacy: impl FnOnce(&tool_parser::ParserFactory, &reasoning_parser::ParserFactory) -> Vec<String>,
-) -> Vec<String> {
-    let tools = tool_parser::ParserFactory::new();
-    let reasoning = reasoning_parser::ParserFactory::new();
-    let mut names = legacy(&tools, &reasoning);
-    names.extend(
-        symphony::formats::Table::ALL
-            .iter()
-            .map(|table| table.name().to_string()),
-    );
-    names.extend(
-        routers::grpc::utils::ALIASES
-            .iter()
-            .map(|(alias, _)| (*alias).to_string()),
-    );
-    names.push(config::TEMPLATE_PARSER.to_string());
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// Get the list of available reasoning parsers from the Rust factory.
 #[pyfunction]
 fn get_available_reasoning_parsers() -> Vec<String> {
-    static PARSERS: OnceCell<Vec<String>> = OnceCell::new();
-    PARSERS
-        .get_or_init(|| parser_choices(|_, reasoning| reasoning.list_parsers()))
-        .clone()
+    parser_names()
 }
 
 #[pymodule]

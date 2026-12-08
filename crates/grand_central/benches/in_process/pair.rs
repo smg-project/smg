@@ -65,6 +65,7 @@
 //! A request by the one call states the hard demands of its cell's
 //! request. The cell `pair_consistent_hashing_bounded` bounds its
 //! completion ([`bounded`]): a demand a pair's decodes alone are held to.
+//! So does `pair_round_robin_bounded`, under pickers that take turns.
 //!
 //! Every worker has a load report, and a prefill states its rate as its
 //! measured input rate too: the one drain a prefill's record reads. Under
@@ -190,6 +191,16 @@ pub(super) fn of_text(seed: u64) -> Request<'static> {
 pub(super) fn bounded(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.constraints.demands.output_window = 256;
+    request
+}
+
+/// [`request`] held to a runtime, as a request pinned to a wire states
+/// it: of each of a pair's lists, only a worker that states the first
+/// runtime's number takes it. The cell's host states two runtimes, so the
+/// demand leaves half of each list out.
+pub(super) fn on_runtime(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.constraints.demands.runtime = 1;
     request
 }
 
@@ -360,8 +371,9 @@ impl PairAdmission for Rooms {
 /// gateway that keeps its gate on its workers does: a prefill has capacity
 /// by its load, and a decode ahead of the stated place has a room by its
 /// running window, its admitted requests and the rooms waited for at its
-/// gate. No decode from the stated place on has a room. The engine asks
-/// each place of the two lists once a decision, ahead of a pair's draws.
+/// gate. No decode from the stated place on has a room. A pair's draws ask
+/// the engine's host of the places they name alone, and a whole pass asks
+/// each place of the two lists once.
 #[derive(Debug)]
 struct Gates {
     prefills: Arc<[Arc<dyn Worker>]>,

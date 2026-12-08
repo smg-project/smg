@@ -21,7 +21,7 @@ use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
-    vision::PreProcessorConfig,
+    vision::{scratch, PreProcessorConfig},
 };
 
 /// Parameters used by the Qwen3 audio frontend.
@@ -334,12 +334,12 @@ impl Qwen3AudioProcessor {
         let feature_values = batch_size.checked_mul(clip_values).ok_or_else(|| {
             TransformError::ShapeError("Qwen3 audio feature size overflow".to_string())
         })?;
-        let mut all_features = Vec::new();
-        all_features
-            .try_reserve_exact(feature_values)
-            .map_err(|e| {
-                TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
-            })?;
+        // The features take their storage from the thread's scratch pool, as
+        // the image tensors do: the encoder input gives it back when it is
+        // written out, so the next clip's features land on mapped pages.
+        let mut all_features = scratch::try_take_f32_cap(feature_values).map_err(|e| {
+            TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
+        })?;
         all_features.resize(feature_values, 0.0);
         let frontend = self
             .frontend
@@ -780,6 +780,7 @@ fn reflected_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder_inputs::EncoderInput;
 
     fn decoded(samples: usize) -> DecodedAudio {
         DecodedAudio {
@@ -795,6 +796,42 @@ mod tests {
             .unwrap();
         assert_eq!(features.shape(), &[128, 10]);
         assert!(features.iter().all(|value| (*value + 1.5).abs() < 1e-6));
+    }
+
+    /// The features take their storage from the thread's scratch pool, where
+    /// the encoder input gives it back once written out: a buffer the thread
+    /// keeps is the next clip's features, and every value is the clip's own,
+    /// none the buffer held before.
+    #[test]
+    fn the_features_take_their_storage_from_the_scratch_pool() {
+        std::thread::spawn(|| {
+            let processor = Qwen3AudioProcessor::new();
+            let clip = DecodedAudio {
+                samples: (0..4_000)
+                    .map(|index| ((index % 37) as f32 - 18.0) / 64.0)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let first = processor.preprocess_decoded_clips(&[&clip]).unwrap();
+            let EncoderInput::F32(first) = &first.encoder_input else {
+                panic!("the features are f32");
+            };
+            let mut kept = scratch::take_f32(first.len());
+            kept.fill(f32::NAN);
+            let ptr = kept.as_ptr();
+            scratch::give_f32(kept);
+            let second = processor.preprocess_decoded_clips(&[&clip]).unwrap();
+            let EncoderInput::F32(second) = &second.encoder_input else {
+                panic!("the features are f32");
+            };
+            assert_eq!(second.as_ptr(), ptr, "the kept buffer holds the features");
+            assert!(first
+                .iter()
+                .zip(second.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

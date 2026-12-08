@@ -157,7 +157,11 @@ gateway's own spelling: the two parts of its balance rule and the interval of it
 prefill workers the policy lists (`prefill`), or regular workers nobody listed (`regular`), which the policy draws
 from. A step is a pick, which workers are ready from here on (`ready`), a prefill worker that registers (`join`: it
 takes the next number, and the policy is handed every listed worker again, as the registration does) or a worker
-that leaves (`leave`). A request carries the row's clock at its placement in milliseconds (`at_ms`) and its size as
+that leaves (`leave`). Two steps more are a worker's update. One takes the row's model from the worker (`unserve`):
+it stays registered, the policy is handed nothing, and its callers offer it no longer. The other gives the model
+back (`serve`): its callers offer it again, behind the model's other workers, and the registry's list of prefill
+workers, which a later `join` hands the policy, keeps the worker's place.
+A request carries the row's clock at its placement in milliseconds (`at_ms`) and its size as
 the policy reads it: the count of its token ids (`tokens`), else the characters of its text (`text`), else zero,
 with the workers an earlier attempt `tried`. An answer is the worker's number: its place in the row's first listing,
 or the number it joined under. The policy reads two clocks, and the recorder stands for both. The window dates each
@@ -490,7 +494,7 @@ directory. The sha256 is of the file as committed.
 | `pair_sticky.json` | the routing-key override on the two sides of a pair: a key's pair and its two pins, a key from a request's id, a key's turns and retries, a key seen first under the map's modes, each side's cap, each side's pinned worker down and the worker placed next down in its turn, a pinned decode that is no partner of the new prefill, a retry, a side under the hash policy | `0a3b3bfdf5b4a5789fc5b4b7e4ee216f84996318` | 25: 24 sequence, 1 drawn | `a5a522ce1d715fb25c0220e8d7f197e81dc9105e48893d76a8b3262541518994` | `classic_pair_sticky_rows.rs` |
 | `sticky_families.json` | the routing-key override on one key in a gateway of many routers: a key's single request and its pair under their own pins, its token count under the single request's, a key from a single request's id, a token count beside the single request and apart from the pair's prefill, a prefill's one count of the key, a single worker's cap, a single worker and a prefill down, a key seen first under the map's modes | `670e901da5fa6592a748534ef9c52c40753ff733` | 14: 13 sequence, 1 drawn | `1cad6b998e945ba9da0ad3a49d4415167b9c71d2c2489fcbba090edf5165fc86` | `classic_sticky_families_rows.rs` |
 | `overload.json` | the overload verdict of one worker: the gateway's thresholds and the worker's own, a poll's answer, a poll with no report, a pushed record, an eviction | `436f0c8c5725b0a408b990003d76eaddc72c4be4` | 25 verdict rows | `29c10ee8876e53d23a824a3b7bd0481efd118e8ac5a0d2822477729f6e21283a` | `classic_overload_rows.rs` |
-| `bucket.json` | bucket: a size's range and its worker, the hand-down when that worker is not offered, the two parts of the balance rule, the window a booking leaves, the adjustment's cut, a worker that joins or leaves, a pool nobody listed | `d92647556e91a3601ef647f12ae5784df2080dc3` | 19: 18 sequence, 1 drawn | `71a533017809566486335bb9f212ea49712a833bbe5ebcbde7c5d6319ee764e4` | `classic_bucket_rows.rs` |
+| `bucket.json` | bucket: a size's range and its worker, the hand-down when that worker is not offered, the two parts of the balance rule, the window a booking leaves, the adjustment's cut, a worker that joins or leaves, a worker an update takes off its model and gives back, a model whose workers all left, a pool nobody listed | `972991f5a960b3161eef854921aefb27cd661b29` | 23: 22 sequence, 1 drawn | `ce0afcbbb54ba0de47db0c39d98c98c02a72f3ce1c428093f8266565ff311209` | `classic_bucket_rows.rs` |
 | `minimum_tokens.json` | the minimum-tokens rank of one worker: a poll's answer, a rank it omits, an answer with no token capacity or no entry, a failed poll, an eviction, a worker that stands for one rank, used tokens beside context tokens | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 18: 18 sequence, 0 drawn | `1ab41e023fa4f9b507860655a3d917aee68686479d09eaa3b1e9cf8e71d56139` | `classic_minimum_tokens_rows.rs` |
 | `sticky_rank.json` | the rank of a sticky key on one grouped worker under hash placement: a key's rank, a request with no key, a worker of one engine or of no count, the ranks a connection places a pin on, how the keys keep and spread | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 8: 6 sequence, 2 drawn | `d8663087d143cb6d8f46777b2abf6b38e16153fb738c33240c8c7473c86805af` | `classic_sticky_rank_rows.rs` |
 | `retry_wire.json` | the wire of a retry: the runtime and the transport its retained plan was built for, a wire whose workers are down or over their thresholds, a wire no worker is on | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `5ab9e99211e10b2fd8e0d3fd8400fe207cfc9adc8e7b1603dd13c70177d7128c` | `classic_hard_demand_rows.rs` |
@@ -671,7 +675,13 @@ fails once the reason no longer holds.
   outside the key (`the-last-token-of-a-prompt-under-256-tokens-is-in-the-key`), and a request under one block has
   no key and is placed as one with nothing to hash, on the fewest requests
   (`a-ten-token-prompt-keeps-its-key-s-worker-over-the-fewest-requests`). The other 45 rows replay.
-- `bucket.json`: none. All 19 rows replay.
+- `bucket.json`: one row is decided apart, and the replay names it with the outcome the crate gives. The gateway
+  lists a worker in a model's bucket at a registration alone. A worker that serves its model again behind a
+  registration it missed is offered by its callers, and the gateway places no size on it until another worker
+  registers. The crate lists it at the first decision whose view shows it, behind the others, and splits the sizes
+  evenly again (`a-worker-away-at-a-registration-is-listed-no-longer`). The other 22 rows replay. The replay
+  reports a `join` to the engine as a host in process reports a registration, and an `unserve` as the model that
+  left the worker's id.
 - `cache_aware.json`: one row is decided apart, and the replay names it with the outcome the crate gives. Under
   the uncached credit the gateway books a remainder for a pick among the deepest holders its count gate keeps,
   and the whole prompt for every other pick. The crate counts a send by what its worker holds of the prompt,

@@ -224,7 +224,7 @@ def as_the_engine_hands_it(msgs):
 
 
 def attach_tools(msgs, tools):
-    """Rule D4, as `inject_tools_into_first_system_message` (huggingface.rs)
+    """Rule D4, as `render_messages` (encoders/deepseek_v41.rs)
     and the engine's `apply_chat_template` do it: the request's tools land on the
     FIRST system message wherever it sits; without one, an empty system
     message is inserted at index 0 and carries them."""

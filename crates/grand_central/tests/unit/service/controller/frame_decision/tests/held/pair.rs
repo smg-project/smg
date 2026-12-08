@@ -22,8 +22,8 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// worker.
 fn pool_load_limits(capacity: u32) -> serde_json::Value {
     serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": capacity },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": capacity },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": capacity },
     ])
 }
 

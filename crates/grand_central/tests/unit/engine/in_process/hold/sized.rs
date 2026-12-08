@@ -8,7 +8,12 @@
 //! taken inside the decision's naming, so a request that takes a ticket
 //! leaves its ticket and its count, and nothing else.
 
-use std::{borrow::Cow, collections::HashMap, thread, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    thread,
+    time::Duration,
+};
 
 use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
@@ -18,14 +23,17 @@ use super::{
     *,
 };
 use crate::{
-    document::{spec::RulePlaced, MANUAL_SESSION_HEADER},
+    document::{
+        spec::{Assignment, RulePlaced, ShadowSpec},
+        MANUAL_SESSION_HEADER,
+    },
     engine::{
         decision::{Queue, Trace, AFFINITY_COLUMN},
         framework::admission::booked::tests::charged as kept_words,
         in_process::{
             single::tests::{
                 handed_whole_of, hashed_document, keyed_by_block, lending, lending_map_of,
-                lending_text, recorded, under_sessions, Words,
+                lending_text, recorded, recorded_at, under_sessions, Words,
             },
             task::tests::{monitor, settle, spawned},
         },
@@ -49,7 +57,7 @@ const FLOOR: f64 = 1_024.0;
 /// One load limit of the tokens left to prefill over two workers of 6,144 each:
 /// its ceiling is three whole prompts.
 fn load_limits() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }])
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }])
 }
 
 /// A prompt of [`PROMPT`] tokens from `first` on: two that start 4,096
@@ -276,14 +284,10 @@ impl CacheIndexes for Hands {
     }
 }
 
-/// Under an index of cache events a held request is sized by the index's
-/// rows: once its worker's events store the prompt whole, the request
-/// books the floor. The engine writes no index, so what a ticketed request
-/// could leave is its count alone: the index holds what the workers'
-/// events stored, and the record of sent prefixes holds nothing.
-#[tokio::test]
-async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leaves() {
-    let engine = kept(InProcess::new(sized(stock("cache_aware"))));
+/// `engine` under a host that hands its index of cache events and lends no
+/// tree ([`Hands`]): that index, and the events of a worker that was sent a
+/// prompt, which store the prompt whole for it.
+fn handing_events(engine: &'static InProcess) -> (Arc<ChainIndex>, Cached) {
     let index = Arc::new(ChainIndex::new());
     let host = Hands(Arc::clone(&index));
     engine.affinity().set_indexes(Arc::new(host));
@@ -302,6 +306,18 @@ async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leave
         let stored = events.apply_stored(number, &blocks, None, &mut ChainBlockMap::new());
         stored.expect("the stored blocks");
     };
+    (index, Box::new(cached))
+}
+
+/// Under an index of cache events a held request is sized by the index's
+/// rows: once its worker's events store the prompt whole, the request
+/// books the floor. The engine writes no index, so what a ticketed request
+/// could leave is its count alone: the index holds what the workers'
+/// events stored, and the record of sent prefixes holds nothing.
+#[tokio::test]
+async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leaves() {
+    let engine = kept(InProcess::new(sized(stock("cache_aware"))));
+    let (index, cached) = handing_events(engine);
     let stored = move |list: &[Arc<dyn Worker>], tokens: &[u32]| {
         let numbers = list
             .iter()
@@ -311,7 +327,7 @@ async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leave
         events
     };
     let road = Road {
-        cached: Box::new(cached),
+        cached,
         ..Road::storing(engine, FLOOR, stored)
     };
     told(road).await;
@@ -634,6 +650,7 @@ fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_pro
                 (SessionVerdict::Pinned, false),
                 "{told}: by the key's rows, ahead"
             );
+            assert_eq!(again.overlap.of, 0, "{told}: its placement states no share");
             again.sent(Side::Single);
             assert_eq!(keeps(&list[..], short), 0, "{told}: no entry");
 
@@ -641,9 +658,12 @@ fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_pro
             // profile reads holders, and is named none.
             let entry = Entry(short);
             let other = engine.place(&stating(0, None, &members, &entry, &()));
-            let other = other.expect("a placement").kept();
+            let mut other = other.expect("a placement").kept();
             assert_eq!(other.profile, "cache_aware", "the binding as it stood");
             assert_eq!(other.overlap.blocks, 0, "{told}: no holder");
+            // Each road reads what it keeps: its own pick is kept.
+            other.sent(Side::Single);
+            assert_ne!(keeps(&list[..], short), 0, "{told}: its own pick is kept");
         }
     }
 }
@@ -706,6 +726,7 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     // Lent its ring, the walk answers ahead.
     let mut walked = place("walked", true);
     assert!(!kept_pick(engine, "walked").1, "ahead, the walk answers");
+    assert_eq!(walked.overlap.of, 0, "its placement states no share");
     walked.sent(Side::Single);
     assert_eq!(stored(), 0, "no entry");
 
@@ -713,9 +734,12 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     // reads holders, and is named none.
     let entry = Entry(short);
     let other = engine.place(&stating(0, None, &members, &entry, &()));
-    let other = other.expect("a placement").kept();
+    let mut other = other.expect("a placement").kept();
     assert_eq!(other.profile, "cache_aware", "the binding as it stood");
     assert_eq!(other.overlap.blocks, 0, "no holder");
+    // The tree reads what it keeps: its own pick is kept.
+    other.sent(Side::Single);
+    assert_ne!(stored(), 0, "its own pick is kept");
 }
 
 /// A request that states a place on the ring its caller lends is answered
@@ -888,9 +912,9 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
-/// An entry's reserve holds over a load limit of the tokens left to prefill
-/// as over any other. A band under the entry takes a ticket at its band's
-/// ceiling, and a request of the entry's band books into the reserve. The
+/// A queue's reserve holds over a load limit of the tokens left to prefill
+/// as over any other. A band under the queue takes a ticket at its band's
+/// ceiling, and a request of the queue's band books into the reserve. The
 /// ticket's turn books the part of its issue under that ceiling, and every
 /// booking ends whole: nothing stands booked behind the last request.
 #[tokio::test]
@@ -898,10 +922,16 @@ async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
     // Three whole prompts fill the load limit. The bands from -10 to -1
     // reserve a quarter of it: the bands under them read two prompts and a
     // quarter.
-    let mut document = holding(stock("cache_aware"), 1, load_limits(), 8);
-    let entry = json!({ "priority": { "min": -10, "max": -1 }, "reserved_share": 0.25 });
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").bands = vec![serde_json::from_value(entry).expect("an entry")];
+    let queues = json!([
+        { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
+        {
+            "priority": { "min": -10, "max": -1 },
+            "size": 8,
+            "timeout_ms": 1000,
+            "reserved_share": 0.25,
+        },
+    ]);
+    let document = queued(holding(stock("cache_aware"), 1, load_limits(), 8), queues);
     let (engine, _tree) = lending(validated(&document));
     let engine = kept(engine);
     let members = PublishedList::new(pool(2));
@@ -1030,7 +1060,7 @@ fn a_send_of_text_alone_counts_what_its_holder_leaves() {
 #[tokio::test]
 async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
     // Two workers of 6,144 tokens each: the limit is three whole prompts.
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, whole_tokens, 8));
     let members = PublishedList::new(pool(2));
     let tokens = prompt(0);
@@ -1110,10 +1140,23 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     deep.view.max_block_hashes = 257;
     let said = logged(|| _ = hosted(&deep));
     assert_eq!(warned(&said), 0, "a deeper view: {said}");
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
     let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
+
+    // The engine's door reads a checked spec as a start reads the one it
+    // takes ([`InProcess::warn_of_start`]): whether an admission's load
+    // limit is sized stands in the checked spec.
+    let sized = holding(stock("round_robin"), 1, load_limits(), 8);
+    let counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
+    let at_door = logged(|| InProcess::warn_of_start(&validated(&sized)));
+    assert!(at_door.contains("by_match=false by_line=true"), "{at_door}");
+    for spec in [&sized, &counted, &deep, &plain] {
+        let at_door = logged(|| InProcess::warn_of_start(&validated(spec)));
+        let at_start = logged(|| _ = hosted(spec));
+        assert_eq!(warned(&at_door), warned(&at_start), "{at_door}");
+    }
 }
 
 /// A spec may hold both readers of the estimate: a binding that matches
@@ -1129,9 +1172,10 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
-          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity":6144}],
-          "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}},
+        "admissions":{"batch":{
+          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
+          "scheduler":{"retry_after_s":{"min":1,"max":2},
+            "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
            "admission":"batch"},
@@ -1698,4 +1742,622 @@ fn a_form_asked_again_reads_its_first_step() {
         None,
         "as at first"
     );
+}
+
+/// One request of the band `priority` over a pair's two `lists` for the
+/// prompt `entry` names, with the ticket it waited on and its `headers`.
+fn pairing<'a>(
+    priority: i32,
+    ticket: Option<Ticket>,
+    lists: PairLists<'a>,
+    entry: &'a Entry<'a>,
+    headers: &'a dyn HeaderRead,
+) -> PlaceRequest<'a> {
+    PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(entry.0),
+            entry: Some(entry),
+            ..Prompt::NONE
+        },
+        headers,
+        ..request(priority, 0, ticket, WorkerLists::Pair(lists))
+    }
+}
+
+/// A pair's two load limits of the tokens left to prefill: the prefills'
+/// ceiling is three whole prompts over two workers of 6,144 each, and the
+/// decodes' is out of reach.
+fn pair_load_limits() -> Value {
+    json!([
+        { "pool": "prefill", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 },
+        { "pool": "decode", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1_000_000 },
+    ])
+}
+
+/// The pair preset of these cases: `cache_aware` on the prefills, whose
+/// profile reads who holds the prompt, and `round_robin` on the decodes.
+fn pair_presets() -> PolicySpec {
+    PolicySpec::pair_presets("cache_aware", "round_robin").expect("the pair presets")
+}
+
+/// `document` with its first binding under the admission of these cases
+/// ([`pair_load_limits`]), as a host that holds requests validates it.
+fn pair_sized(document: PolicySpec) -> AppliedSpec {
+    validated(&holding(document, 1, pair_load_limits(), 8))
+}
+
+/// The story each road of a pair is held to, over two prefills, two decodes
+/// and the load limits of [`pair_load_limits`]: a single request's
+/// ([`told`]), with the pair's part on its two sides. A road's list is the
+/// prefills'.
+///
+/// A pair under load limits that read the tokens left to prefill is sized
+/// by its prefills' column, where its own profile reads who holds the
+/// prompt at the prefill phase: one request and its prompt less what the
+/// deepest holder among its prefills holds, never under the floor. A decode
+/// worker prefills nothing: on the decodes the pair is sized at its whole
+/// prompt, and a decode's send counts whole. A decode issued with its
+/// prefill is a send from that issue, and no word takes it back.
+///
+/// A pair of a prompt nobody holds counts whole on both sides. A held pair
+/// of that prompt then books its estimate on the prefills, `left` on this
+/// road, and one of a prompt nobody holds books its whole prompt. The next
+/// held pair has no room: it takes a ticket and is counted, and the road
+/// keeps nothing of it, since its step answered inside its decision, ahead
+/// of every stage. The pair that booked its estimate goes to the holder, so
+/// its prefill's send counts what it booked. Room opens where a booked pair
+/// is given up: the turn books the part the ticket was issued for. The pair
+/// is named again at its turn, and its pick states that nobody held its
+/// prompt. The road keeps the prompt from then on.
+async fn pair_told(road: Road) {
+    let Road {
+        engine,
+        left,
+        keeps,
+        cached,
+    } = road;
+    let sides = Sides::two();
+    let prefills = Arc::clone(sides.published[0].workers());
+    let place = |priority: i32, ticket: Option<Ticket>, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let placed = engine.place(&pairing(priority, ticket, sides.lists(), &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let whole = f64::from(PROMPT);
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+
+    let mut first = place(0, None, &seen).expect("a placement");
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    cached(first.worker.as_ref(), &seen);
+    assert_eq!(held(engine), (vec![whole, whole], 0), "a miss counts whole");
+
+    let mut again = place(-100, None, &seen).expect("room");
+    assert!(Arc::ptr_eq(&again.worker, &first.worker), "its holder");
+    let stated = again.overlap;
+    assert!(stated.of != 0 && stated.blocks == stated.of, "{stated:?}");
+    assert_eq!(
+        held(engine),
+        (vec![whole + left, 2.0 * whole], 1),
+        "its estimate on the prefills, its whole prompt on the decodes"
+    );
+    let booked = place(-100, None, &other).expect("room");
+    let full = 2.0 * whole + left;
+    assert_eq!(
+        held(engine),
+        (vec![full, 3.0 * whole], 2),
+        "nobody holds this one"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    let before = keeps(&prefills, &unseen);
+    let waits = place(-100, None, &unseen).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the prefills' load limit has no room for it: {waits:?}");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(keeps(&prefills, &unseen), before, "a ticket stores nothing");
+    assert_eq!(
+        held(engine),
+        (vec![full, 3.0 * whole], 2),
+        "and books nothing"
+    );
+
+    again.sent(Side::Prefill);
+    assert_eq!(
+        held(engine),
+        (vec![full, 3.0 * whole], 1),
+        "the prefill's send counts its part"
+    );
+    again.sent(Side::Decode);
+    assert_eq!(
+        held(engine),
+        (vec![full, 3.0 * whole], 1),
+        "the decode's send counts whole"
+    );
+
+    drop(booked);
+    assert_eq!(
+        held(engine),
+        (vec![whole + left, 3.0 * whole], 0),
+        "no word takes a counted decode back"
+    );
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(held(engine).0[0], full, "the turn books the ticket's part");
+    let mut turned = place(-100, Some(ticket), &unseen).expect("its turn came");
+    assert_eq!(turned.overlap.blocks, 0, "nobody held its prompt");
+    turned.sent(Side::Prefill);
+    cached(turned.worker.as_ref(), &unseen);
+    assert_eq!(held(engine).0[0], full, "a miss counts whole");
+    assert_ne!(keeps(&prefills, &unseen), before, "a placed pair is kept");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        2,
+        "a turn is the ticket's"
+    );
+}
+
+/// Under a hash index with a boundary at every block, a held pair is sized
+/// by its prefills' record of sent prefixes: the record holds the whole
+/// prompt for its prefill, so the pair books the floor there. A ticketed
+/// pair leaves no entry in the record.
+#[tokio::test]
+async fn a_pair_named_by_the_record_books_what_its_prefills_holder_leaves() {
+    let engine = kept(InProcess::new(pair_sized(keyed_by_block(pair_presets()))));
+    let stored = move |list: &[Arc<dyn Worker>], tokens: &[u32]| {
+        let held = recorded_at(engine, list, tokens, Phase::Prefill);
+        held.iter().sum::<u32>() as usize
+    };
+    pair_told(Road::storing(engine, FLOOR, stored)).await;
+}
+
+/// A pair whose prefill side is decided inside the token tree its host
+/// lends is sized inside that match, by the column the match fills: the
+/// tree holds the whole prompt for its prefill, so the pair books the floor
+/// there. A ticketed pair leaves the tree as it stood but for the mark of
+/// use that every match leaves on its path.
+#[tokio::test]
+async fn a_pair_decided_inside_a_lent_tree_books_what_its_prefills_match_leaves() {
+    let (engine, tree) = lending(pair_sized(pair_presets()));
+    let stored = move |_: &[Arc<dyn Worker>], tokens: &[u32]| {
+        tree.match_prefix_with_counts(tokens).matched_token_count
+    };
+    pair_told(Road::storing(kept(engine), FLOOR, stored)).await;
+}
+
+/// Under an index of cache events a held pair is sized by the index's rows
+/// of its prefills: once its prefill's events store the prompt whole, the
+/// pair books the floor there. The engine writes no index, so what a
+/// ticketed pair could leave there is nothing: the index holds what the
+/// workers' events stored.
+#[tokio::test]
+async fn a_pair_named_by_an_index_of_cache_events_books_what_its_prefills_holder_leaves() {
+    let engine = kept(InProcess::new(pair_sized(pair_presets())));
+    let (index, cached) = handing_events(engine);
+    let stored = move |list: &[Arc<dyn Worker>], _: &[u32]| {
+        let numbers = list
+            .iter()
+            .filter_map(|worker| index.worker_number(worker.url()));
+        numbers.map(|number| index.worker_blocks(number)).sum()
+    };
+    let road = Road {
+        cached,
+        ..Road::storing(engine, FLOOR, stored)
+    };
+    pair_told(road).await;
+}
+
+/// A pair whose own profile reads no holder at the prefill phase has no
+/// estimate: nothing is named for it, its pick states no holding, and its
+/// send counts whole. Under load limits that read the tokens left to
+/// prefill it is sized at its whole prompt, ahead of its decision, as under
+/// load limits of `sent.tokens`.
+#[test]
+fn a_pair_whose_prefill_profile_reads_no_holder_is_sized_whole() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = kept(InProcess::new(pair_sized(presets)));
+    let sides = Sides::two();
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let whole = f64::from(PROMPT);
+    let place = |priority: i32| {
+        let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
+        placed.map(Placement::kept)
+    };
+
+    let mut first = place(0).expect("a placement");
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    assert_eq!(held(engine), (vec![whole, whole], 0));
+    let mut again = place(-100).expect("room");
+    assert_eq!(again.overlap.of, 0, "no holding is stated");
+    assert_eq!(held(engine), (vec![2.0 * whole, 2.0 * whole], 1), "whole");
+    again.sent(Side::Prefill);
+    assert_eq!(held(engine), (vec![2.0 * whole, 2.0 * whole], 0), "whole");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+}
+
+/// One judgment: an admission that keeps no booking, under `count-only` at
+/// the whole share, judges a pair by the part that `enforce` books, its
+/// estimate off its prefills' column. Over one trace the two count the
+/// same passes, and `count-only` counts `would-hold` where `enforce` holds.
+///
+/// Three prefill sends stand first, of 9,216 tokens together: two of
+/// prompts nobody held, and one to the holder of its prompt at the floor.
+/// A held pair of the prompt that a prefill holds whole then fits by its
+/// estimate, the floor, where its whole prompt would not. A pair of a
+/// prompt nobody holds has no room behind it.
+#[test]
+fn a_pair_is_judged_by_its_estimate_under_count_only_as_under_enforce() {
+    let presets = || keyed_by_block(pair_presets());
+    let enforced = hosted(&holding(presets(), 1, pair_load_limits(), 8));
+    let logged = log_hosted(&logging(presets(), 1, pair_load_limits(), 1.0));
+    let whole = f64::from(PROMPT);
+    for (engine, over) in [
+        (enforced, AdmissionResult::Held),
+        (logged, AdmissionResult::WouldHold),
+    ] {
+        let sides = Sides::two();
+        let place = |priority: i32, tokens: &[u32]| {
+            let entry = Entry(tokens);
+            let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
+            placed.map(Placement::kept)
+        };
+        let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+        let mut sent = Vec::new();
+        for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
+            let mut pair = place(priority, tokens).expect("room");
+            pair.sent(Side::Prefill);
+            sent.push(pair);
+        }
+        assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR, "{over:?}");
+        assert_eq!(counted(engine, AdmissionResult::Passed), 2, "{over:?}");
+
+        let mut fits = place(-100, &seen).expect("its estimate fits");
+        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
+        fits.sent(Side::Prefill);
+        assert_eq!(held(engine).0[0], 2.0 * whole + 2.0 * FLOOR, "{over:?}");
+
+        let last = place(-100, &unseen).map(|_| ());
+        assert_eq!(
+            counted(engine, over),
+            1,
+            "{over:?}: no room for a whole prompt"
+        );
+        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
+        match over {
+            AdmissionResult::Held => assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}"),
+            _ => assert!(last.is_ok(), "placed at once: {last:?}"),
+        }
+        drop((sent, fits));
+    }
+}
+
+/// The lists' own decision judges a pair as the placing call does: under
+/// `count-only` a held pair of a prompt that a prefill holds whole is judged
+/// by its estimate off its prefills' column, the floor, at the whole `share`
+/// and at a `share` under 1. That decision issues no lease, so what its step
+/// books ends behind it: three such pairs in a row pass, where the whole
+/// prompt of one has no room, and the load limits read as they did. A pair
+/// of a prompt nobody holds is counted `would-hold`.
+///
+/// At the whole `share` three prefill sends stand first, of 9,216 tokens
+/// together under a ceiling of 12,288. At the half `share` this host's part
+/// of the ceiling is 6,144, and one send of 4,096 stands first.
+#[test]
+fn the_lists_own_decision_judges_a_pair_by_its_estimate_under_count_only() {
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+    let trace = [(0, &seen), (-100, &other), (-100, &seen)];
+    for (share, standing) in [(1.0, &trace[..]), (0.5, &trace[..1])] {
+        let presets = keyed_by_block(pair_presets());
+        let engine = log_hosted(&logging(presets, 1, pair_load_limits(), share));
+        let sides = Sides::two();
+        let mut sent = Vec::new();
+        for &(priority, tokens) in standing {
+            let entry = Entry(tokens);
+            let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
+            let mut pair = placed.map(Placement::kept).expect("room");
+            pair.sent(Side::Prefill);
+            sent.push(pair);
+        }
+        let (stood, passed) = (held(engine), counted(engine, AdmissionResult::Passed));
+
+        let lists = sides.lists();
+        let decide = |tokens: &[u32]| {
+            let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+            let mut request = stated();
+            request.facts.phase = Phase::Prefill;
+            request.facts.priority = -100;
+            hashes.write_to(&mut request.facts);
+            let decision = lists.decide(engine, None, Instant::now(), &mut request, None);
+            assert!(decision.pick().is_some(), "share {share}: {decision:?}");
+        };
+        (0..3).for_each(|_| decide(&seen));
+        assert_eq!(
+            counted(engine, AdmissionResult::Passed),
+            passed + 3,
+            "share {share}: its estimate fits"
+        );
+        decide(&unseen);
+        assert_eq!(
+            counted(engine, AdmissionResult::WouldHold),
+            1,
+            "share {share}: no room for a whole prompt"
+        );
+        assert_eq!(held(engine), stood, "share {share}: nothing stays booked");
+        drop(sent);
+    }
+}
+
+/// Under `enforce` the lists' own decision takes no step for such a pair, as
+/// for a pair of any other load limits: it issues no lease whose word would
+/// end a booking. Nothing is booked and nothing is counted, and the pair is
+/// decided as ever.
+#[test]
+fn the_lists_own_decision_takes_no_step_for_a_sized_pair_under_enforce() {
+    let presets = keyed_by_block(pair_presets());
+    let engine = hosted(&holding(presets, 1, pair_load_limits(), 8));
+    let sides = Sides::two();
+    let lists = sides.lists();
+    let tokens = prompt(0);
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let mut request = stated();
+    request.facts.phase = Phase::Prefill;
+    request.facts.priority = -100;
+    hashes.write_to(&mut request.facts);
+    let decision = lists.decide(engine, None, Instant::now(), &mut request, None);
+    assert!(decision.pick().is_some(), "{decision:?}");
+    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "nothing is booked");
+    let passed = counted(engine, AdmissionResult::Passed);
+    assert_eq!(passed, 0, "and nothing is counted");
+}
+
+/// Under a limit of tokens a host keeps the word of a pair's charge to the
+/// end of its decode. A pair that is sized by its prefills' column takes
+/// its step inside its decision there too: it books its estimate on the
+/// prefills, and its word is kept beside that booking, under its lease. Its
+/// prefill's send ends the booking while the word stands, and its decode's
+/// end takes the word.
+#[test]
+fn a_charged_pair_books_its_estimate_and_keeps_its_word() {
+    let presets = keyed_by_block(pair_presets());
+    let engine = hosted(&charging(holding(presets, 1, pair_load_limits(), 8)));
+    let sides = Sides::two();
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let place = |priority: i32| {
+        let request = PlaceRequest {
+            body_tokens: PROMPT,
+            ..pairing(priority, None, sides.lists(), &entry, &())
+        };
+        engine.place(&request).map(Placement::kept).expect("room")
+    };
+    let whole = f64::from(PROMPT);
+
+    // A pair of a band that is not held: its prefill holds the prompt from
+    // here on, and its word stands to its decode's end.
+    let mut first = place(0);
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    assert_eq!((held(engine), words(engine)), ((vec![whole, whole], 0), 1));
+
+    let mut again = place(-100);
+    let sized = vec![whole + FLOOR, 2.0 * whole];
+    assert_eq!(
+        (held(engine), words(engine)),
+        ((sized.clone(), 1), 2),
+        "its estimate on the prefills, and its word"
+    );
+    again.sent(Side::Prefill);
+    assert_eq!(
+        (held(engine), words(engine)),
+        ((sized, 0), 2),
+        "the prefill's send ends the booking, and the word stands"
+    );
+    again.sent(Side::Decode);
+    again.ended(Side::Prefill, good());
+    assert_eq!(words(engine), 2, "the word waits for the decode's end");
+    again.ended(Side::Decode, good());
+    assert_eq!(words(engine), 1, "the decode's end takes the word");
+}
+
+/// The pair preset under the stock sessions rule with no cap, which leaves
+/// a new key to each side's own profile, and `kept`, the rule's word of a
+/// side it places alone.
+fn pair_under_sessions(kept: RulePlaced) -> PolicySpec {
+    let mut document = pair_presets();
+    let manual = stock("manual");
+    document.view.headers.clone_from(&manual.view.headers);
+    let mut rule = manual.bindings[0].sessions.clone().expect("the stock rule");
+    (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
+    rule.rule_placed = kept;
+    document.bindings[0].sessions = Some(rule);
+    document
+}
+
+/// A pair of a pinned key that takes a ticket renews no pin: its key's
+/// entry of each side stands in the session table as its last pair left
+/// it, under either word of the rule. The step answers inside the pair's
+/// decision, where the decision is handed its prefills' column, ahead of
+/// the read that follows a pin. At its turn the pair follows its pins, and
+/// that read renews them.
+#[tokio::test]
+async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let engine = kept(InProcess::new(pair_sized(pair_under_sessions(rule_placed))));
+        let sides = Sides::two();
+        let talks = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let place =
+            |priority: i32, headers: &dyn HeaderRead, ticket: Option<Ticket>, first: u32| {
+                let tokens = prompt(first);
+                let entry = Entry(&tokens);
+                let lists = sides.lists();
+                let placed = engine.place(&pairing(priority, ticket, lists, &entry, headers));
+                placed.map(Placement::kept)
+            };
+        // How long ago a decision last read the key on each side, as of
+        // one instant behind every decision of this case: a later read
+        // shortens it.
+        let from = engine
+            .clock
+            .micros(Instant::now() + Duration::from_secs(60));
+        let idle = || {
+            [Phase::Prefill, Phase::Decode].map(|phase| {
+                let key = RequestFacts {
+                    model: MODEL,
+                    phase,
+                    session_key: Identity::plain("talk-1"),
+                    ..RequestFacts::default()
+                };
+                let document = engine.in_force();
+                let sessions = document.spec.engine().sessions();
+                let told = sessions.told_at(key.session(), from);
+                told.expect("the side's pin").1
+            })
+        };
+
+        // The key's first pair is its profiles', and its dispatches make
+        // the pins. Two held pairs of no key then fill the prefills' load
+        // limit.
+        let mut first = place(0, &talks, None, 0).expect("a placement");
+        first.sent(Side::Prefill);
+        first.sent(Side::Decode);
+        let made = idle();
+        let booked = [1_000_000, 2_000_000].map(|other| place(-100, &(), None, other));
+        assert_eq!(held(engine).1, 2, "{rule_placed:?}: {booked:?}");
+        thread::sleep(Duration::from_millis(2));
+
+        let waits = place(-100, &talks, None, 0).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("{rule_placed:?}: the prefills' load limit is full: {waits:?}");
+        };
+        assert_eq!(counted(engine, AdmissionResult::Held), 1);
+        assert_eq!(idle(), made, "{rule_placed:?}: no pin is renewed");
+
+        drop(booked);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let turned = place(-100, &talks, Some(ticket), 0).expect("its turn came");
+        assert!(Arc::ptr_eq(&turned.worker, &first.worker), "the pin");
+        let renewed = idle();
+        assert!(
+            renewed[0] < made[0] && renewed[1] < made[1],
+            "{rule_placed:?}: followed and renewed: {renewed:?} of {made:?}"
+        );
+    }
+}
+
+/// A pair that its step answers inside its decision counts no word of a
+/// side's shadow, a ticket's as a refusal's: no profile made its decision.
+/// The thread's scratch may still say that the pair before ran under a
+/// binding that names a side's shadow, and the shadows' own first test
+/// turns such a decision away. A pair that passes its step is decided as
+/// ever, and its prefill's shadow is counted once.
+///
+/// The admission holds one ticket. Three held pairs of prompts nobody
+/// holds fill the prefills' load limit, the fourth takes the ticket, and
+/// the fifth is refused. What a booking moved in on the prefills, its end
+/// moves out.
+#[test]
+fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
+    let mut document = keyed_by_block(pair_presets());
+    let shadow = stock("round_robin").profiles.into_values().next();
+    let shadow = shadow.expect("the preset's profile");
+    document.profiles.insert("prefill-next".to_owned(), shadow);
+    let named = BTreeMap::from([("prefill".to_owned(), "prefill-next".to_owned())]);
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(named));
+    let engine = hosted(&holding(document, 1, pair_load_limits(), 1));
+    let sides = Sides::two();
+    let place = |first: u32| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&pairing(-100, None, sides.lists(), &entry, &()));
+        placed.map(Placement::kept)
+    };
+    // What the engine counted of the shadows, every kind together.
+    let said = || {
+        let mut said = 0;
+        let _ = engine.shadow_counts(|count| said += count.count);
+        said
+    };
+    let whole = f64::from(PROMPT);
+
+    let passed = [0, 1_000_000, 2_000_000].map(place);
+    assert!(passed.iter().all(Result::is_ok), "{passed:?}");
+    assert_eq!(said(), 3, "one word a pair that its profiles decided");
+    let waits = place(3_000_000).map(|_| ());
+    assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");
+    let refused = place(4_000_000).map(|_| ());
+    assert!(
+        matches!(
+            refused,
+            Err(Unplaced::Shed {
+                reason: ShedReason::FlowLimit,
+                emptied_by: ADMISSION,
+                ..
+            })
+        ),
+        "the admission holds one ticket: {refused:?}"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    assert_eq!(said(), 3, "neither is a profile's decision");
+    assert_eq!(held(engine), (vec![3.0 * whole, 3.0 * whole], 3));
+    drop(passed);
+    assert_eq!(
+        held(engine),
+        (vec![0.0, 3.0 * whole], 0),
+        "the prefills' sum at zero, and no word takes a counted decode back"
+    );
+}
+
+/// The admission of a pair's caller that admits no prefill.
+#[derive(Debug)]
+struct Shut;
+
+impl PairAdmission for Shut {
+    fn has_capacity(&self, _: usize) -> bool {
+        false
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
+/// A pair that books its part and whose decision unwinds or places it
+/// nowhere leaves no part on either side's load limit. The step is taken
+/// inside the decision, and its booking stands outside it: the booking
+/// ends where the panic passes it, and where the decision picks nobody.
+/// Each of these pairs is counted once, and none is held behind a part
+/// that another left: the prefills' ceiling is three such parts, and each
+/// form runs six in a row.
+#[test]
+fn a_pairs_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let sides = Sides::two();
+    let engine = panicking(holding(pair_presets(), 1, pair_load_limits(), 8));
+    for _ in 0..6 {
+        let placed = engine.place(&pairing(-100, None, sides.lists(), &entry, &()));
+        let faulted = placed.map(|_| ());
+        assert!(faulted.is_err(), "its picker panics: {faulted:?}");
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six panics");
+
+    // Its caller admits no prefill: the pair's profiles place it nowhere.
+    let engine = kept(InProcess::new(pair_sized(pair_presets())));
+    for _ in 0..6 {
+        let lists = PairLists {
+            admission: &Shut,
+            ..sides.lists()
+        };
+        let placed = engine.place(&pairing(-100, None, lists, &entry, &()));
+        let nowhere = placed.map(|_| ());
+        assert!(nowhere.is_err(), "no prefill is admitted: {nowhere:?}");
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six empty picks");
 }

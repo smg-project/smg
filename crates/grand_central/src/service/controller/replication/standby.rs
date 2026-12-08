@@ -37,7 +37,7 @@ use super::{
         policy::generations::Generations,
         principal::ENTRY,
         service::Shared,
-        worker_wire::{self, Refused},
+        workers::worker_wire::{self, Refused},
     },
     election::{ElectionObservation, Leader},
     BEAT,
@@ -418,7 +418,7 @@ impl Lag {
     /// ([`LagWriter::forget`]). `None` before any such frame.
     ///
     /// The seed of this replica's probes reads it at a take
-    /// ([`Prober`](super::super::worker_objects::Prober)). That take's own forget
+    /// ([`Prober`](super::super::workers::worker_objects::Prober)). That take's own forget
     /// runs in the standby's task, ahead of the seed or behind it. So the
     /// forget keeps the instant it takes, and the seed reads it in either
     /// order.

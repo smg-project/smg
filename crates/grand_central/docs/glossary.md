@@ -70,12 +70,13 @@ Every word here is one the crate's own pages use.
 
 ## In the gateway
 
-[Run Grand Central inside the gateway](run-in-the-gateway.md) has the gateway's three flags.
+[Run Grand Central inside the gateway](run-in-the-gateway.md) has the gateway's four flags.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no file. |
 
 ## As a service
 
@@ -152,7 +153,7 @@ Every word here is one the crate's own pages use.
 | sessions rule | A binding's `sessions` block: it pins a key to a worker, and a later request of the key follows that pin where it can. | |
 | session | A routing key within one model and one phase. | `Session`, a call of the service: it carries a gateway's hello, then its dispatch, completion, release and veto frames. |
 | pin | The sessions rule's record of the worker a key goes to; a key keeps two pins at most. | |
-| cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | A hold's `queue_size`, and that of an entry of `bands`: the tickets that may wait at once, which the pages call a cap too. |
+| cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | A scheduler's `size`, and a queue's: the tickets that may wait at once, which the pages call a cap too. |
 | `recovery` | The sessions rule's setting for which pin leads once both of a key's pins are usable again: `original`, the default, or `latest`. | |
 | `rule_placed` | For a request that the sessions rule placed by itself: `told`, the default, reports it to the profile's stages like any request, and `untold` leaves out its issue and dispatch. | |
 | `manual` | The picker that picks the worker the binding's sessions rule assigns or pins. | The preset `manual`, which places a new routing key at random and then keeps it there. |
@@ -178,17 +179,17 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
-| hold | A queue in which low-priority requests wait while workers are busy. | |
-| held band | A priority band that an admission may hold; by default, the bands below 0. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
-| `bands` | A list in an admission: each entry sets a longest wait and a cap of its own for a range of the held bands. | |
+| hold | An admission's `scheduler`: the queues in which low-priority requests wait while workers are busy. | The gateway's priority scheduler, which is the gateway's own queue by class. |
+| held band | A priority band that a queue of the scheduler takes. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
+| `queues` | The list of an admission's `scheduler`. A queue gives a range of bands its longest wait and its cap, and may reserve a share of every load limit. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
 | load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
 | `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of an admission or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which an admission also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
+| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
 | `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
 | `share` | The part of a load limit's room and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 

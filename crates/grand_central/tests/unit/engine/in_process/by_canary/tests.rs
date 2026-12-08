@@ -49,6 +49,8 @@ use crate::{
     Draw,
 };
 
+mod own_rows;
+
 /// The place of the binding's own profile among the document's, which
 /// orders its profiles by name.
 const LIVE: u16 = 0;
@@ -609,10 +611,11 @@ fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
     assert_eq!(row.map(|(_, _, needs)| *needs), Some(all));
 }
 
-/// What this build does not decide is refused by the canary's own path:
-/// a canary whose profile would be named affinity rows of its own, under
-/// every host, and one that reads a hash ring by a place of its own under
-/// a lender with a maker of its own.
+/// What this build does not decide is refused by the canary's own path: a
+/// canary profile that reads a hash ring by a place of its own under a
+/// lender with a maker of its own. A canary profile that is named affinity
+/// rows behind a binding's own profile that reads none is taken, and so is
+/// one that reads less than its binding's profile.
 ///
 /// A canary profile reads a hash ring by a place of its own behind an own
 /// profile that reads none, behind one that reads the ring by another form,
@@ -650,13 +653,11 @@ fn a_canary_its_profile_cannot_decide_for_is_refused_by_its_path() {
     let stock = StageRegistry::builtin();
     let refused = |live: &str, canary: &str| refused_in(&stock, live, canary, None);
     let path = || "bindings[0].canary.profile".to_owned();
-    assert_eq!(
-        refused("least_load", "cache_aware"),
-        Some((
-            path(),
-            "a canary profile that reads affinity rows of its own"
-        ))
-    );
+    // A canary profile that reads affinity rows behind a binding's own
+    // profile that reads none is taken: the place's holders are its own.
+    assert_eq!(refused("least_load", "cache_aware"), None);
+    assert_eq!(refused("round_robin", "cache_aware"), None);
+    assert_eq!(refused("random", "cache_aware"), None);
     // A canary that reads less than its binding's profile decides: no
     // affinity column, no ring.
     assert_eq!(refused("cache_aware", "least_load"), None);
@@ -1199,9 +1200,12 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
     let as_it_is = |_: &mut ProfileSpec| {};
     let shows = |profile: &mut ProfileSpec| profile.filter.push("shown".into());
     let reads = |profile: &mut ProfileSpec| profile.filter.push("shown-column".into());
+    // Each refusal here is of a canary profile that would read the column
+    // another way than the binding's own profile: none of them is named
+    // rows behind a profile that reads none, the one shape taken.
     let own_rows = Some((
         "bindings[0].canary.profile".to_owned(),
-        "a canary profile that reads affinity rows of its own",
+        "a canary profile that reads affinity rows another way than its binding's profile",
     ));
     // Neither profile is named a row. The canary's reads no column, or the
     // column whole with no warming row to rule.
@@ -1368,7 +1372,7 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
         for (of, what) in [
             (
                 "cache_aware",
-                "a canary profile that reads affinity rows of its own",
+                "a canary profile that reads affinity rows of its own on a pair's side",
             ),
             (
                 "consistent_hashing",
@@ -1415,7 +1419,7 @@ fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profil
     let own_rows = |at: usize| {
         Some((
             format!("bindings[{at}].canary.profile"),
-            "a canary profile that reads affinity rows of its own",
+            "a canary profile that reads affinity rows of its own in a document that matches by a fact of the request",
         ))
     };
     assert_eq!(answer(document_by_size(5), false), own_rows(0));

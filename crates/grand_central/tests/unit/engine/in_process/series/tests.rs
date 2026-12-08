@@ -40,11 +40,11 @@ fn engine(admitting: bool) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     if admitting {
         let written = json!({
-            "enabled": true,
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
-            "queue_timeout_ms": 1000,
-            "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 },
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            },
         });
         let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
         document.admissions.insert("batch".to_owned(), admission);
@@ -63,21 +63,23 @@ fn engine(admitting: bool) -> &'static InProcess {
 /// `mode`, holding every band under zero by one load limit, one send a worker,
 /// and at most eight tickets.
 fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
-    banded_under(number, mode, json!([]))
+    let every = json!([{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }]);
+    banded_under(number, mode, every)
 }
 
-/// [`admitted_under`], with the entries `bands` under the admission's
-/// `bands`.
-fn banded_under(number: u64, mode: &str, bands: Value) -> AppliedSpec {
+/// [`admitted_under`], with the queues `queues` under the admission's
+/// scheduler: together they hold every band under zero, and at most eight
+/// tickets.
+fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
-        "enabled": true,
-        "mode": mode,
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
-        "bands": bands,
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "scheduler": {
+            "mode": mode,
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 8,
+            "queues": queues,
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
     document.generation = number;
@@ -308,7 +310,7 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     drop(placed);
 }
 
-/// An entry of `bands` that states a threshold ages its band, from the
+/// A queue that states a threshold ages its band, from the
 /// document to the page. A ticket of that band that waited the threshold
 /// is starved: where room opens for one, it takes its turn ahead of a
 /// higher band's ticket. Once its request is placed with it, the page
@@ -316,11 +318,19 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
 /// shows that end for each band it holds: two bands under six ends.
 #[tokio::test]
 async fn a_page_shows_a_starved_tickets_turn_as_aged() {
-    let entry = json!({
-        "priority": { "min": -100, "max": -100 },
-        "starvation_threshold_ms": 1,
-    });
-    let ageing = banded_under(1, "enforce", json!([entry]));
+    // The queue of band -100 ages. The two beside it hold the other bands
+    // under zero, and neither ages.
+    let queues = json!([
+        { "priority": { "max": -101 }, "size": 8, "timeout_ms": 1000 },
+        {
+            "priority": { "min": -100, "max": -100 },
+            "size": 8,
+            "timeout_ms": 1000,
+            "starvation_threshold_ms": 1,
+        },
+        { "priority": { "min": -99, "max": -1 }, "size": 8, "timeout_ms": 1000 },
+    ]);
+    let ageing = banded_under(1, "enforce", queues);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(ageing)));
     // Two workers of one send each: the load limit's ceiling is two.
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();

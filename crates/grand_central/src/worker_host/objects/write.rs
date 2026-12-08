@@ -13,15 +13,18 @@
 //! The store is told first, and the registry is written behind its yes.
 //! The store's write files the member, and a lease is filed on a member
 //! alone, the moment a decision picks the worker off the registry. A
-//! removal's object leaves the registry behind the store's word too, as
-//! the old object of a key's next life does. A build cannot fail, so the
-//! store is never told a change whose object was not built.
+//! removal's object leaves the registry behind the store's word too. So
+//! does the old object of a key's next life: the registry's write lays the
+//! next life's object in its place. A build cannot fail, so the store is
+//! never told a change whose object was not built.
 //!
 //! So an object that leaves outlives its row for a moment, which the
 //! holder counts ([`Objects::leaving`]). The moment lasts until the
 //! registry's removal makes a ready worker not ready, which it does under
 //! the worker's own lock and ahead of taking the object out. A status call
-//! can hold that lock. The object counts each lease that stands on it
+//! can hold that lock. For a key's next life the moment lasts until the
+//! registry's replacement, which hands the old object's running state to
+//! the one laid in its place. The object counts each lease that stands on it
 //! until that lease ends, so a rule that places by the fewest requests
 //! reads them on it. A decision under a world that lists the worker takes
 //! it under that world's vetoes and is filed as any member's is. Its lease
@@ -46,21 +49,30 @@
 //! worker's models sets one in a gateway. Any other change that sets one
 //! writes the table at the row's next patch.
 //!
-//! An object laid in a standing one's place keeps that object's KV
+//! A row changed in place lays an object that keeps the standing one's KV
 //! transfer engine state ([`Objects::build_in_place`]). A key's next life
-//! starts from its own registration.
+//! is built from its own registration, with cells of its own. It is laid
+//! in its old life's place all the same, with that object's running state
+//! ([`OldLife::HandsOn`]): the requests that still run on the address
+//! count on it, and its breaker stands.
 //!
 //! A status is the object's word ([`mod@super::status`]). A row changed in
 //! place keeps the status its table holds, and the holder tells the store
 //! the status of the object laid in the standing one's place. A key's next
 //! life starts in the status the rule hands on from the object that stood,
-//! and its object is built in it.
+//! and its object is built in it. The object it is laid in the place of
+//! hands it its own status and its probe counts with the running state.
+//! So a next life that starts pending is admitted anew in the registry's
+//! own write, under the lock of its replacement: its probes are counted
+//! anew, and it reads pending unless a drain marks it
+//! ([`OldLife::HandsOnAnew`]). The holder lays the rule's status on the
+//! next life once more behind the replacement, as the store's word.
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
 use smg_worker::registry::{Generation, WorkerId as ObjectId};
 
-use super::{leave_whole, Objects};
+use super::{leave_whole, Objects, OldLife};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Registrant, WorkerFacts, WorkerPatch, WorkerRow},
@@ -74,9 +86,10 @@ impl<G: Generation> Objects<G> {
     /// it: another writer moved the row under the call.
     ///
     /// A row changed in place gets a new object in the standing one's
-    /// place, under its id in the registry and with its running state. A
-    /// key's next life registers its object under a new id, and the old
-    /// life's object is dropped first.
+    /// place, under its id in the registry and with its running state. So
+    /// does a key's next life, whose row takes a new id: the requests that
+    /// still run on the address count on its object, and its breaker
+    /// stands.
     ///
     /// One of a host's write calls ([`Objects`]): its caller asks its term
     /// itself, so the call hands the store no term.
@@ -274,15 +287,21 @@ impl<G: Generation> Objects<G> {
             self.build(row)
         };
         // A key's next life takes its old life's row out with the store's
-        // write, and the put ends that life's object: the write is counted
-        // from the one to the other ([`Self::leaving`]).
+        // write, and the put lays its object in the place of that life's,
+        // with its running state: the write is counted from the one to the
+        // other ([`Self::leaving`]).
         let next_life = matches!(change, MembershipChange::Replaced { .. });
+        let old = if next_life {
+            OldLife::HandsOn
+        } else {
+            OldLife::Ends
+        };
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term);
         if told {
-            self.put(row, built);
+            self.put(row, built, old);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);
@@ -290,11 +309,18 @@ impl<G: Generation> Objects<G> {
         if !told {
             return None;
         }
-        // The object's status leads. One laid in another's place took the
-        // standing object's there, and the table is told it. A new object
-        // is built in the status its row starts in.
+        // The object's status leads. One laid in the place of its row's own
+        // took the standing object's there, and the table is told it. A new
+        // object is built in the status its row starts in. A key's next
+        // life took the standing object's status with the running state,
+        // or reads pending by the registry's own write where it starts
+        // pending. The status the rule handed on, which the table holds,
+        // is laid on it once more: a probe's outcome can have moved the
+        // standing object between the store's write and the registry's.
         if in_place {
             self.tell_row(store, row.id, row.revision, term);
+        } else if next_life {
+            self.copy_status(store, row.id);
         }
         Some(change)
     }

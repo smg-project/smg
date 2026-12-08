@@ -274,9 +274,10 @@ impl Checked {
             session_key,
             rare,
             no_ticket: !holds,
-            // Kept as the frame states it, whatever the frame's phase: the
-            // decision of a frame over one list reads it, under a spec
-            // whose binding names a target source, and no other does.
+            // Kept as the frame states it, whatever the frame's phase: a
+            // frame's decision reads it under a spec whose binding names a
+            // target source, over one list, a pair's two or an encode
+            // request's three.
             named: request.named_worker,
             demands,
             // Kept as the frame states it, whatever the frame's phase: the
@@ -603,6 +604,23 @@ impl Checked {
         self.constraints.subset_hint
     }
 
+    /// The media the frame's request holds, in the engine's form: each
+    /// count at the record's width, and none for a frame that states no
+    /// media. A frame that names its worker reads it for the encode
+    /// pass's own test of its items, ahead of its decision.
+    #[inline]
+    pub(crate) fn media(&self) -> MediaCounts {
+        let stated = self.facts.media.as_ref();
+        stated
+            .map(|media| MediaCounts {
+                images: narrowed(media.images),
+                audio: narrowed(media.audio),
+                video: narrowed(media.video),
+                bytes: media.bytes,
+            })
+            .unwrap_or_default()
+    }
+
     /// The frame's facts in the engine's form: every fact the frame
     /// carries, its block hashes as deep as `depth` and its budget as
     /// `budget_micros`, what is left of it at the decision. The request
@@ -623,16 +641,7 @@ impl Checked {
         budget_micros: u32,
     ) -> RequestFacts<'a> {
         let facts = &self.facts;
-        let media = facts
-            .media
-            .as_ref()
-            .map(|media| MediaCounts {
-                images: narrowed(media.images),
-                audio: narrowed(media.audio),
-                video: narrowed(media.video),
-                bytes: media.bytes,
-            })
-            .unwrap_or_default();
+        let media = self.media();
         RequestFacts {
             model: &facts.model,
             namespace_seed: facts.namespace_seed,
@@ -945,6 +954,11 @@ pub(crate) enum Decided {
         /// The ticket the decision minted ([`minted`]). Where the answer
         /// does not leave, that ticket is given up.
         minted: Option<u64>,
+        /// The amount that a rate limit under `count-only` had no room
+        /// for at the request's charge, as its decider took it behind the
+        /// decision: the request went on. None where no such limit
+        /// lacked.
+        would_refuse: Option<LimitAmount>,
     },
     /// An answer that carries no list: a `Busy`.
     Frame(proto::DecideAnswer),
@@ -969,15 +983,25 @@ pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
 /// carries two leases of one id, the prefill side's first, or the prefill
 /// side's alone where its decode side was not issued. An encode request's
 /// pick carries where its items go beside the decision (`encode`), and no
-/// lease for an encoder.
+/// lease for an encoder. It states the amount that a rate limit under
+/// `count-only` had no room for at the request's charge (`would_refuse`,
+/// `Decision.would_refuse`) beside a pick, a queue and a shed that no rate
+/// limit made, and none where no such limit lacked. A shed that a rate
+/// limit in `enforce` made states none: the engine tells no such amount
+/// there, and the shed names its own.
 pub(crate) fn decided(
     id: Vec<u8>,
     term: u64,
     decision: &Decision,
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
+    would_refuse: Option<LimitAmount>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
+    // An answer beside which no such limit lacked pays this one test.
+    if would_refuse.is_some() {
+        decision.would_refuse = limit_amount(would_refuse).into();
+    }
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -1064,8 +1088,9 @@ pub(crate) fn credit(term: u64, window: u32) -> proto::DecideAnswer {
     }
 }
 
-/// A decision as the wire carries it; its lease is its answer's to add
-/// ([`decided`]).
+/// A decision as the wire carries it. Its lease is its answer's to add,
+/// and so is the amount that a rate limit under `count-only` had no room
+/// for ([`decided`]): a decision's record keeps neither.
 pub(super) fn decision(decision: &Decision) -> proto::Decision {
     let outcome = match decision {
         Decision::Pick(pick) => Outcome::Pick(proto::Pick {
@@ -1087,6 +1112,7 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         leases: Vec::new(),
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
+        would_refuse: proto::LimitAmount::Unspecified.into(),
     }
 }
 
@@ -1111,8 +1137,10 @@ const fn shed_reason(reason: ShedReason) -> proto::ShedReason {
     }
 }
 
-/// The amount a shed names as the wire says it: a limit's shed names the
-/// first amount that had no room, and every other shed names none.
+/// An amount as the wire says it. A limit's shed names the first amount
+/// that had no room, and every other shed names none. An answer names the
+/// first that a rate limit under `count-only` had no room for, and none
+/// where no such limit lacked.
 const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
     match amount {
         None => proto::LimitAmount::Unspecified,
@@ -1126,7 +1154,7 @@ const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
 
 /// A redacted snapshot row, with its age at the take's clock.
 pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto::WorkerRow {
-    let mut told = super::worker_wire::row(row);
+    let mut told = super::workers::worker_wire::row(row);
     told.admitted_age_ms = super::replication::age_ms(now, row.admitted_at);
     told
 }

@@ -82,6 +82,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "follower")]
+use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
 use crate::{
@@ -144,10 +146,18 @@ enum Arm<D> {
     Link(Box<Linked<D>>),
 }
 
-/// A handle's link, and what a decode call over it keeps.
+/// A handle's link, what its answer stated beside the decision, and what
+/// a decode call over it keeps.
 #[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, by the number that the
+    /// link's answer stated for it (`Decision.would_refuse`). It is kept
+    /// as told, and read where the handle's holder asks
+    /// ([`DecisionGuard::would_refuse`]): an answer that states none pays
+    /// no reading of it. Zero where the answer stated none.
+    would_refuse: i32,
     /// The engine of the host that placed the request by the link's answer
     /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
     /// call's decode call. None for a handle its host asked by itself,
@@ -1265,8 +1275,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// no prefill is counted, or none opens the pair, the pair is decided
     /// as one that names no worker, and keeps its keys. Where every decode
     /// is over its thresholds and the binding steers such a pool, the
-    /// decode goes by load and its number is not read. An encode request's
-    /// frame is read for no number.
+    /// decode goes by load and its number is not read. An encode request
+    /// states its number by [`Self::asked_encode_naming`].
     ///
     /// The host's own rule for a worker is not asked there, and the
     /// controller's list need not stand in the order of the host's own. A
@@ -1329,6 +1339,61 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         now: Instant,
         budget: Duration,
     ) -> Result<Self, DecisionUnavailable> {
+        Self::asked_encode_naming(link, request, items, None, placed, now, budget).await
+    }
+
+    /// [`Self::asked_encode`] for an encode request that may name its
+    /// worker. `named` is what the target source of the request's binding
+    /// answered for it, as [`Self::asked_naming`] takes it. A request that
+    /// names none is asked as [`Self::asked_encode`] asks it.
+    ///
+    /// The frame states the one number for its pair
+    /// (`DecideRequest.named_worker`). The controller counts it as it
+    /// counts a pair's, over the pair's two lists as this gateway may take
+    /// them: no encoder takes a number. A request with no item, whose
+    /// decode is held to no images, is decided as a pair that names that
+    /// worker, where a side of its binding reads the number. For any other
+    /// the decision is held to the two workers the number reaches, or to
+    /// the prefill alone where the decode's side does not read it, and each
+    /// item's encoder is placed beside them. A number that reaches no
+    /// worker on a side sheds the request with no endpoint.
+    /// So does a held decision that finds no endpoint for its pair: the
+    /// request goes to the worker it names or to none. What that decision
+    /// answers for the request's encoders stands as it is, and so does a
+    /// gap it names over the lists whole.
+    ///
+    /// Where the decode's side alone reads the number, a request with an
+    /// item, or one whose decode is held to images, goes to the decode at
+    /// its number, behind the prefill its profile picks: its decision
+    /// counts the number among the decodes its encode pass admits. A
+    /// number that reaches none of them sheds the request so too, for the
+    /// decode's side. Under a binding that lists labels it goes on
+    /// counting those decodes, whatever their labels, and takes the one it
+    /// reaches only where that decode carries them. This process's one
+    /// call answers each the same way where its host states no rule of its
+    /// route
+    /// ([`InProcess::place`](crate::engine::InProcess::place)). A
+    /// controller older than this read places the request by the rest of
+    /// its document, and its session tells no difference: both speak one
+    /// protocol version.
+    ///
+    /// A shed for the worker the request names keeps the name
+    /// `target-worker` here, with no side, as a pair's does
+    /// ([`Self::asked_naming`]): the answer's message has no field for the
+    /// side of a pair.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::asked_encode`].
+    pub async fn asked_encode_naming(
+        link: &Link,
+        request: &Request<'_>,
+        items: EncodeItems<'_>,
+        named: Option<Option<u32>>,
+        placed: &mut EncodePlaced,
+        now: Instant,
+        budget: Duration,
+    ) -> Result<Self, DecisionUnavailable> {
         placed.clear();
         Self::sendable(link, request)?;
         if request.facts.phase != Phase::Prefill {
@@ -1336,7 +1401,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 "facts.phase",
             )));
         }
-        let (mut asked, left_out) = wire::encode_request(request, items);
+        let (mut asked, left_out) = wire::encode_request(request, items, named);
         asked.decode_later = link.states_later(request.constraints.decode_later);
         let beside = |told: Option<&proto::EncodePlaced>, decision: &Decision| {
             wire::placed(told, decision, &items, placed)
@@ -1553,6 +1618,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Ok((decided, later)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
+                    would_refuse: told.would_refuse,
                     host: None,
                     out: false,
                 })),
@@ -1566,6 +1632,21 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, as the answer over the
+    /// handle's link stated it beside its decision
+    /// (`Decision.would_refuse`): the limit refused nothing, and the
+    /// request went on. None where the answer stated none or an amount
+    /// that this build does not know, and for a handle of the host's own
+    /// engine: that engine writes the word in the cell its request lends
+    /// ([`PlaceRequest::would_refuse_kept`](crate::engine::PlaceRequest::would_refuse_kept)).
+    pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
+        match &self.arm {
+            Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
         }
     }
 

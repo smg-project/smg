@@ -101,9 +101,12 @@ enum ShedReason {
 }
 
 // What a budget of a rate limit counts. A limit tests its amounts in this
-// order, and its shed names the first that had no room (`Shed.amount`).
+// order, and its shed names the first that had no room (`Shed.amount`). A
+// limit under `count-only` sheds nothing: its request's answer names that
+// amount (`Decision.would_refuse`).
 enum LimitAmount {
-  // No limit refused the request, or the sender predates the field.
+  // No limit refused the request or lacked room for it, or the sender
+  // predates the field.
   LIMIT_AMOUNT_UNSPECIFIED = 0;
   LIMIT_AMOUNT_REQUESTS = 1;         // requests_per_minute
   LIMIT_AMOUNT_TOKENS = 2;           // tokens_per_minute
@@ -648,6 +651,16 @@ message Decision {
     Queue queue = 4;
   }
   Trace trace = 5;
+  // The amount that a rate limit under `count-only` had no room for: the
+  // limit refused nothing, and the request was decided as this answer says.
+  // Where more than one such limit lacked, the first amount in the order of
+  // `LimitAmount`. A controller states it on its answer to a gateway's ask:
+  // a pick, a queue, or a shed that no rate limit made. Unspecified where no
+  // such limit lacked, on a shed that a rate limit in `enforce` made (its
+  // `Shed.amount` names that amount), from a sender that predates the field,
+  // and in the lifecycle's decisions. A reader takes a value it does not
+  // know as none.
+  LimitAmount would_refuse = 6;
 }
 
 // --- The lifecycle, for Observe and the decision log ------------------------

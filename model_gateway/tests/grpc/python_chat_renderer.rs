@@ -23,7 +23,7 @@ use axum::{
 };
 use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
-use smg::config::{ParserChoice, RouterConfigBuilder};
+use smg::config::RouterConfigBuilder;
 use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto::GenerateRequest;
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use tokio::{process::Command, time::timeout};
@@ -83,7 +83,6 @@ fn gateway_config(source: Option<&Path>) -> RouterConfigBuilder {
     grpc_router_config()
         .regular_mode(vec![])
         .round_robin_policy()
-        .parser(ParserChoice::Symphony)
         .maybe_tool_call_parser(Some("qwen3_tagged"))
         .debug_headers(true)
         .trust_remote_code(source.is_some())
@@ -133,13 +132,7 @@ async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCod
         .unwrap()
         .unwrap();
     let status = response.status();
-    if path == CHAT && status.is_success() {
-        let parser = response
-            .headers()
-            .get("x-smg-parser")
-            .expect("response parser");
-        assert_eq!(parser, "symphony");
-    }
+    assert!(!response.headers().contains_key("x-smg-parser"));
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }

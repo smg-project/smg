@@ -179,6 +179,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 
 - `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
+  Ahead of that watch it answers a request for which that list holds no worker.
 
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names.
   The side gets no lease.
@@ -256,18 +257,20 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
 
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`.
-  It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways.
-  An empty list asks for every slice, and is refused the same way.
+- It serves every slice: the workers, their health, their loads, the sessions a call asks, the leases, the spec, the plugins, the cache index's summary and the gateways.
+
+- An empty list asks for every slice.
+  The sessions slice is then told by the keys the call states, and no session row where it states none.
 
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 
 - It refuses identifiers in clear as `UNIMPLEMENTED`.
 
-- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked.
+- It refuses the sessions slice named with no session key as `INVALID_ARGUMENT`, and session keys stated beside other slices' names.
   It refuses a list over 128 keys, and a key of 0.
 
 - It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec.
+  An empty list asks the spec slice, so it is refused there too.
   These checks run in the order of these points, and the first refusal answers.
 
 - The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table.
@@ -302,6 +305,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The count is whole whatever a file holds, and sets no `truncated`.
   A decision that meets a hold waits for it.
   A stream can also wait for the slice at its open, and at its first request under a new term.
+
+- The plugins slice of `GetSnapshot` tells each plugin the replica's catalog was handed, in the order of the hand-over, under the cap and 128 KiB.
+  It tells every plugin whatever models are asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A gRPC plugin's digest is empty and its traps are 0.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- A call that asks the plugins takes no lock, and no decision waits for it.
+  Each replica tells its own plugins, a standby too, with the counts of the decisions it made itself.
 
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`.
   With models named it sums their indexes alone, each row under its first model.
@@ -492,7 +507,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
 
-- A session that a newer one replaced releases nothing more by the word: it asks ahead of each release, so it ends no lease that the newer one sent.
+- At that word the controller first drops each ticket that it holds of that gateway, so the room that a release frees goes to a request that waits.
+
+- A session that a newer one replaced drops no ticket and releases nothing more by the word.
+  It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.
 
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
@@ -607,9 +625,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
-- A link that holds no such lease and no pin sends no page, and its `Hello` says that it states all it holds (`resume`).
-  Its controller then releases each dispatched side it still holds of that gateway, as expired.
+- A link that holds no such lease and no pin sends no page.
+  Where no request of its host waits on a ticket either, its `Hello` says that it states all it holds (`resume`).
   No `Hello` to a replica without protocol 3 says so.
+
+- At that word its controller drops each ticket that it holds of that gateway, as `client`, and releases each dispatched side, as expired.
+
+- A link that holds a ticket says no word: said over a held request, the word would cost that request its place.
+  It holds a ticket from the read of the answer that names it.
 
 - A link that holds more than 65,536 sides lists none, and no pin.
   Its `Hello` does not say that it states all it holds, so its controller releases nothing.
@@ -1063,6 +1086,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   The table hears it once, as a lease's dispatch, whatever spec is in force then.
 
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
+
+- Where an admission with a load limit is on and no stage of the spec reads a tally, sends are counted for those load limits alone.
+  The place one pick decides then owes its send only over a list that shares a worker with a load limit's pool.
+
+- A worker that enters such a pool is read without the sends placed on it earlier.
+  The load limit reads it low by each until its request ends or a later load report covers the send.
+  A stage that a later spec brings reads its tally without those sends too.
 
 - A pair whose request states a later decode holds its lease under either spec.
   A tally that a later spec brings does not count a decision with no lease and no send owed.

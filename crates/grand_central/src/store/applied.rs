@@ -258,7 +258,8 @@ impl Applied {
     /// page, less the two of the spec ([`InProcess::render_admissions`]):
     /// a controller's recorder writes those two names, of the spec its
     /// source keeps. They are the families of the admissions that are on
-    /// in the document in force, whichever document this value holds.
+    /// in the document in force, whichever document this value holds, and
+    /// the sheds the engine answered.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),

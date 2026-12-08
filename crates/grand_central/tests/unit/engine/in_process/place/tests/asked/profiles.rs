@@ -381,3 +381,110 @@ async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules
         }
     }
 }
+
+/// A host's engine whose document states a pair by two bindings told apart
+/// by a prompt's size and picks a pair's decode behind its prefill. Its
+/// host keys a request by the request's own binding and hands the engine
+/// the profile a request names. `ring` is the plain hash ring and `turns`
+/// the rotation. A prompt of eight token ids or more pairs under the first
+/// binding, which names the ring's target source, runs `own` on both sides
+/// and lets a request name its profile. Every other request pairs under
+/// the second, which is locked and whose key names no target source.
+fn named_by_size(own: &str) -> InProcess {
+    let ring = "consistent_hashing";
+    let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.profiles.clear();
+    for (name, preset) in [("ring", ring), ("turns", "round_robin")] {
+        let mut stock = PolicySpec::preset(preset).expect("a built-in preset");
+        let profile = stock.profiles.remove(preset).expect("the preset's profile");
+        document.profiles.insert(name.to_owned(), profile);
+    }
+    let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
+    document.bindings[0].profiles = sides.into();
+    let mut rest = document.bindings[0].clone();
+    let key = rest.routing_key.as_mut().expect("the ring's key");
+    key.sources.retain(|source| !source.target);
+    let first = &mut document.bindings[0];
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    first.profile_override = Override::Allowed;
+    document.bindings.push(rest);
+    let catalog = StageRegistry::builtin()
+        .keying_by_binding()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    InProcess::new(applied.expect("the document validates"))
+}
+
+/// A pair that names its profile states its later decode by the document
+/// that decides it: the one its host holds for the name, as its controller
+/// decides the frame under the one it holds for that name. Under a binding
+/// whose own profile takes turns, a pair that names the plain hash ring
+/// names its decode: its frame states the number and no later decode,
+/// though neither side of the binding's own profile reads the number. Under
+/// a binding whose own profile is that ring, a pair that names the rotation
+/// names no worker, and its frame keeps its later decode. A frame that
+/// names no profile, or its binding's own, goes by the binding's own
+/// profile each way.
+///
+/// A session of protocol 2 reads no name: the frame states none, and goes
+/// by the binding's own profile, which decides it at its controller.
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_names_its_profile_states_its_later_decode_by_that_profile() {
+    let headers = [(target::TARGET, "1")];
+    let tokens = [7_u32; 8];
+    let mut asks = 0_u8;
+    let mut said = Vec::new();
+    for (own, other) in [("turns", "ring"), ("ring", "turns")] {
+        // A window of three: no ask of the case is answered.
+        let mut peer = Peer::speaking(3, 3);
+        peer.read_hello().await;
+        let pair = PairHost::of(named_by_size(own), 2, 0, &peer).paired_with_all();
+        for name in [other, "", own] {
+            // Each ask under an id of its own: an earlier one's stays taken.
+            asks += 1;
+            let id = char::from(asks).to_string();
+            let request = PlaceRequest {
+                request_id: Some(&id),
+                headers: &headers,
+                prompt: Prompt {
+                    tokens: Some(&tokens[..]),
+                    ..Prompt::NONE
+                },
+                ..again(&pair)
+            };
+            let sent = frame_naming(&pair.host, &mut peer, &request, name.as_bytes());
+            assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+            said.push((own, name, sent.named_worker, sent.decode_later));
+        }
+    }
+    let number = Some(1);
+    let stated = [
+        ("turns", "ring", number, false),
+        ("turns", "", number, true),
+        ("turns", "turns", number, true),
+        ("ring", "turns", number, true),
+        ("ring", "", number, false),
+        ("ring", "ring", number, false),
+    ];
+    assert_eq!(said, stated, "own, named, the number, the later decode");
+
+    let mut old = Peer::speaking(1, 2);
+    old.read_hello().await;
+    let pair = PairHost::of(named_by_size("turns"), 2, 0, &old).paired_with_all();
+    let request = PlaceRequest {
+        headers: &headers,
+        prompt: Prompt {
+            tokens: Some(&tokens[..]),
+            ..Prompt::NONE
+        },
+        ..again(&pair)
+    };
+    let sent = frame_naming(&pair.host, &mut old, &request, b"ring");
+    assert!(sent.named_profile.is_empty(), "protocol 2 reads no name");
+    assert_eq!((sent.named_worker, sent.decode_later), (number, true));
+}

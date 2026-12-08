@@ -2,6 +2,10 @@
 //! `bands` that says `first-fit`, the earliest ticket of the order's first
 //! band that fits takes its turn where the first one does not. Nobody
 //! passes a starved ticket, and bands stay strict among themselves.
+//!
+//! Where an entry says an order other than `fifo`, each filing takes one
+//! look at its own part ([`File::fits_behind`]). A case that counts the
+//! looks of a turn sets the count to nothing behind its filings.
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
@@ -17,14 +21,23 @@ const LARGE: Part = Part {
 };
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second and reserves nothing.
+/// a second, reserves nothing and is `fifo`.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
+        queue_order: QueueOrder::Fifo,
         reserved_share: 0.0,
+    }
+}
+
+/// [`entry`] with the order `first-fit`.
+fn first_fit(bands: (i32, i32)) -> BandTerms {
+    BandTerms {
+        queue_order: QueueOrder::FirstFit,
+        ..entry(bands)
     }
 }
 
@@ -32,9 +45,15 @@ fn entry(bands: (i32, i32)) -> BandTerms {
 /// tokens at the most and holds 64 tickets. It lists an entry for each
 /// range of `entries`, with whether the entry's order is `first-fit`.
 fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
-    let listed = BandEntries::of(entries.iter().map(|(bands, _)| entry(*bands)));
+    let listed = entries.iter().map(|&(bands, chooses)| {
+        if chooses {
+            first_fit(bands)
+        } else {
+            entry(bands)
+        }
+    });
     let pool = Pool {
-        entries: listed.choosing(entries.iter().map(|(_, first_fit)| *first_fit)),
+        entries: BandEntries::of(listed),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -105,6 +124,7 @@ fn under_fifo_no_ticket_passes_the_first() {
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, small), None, "it waits behind the first");
@@ -124,6 +144,7 @@ fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
         .collect();
     let small = held(tickets.admit(&asked(-100, 33), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, small), None, "the 33rd is not read");
@@ -144,6 +165,7 @@ fn nobody_passes_a_starved_ticket() {
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, small), None, "the first one is starved");
@@ -167,6 +189,7 @@ fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
     let starved = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now + AGE));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
@@ -185,6 +208,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
     let lower = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, lower), None, "a lower band waits");
@@ -196,6 +220,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     let first = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
     let _large = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, small), None, "the first band is `fifo`");
@@ -215,6 +240,7 @@ fn a_pass_reads_the_band_where_the_order_stops() {
     let first = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, higher), Some(Wait::Now), "its band's turn");
@@ -233,8 +259,9 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
-    let small = held(tickets.admit_choosing(&asked(-100, 2), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "at its filing");
     assert_eq!(stands(&tickets, first), None);
     assert_eq!(spec.pool().looks.get(), 3, "its own, then the pass's two");
@@ -252,12 +279,14 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
 /// The pass behind a filing is the order's own. It passes no starved
 /// ticket, reaches no further, reads no band but the order's first, and
 /// runs on the room of the document in force alone. Each line states what
-/// became of the ticket filed, and the looks taken: its own comes first.
+/// became of the ticket filed, and the looks its filing took: its own comes
+/// first.
 #[test]
 fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     let now = Instant::now();
     let filed = |spec: &Spec, tickets: &Tickets, seed: u64, at: Instant| {
-        let id = held(tickets.admit_choosing(&asked(-100, seed), spec.pool(), spec, at));
+        spec.pool().looks.set(0);
+        let id = held(tickets.admit(&asked(-100, seed), spec.pool(), spec, at));
         (stands(tickets, id), spec.pool().looks.get())
     };
 
@@ -301,7 +330,7 @@ fn the_pass_behind_a_filing_takes_the_earliest_ticket_that_fits() {
     let earlier = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
     spec.pool().free.set(1);
-    let new = held(tickets.admit_choosing(&asked(-100, 3), spec.pool(), &spec, now));
+    let new = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
     assert_eq!(stands(&tickets, earlier), Some(Wait::Now), "the earliest");
     assert_eq!(stands(&tickets, new), None, "the room went");
     assert_eq!(stands(&tickets, first), None);
@@ -316,8 +345,9 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
     let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
-    let _new = held(tickets.admit_choosing(&large(-100, 3), spec.pool(), &spec, now));
+    let _new = held(tickets.admit(&large(-100, 3), spec.pool(), &spec, now));
     assert_eq!(stands(&tickets, small), None, "no pass ran");
     assert_eq!(spec.pool().looks.get(), 1);
 }
@@ -334,9 +364,8 @@ fn a_look_judges_a_part_under_its_bands_ceiling() {
         reserved_share: 0.5,
         ..entry((-10, -1))
     };
-    let listed = BandEntries::of([entry((-100, -100)), reserving]);
     let pool = Pool {
-        entries: listed.choosing([true, false]),
+        entries: BandEntries::of([first_fit((-100, -100)), reserving]),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -348,7 +377,8 @@ fn a_look_judges_a_part_under_its_bands_ceiling() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     spec.pool().booked.set(2);
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
-    let small = held(tickets.admit_choosing(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().looks.set(0);
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
     assert_eq!(stands(&tickets, small), None, "none under its ceiling");
     assert_eq!(spec.pool().looks.get(), 1, "its own look, and no pass");
 
@@ -367,8 +397,9 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
     let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
-    let stated = tickets.admit_choosing(&again(-100, small), spec.pool(), &spec, now);
+    let stated = tickets.admit(&again(-100, small), spec.pool(), &spec, now);
     assert!(matches!(stated, Admitted::Held { filed: false, .. }));
     assert_eq!(stands(&tickets, small), None, "it waits for its turn");
     assert_eq!(spec.pool().looks.get(), 0);
@@ -381,16 +412,18 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
 #[test]
 fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
-    let listed = || BandEntries::of([entry(low), entry(high)]);
     assert!(!BandEntries::NONE.chooses());
-    assert!(!listed().chooses());
-    assert!(!listed().choosing([false, false]).chooses());
+    let plain = BandEntries::of([entry(low), entry(high)]);
+    assert!(!plain.chooses() && !plain.walks());
 
-    let second = listed().choosing([false, true]);
+    let second = BandEntries::of([entry(low), first_fit(high)]);
     assert!(second.chooses());
-    assert_eq!(second.first_fit(-50), Some(500), "its entry's threshold");
-    assert_eq!(second.first_fit(-100), None, "its entry is `fifo`");
-    assert_eq!(second.first_fit(0), None, "no entry names it");
+    assert!(second.walks(), "its first tickets go by arrival");
+    assert!(!second.every_turn());
+    let threshold = 500;
+    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, threshold));
+    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, threshold));
+    assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
 }
 
 /// A look writes no sum, so its room may go to another request ahead of

@@ -151,6 +151,36 @@ async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
     (id, decodes, whole)
 }
 
+/// A decode call keeps its answer under an unproven list. Its pair was
+/// picked over that list, and its shed refuses no request. With no decode
+/// left in the list the call is shed for no endpoint under no stage's
+/// name, where a request of its own would be answered `Busy`.
+#[tokio::test]
+async fn a_decode_call_over_no_decode_is_shed_under_an_unproven_list_too() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+    // The election's report tells the store a take over no row, then the
+    // opening of its lead: the fleet registers behind both.
+    journaled.0.lead_taken();
+    journaled.0.lead_opened(Instant::now());
+    let mut bed = bed_over(journaled, Some(later_spec(1, &told)), true, (1, 8), []);
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    ready(store, objects, "d1", MODEL, Role::Decode, WireModes::NONE);
+    let (id, decodes, _) = held(&mut bed).await;
+    assert!(bed.store.list_unproven(bed.script.taken));
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    for decode in decodes {
+        let row = objects.read_row(decode).expect("the decode's row");
+        let removed = objects.remove(store, row.id, row.revision);
+        removed.expect("the store takes the removal");
+    }
+    let answer = bed.ask(call(3, id)).await;
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    assert_eq!(*outcome(&answer), none);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 0);
+    assert!(sheds(&bed.store).is_empty(), "the call refused no request");
+}
+
 /// Files one issued lease of [`GATEWAY`] on `target`, under `id`.
 fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
     let leases: &MemoryStore = store;
@@ -249,6 +279,29 @@ async fn a_decode_calls_frame_counts_the_decodes_its_wires_take_and_its_cut_hash
     assert_eq!(outcome(&answer), &shed);
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (2, 1));
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
+}
+
+/// A decode call's shed counts nothing among the refusals on the
+/// controller's page: its pair stands as it stood, its gateway keeps the
+/// decode first chosen, and no request is refused. A decode frame that
+/// names no lease and stands alone is a request of its own, so the same
+/// stage's shed of it counts.
+#[tokio::test]
+async fn a_decode_calls_shed_counts_no_refusal_and_a_lone_decode_frames_counts() {
+    let shed = declined(proto::ShedReason::NoEndpoints, "wires");
+    let (mut bed, _, _) = later_bed();
+    let (id, [chosen, _], _) = held(&mut bed).await;
+    let answer = bed.ask(constrained(call(1, id), 0b010, None)).await;
+    assert_eq!(outcome(&answer), &shed);
+    assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
+    assert!(sheds(&bed.store).is_empty(), "the call refused no request");
+    // The preset pairs no side: its decode frame stands alone.
+    let mut bed = leading([]);
+    let lone = phased(frame(1, 1), proto::Phase::Decode);
+    let answer = bed.ask(constrained(lone, 0b010, None)).await;
+    assert_eq!(outcome(&answer), &shed);
+    let row = r#"smg_policy_sheds_total{reason="no-endpoints",name="wires"} 1"#;
+    assert_eq!(sheds(&bed.store), [row]);
 }
 
 /// A decode call whose pick is no member of the store issues nothing:

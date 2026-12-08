@@ -46,7 +46,9 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
-use self::decision::{asked_of_its_admission, decide, decided_unfiled, left_to_its_pair, Entry};
+use self::decision::{
+    asked_of_its_admission, decide, decided_keeping, decided_unfiled, left_to_its_pair, Entry,
+};
 use super::{
     hold::Step,
     overlap,
@@ -71,7 +73,7 @@ use crate::engine::{
     },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
-    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
     TokenKey,
 };
 
@@ -89,6 +91,19 @@ mod tests;
 /// the decode of such a request is not asked again.
 pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
     !items.keys.is_empty() && demands != demands.beside_encoders()
+}
+
+/// The part of a request's hard demand that its pair's two sides are held
+/// to. A request with items (`items`) leaves its media's demands to its
+/// encoders ([`Demands::beside_encoders`]), and one with none holds its
+/// pair to all of them. The sides' cut and the places a decode's number
+/// counts read the one part ([`EncodeLists::meeting`]).
+fn pair_demands(stated: Demands, items: bool) -> Demands {
+    if items {
+        stated.beside_encoders()
+    } else {
+        stated
+    }
 }
 
 /// An encode request's three lists as their host lends them for one
@@ -459,10 +474,9 @@ impl EncodeLists<'_> {
             held: self.encoders_held,
             ..spent
         };
-        let mut sides = stated;
+        let sides = pair_demands(stated, items);
         if items {
             encode_cx.demands = stated.beside_pair();
-            sides = stated.beside_encoders();
         }
         let [prefill_kept, decode_kept] = kept;
         let kept = [prefill_kept, decode_kept];
@@ -696,6 +710,10 @@ impl EncodeLists<'_> {
             // document.
             let held;
             let lending;
+            // The decode side's part of the request's demand, where the
+            // request names its decode by a number on the labels' road:
+            // the number then counts the places its host lent that meet it.
+            let mut counting = None;
             let lent = if engine.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
                 // reads a named signal, or names an admission that is on.
@@ -709,13 +727,14 @@ impl EncodeLists<'_> {
                 // and the pair's decision inside it take it by the thread's
                 // word in the place of a lookup each. A request whose
                 // binding lists no label takes no road. One that names its
-                // decode by a number is declined by the engine's pass under
-                // the number's name, whatever its binding: its labels are
-                // not asked, and nothing is looked up for it here.
+                // decode by a number beside no places is declined by the
+                // engine's pass under the number's name, whatever its
+                // binding: its labels are not asked, and nothing is looked
+                // up for it here.
                 let mask;
                 if labelled
                     && prefill.asks_ahead(spec, facts.model, Phase::Prefill)
-                    && cx.target_worker.is_none()
+                    && (cx.target_worker.is_none() || decode_cx.places.is_some())
                 {
                     let mut stated = None;
                     mask = spec.engine().pair_labels_lent(facts, &mut stated);
@@ -734,7 +753,7 @@ impl EncodeLists<'_> {
                         Ok(None) => None,
                         Ok(Some(cut)) => {
                             let lists = (prefill_records, decode_records);
-                            let judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
+                            let mut judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
                             // A request with no item reads no encoder: a
                             // side its demand leaves nobody sheds it, as
                             // below. Neither list of the pair is empty on
@@ -746,6 +765,20 @@ impl EncodeLists<'_> {
                                 *into = shed(ShedReason::NoEndpoints, stage, seed, generation)
                                     .of_side(side);
                                 return;
+                            }
+                            // A number goes on counting the decodes its
+                            // host lent, whatever their labels, as a
+                            // labelled pair's does. The decode's side says
+                            // so ([`Constraints::counted`]), and the
+                            // places are stated to the decision's scratch
+                            // below, held to that side's part of the
+                            // request's demand. So a number that reaches a
+                            // decode the labels leave out, or goes past
+                            // the count, misses its worker.
+                            if cx.target_worker.is_some() {
+                                judged.0[1].counted = true;
+                                let sides = pair_demands(cx.demands, carries);
+                                counting = Some(sides.held_by(Role::Decode));
                             }
                             Some(judged)
                         }
@@ -783,7 +816,7 @@ impl EncodeLists<'_> {
             // A request that states none pays one test. A request of the
             // labels' road comes with its demand judged, among the workers
             // its labels left: its sides are a part of their lists where it
-            // states one, as any request's are ([`PairPools::part`]).
+            // states one, as any encode request's are ([`PairPools::part`]).
             let met;
             let mut unmet = None;
             let ([prefill_cx, decode_cx, encode_cx], part) = match held {
@@ -819,7 +852,17 @@ impl EncodeLists<'_> {
                             shed(ShedReason::NoEndpoints, stage, seed, generation).of_side(side);
                         return;
                     }
-                    (met.each_ref(), demanded)
+                    // A number beside no places is the pass's to decline, as
+                    // a pair's is ([`Constraints::target_worker`]). The
+                    // demand's cut states places that the decodes' host
+                    // never lent, and the number would count them: the pass
+                    // is handed the decode side as its host stated it.
+                    let [prefill_met, decode_met, encode_met] = met.each_ref();
+                    if cx.target_worker.is_some() && decode_cx.places.is_none() {
+                        ([prefill_met, &decode_cx, encode_met], demanded)
+                    } else {
+                        ([prefill_met, decode_met, encode_met], demanded)
+                    }
                 }
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
@@ -858,6 +901,20 @@ impl EncodeLists<'_> {
                     limit: Some(&limit),
                     ..EncodePool::default()
                 };
+                // The places a number counts on the labels' road: the
+                // decodes its host lent that meet the decode side's part of
+                // the demand, whatever their labels, written where the
+                // decision reads them ([`Scratch::counted_places`]). The
+                // pass holds them to the decodes it admits.
+                if let Some(demands) = counting {
+                    let places = pair.decode_places.unwrap_or_default();
+                    if demands.is_none() {
+                        scratch.count_among(places);
+                    } else {
+                        let list = scratch.counted_places();
+                        let _ = decode_records.meeting(demands, Some(places), list);
+                    }
+                }
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
                 engine.decide_encode_pair_into(
@@ -1007,6 +1064,10 @@ impl InProcess {
     /// that part of the demand, and a decode asked again would hold the
     /// decode to it.
     ///
+    /// A decision that sheds the request is counted by its reason and by
+    /// the name it was shed under, as a whole decision of
+    /// [`InProcess::decide_at`] is.
+    ///
     /// In the crate's own test program the maker and the clock go on behind
     /// one type each, as [`InProcess::decide_at`]'s do and for its reason.
     ///
@@ -1104,6 +1165,15 @@ impl Loaded<'_, '_> {
     /// moves the booking under it. A caller that is no controller hands
     /// none, and its request takes no step under `enforce`.
     ///
+    /// Under a document that states a limit of tokens, a request that is
+    /// handed an asker's word is charged by the step that keeps the word
+    /// of its charge, and the word waits with the calling thread behind
+    /// the decision, under no seed ([`decided_keeping`]). The controller
+    /// files the pair's lease on that thread, and its filing takes the
+    /// word: the good end of the pair's decode trues the limits up by it,
+    /// as a pair's does. A request of any other document leaves none, and
+    /// pays one test of the document's byte for it.
+    ///
     /// In the crate's own test program the entry takes its maker behind
     /// `dyn`, as [`InProcess::decide_at`] does and for its reason.
     ///
@@ -1144,6 +1214,19 @@ impl Loaded<'_, '_> {
             // The decision below asks no admission: a first decision is
             // asked here, as a pair's is at this thread's entry.
             if self.document.admits {
+                // Under a document that states a limit of tokens, a
+                // controller's request is charged by the step that keeps
+                // the word of its charge and is decided out of line, with
+                // that word: one test of the document's byte stands here
+                // for it.
+                if let Some(asker) = asker.filter(|_| self.document.settles) {
+                    let room = sides
+                        .filter(|_| self.document.any_shadow)
+                        .map(|said| (said, lends));
+                    let calls = (token_key, sends_to, encoder, counted);
+                    let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
+                    return decided_keeping(by, of, calls, asker);
+                }
                 // The ask reads a copy: the decision's own items are
                 // lent to no call, and stay where the pass keeps them.
                 let copy = items;
@@ -1195,9 +1278,12 @@ impl Loaded<'_, '_> {
     /// `late` is the request as the engine's own call made it, which names
     /// its call: the request is asked of its admission at that call's
     /// first ask alone ([`asked_of_its_admission`]). A host's own maker
-    /// hands none, and its decision is asked. Where one is handed it is
-    /// `maker` itself, and the three lists are read from it where they
-    /// stand ([`Self::over_three`]): `maker` is not asked for them.
+    /// hands none, and its decision is asked. That decision's shed is
+    /// counted here, by its reason and its name: the entry hands the room's
+    /// decision on as it stands ([`InProcess::decide_encode_at`]). Where a
+    /// request is handed it is `maker` itself, and the three lists are read
+    /// from it where they stand ([`Self::over_three`]): `maker` is not
+    /// asked for them.
     pub(super) fn decide_encode_into(
         self,
         maker: &impl LendsLists,
@@ -1238,6 +1324,15 @@ impl Loaded<'_, '_> {
                 late,
                 answer,
             );
+            // A host's own maker is handed the room's decision as it
+            // stands, so its shed is counted here, behind one test of the
+            // room: the engine's own call counts its answer at its door.
+            // Counted at the entry, behind the answer's making, the count
+            // had the host copy the answer once more: 15 to 28 instructions
+            // a decision, counted with Callgrind.
+            if let (None, Decision::Shed(shed)) = (late, &answer.decision) {
+                self.object.count_shed(shed.reason, shed.emptied_by);
+            }
         })
     }
 

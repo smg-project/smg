@@ -19,6 +19,7 @@ use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
+    encoders::kimi_k25_tools::encode_tools_to_typescript,
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -974,4 +975,41 @@ fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
             "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
         );
     }
+}
+
+/// One tool whose `references` properties each name the definition `D`, an
+/// object of `fields` string properties.
+fn tools_of_references(references: usize, fields: usize) -> Vec<serde_json::Value> {
+    let definition: serde_json::Map<String, serde_json::Value> = (0..fields)
+        .map(|at| (format!("f{at}"), serde_json::json!({"type": "string"})))
+        .collect();
+    let properties: serde_json::Map<String, serde_json::Value> = (0..references)
+        .map(|at| (format!("r{at}"), serde_json::json!({"$ref": "#/$defs/D"})))
+        .collect();
+    vec![
+        serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object",
+            "$defs": {"D": {"type": "object", "properties": definition}},
+            "properties": properties
+        }}}),
+    ]
+}
+
+/// A reference in a tool's schema reads its definition in place, so what 64
+/// more references allocate in the TypeScript tools text does not grow with
+/// the definition they name, which the text writes once, as its own interface.
+#[test]
+fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
+    let more_references = |fields| {
+        let encoded = |references| {
+            let tools = tools_of_references(references, fields);
+            allocations_during(|| encode_tools_to_typescript(&tools).expect("a TypeScript text")).1
+        };
+        encoded(65) - encoded(1)
+    };
+    let (small, large) = (more_references(1), more_references(256));
+    assert!(
+        large < small + 64,
+        "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
+    );
 }

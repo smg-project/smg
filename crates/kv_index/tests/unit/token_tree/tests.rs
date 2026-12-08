@@ -852,6 +852,39 @@ fn test_leaf_first_eviction() {
     );
 }
 
+/// Two leaves of one tenant with one stamp reach the eviction heap in the order
+/// of a walk of the children first, in map order, and the heap breaks their tie
+/// by that order: an eviction of one page takes the leaf that walk reaches first.
+#[test]
+fn a_tie_of_stamps_evicts_the_leaf_a_walk_reaches_first() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lru);
+    let tenant: TenantId = Arc::from("tenant1");
+    tree.insert_tokens(&make_tokens(1, 1), "tenant1");
+    tree.insert_tokens(&make_tokens(1000, 1), "tenant1");
+    let leaves: Vec<NodeRef> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| Arc::clone(child.value()))
+        .collect();
+    assert_eq!(leaves.len(), 2, "two leaves under the root");
+    for leaf in &leaves {
+        leaf.tenant_last_access_time.insert(Arc::clone(&tenant), 7);
+    }
+
+    tree.evict_tenant(&tenant, PAGE_SIZE);
+
+    let kept: Vec<bool> = leaves
+        .iter()
+        .map(|leaf| leaf.tenant_last_access_time.contains_key("tenant1"))
+        .collect();
+    assert_eq!(
+        kept,
+        [false, true],
+        "the first leaf in map order goes first"
+    );
+}
+
 #[test]
 fn test_existing_is_prefix_of_new() {
     let tree = TokenTree::new();

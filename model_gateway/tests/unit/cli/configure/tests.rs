@@ -764,12 +764,13 @@ fn every_routing_flag_lands_is_refused_by_name_or_is_kept_with_its_reason() {
         })
         .filter_map(|arg| arg.get_long())
         .collect();
-    // The input file supplies a document at start-up. Its own cases check
-    // the loaded document and the conflict with printing.
+    // The input file supplies a document at start-up, and the switch that
+    // checks it needs that file. Their own cases check the loaded document,
+    // the conflict with printing and the check's answers.
     let mut listed: Vec<&str> = ROUTING_FLAGS
         .iter()
         .map(|row| row.flag)
-        .chain(["policy-spec"])
+        .chain(["policy-spec", "check-policy-spec"])
         .collect();
     flags.sort_unstable();
     listed.sort_unstable();

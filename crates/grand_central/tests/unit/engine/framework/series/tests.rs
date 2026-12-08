@@ -280,6 +280,26 @@ fn the_end_aged_is_written_for_an_admission_that_ages() {
     assert_eq!(counted[5..], [aged(2)], "a name keeps what it counted");
 }
 
+/// A request shed at its entry's own cap is written under a name of its
+/// own, `band-full`, behind the rows of the other answers.
+#[test]
+fn an_entrys_own_cap_is_written_band_full() {
+    let counts = [
+        count("low", Some(0), AdmissionResult::Full, 2),
+        count("low", Some(0), AdmissionResult::Closed, 1),
+        count("low", Some(0), AdmissionResult::BandFull, 3),
+    ];
+    let told = page(&counts, &[], &[]);
+    assert_eq!(
+        rows(&told),
+        [
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"full\"} 2",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"closed\"} 1",
+            "smg_policy_admission_requests_total{admission=\"low\",band=\"0\",result=\"band-full\"} 3",
+        ]
+    );
+}
+
 /// Each bound of the wait is labelled by the seconds the engine counts
 /// it by, one label a bound and in the engine's order: a wait is counted
 /// in microseconds and read in seconds.
@@ -343,4 +363,38 @@ fn a_label_value_is_escaped() {
         ]
     );
     assert_eq!(escaped("plain-model"), "plain-model");
+}
+
+/// The family of the sheds holds its two head lines and a row for each
+/// count told: the reason in lower case, one word for each of the five, and
+/// the name as the shed states it, escaped as any label's value. With no
+/// count told nothing is written.
+#[test]
+fn the_sheds_are_told_by_their_reason_in_lower_case_and_by_their_name() {
+    let mut page = String::from("an earlier line\n");
+    Engine::render_sheds(&[], &mut page);
+    assert_eq!(page, "an earlier line\n", "no count told");
+    let sheds = [
+        (ShedReason::Saturated, "has-capacity", 1),
+        (ShedReason::FlowLimit, "admission", 2),
+        (ShedReason::NoEndpoints, "healthy", 3),
+        (ShedReason::PolicyDeclined, "binding", 4),
+        (ShedReason::Deadline, "budget", 5),
+        (ShedReason::NoEndpoints, "a\"b\\c\nd", 6),
+    ];
+    Engine::render_sheds(&sheds, &mut page);
+    assert_eq!(
+        page.lines().collect::<Vec<_>>(),
+        [
+            "an earlier line",
+            "# HELP smg_policy_sheds_total Sheds answered, by reason and by the stage or check that stopped the decision.",
+            "# TYPE smg_policy_sheds_total counter",
+            "smg_policy_sheds_total{reason=\"saturated\",name=\"has-capacity\"} 1",
+            "smg_policy_sheds_total{reason=\"flow-limit\",name=\"admission\"} 2",
+            "smg_policy_sheds_total{reason=\"no-endpoints\",name=\"healthy\"} 3",
+            "smg_policy_sheds_total{reason=\"policy-declined\",name=\"binding\"} 4",
+            "smg_policy_sheds_total{reason=\"deadline\",name=\"budget\"} 5",
+            "smg_policy_sheds_total{reason=\"no-endpoints\",name=\"a\\\"b\\\\c\\nd\"} 6",
+        ]
+    );
 }

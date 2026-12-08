@@ -2422,10 +2422,12 @@ impl ActiveVideoDecode {
 
     async fn enter_async() -> Self {
         ACTIVE_VIDEO_DECODES.fetch_add(1, Ordering::AcqRel);
+        // The guard owns the count from here on, so a task stopped during the
+        // wait gives its count back.
+        let mut decode = Self { count: 0 };
         time::sleep(DECODE_BURST_COALESCE).await;
-        Self {
-            count: ACTIVE_VIDEO_DECODES.load(Ordering::Acquire),
-        }
+        decode.count = ACTIVE_VIDEO_DECODES.load(Ordering::Acquire);
+        decode
     }
 
     fn count(&self) -> usize {
@@ -6530,7 +6532,7 @@ fn eight_bit_into_pool(
     let mut pixels = if zeroed {
         buffer_pool::take_zeroed(len)
     } else {
-        buffer_pool::take(len)
+        buffer_pool::take_kept(len)
     };
     if let Err(error) = decoder.read_image(&mut pixels) {
         // A refused decode hands its buffer back; the next take is warm.

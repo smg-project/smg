@@ -70,9 +70,11 @@ async fn bind_metrics_listener(addr: SocketAddr) -> Result<tokio::net::TcpListen
 /// manual policy alone writes it.
 ///
 /// The engine writes the series it keeps itself, behind the page's other
-/// text (`InProcess::render_series`): the six `smg_policy_admission_*`
-/// families under a spec that turns an admission on, and nothing under
-/// any other spec. No recorder of the gateway holds one of them.
+/// text (`InProcess::render_series`, whose doc lists them): under every
+/// spec the two of the spec it runs, `smg_policy_spec_generation` and
+/// `smg_policy_spec_apply_total`, and the others where a spec asks for
+/// them, as the `smg_policy_admission_*` families under an admission.
+/// No recorder of the gateway holds one of them.
 ///
 /// `timeouts` bound a connection that carries no request, as on the data
 /// listener.

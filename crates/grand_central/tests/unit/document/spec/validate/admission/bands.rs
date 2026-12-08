@@ -1,388 +1,452 @@
-//! The cases of an admission's `bands`: what an entry may state, each of
-//! its words at an edge of its range, and the refusals of a list that
-//! names a band twice, reaches outside the admission's own bands, or
-//! stands in an admission with no load limit.
+//! The cases of a scheduler's `queues`: what a queue states, each of its
+//! words at an edge of its range, and the refusals of a list that names a
+//! band twice, leaves a band between two queues, holds more than four
+//! queues or none, or sums over a cap that no host keeps.
 
 use serde_json::json;
 
 use super::*;
-use crate::document::QueueOrder;
+use crate::document::{AdmissionQueue, QueueOrder};
 
-/// An admission that holds every band up to 100, with the entries
-/// `entries` under its `bands`.
-fn banded(entries: Value) -> PolicySpec {
-    holding(admission(
-        json!({ "priority": { "max": 100 }, "bands": entries }),
-    ))
+/// An admission that no binding names, whose scheduler lists `queues` and
+/// writes no cap.
+fn queues(queues: Value) -> PolicySpec {
+    listing(scheduled(json!({ "queues": queues })))
 }
 
-/// An entry states its bands and, where it has its own, a cap and a
-/// longest wait. The document writes each entry back as it was written.
+/// An admission that no binding names, whose scheduler lists `queues`
+/// under the cap `cap`.
+fn capped(cap: u32, queues: Value) -> PolicySpec {
+    listing(scheduled(json!({ "size": cap, "queues": queues })))
+}
+
+/// A queue of the bands `range` that holds one ticket for a second.
+fn queue(range: Value) -> Value {
+    json!({ "priority": range, "size": 1, "timeout_ms": 1000 })
+}
+
+/// A queue of `range` with each word of `words` written over it.
+fn queue_with(range: Value, words: Value) -> Value {
+    let mut queue = queue(range);
+    for (word, value) in words.as_object().expect("an object of words") {
+        queue[word] = value.clone();
+    }
+    queue
+}
+
+/// The queues of `document`'s admission, as the document holds them.
+fn listed(document: &PolicySpec) -> Vec<AdmissionQueue> {
+    let scheduler = document.admissions["held"].scheduler.clone();
+    scheduler.expect("a scheduler").queues
+}
+
+/// The queues of `document`'s admission, as the document writes them.
+fn written(document: &PolicySpec) -> Value {
+    let held = serde_json::to_value(&document.admissions["held"]).expect("JSON");
+    held["scheduler"]["queues"].clone()
+}
+
+/// A queue states its bands, its size and its longest wait. The document
+/// writes each queue back as it was written.
 #[test]
-fn an_admission_lists_entries_with_their_own_cap_and_longest_wait() {
-    let entries = json!([
-        { "priority": { "min": 100, "max": 100 }, "queue_size": 2, "queue_timeout_ms": 250 },
-        { "priority": { "min": 0, "max": 0 }, "queue_size": 8 },
-        { "priority": { "max": -1 }, "queue_timeout_ms": 3_599_999 }
+fn a_scheduler_lists_queues_with_their_size_and_longest_wait() {
+    let four = json!([
+        { "priority": { "min": 100, "max": 100 }, "size": 2, "timeout_ms": 250 },
+        { "priority": { "min": 1, "max": 99 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": { "min": 0, "max": 0 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": { "max": -1 }, "size": 8, "timeout_ms": 3_599_999 }
     ]);
-    let document = banded(entries.clone());
+    let document = capped(8, four.clone());
     assert!(document.validate().is_ok());
-    let held = &document.admissions["held"];
-    assert_eq!(held.bands.len(), 3);
-    assert_eq!(held.bands[0].queue_size, Some(2));
-    assert_eq!(held.bands[0].queue_timeout_ms, Some(250));
-    assert_eq!(held.bands[1].queue_timeout_ms, None);
-    assert_eq!(held.bands[2].queue_size, None);
-    assert_eq!(serde_json::to_value(held).expect("JSON")["bands"], entries);
+    let held = listed(&document);
+    assert_eq!(held.len(), 4);
+    assert_eq!(held[0].size, Some(2));
+    assert_eq!(held[0].timeout_ms, Some(250));
+    assert_eq!(held[3].timeout_ms, Some(3_599_999));
+    assert_eq!(written(&document), four);
 }
 
-/// An entry that states its bands alone is taken: its bands read the
-/// admission's own two words. So is a list of four entries, and an
-/// admission that lists none writes no `bands` back.
+/// A queue's size and its longest wait have no default: a queue that
+/// leaves one out is refused at the word. A queue that states no range
+/// takes every band, and is its scheduler's one queue.
 #[test]
-fn an_entry_of_its_bands_alone_and_a_list_of_four_are_taken() {
-    let alone = banded(json!([{ "priority": { "min": 1, "max": 9 } }]));
-    assert!(alone.validate().is_ok());
-    let four = banded(json!([
-        { "priority": { "min": 100, "max": 100 } },
-        { "priority": { "min": 1, "max": 99 } },
-        { "priority": { "min": 0, "max": 0 } },
-        { "priority": { "max": -1 } }
+fn a_queue_states_its_size_and_its_longest_wait() {
+    let range = json!({ "max": 100 });
+    let bare = queues(json!([{ "priority": range }]));
+    let path = "admissions.held.scheduler.queues[0].size";
+    assert_eq!(refused_field(&bare), bad(path, "unset"));
+    let unsized_ = queues(json!([{ "priority": range, "timeout_ms": 1000 }]));
+    assert_eq!(refused_field(&unsized_), bad(path, "unset"));
+    let unwaited = queues(json!([{ "priority": range, "size": 8 }]));
+    let path = "admissions.held.scheduler.queues[0].timeout_ms";
+    assert_eq!(refused_field(&unwaited), bad(path, "unset"));
+    let every = queues(json!([{ "size": 8, "timeout_ms": 1000 }]));
+    assert!(every.validate().is_ok());
+    assert_eq!(listed(&every)[0].priority, None);
+    assert!(written(&every)[0].get("priority").is_none());
+}
+
+/// A scheduler lists from one queue to four. A fifth is refused at the
+/// list, in words that say this build holds four at the most, and so is a
+/// list of none. A list of four is taken.
+#[test]
+fn a_fifth_queue_and_a_list_of_none_are_refused() {
+    let of = |band: i32| queue(json!({ "min": band, "max": band }));
+    let path = "admissions.held.scheduler.queues";
+    let five: Vec<Value> = (0..5).map(of).collect();
+    let five = queues(json!(five));
+    assert_eq!(refused_field(&five), bad(path, "5 entries"));
+    let words = refusal(&five).to_string();
+    assert!(
+        words.contains("this build holds four at the most"),
+        "{words}"
+    );
+    let none = queues(json!([]));
+    assert_eq!(refused_field(&none), bad(path, "0 entries"));
+    let four: Vec<Value> = (0..4).map(of).collect();
+    assert!(queues(json!(four)).validate().is_ok());
+}
+
+/// The queues' ranges make one range: a band between two queues that no
+/// queue takes is refused at the list, in words that name the two queues.
+/// Ranges that touch are taken, in either order of the list, and so are an
+/// open end above and an open end below.
+#[test]
+fn a_band_between_two_queues_that_no_queue_takes_is_refused() {
+    let apart = queues(json!([
+        queue(json!({ "min": 10, "max": 20 })),
+        queue(json!({ "min": 0, "max": 8 }))
     ]));
-    assert!(four.validate().is_ok());
-    let none = holding(least());
-    assert!(none.admissions["held"].bands.is_empty());
-    let written = serde_json::to_value(&none.admissions["held"]).expect("JSON");
-    assert!(written.get("bands").is_none());
+    let (path, value) = refused_field(&apart);
+    assert_eq!(path, "admissions.held.scheduler.queues");
+    assert!(
+        value.contains("queues[0]") && value.contains("queues[1]"),
+        "{value}"
+    );
+    let words = refusal(&apart).to_string();
+    assert!(words.contains("leave no band between them"), "{words}");
+    for touching in [
+        json!([
+            queue(json!({ "min": 10, "max": 20 })),
+            queue(json!({ "min": 0, "max": 9 }))
+        ]),
+        json!([
+            queue(json!({ "min": 0, "max": 9 })),
+            queue(json!({ "min": 10, "max": 20 }))
+        ]),
+        json!([queue(json!({ "min": 0 })), queue(json!({ "max": -1 }))]),
+    ] {
+        assert!(queues(touching.clone()).validate().is_ok(), "{touching}");
+    }
 }
 
-/// A fifth entry is refused at the list.
+/// No band stands in two queues: the later queue is refused, where the two
+/// share one band or many. A queue that states no range takes every band,
+/// so it shares a band with any other queue.
 #[test]
-fn a_fifth_entry_is_refused() {
-    let entry = |band: i32| json!({ "priority": { "min": band, "max": band } });
-    let five: Vec<Value> = (0..5).map(entry).collect();
-    let refused = refused_field(&banded(json!(five)));
-    assert_eq!(refused, bad("admissions.held.bands", "5 entries"));
-}
-
-/// An entry's bands stand inside the admission's own: an end outside
-/// them is refused, and so is an end left open where the admission's is
-/// written.
-#[test]
-fn an_entry_that_reaches_outside_the_admissions_bands_is_refused() {
-    let above = banded(json!([{ "priority": { "min": 100, "max": 101 } }]));
-    let path = "admissions.held.bands[0].priority";
-    assert_eq!(refused_field(&above), bad(path, "{ min: 100, max: 101 }"));
-    let open = banded(json!([{ "priority": { "min": 0 } }]));
-    assert_eq!(refused_field(&open), bad(path, "{ min: 0 }"));
-    let under = holding(admission(json!({
-        "priority": { "min": -100, "max": -1 },
-        "bands": [{ "priority": { "max": -50 } }]
-    })));
-    assert_eq!(refused_field(&under), bad(path, "{ max: -50 }"));
-    // The admission's own two ends are an entry's ends too.
-    let whole = holding(admission(json!({
-        "priority": { "min": -100, "max": -1 },
-        "bands": [{ "priority": { "min": -100, "max": -1 } }]
-    })));
-    assert!(whole.validate().is_ok());
-}
-
-/// No band stands in two entries: the later entry is refused, where the
-/// two share one band or many.
-#[test]
-fn a_band_that_two_entries_name_is_refused_at_the_later_entry() {
-    let one = banded(json!([
-        { "priority": { "min": 0, "max": 10 } },
-        { "priority": { "min": 10, "max": 20 } }
+fn a_band_that_two_queues_name_is_refused_at_the_later_queue() {
+    let one = queues(json!([
+        queue(json!({ "min": 0, "max": 10 })),
+        queue(json!({ "min": 10, "max": 20 }))
     ]));
-    let path = "admissions.held.bands[1].priority";
+    let path = "admissions.held.scheduler.queues[1].priority";
     assert_eq!(refused_field(&one), bad(path, "{ min: 10, max: 20 }"));
-    let inside = banded(json!([
-        { "priority": { "max": 50 } },
-        { "priority": { "min": 100, "max": 100 } },
-        { "priority": { "min": -5, "max": -5 } }
+    let inside = queues(json!([
+        queue(json!({ "max": 50 })),
+        queue(json!({ "min": 51, "max": 100 })),
+        queue(json!({ "min": -5, "max": -5 }))
     ]));
-    let path = "admissions.held.bands[2].priority";
+    let path = "admissions.held.scheduler.queues[2].priority";
     assert_eq!(refused_field(&inside), bad(path, "{ min: -5, max: -5 }"));
-    let apart = banded(json!([
-        { "priority": { "min": 0, "max": 9 } },
-        { "priority": { "min": 10, "max": 20 } }
+    let apart = queues(json!([
+        queue(json!({ "min": 0, "max": 9 })),
+        queue(json!({ "min": 10, "max": 20 }))
     ]));
     assert!(apart.validate().is_ok());
+    let every = json!({ "size": 1, "timeout_ms": 1000 });
+    let path = "admissions.held.scheduler.queues[1].priority";
+    let behind = queues(json!([every.clone(), queue(json!({ "max": -1 }))]));
+    assert_eq!(refused_field(&behind), bad(path, "{ max: -1 }"));
+    let ahead = queues(json!([queue(json!({ "max": -1 })), every]));
+    assert_eq!(refused_field(&ahead), bad(path, "every band"));
 }
 
-/// An entry's range is written as a match's is: one bound or both, the
+/// A queue's range is written as a match's is: one bound or both, the
 /// least at or under the most.
 #[test]
-fn an_entrys_range_is_held_to_a_ranges_shape() {
-    let empty = banded(json!([{ "priority": {} }]));
+fn a_queues_range_is_held_to_a_ranges_shape() {
+    let empty = queues(json!([queue(json!({}))]));
     assert_eq!(
         refused_field(&empty),
-        bad("admissions.held.bands[0].priority", "{}")
+        bad("admissions.held.scheduler.queues[0].priority", "{}")
     );
-    let turned = banded(json!([{ "priority": { "min": 5, "max": 4 } }]));
+    let turned = queues(json!([queue(json!({ "min": 5, "max": 4 }))]));
     assert_eq!(
         refused_field(&turned),
-        bad("admissions.held.bands[0].priority.min", "5")
-    );
-    let unnamed = json!({ "held": admission(json!({ "bands": [{ "queue_size": 1 }] })) });
-    let written = json!({
-        "apiVersion": "smg.policy/v1",
-        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
-        "admissions": unnamed
-    });
-    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no `priority`");
-    assert!(
-        refused.to_string().contains("missing field `priority`"),
-        "{refused}"
+        bad("admissions.held.scheduler.queues[0].priority.min", "5")
     );
 }
 
-/// An entry's cap runs from 1 to the admission's own, and its longest
-/// wait from 1 to 3599999.
+/// A queue's size runs from 1 to 65535, and to the scheduler's cap where
+/// one is written. Its longest wait runs from 1 to 3599999.
 #[test]
-fn an_entrys_two_words_are_held_to_their_ranges() {
-    let entry = |words: Value| {
-        let mut entry = json!({ "priority": { "min": 0, "max": 0 } });
-        for (word, value) in words.as_object().expect("an object of words") {
-            entry[word] = value.clone();
-        }
-        banded(json!([entry]))
-    };
-    // The least admission's cap is 8.
-    assert!(entry(json!({ "queue_size": 1 })).validate().is_ok());
-    assert!(entry(json!({ "queue_size": 8 })).validate().is_ok());
-    let path = "admissions.held.bands[0].queue_size";
+fn a_queues_two_words_are_held_to_their_ranges() {
+    let range = || json!({ "min": 0, "max": 0 });
+    let under_a_cap = |words: Value| capped(8, json!([queue_with(range(), words)]));
+    let alone = |words: Value| queues(json!([queue_with(range(), words)]));
+    assert!(under_a_cap(json!({ "size": 1 })).validate().is_ok());
+    assert!(under_a_cap(json!({ "size": 8 })).validate().is_ok());
+    let path = "admissions.held.scheduler.queues[0].size";
     assert_eq!(
-        refused_field(&entry(json!({ "queue_size": 0 }))),
+        refused_field(&under_a_cap(json!({ "size": 0 }))),
         bad(path, "0")
     );
     assert_eq!(
-        refused_field(&entry(json!({ "queue_size": 9 }))),
+        refused_field(&under_a_cap(json!({ "size": 9 }))),
         bad(path, "9")
     );
-    assert!(entry(json!({ "queue_timeout_ms": 1 })).validate().is_ok());
-    assert!(entry(json!({ "queue_timeout_ms": 3_599_999 }))
-        .validate()
-        .is_ok());
-    let path = "admissions.held.bands[0].queue_timeout_ms";
+    let words = refusal(&under_a_cap(json!({ "size": 9 }))).to_string();
+    assert!(words.contains("the scheduler's `size`"), "{words}");
+    // With no cap written a queue's size runs to 65535.
+    assert_eq!(refused_field(&alone(json!({ "size": 0 }))), bad(path, "0"));
+    assert!(alone(json!({ "size": 65_535 })).validate().is_ok());
+    assert!(alone(json!({ "timeout_ms": 1 })).validate().is_ok());
+    assert!(alone(json!({ "timeout_ms": 3_599_999 })).validate().is_ok());
+    let path = "admissions.held.scheduler.queues[0].timeout_ms";
     assert_eq!(
-        refused_field(&entry(json!({ "queue_timeout_ms": 0 }))),
+        refused_field(&alone(json!({ "timeout_ms": 0 }))),
         bad(path, "0")
     );
-    let over = entry(json!({ "queue_timeout_ms": 3_600_000 }));
+    let over = alone(json!({ "timeout_ms": 3_600_000 }));
     assert_eq!(refused_field(&over), bad(path, "3600000"));
-    // An entry's longest wait may pass the admission's own, which is 1000.
-    assert!(entry(json!({ "queue_timeout_ms": 60_000 }))
-        .validate()
-        .is_ok());
 }
 
-/// An entry states the age at which its first ticket is starved: from 1
-/// to under the longest wait of its bands, which is its own where it
-/// states one and the admission's where it does not. A ticket ends at
-/// that wait, so an age at or over it is refused. The document writes the
-/// word back as it was written, and an entry that states none writes none.
+/// A written cap bounds all queues together, so the queues' sizes may sum
+/// over it. Where no cap is written the cap is the sizes' sum, which one
+/// host keeps to 65535: a sum over it is refused at the cap, in words that
+/// ask for one.
 #[test]
-fn an_entrys_threshold_stands_under_the_longest_wait_of_its_bands() {
-    let entry = |wait: Option<u32>, starves: u32| {
-        let mut entry = json!({
-            "priority": { "min": 0, "max": 0 },
-            "starvation_threshold_ms": starves
-        });
-        if let Some(wait) = wait {
-            entry["queue_timeout_ms"] = json!(wait);
-        }
-        banded(json!([entry]))
+fn sizes_that_sum_over_what_a_host_keeps_ask_for_a_cap() {
+    let two = |first: u32, second: u32| {
+        json!([
+            queue_with(json!({ "min": 0 }), json!({ "size": first })),
+            queue_with(json!({ "max": -1 }), json!({ "size": second }))
+        ])
     };
-    let path = "admissions.held.bands[0].starvation_threshold_ms";
-    // Under the entry's own wait, to a millisecond.
-    let own = entry(Some(250), 249);
+    assert!(queues(two(65_534, 1)).validate().is_ok());
+    let over = queues(two(65_535, 1));
+    let path = "admissions.held.scheduler.size";
+    assert_eq!(refused_field(&over), bad(path, "unset"));
+    let words = refusal(&over).to_string();
+    assert!(words.contains("write one from 1 to 65535"), "{words}");
+    assert!(capped(65_535, two(65_535, 1)).validate().is_ok());
+    assert!(capped(8, two(8, 8)).validate().is_ok());
+}
+
+/// A queue states the age at which its first ticket is starved: from 1 to
+/// under its own longest wait. A ticket ends at that wait, so an age at or
+/// over it is refused. The document writes the word back as it was
+/// written, and a queue that states none writes none.
+#[test]
+fn a_queues_threshold_stands_under_its_longest_wait() {
+    let aged = |wait: u32, starves: u32| {
+        let words = json!({ "timeout_ms": wait, "starvation_threshold_ms": starves });
+        queues(json!([queue_with(json!({ "min": 0, "max": 0 }), words)]))
+    };
+    let path = "admissions.held.scheduler.queues[0].starvation_threshold_ms";
+    // Under the queue's own wait, to a millisecond.
+    let own = aged(250, 249);
     assert!(own.validate().is_ok());
-    let held = &own.admissions["held"];
-    assert_eq!(held.bands[0].starvation_threshold_ms, Some(249));
-    let written = serde_json::to_value(held).expect("JSON");
-    assert_eq!(written["bands"][0]["starvation_threshold_ms"], 249);
-    assert_eq!(refused_field(&entry(Some(250), 250)), bad(path, "250"));
-    assert_eq!(refused_field(&entry(Some(250), 251)), bad(path, "251"));
-    assert_eq!(refused_field(&entry(Some(250), 0)), bad(path, "0"));
-    // The least admission's wait is 1000: an entry that states none of
-    // its own is held to that one.
-    assert!(entry(None, 1).validate().is_ok());
-    assert!(entry(None, 999).validate().is_ok());
-    assert_eq!(refused_field(&entry(None, 1000)), bad(path, "1000"));
-    // An entry's own longer wait lifts the bound with it.
-    assert!(entry(Some(60_000), 59_999).validate().is_ok());
+    assert_eq!(listed(&own)[0].starvation_threshold_ms, Some(249));
+    assert_eq!(written(&own)[0]["starvation_threshold_ms"], 249);
+    assert_eq!(refused_field(&aged(250, 250)), bad(path, "250"));
+    assert_eq!(refused_field(&aged(250, 251)), bad(path, "251"));
+    assert_eq!(refused_field(&aged(250, 0)), bad(path, "0"));
+    assert!(aged(1000, 1).validate().is_ok());
+    assert!(aged(1000, 999).validate().is_ok());
+    assert_eq!(refused_field(&aged(1000, 1000)), bad(path, "1000"));
+    // A longer wait lifts the bound with it.
+    assert!(aged(60_000, 59_999).validate().is_ok());
 
-    let unaged = banded(json!([{ "priority": { "min": 0, "max": 0 } }]));
-    let held = &unaged.admissions["held"];
-    assert_eq!(held.bands[0].starvation_threshold_ms, None);
-    let written = serde_json::to_value(held).expect("JSON");
-    assert!(written["bands"][0].get("starvation_threshold_ms").is_none());
+    let unaged = queues(json!([queue(json!({ "min": 0, "max": 0 }))]));
+    assert_eq!(listed(&unaged)[0].starvation_threshold_ms, None);
+    assert!(written(&unaged)[0].get("starvation_threshold_ms").is_none());
 }
 
-/// An entry states the order of its bands' waiting tickets. `fifo` is the
-/// default, and an entry may write it with no other word. `first-fit` lets
-/// a ticket pass an earlier one, so it is taken only beside the entry's
-/// threshold. The document writes the word back as it was written, and an
-/// entry that states none writes none.
+/// A queue states the order of its bands' waiting tickets. `fifo` is the
+/// default, and a queue may write it with no other word. `first-fit` and
+/// `best-fit` let a ticket pass an earlier one, so each is taken only
+/// beside the queue's threshold. The document writes the word back as it
+/// was written, and a queue that states none writes none.
 #[test]
-fn an_entrys_order_but_fifo_needs_its_threshold() {
-    let entry = |order: &str, starves: Option<u32>| {
-        let mut entry = json!({ "priority": { "min": 0, "max": 0 }, "queue_order": order });
+fn a_queues_order_but_fifo_needs_its_threshold() {
+    let ordered = |order: &str, starves: Option<u32>| {
+        let mut words = json!({ "order": order });
         if let Some(starves) = starves {
-            entry["starvation_threshold_ms"] = json!(starves);
+            words["starvation_threshold_ms"] = json!(starves);
         }
-        banded(json!([entry]))
+        queues(json!([queue_with(json!({ "min": 0, "max": 0 }), words)]))
     };
-    let path = "admissions.held.bands[0].queue_order";
-    let plain = entry("fifo", None);
+    let path = "admissions.held.scheduler.queues[0].order";
+    let plain = ordered("fifo", None);
     assert!(plain.validate().is_ok());
-    let stated = plain.admissions["held"].bands[0].queue_order;
-    assert_eq!(stated, Some(QueueOrder::Fifo));
-    assert!(entry("fifo", Some(500)).validate().is_ok());
+    assert_eq!(listed(&plain)[0].order, Some(QueueOrder::Fifo));
+    assert!(ordered("fifo", Some(500)).validate().is_ok());
 
-    let fitted = entry("first-fit", Some(500));
-    assert!(fitted.validate().is_ok());
-    let held = &fitted.admissions["held"];
-    assert_eq!(held.bands[0].queue_order, Some(QueueOrder::FirstFit));
-    let written = serde_json::to_value(held).expect("JSON");
-    assert_eq!(written["bands"][0]["queue_order"], "first-fit");
+    let passing = [
+        ("first-fit", QueueOrder::FirstFit),
+        ("best-fit", QueueOrder::BestFit),
+    ];
+    for (word, order) in passing {
+        let stated = ordered(word, Some(500));
+        assert!(stated.validate().is_ok(), "{word}");
+        assert_eq!(listed(&stated)[0].order, Some(order));
+        assert_eq!(written(&stated)[0]["order"], word);
 
-    let unaged = entry("first-fit", None);
-    assert_eq!(refused_field(&unaged), bad(path, "first-fit"));
-    let words = refusal(&unaged).to_string();
-    assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+        let unaged = ordered(word, None);
+        assert_eq!(refused_field(&unaged), bad(path, word));
+        let words = refusal(&unaged).to_string();
+        assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+    }
 
-    let unordered = banded(json!([{ "priority": { "min": 0, "max": 0 } }]));
-    let held = &unordered.admissions["held"];
-    assert_eq!(held.bands[0].queue_order, None);
-    let written = serde_json::to_value(held).expect("JSON");
-    assert!(written["bands"][0].get("queue_order").is_none());
+    let unordered = queues(json!([queue(json!({ "min": 0, "max": 0 }))]));
+    assert_eq!(listed(&unordered)[0].order, None);
+    assert!(written(&unordered)[0].get("order").is_none());
 }
 
-/// Three orders are listed and not built. The reader takes each word, and
+/// Two orders are listed and not built. The reader takes each word, and
 /// the validator refuses it in words that name it, beside a threshold or
 /// with none. A word that is no order at all is the reader's refusal.
 #[test]
 fn an_order_that_no_build_has_is_refused_by_its_name() {
-    let path = "admissions.held.bands[0].queue_order";
-    for order in ["best-fit", "smallest-first", "tenant-fair"] {
+    let path = "admissions.held.scheduler.queues[0].order";
+    for order in ["smallest-first", "tenant-fair"] {
         for starves in [None, Some(500)] {
-            let mut entry = json!({ "priority": { "min": 0, "max": 0 }, "queue_order": order });
+            let mut words = json!({ "order": order });
             if let Some(starves) = starves {
-                entry["starvation_threshold_ms"] = json!(starves);
+                words["starvation_threshold_ms"] = json!(starves);
             }
-            let listed = banded(json!([entry]));
+            let listed = queues(json!([queue_with(json!({ "min": 0, "max": 0 }), words)]));
             assert_eq!(refused_field(&listed), bad(path, order), "{order}");
             let words = refusal(&listed).to_string();
             let own = format!("no build has `{order}` yet");
             assert!(words.contains(&own), "{words}");
         }
     }
+    let unknown = queue_with(json!({ "max": -1 }), json!({ "order": "lifo" }));
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
-        "admissions": { "held": admission(json!({
-            "bands": [{ "priority": { "max": -1 }, "queue_order": "lifo" }]
-        })) }
+        "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
     });
     let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no order");
     assert!(refused.to_string().contains("lifo"), "{refused}");
 }
 
-/// An entry's words are the hold's: an admission with no load limit that lists
-/// one is refused at the list.
+/// A queue's words are the hold's: an admission with no load limit that
+/// states a scheduler with a queue is refused at the scheduler.
 #[test]
-fn an_admission_with_no_load_limit_that_lists_an_entry_is_refused() {
+fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     let limited = json!({
         "rate_limits": [{ "by": "admission", "requests_per_minute": 60 }],
-        "bands": [{ "priority": { "max": -1 } }]
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [queue(json!({ "max": -1 }))]
+        }
     });
-    let refused = refused_field(&holding(limited));
-    assert_eq!(refused, bad("admissions.held.bands", "1 entry"));
+    let refused = refusal(&listing(limited));
+    assert_eq!(refused.field_path(), "admissions.held.scheduler");
 }
 
-/// An entry takes no word but its five.
+/// A queue takes no word but its six.
 #[test]
-fn an_entry_takes_no_unknown_word() {
+fn a_queue_takes_no_unknown_word() {
+    let unknown = queue_with(json!({ "max": -1 }), json!({ "can_preempt": true }));
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
-        "admissions": { "held": admission(json!({
-            "bands": [{ "priority": { "max": -1 }, "can_preempt": true }]
-        })) }
+        "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
     });
     let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
     assert!(refused.to_string().contains("can_preempt"), "{refused}");
 }
 
-/// An entry's reserve runs from 0 to under 1. The document writes a
+/// A queue's reserve runs from 0 to under 1. The document writes a
 /// reserve back as it was written, and writes none where it is 0.
 #[test]
-fn an_entrys_reserve_is_held_to_its_range() {
-    let entry = |share: Value| {
-        banded(json!([
-            { "priority": { "min": 100, "max": 100 }, "reserved_share": share }
+fn a_queues_reserve_is_held_to_its_range() {
+    let reserving = |share: Value| {
+        queues(json!([
+            queue_with(
+                json!({ "min": 100, "max": 100 }),
+                json!({ "reserved_share": share })
+            ),
+            queue(json!({ "max": 99 }))
         ]))
     };
-    assert!(entry(json!(0)).validate().is_ok());
-    assert!(entry(json!(0.25)).validate().is_ok());
-    assert!(entry(json!(0.999)).validate().is_ok());
-    let path = "admissions.held.bands[0].reserved_share";
-    assert_eq!(refused_field(&entry(json!(-0.1))), bad(path, "-0.1"));
-    assert_eq!(refused_field(&entry(json!(1))), bad(path, "1"));
-    assert_eq!(refused_field(&entry(json!(1.5))), bad(path, "1.5"));
-    let written = |share: Value| {
-        let document = entry(share);
-        serde_json::to_value(&document.admissions["held"]).expect("JSON")
-    };
+    assert!(reserving(json!(0)).validate().is_ok());
+    assert!(reserving(json!(0.25)).validate().is_ok());
+    assert!(reserving(json!(0.999)).validate().is_ok());
+    let path = "admissions.held.scheduler.queues[0].reserved_share";
+    assert_eq!(refused_field(&reserving(json!(-0.1))), bad(path, "-0.1"));
+    assert_eq!(refused_field(&reserving(json!(1))), bad(path, "1"));
+    assert_eq!(refused_field(&reserving(json!(1.5))), bad(path, "1.5"));
     assert_eq!(
-        written(json!(0.25))["bands"][0]["reserved_share"],
+        written(&reserving(json!(0.25)))[0]["reserved_share"],
         json!(0.25)
     );
-    assert_eq!(written(json!(0))["bands"][0].get("reserved_share"), None);
+    assert_eq!(written(&reserving(json!(0)))[0].get("reserved_share"), None);
 }
 
-/// The reserves of an admission's entries sum under 1: the bands under
-/// them all keep a part of every load limit.
+/// The reserves of a scheduler's queues sum under 1: the bands under them
+/// all keep a part of every load limit.
 #[test]
 fn reserves_that_sum_to_a_whole_load_limit_are_refused_at_the_list() {
-    let entries = |shares: [f64; 2]| {
-        banded(json!([
-            { "priority": { "min": 100, "max": 100 }, "reserved_share": shares[0] },
-            { "priority": { "min": 0, "max": 0 }, "reserved_share": shares[1] }
+    let reserving = |shares: [f64; 2]| {
+        queues(json!([
+            queue_with(
+                json!({ "min": 100, "max": 100 }),
+                json!({ "reserved_share": shares[0] })
+            ),
+            queue(json!({ "min": 1, "max": 99 })),
+            queue_with(
+                json!({ "min": 0, "max": 0 }),
+                json!({ "reserved_share": shares[1] })
+            ),
+            queue(json!({ "max": -1 }))
         ]))
     };
-    assert!(entries([0.25, 0.1]).validate().is_ok());
-    assert!(entries([0.5, 0.25]).validate().is_ok());
-    let path = "admissions.held.bands";
-    assert_eq!(refused_field(&entries([0.5, 0.5])), bad(path, "1"));
-    assert_eq!(refused_field(&entries([0.75, 0.5])), bad(path, "1.25"));
+    assert!(reserving([0.25, 0.1]).validate().is_ok());
+    assert!(reserving([0.5, 0.25]).validate().is_ok());
+    let path = "admissions.held.scheduler.queues";
+    assert_eq!(refused_field(&reserving([0.5, 0.5])), bad(path, "1"));
+    assert_eq!(refused_field(&reserving([0.75, 0.5])), bad(path, "1.25"));
 }
 
-/// A reserve keeps room from the held bands under its entry. Where no
-/// held band lies under the entry, a reserve above 0 is refused: the entry
-/// reaches the admission's least band, written or left open. Such an entry
+/// A reserve keeps room from the held bands under its queue. Where no
+/// held band lies under the queue, a reserve above 0 is refused: the queue
+/// holds the scheduler's lowest band, written or left open. Such a queue
 /// is taken with no reserve, and a reserve is taken one band above that
 /// end.
 #[test]
-fn a_reserve_with_no_held_band_under_its_entry_is_refused() {
-    // An admission that holds the bands from -50 to 100.
-    let within = |entries: Value| {
-        holding(admission(
-            json!({ "priority": { "min": -50, "max": 100 }, "bands": entries }),
-        ))
-    };
-    let path = "admissions.held.bands[0].reserved_share";
-    let least = json!([{ "priority": { "min": -50, "max": 0 }, "reserved_share": 0.25 }]);
-    assert_eq!(refused_field(&within(least)), bad(path, "0.25"));
-    let above = json!([{ "priority": { "min": -49, "max": 0 }, "reserved_share": 0.25 }]);
-    assert!(within(above).validate().is_ok());
-    let no_reserve = json!([{ "priority": { "min": -50, "max": 0 } }]);
-    assert!(within(no_reserve).validate().is_ok());
-    // Both least bands left open: the entry holds the admission's lowest.
-    let open = json!([{ "priority": { "max": 100 }, "reserved_share": 0.25 }]);
-    assert_eq!(refused_field(&banded(open)), bad(path, "0.25"));
+fn a_reserve_with_no_held_band_under_its_queue_is_refused() {
+    let reserve = json!({ "reserved_share": 0.25 });
+    let above = queue(json!({ "min": 1, "max": 100 }));
+    let path = "admissions.held.scheduler.queues[0].reserved_share";
+    let least = queues(json!([
+        queue_with(json!({ "min": -50, "max": 0 }), reserve.clone()),
+        above.clone()
+    ]));
+    assert_eq!(refused_field(&least), bad(path, "0.25"));
+    let over = queues(json!([
+        queue_with(json!({ "min": -49, "max": 0 }), reserve.clone()),
+        queue(json!({ "min": -50, "max": -50 })),
+        above.clone()
+    ]));
+    assert!(over.validate().is_ok());
+    let no_reserve = queues(json!([queue(json!({ "min": -50, "max": 0 })), above]));
+    assert!(no_reserve.validate().is_ok());
+    // The least band left open: the queue holds the scheduler's lowest.
+    let open = queues(json!([queue_with(json!({ "max": 100 }), reserve)]));
+    assert_eq!(refused_field(&open), bad(path, "0.25"));
 }

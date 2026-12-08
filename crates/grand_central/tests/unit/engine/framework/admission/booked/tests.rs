@@ -28,6 +28,14 @@ pub(crate) fn records(admitted: &Admitted) -> usize {
     shards.map(|kept| kept.lock().booked.len()).sum()
 }
 
+/// The room the engine's maps of bookings hold, in entries: none until
+/// a first booking is kept. A case of the hold reads it to hold that a
+/// word which ends no booking allocates nothing.
+pub(crate) fn room(admitted: &Admitted) -> usize {
+    let shards = admitted.bookings.0.iter();
+    shards.map(|kept| kept.lock().booked.capacity()).sum()
+}
+
 /// How many requests the engine keeps the word of a charge for: each
 /// waits for the end that trues it up, a pair whose decode stands chosen
 /// or was issued by a decode call among them. A case of a limit of tokens

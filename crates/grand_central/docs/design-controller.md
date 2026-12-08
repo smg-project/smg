@@ -51,7 +51,8 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   a decision reads it through the engine's two index traits (`worker_host/kv_read.rs`): for a single request of token ids of a model whose index holds a block, and on a pair's side beside the engine's own record of sent prompts, which can speak there for a worker the index holds no block for.
   On a pair's side the record can speak for every worker on a request given as text, or under a side's profile that reads the record alone (`source: predictor`).
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
-  While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5)
+  While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5).
+  A single request hashed by its text can be decided in that tree whatever the index holds
 
 - leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), where they list them;
   a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2);
@@ -82,8 +83,9 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
   The gateway's answer is kept.
   A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3 ([what each call does](service.md#what-each-call-does)), and the session pins they list behind them.
   The link of the reference client (`service/client/link.rs`) lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
-  A hello says whether it and its pages state all its gateway holds (`Hello.resume`), and the reference link says so where its list is whole.
-  Behind one that says so on protocol 3 and counts nothing, a controller releases each dispatched side it still holds of that gateway.
+  A hello says whether it and its pages state all its gateway holds (`Hello.resume`).
+  The reference link says so where its list is whole and no request of its host waits on a ticket.
+  Behind one that says so on protocol 3 and counts nothing, a controller drops each ticket and releases each dispatched side it still holds of that gateway.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
   It says the veto of its own circuit breaker there
 
@@ -98,8 +100,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 
 - `GetSnapshot`, `Explain`: served by the leader;
   `Explain` only for decisions that were sampled.
-  A standby that is synced with its leader's log answers three slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own cache index's summary.
-  It refuses a request that names the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
+  A standby that is synced with its leader's log answers four slices of the snapshot under its own name: the leader's worker rows and spec status, as the log told them, and its own plugins and cache index's summary.
+  It refuses a request that asks the health, the loads, the sessions, the leases or the gateways, whole and by the slices' names: they are its leader's own state, which no entry of the log carries
 
 - `StepDown`: served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more.
   A named successor steps first: the wait is for that standby, and its name ends each standby's stream.
@@ -126,7 +128,9 @@ The token count of a prefill-decode mode (section 3.3) is not decided this way: 
 An encode request states its items on a frame of the encode phase (`DecideRequest.encode`), with a key or with none, and 256 keys at most.
 A longer list is refused as out of range, and so is a frame of another phase that carries items: no frame with items is decided without them.
 Such a frame is its pair's one request.
-It is decided at the prefill phase, for both sides of the pair and for each item's encoder, by `InProcess::decide_encode_without_lease` over the registry's three lists of its model, with the holder's pair classes and its encode columns.
+A frame that names its worker can leave the three lists (below).
+It is shed ahead of any decision, or its pair's entry decides it where the encode pass is not laid for it.
+Any other is decided at the prefill phase, for both sides of the pair and for each item's encoder, by `InProcess::decide_encode_without_lease` over the registry's three lists of its model, with the holder's pair classes and its encode columns.
 Its pick is issued as a pair's is, with no lease for an encoder, and its answer names each item's encoder beside the decision (`DecideAnswer.encode`).
 The answers come in a pair's order, and a request with a key takes its encoders' list as a third list in it.
 
@@ -147,7 +151,8 @@ A frame states whether the request's own id handed its session key.
 Where it says so, a controller's prefix ring places that request by its prompt, as a gateway's own process does (section 8.1).
 The frame of a host older than that field says nothing, and under it the id's key places as any other.
 
-A frame may state the number its request names its worker by (`DecideRequest.named_worker`): a single request's frame, one that stands alone at a side's phase, and a pair's.
+A frame may state the number its request names its worker by (`DecideRequest.named_worker`).
+Four kinds of frame do: a single request's, one that stands alone at a side's phase, a pair's and an encode request's.
 Its host reads the number under the target source of its binding (section 8.2) and states it.
 A text that is no number crosses as the widest number, which reaches no worker.
 Under a document whose binding for the frame names that source, the controller counts as the one call does, by the same function.
@@ -160,8 +165,6 @@ Where the gateway can be sent to no worker of the list, the request is decided a
 It reads no place its frame states either: under `prefix_hash` the controller's own ring places its prompt.
 
 A frame that states no number is decided as it was, and the frame of a host older than the field states none.
-No encode request's frame is read for the number **[planned]**.
-The one call of a host's own process holds an encode request to the worker it names (section 8.2), so the two doors differ for such a request.
 
 A pair's frame states one number for its two sides, as one header gives a gateway's own process one (section 8.2).
 The controller counts it as the one call counts a pair's, by the same functions, over the two lists as the asking gateway may take them: each side's places by its reach and its wires, the places its standing vetoes hold back as that side's mask, and each worker object's own test.
@@ -172,6 +175,26 @@ A number that reaches no worker on a side sheds the pair with no endpoint, under
 Where no prefill is counted, or none opens the pair, the frame is decided as one that names none, and keeps its keys.
 Where every decode is over its thresholds and the binding steers such a pool, the decode goes by load and its number is not read.
 A pair's frame that states no number pays one test of it.
+
+An encode request's frame states the one number as its pair's frame does **[built]** (`DecisionGuard::asked_encode_naming`).
+The controller counts it as it counts a pair's, by the same functions, over the pair's two lists: no encoder takes a number.
+That holds where a side of the frame's binding reads the number: under any other binding the frame is decided as one that names no worker.
+A frame the encode pass is not laid for is decided as a pair's frame that states the number.
+For any other, the frame's one decision is the engine's over its three lists, held to the places the count reaches.
+
+What that decision answers for its encoders stands, and so does a gap it names over the lists whole, as in the one call (section 8.2).
+Any other shed of it with no endpoint, or for workers over their thresholds, is the pair's shed under `target-worker`.
+
+**[built]** Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to.
+It counts the number itself, as a pair's frame's does.
+It counts among the lent decodes that its encode pass admits, behind the prefill it picks, as in the one call (section 8.2).
+
+A number that reaches none of those decodes sheds the frame under `target-worker`, for the decode's side, and any other answer of that decision stands as it is.
+Under a binding that lists labels the number still counts those decodes, whatever their labels, and is placed only on one that carries them (section 8.2).
+
+An encode request's frame that states no number pays one test of it.
+A controller older than this read decides the frame as one that names no worker.
+Both speak one protocol version, so a session tells its host no difference.
 
 A frame that states its later decode keeps that word (`DecideRequest.decode_later`).
 Its decode side is filed chosen, with the one decode the held decision named: it books nothing and waits under no dispatch deadline.
@@ -331,6 +354,8 @@ No window holds a write back, and no call publishes, wakes or waits.
 The code that keeps the objects writes one with every object it builds.
 `Objects::row_of` gives a worker's whole record back from the object and its remainder, with no read of the store's table.
 A decision reads the remainder's facts, among them the record's id, whether the worker takes images, its wire modes and from where it is reached.
+It reads a decode's word on images on one runtime alone, the one whose encoders push their output.
+A decode of any other named runtime is lent as one that takes images, as a gateway states of its own worker.
 A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too.
 A record that states no descriptor is read by what its worker object offers a partner: the pairing facts the object derives of the record's labels and engine kind, as a gateway reads them of its own worker.
 A host that keeps worker objects reads the prepared-input contract of the worker object alone.
@@ -452,7 +477,7 @@ Four steps, each small:
    The store takes a decided change only where the record it was decided over still stands at the revision the keeper read, tested under the membership lock: a write that landed between the two is never written over, and the keeper reads no record behind the refusal.
 
    A first copy is cut from the objects in the keeper's turn, the last part of step 2.
-   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, a key's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
+   Since step 3 a status is the object's word: a drain and a connect signal write the object and tell the table, the same worker's next life starts in the status its worker object stood in, and a call's answer waits on no follow.
 
    A change the store refuses lays nothing new: a refused write reads no record of the store, and a refused removal leaves its object as it stood.
    A record with no object waits for a cut laid whole, and its key's registration through the keeper is refused until then.
@@ -467,6 +492,13 @@ Four steps, each small:
    Once that release returns, the caught unwinding is resumed.
 
    A change that moves a fact the object holds builds the object again: the new object takes the standing one's place under its id, with its running state, as the code that keeps the objects does today for a record that changed.
+
+   A key's next life is laid so too, at a leader's write and at a follower's event.
+   Its object takes the old life's place in the registry, with that object's running state, and its record takes a new id.
+
+   The status that the store's rule hands on is the old life's for the same worker, and pending for another worker's next life or behind a drain.
+   A next life that starts pending starts anew in the registry's own write of the replacement.
+   Under the object's lock its probes are counted anew, and it reads pending unless a drain marks it.
 2. A standby applies the leader's events to its own worker objects **[built]**.
    A call reads the record that stands from the worker objects **[built]**.
    A gateway's watcher hands its watch's events to its own worker objects **[built]**.

@@ -100,6 +100,18 @@ A supplied spec's record carries none.
 
 - A decode or an encode request is refused as `DecisionRefused::PairSide` where it is a side of its plan's pair, or hands more than one list.
 
+- A rate limit's refusal names the amount that had no room ([the answer](rate-limit.md#the-answer)), where the host lends the call a cell for it (`PlaceRequest::refusal_amount_kept`).
+  `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
+  The call writes the cell at a limit's refusal alone, and nothing clears it.
+
+- A rate limit under `count-only` with no room for a request names its amount too ([count-only](rate-limit.md#count-only-and-what-an-operator-sees)), in a cell of its own: `PlaceRequest::would_refuse_kept`.
+  The request goes on, and the call clears no cell: lend one that holds none.
+  Under a controller the answer's amount is written in the same cell.
+
+- A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
+  The shed's count is taken back, so the host's call counts its answer once.
+  Any other miss takes nothing back.
+
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
   A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
 
@@ -151,6 +163,8 @@ A supplied spec's record carries none.
 - Any other worker is a miss of the request's blocks.
 
 - Past the profile's sample the holders named are a draw.
+  A draw full of holders that the decision's own pass refuses is read past once.
+  Four samples more of the other holders are asked, and those that pass stand, a sample of them at most.
 
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
@@ -259,6 +273,20 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new.
   A dispatch told while an apply is under way can miss a tally that apply builds new.
+
+**A spec file that a host watches.**
+
+- A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
+
+- The watch is the one a controller keeps of its own file.
+  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+
+- Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
+  A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
+
+- A file that is not put in force is one warning and one count under `smg_policy_spec_apply_total{result="rejected"}`, and the spec in force stays.
+
+- The watch ends where its value is dropped.
 
 ## Worker objects
 
@@ -550,7 +578,7 @@ A request placed later than that finds its ticket ended: it is judged as a new o
 A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
 
 A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
-Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+Until then a waiting ticket counts toward the scheduler's cap, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
 
 Under a controller the same word promises the same four steps.
 `Asked::place` answers `Unplaced::Held` with the ticket the controller queued the request under, and the asked call places the request again.
@@ -560,7 +588,7 @@ A host that does not say the word is issued no ticket: its controller sheds the 
 A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
 It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
 An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
-That wait ends behind a `Busy` answer's retry time, or one second on where no time was named.
+That wait ends behind a `Busy` answer's retry time, or one second on at the latest where no time was named.
 The wait a host gives an ask sets no pace.
 
 An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.
@@ -571,7 +599,13 @@ The first ask of a band that the host's own spec holds under `enforce` is kept b
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
-The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+The link's credit and the scheduler's cap bound the asks that tickets keep.
+
+Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
+That wait ends one second on at the latest.
+At each grant of credit the link ends one such wait for each credit it then holds, the lowest ticket number first.
+A ticket past that room waits for the next grant.
+A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
 A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
@@ -841,6 +875,7 @@ The lists below take the rows in that order.
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
 - Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
+  A request hashed by its text is decided there while they hold one too: no table speaks of text.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
   One hashed by its text names its windows the same way, and its match is stated in bytes.

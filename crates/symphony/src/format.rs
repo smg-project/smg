@@ -199,9 +199,10 @@ pub enum CallSyntax {
     /// is the call's opener, which also opens the next call, the object's close is the call's end,
     /// and the region ends at the next call's opener or the end of the turn, since the template
     /// writes no closing marker; or DeepSeek V3.1's and V3's calls in a block, each with a close
-    /// of its own. `between_calls` is what the template writes between two calls of a block (V3's
-    /// newline; nothing for V3.1 and Mistral), wrapping the table drops and the structural tag
-    /// writes.
+    /// of its own. A terminal spelled inside one of the object's strings is that string's text, as
+    /// the object has not closed. `between_calls` is what the template writes between two calls of
+    /// a block (V3's newline; nothing for V3.1 and Mistral), wrapping the table drops and the
+    /// structural tag writes.
     NamedArguments {
         marker: &'static str,
         between_calls: &'static str,

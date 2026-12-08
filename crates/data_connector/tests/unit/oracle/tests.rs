@@ -276,12 +276,23 @@ fn create_item_sql_inserts_under_a_free_id_and_leaves_a_stored_row_as_it_is() {
 
 #[test]
 fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source() {
-    let (sql, binds) = store_response_sql("responses", &["id", "input", "raw_response"]);
+    let (sql, binds) = store_response_sql("responses", &["id", "input", "raw_response"], None);
     assert_eq!(
         sql,
         "MERGE INTO responses t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
              WHEN MATCHED THEN UPDATE SET t.input = :v2, t.raw_response = :v3 \
              WHEN NOT MATCHED THEN INSERT (id, input, raw_response) VALUES (:v1, :v2, :v3)"
+    );
+    // A row under the id moves only while its tenant is the tenant of the
+    // write (no tenant equal to no tenant): for an id another tenant holds,
+    // the merge moves no row and the store refuses the write.
+    let (guarded, _) = store_response_sql("responses", &["id", "input", "tenant"], Some("tenant"));
+    assert_eq!(
+        guarded,
+        "MERGE INTO responses t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
+             WHEN MATCHED THEN UPDATE SET t.input = :v2, t.tenant = :v3 \
+             WHERE (t.tenant = :v3 OR (t.tenant IS NULL AND :v3 IS NULL)) \
+             WHEN NOT MATCHED THEN INSERT (id, input, tenant) VALUES (:v1, :v2, :v3)"
     );
     assert_eq!(
         binds,
@@ -295,7 +306,7 @@ fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source()
         !source.contains(":v2") && !source.contains(":v3"),
         "{source}"
     );
-    let (sql, binds) = store_response_sql("r", &["id"]);
+    let (sql, binds) = store_response_sql("r", &["id"], None);
     assert_eq!(
         sql,
         "MERGE INTO r t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
@@ -361,7 +372,8 @@ fn the_store_statement_built_once_is_the_statement_of_every_row() {
         for hook in &hooks {
             let extras = resolve_extra_column_values(s, hook);
             let (columns, params) = row.columns_and_binds(s, &extras);
-            let (sql, binds) = store_response_sql(&table, &columns);
+            let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
+            let (sql, binds) = store_response_sql(&table, &columns, tenant);
             assert_eq!(built.sql, sql, "the text under {hook:?}");
             assert_eq!(built.binds, binds, "the bind names under {hook:?}");
             assert_eq!(params.len(), built.binds.len(), "the values under {hook:?}");

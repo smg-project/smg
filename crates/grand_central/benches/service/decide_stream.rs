@@ -70,14 +70,28 @@
 //!   states its body's 64 tokens, and its lease ends by a good end with
 //!   its worker's counts, 64 tokens in and 16 out, so each end takes the
 //!   answer's tokens in the limit's counter: the cell reads what a
-//!   request pays where a limit counts it, from its charge to its end. A run's
-//!   instructions are read from outside it (`perf stat -e instructions:u`): two
-//!   runs of different length give a decision's by their difference. A counted
+//!   request pays where a limit counts it, from its charge to its end. The
+//!   mode `pair-limited` is the `pair` cell under that limit: each pair
+//!   states its body's 64 tokens at its prefill, and its lease ends by its
+//!   two sides' good ends, the decode's with the request's counts, so that
+//!   end trues the pair up: the cell reads what a pair pays where a limit
+//!   counts it. The mode `encode` is a pair's cell under the encode plan of
+//!   the engine's own encode cells (`encode_least_load`: the built-in
+//!   `least_load` document on each of the three sides), over as many
+//!   encoders beside the pair's two sides: each request enters at the
+//!   encode phase with one item, and its one answer names both workers
+//!   under two leases of one id, and the item's encoder. The mode
+//!   `encode-limited` is that cell under the limit: each request states its
+//!   body's 64 tokens, and its lease ends as a charged pair's does, so its
+//!   decode's end trues the request up: the cell reads what a request with
+//!   an item to encode pays where a limit counts it. A run's instructions
+//!   are read from outside it (`perf stat -e instructions:u`): two runs of
+//!   different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
-//!   request is handed over and closes at the last measured answer, which no
-//!   request follows. A counted run keeps no round trip and sorts none: a sort
-//!   grows faster than its length, and the difference of two runs would keep
-//!   part of it.
+//!   request is handed over and closes at the last measured answer, which
+//!   no request follows. A counted run keeps no round trip and sorts none:
+//!   a sort grows faster than its length, and the difference of two runs
+//!   would keep part of it.
 //!
 //! A rate or a gateway row is a bar's cell. It runs `DECIDE_STREAM_PASSES`
 //! passes (one by default), each over a controller of its own, and prints
@@ -341,12 +355,40 @@ enum Road {
     /// run spends. Each request states the size of its body, and its lease
     /// ends by a good end that states its worker's counts.
     Limited,
+    /// [`Self::Pair`] under the limit of [`Self::Limited`]: each pair states
+    /// the size of its body at its prefill, and its lease ends by its two
+    /// sides' good ends, the decode's with the request's counts.
+    PairLimited,
+    /// A pair's row under an encode plan, the row's preset on each of its
+    /// three sides: as many encoders stand beside the pair's two sides, and
+    /// each request enters at the encode phase with one item. Its one
+    /// answer names both workers and the item's encoder.
+    Encode,
+    /// [`Self::Encode`] under the limit of [`Self::Limited`]: each request
+    /// states the size of its body, and its lease ends as a charged pair's
+    /// does, by its two sides' good ends.
+    EncodeLimited,
 }
 
 impl Road {
-    /// Whether the row runs under the pair plan.
+    /// Whether a pick of the row names a pair: the row runs under the pair
+    /// plan, or under the encode plan.
     fn pair(self) -> bool {
-        matches!(self, Self::Pair | Self::Later | Self::Call)
+        matches!(
+            self,
+            Self::Pair
+                | Self::Later
+                | Self::Call
+                | Self::PairLimited
+                | Self::Encode
+                | Self::EncodeLimited
+        )
+    }
+
+    /// Whether the row runs under the encode plan: each request of it
+    /// carries an item.
+    fn encodes(self) -> bool {
+        matches!(self, Self::Encode | Self::EncodeLimited)
     }
 
     /// Whether a request of the row carries a prompt's hashes.
@@ -356,7 +398,10 @@ impl Road {
 
     /// Whether the row's document states a limit of tokens.
     fn limited(self) -> bool {
-        matches!(self, Self::Limited)
+        matches!(
+            self,
+            Self::Limited | Self::PairLimited | Self::EncodeLimited
+        )
     }
 
     /// Whether a request of the row states that its decode is sent later.
@@ -760,10 +805,14 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "hashed" => Road::Hashed,
         "hashed-text" => Road::HashedText,
         "limited" => Road::Limited,
+        "pair-limited" => Road::PairLimited,
+        "encode" => Road::Encode,
+        "encode-limited" => Road::EncodeLimited,
         _ => {
             return writeln!(
                 out,
-                "a count row's mode is stream, pair, later, call, hashed, hashed-text or limited"
+                "a count row's mode is stream, pair, later, call, hashed, hashed-text, limited, \
+                 pair-limited, encode or encode-limited"
             )
         }
     };
@@ -909,8 +958,9 @@ fn main() -> io::Result<()> {
     if quick && all {
         // A count cell takes any fleet, and one under three members has
         // no third row to trace. A pair's cell, each of its two roads, the
-        // two cells of hashed prompts and the cell under a limit of tokens
-        // run once: no other row of the bench asks them.
+        // two cells of hashed prompts, the two cells under a limit of
+        // tokens and the two cells of an encode request run once: no other
+        // row of the bench asks them.
         let cells = [
             "stream:1:200",
             "stream:2:200",
@@ -920,6 +970,9 @@ fn main() -> io::Result<()> {
             "hashed:2:200",
             "hashed-text:2:200",
             "limited:2:200",
+            "pair-limited:2:200",
+            "encode:2:200",
+            "encode-limited:2:200",
         ];
         for cell in cells {
             count(cell, &mut out)?;

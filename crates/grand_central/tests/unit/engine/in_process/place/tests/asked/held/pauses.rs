@@ -25,7 +25,8 @@ async fn a_refusal_that_names_no_time_is_asked_again_a_second_on() {
 }
 
 /// An ask that its stream has no credit for is not sent. Its request
-/// keeps the ticket, and asks again one second on.
+/// keeps the ticket its controller issued, and asks again one second on.
+/// A ticket of the host's own asks at the link's room instead (`room`).
 #[tokio::test(start_paused = true)]
 async fn an_ask_with_no_credit_is_made_again_a_second_on() {
     let mut peer = Peer::speaking(1, 3);

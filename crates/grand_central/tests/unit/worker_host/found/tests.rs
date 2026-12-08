@@ -1,18 +1,25 @@
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 use serde::Deserialize;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     labels::{MM_PROCESSOR_LABEL, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
-    pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
+    pd::{
+        pairing::{layout_labels, PairingMismatch, PdPairingMode},
+        prepared_input::{CAPABILITY_LABEL, LAYOUT, VERSION},
+    },
     worker::{
         ConnectionMode, ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, RuntimeType,
         WorkerSpec, WorkerType,
     },
 };
 
-use super::{facts, pairing_descriptor, stated};
+use super::{encode_offer, facts, pairing_descriptor, stated};
 use crate::{
     document::spec::Pairing,
     engine::{
@@ -1091,5 +1098,158 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
         let read = |standing| facts(&worker, standing).http_version;
         assert_eq!(read(Some(&standing)), HttpVersion::Http2);
         assert_eq!(read(None), HttpVersion::Unknown);
+    }
+}
+
+/// The prepared-input capability of a worker on the side `role` names, as
+/// its label holds it: one the worker crate's pair rule takes.
+fn capability(role: &str) -> String {
+    let held = serde_json::json!({
+        "version": VERSION,
+        "role": role,
+        "model_revision": "r1",
+        "processor_contract": "p1",
+        "layout_contract": LAYOUT,
+        "embedding_dtype": "f16",
+        "embedding_backend": "b1",
+        "topology_contract": "single-host-tp1",
+        "tp_size": 1,
+    });
+    held.to_string()
+}
+
+/// A worker of `runtime` and of the type `kind` on the gRPC wire, under
+/// `labels`.
+fn ending(runtime: RuntimeType, kind: WorkerType, labels: &[(&str, &str)]) -> impl Worker {
+    let mut spec = WorkerSpec::new(URL.to_owned());
+    spec.runtime_type = runtime;
+    spec.worker_type = kind;
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.labels = labels
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    <BasicWorkerBuilder>::from_spec(spec).build()
+}
+
+/// A found encoder's and a found prefill's end of the encode handoff is
+/// the worker's own word, as a gateway's own selection reads a worker: the
+/// form of its runtime, the role its three labels state on a connector,
+/// whether it takes an item's references, and under a prepared input its
+/// contract. A row a worker: its runtime, its type and its labels, then
+/// the end.
+///
+/// A connector is stated past the blanks around it, as the store holds
+/// one. A contract is stated under a prepared input alone, by a worker
+/// whose capability names its own side. The standing row has no word in
+/// the end: the reading states the same over no row and over a row of
+/// another end, and so does every door's. A worker of another role states
+/// no end of its own, and keeps the standing row's.
+#[test]
+fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff() {
+    use EncodeHandoff::{PreparedInput, Push, Rendezvous};
+    use RuntimeType::{Generic, Sglang, TokenSpeed, Vllm};
+    use WorkerType::{Decode, Encode, Prefill, Regular};
+    type Labels<'a> = &'a [(&'a str, &'a str)];
+    let transfers = ("supports_ec_transfer", "true");
+    let produces = [
+        transfers,
+        ("ec_role", "ec_producer"),
+        ("ec_connector", " c "),
+        (MM_PROCESSOR_LABEL, "inprocess"),
+    ];
+    let consumes = [transfers, ("ec_role", "ec_consumer"), ("ec_connector", "c")];
+    let both = [transfers, ("ec_role", "ec_both"), ("ec_connector", "c")];
+    let (encoder, prefill) = (capability("encoder"), capability("prefill"));
+    let prepares = [
+        (CAPABILITY_LABEL, encoder.as_str()),
+        (MM_PROCESSOR_LABEL, "smg"),
+    ];
+    let takes = [(CAPABILITY_LABEL, prefill.as_str())];
+    let contract = Some("2:r1;2:p1;3:f16;2:b1;");
+    // An end: its form, its two roles, its connector, its word on
+    // references and its contract.
+    let end = |handoff, roles: (bool, bool), connector: Option<&str>, references| EncodeOffer {
+        handoff,
+        producer: roles.0,
+        consumer: roles.1,
+        connector: connector.map(str::to_owned),
+        references,
+        contract: None,
+    };
+    let under = |offer: EncodeOffer, contract: Option<&str>| EncodeOffer {
+        contract: contract.map(str::to_owned),
+        ..offer
+    };
+    // The roles a worker states: the producer's, the consumer's, both, none.
+    let (maker, taker, each, none) = ((true, false), (false, true), (true, true), (false, false));
+    let on_c = Some("c");
+    let push = |roles, connector, references| end(Push, roles, connector, references);
+    let meet = |roles, connector| end(Rendezvous, roles, connector, false);
+    let formless = |roles, connector| end(EncodeHandoff::None, roles, connector, false);
+    let prepared = |references| end(PreparedInput, none, None, references);
+    let rows: [(RuntimeType, WorkerType, Labels<'_>, EncodeOffer); 12] = [
+        (Vllm, Encode, &produces, push(maker, on_c, true)),
+        (Vllm, Prefill, &consumes, push(taker, on_c, false)),
+        (Vllm, Encode, &both, push(each, on_c, false)),
+        (Vllm, Encode, &[], push(none, None, false)),
+        (Vllm, Encode, &prepares, push(none, None, true)),
+        (TokenSpeed, Encode, &produces, meet(maker, on_c)),
+        (TokenSpeed, Prefill, &[], meet(none, None)),
+        (Sglang, Encode, &prepares, under(prepared(true), contract)),
+        (Sglang, Prefill, &takes, under(prepared(false), contract)),
+        (Sglang, Encode, &takes, prepared(false)),
+        (Generic, Encode, &produces, formless(maker, on_c)),
+        (Generic, Prefill, &[], EncodeOffer::default()),
+    ];
+    let stood = WorkerFacts {
+        encode: under(meet(taker, Some("z")), Some("z")),
+        ..WorkerFacts::default()
+    };
+    for (runtime, kind, labels, states) in rows {
+        let worker = ending(runtime, kind, labels);
+        let object: Arc<dyn Worker> = Arc::new(ending(runtime, kind, labels));
+        let verbs = [
+            None,
+            Some(Over::Replaced(&object)),
+            Some(Over::Updated(&object)),
+        ];
+        for over in [None, Some(&stood)] {
+            let read = facts(&worker, over).encode;
+            assert_eq!(read, states, "{runtime:?} {kind:?} under {labels:?}");
+            for verb in verbs {
+                let said = stated(&worker, over, verb).encode;
+                assert_eq!(said, states, "{runtime:?} {kind:?} under {labels:?}");
+            }
+        }
+    }
+    for kind in [Decode, Regular] {
+        let worker = ending(Vllm, kind, &produces);
+        let read = |standing| facts(&worker, standing).encode;
+        assert_eq!(read(None), EncodeOffer::default(), "{kind:?}");
+        assert_eq!(read(Some(&stood)), stood.encode, "{kind:?}");
+    }
+}
+
+/// The rule over a worker's parts takes the worker's word on references as
+/// its caller states it. An end takes an item's references under a push or
+/// a prepared input alone: one that meets at a rendezvous takes none, and
+/// neither does one of a runtime with no form, whatever that word says.
+#[test]
+fn an_end_takes_references_under_a_push_or_a_prepared_input_alone() {
+    use RuntimeType::{Generic, Sglang, TokenSpeed, Vllm};
+    let labels = HashMap::new();
+    let forms = [
+        (Vllm, true),
+        (Sglang, true),
+        (TokenSpeed, false),
+        (Generic, false),
+    ];
+    for (runtime, takes) in forms {
+        for kind in [WorkerType::Encode, WorkerType::Prefill] {
+            let end = |references| encode_offer(runtime, kind, &labels, references, None);
+            assert_eq!(end(true).references, takes, "{runtime:?} {kind:?}");
+            assert!(!end(false).references, "{runtime:?} {kind:?}");
+        }
     }
 }

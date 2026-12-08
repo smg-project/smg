@@ -1,6 +1,6 @@
 //! The README's models table, read here and checked against the registry, so it says what the
 //! crate holds: every checkpoint group bellwether has a manifest for, the table that reads it, how
-//! far it is, and what SMG takes for it today. A row is edited by hand in `README.md`; these tests
+//! far it is. A row is edited by hand in `README.md`; these tests
 //! fail when the table and the registry differ.
 
 use std::{fs, path::PathBuf};
@@ -51,8 +51,8 @@ fn rows() -> Vec<Row> {
         .skip(1)
         .map(|line| {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            let [_, released, group, model, also, table, set, status, _smg, _] = cells[..] else {
-                panic!("not a row of eight cells: {line}");
+            let [_, released, group, model, also, table, set, status, _] = cells[..] else {
+                panic!("not a row of seven cells: {line}");
             };
             let slug = group.split(['[', ']']).nth(1).unwrap_or_default();
             assert_eq!(group, format!("[{slug}]({BELLWETHER}/{slug})"), "{line}");

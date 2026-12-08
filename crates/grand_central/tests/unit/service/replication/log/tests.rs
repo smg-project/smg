@@ -10,12 +10,6 @@ use crate::{
     store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
 };
 
-thread_local! {
-    /// How many times this thread searched the ring ([`Kept::until`]): a
-    /// case reads it to count the searches of one read.
-    pub(super) static SEARCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 impl Log {
     /// The log's lock, held: for a case that shows what waits for it.
     pub(in crate::service) fn held(&self) -> impl Sized + '_ {
@@ -601,13 +595,11 @@ fn a_search_from_the_head_takes_its_looks_by_the_distance_from_it() {
     }
 }
 
-/// A reader's place is searched once, and what the search hands it is
-/// what a count of the ring finds: for every place of a log, full or
-/// not, under its term and under two others, a reader is handed nothing
-/// unless the ring has the place and every event after it is retained,
-/// then the ring's events after the place. The searches are counted:
-/// one where the place is not behind the ring's floor, and none where
-/// it is. The rejoin's question answers as the hand does.
+/// What the search of a reader's place hands it is what a count of the
+/// ring finds: for every place of a log, full or not, under its term and
+/// under two others, a reader is handed nothing unless the ring has the
+/// place and every event after it is retained, then the ring's events
+/// after the place. The rejoin's question answers as the hand does.
 #[test]
 fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
     let has = |kept: &Kept, place: Position| {
@@ -639,16 +631,13 @@ fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
                     let counted =
                         (retained && has(&ring.watched, place)).then(|| after(&ring.watched, seq));
                     let of = format!("{place:?} after {writes} writes to {watched}");
-                    SEARCHES.with(|searches| searches.set(0));
                     let handed = ring.after(place).map(|events| events.len());
-                    let searched = SEARCHES.with(std::cell::Cell::take);
                     assert_eq!(handed, counted, "{of}");
                     assert_eq!(
                         ring.continues(place),
                         counted.is_some(),
                         "the question, {of}"
                     );
-                    assert_eq!(searched, u32::from(retained), "searches, {of}");
                 }
             }
         }

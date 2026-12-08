@@ -1,0 +1,75 @@
+# Router running in opt-in Kubernetes Gateway API mode.
+#
+# Prerequisites:
+#   1. Install the Gateway API standard CRDs and the Gateway API Inference
+#      Extension (GAIE) CRDs, and wait for them to be Established (the
+#      controller always watches InferencePools and serves no listeners until
+#      every watch has listed once, even when only Service backends are used):
+#        kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+#        kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.5.0/manifests.yaml
+#        kubectl wait --for=condition=Established --timeout=120s \
+#          crd/gatewayclasses.gateway.networking.k8s.io \
+#          crd/gateways.gateway.networking.k8s.io \
+#          crd/httproutes.gateway.networking.k8s.io \
+#          crd/referencegrants.gateway.networking.k8s.io \
+#          crd/backendtlspolicies.gateway.networking.k8s.io \
+#          crd/inferencepools.inference.networking.k8s.io
+#   2. Use a Rust-binary SMG image compiled with `--features gateway-api`
+#      (ENTRYPOINT ["/usr/local/bin/smg"], such as e2e_test/discovery/kind/Dockerfile.smg;
+#      the default Python launcher image does not accept --gateway-* flags),
+#      and set global.image.repository / global.image.tag accordingly.
+#      If the image omits libturbojpeg, also set `router.mmTurbojpeg: prefer`.
+#   3. Create a Gateway resource named `my-gateway` in namespace `default`
+#      with `spec.gatewayClassName: smg` (for example, listening on port 8080).
+#   4. Expose each Gateway listener port with a Service selecting the router
+#      pods (the chart's router Service only exposes `router.port` and
+#      `metrics`). For release `smg` and listener port 8080:
+#        apiVersion: v1
+#        kind: Service
+#        metadata:
+#          name: my-gateway
+#          namespace: default
+#        spec:
+#          type: LoadBalancer
+#          selector:
+#            app.kubernetes.io/name: smg
+#            app.kubernetes.io/instance: smg
+#            app.kubernetes.io/component: router
+#          ports:
+#            - name: http
+#              port: 8080
+#              targetPort: 8080
+#
+# Usage:
+#   helm install smg deploy/helm/smg -f deploy/helm/smg/examples/with-gateway-api.yaml
+router:
+  # Required by --gateway-api so admin/control-plane routes and probes stay
+  # isolated from the data listeners.
+  adminPort: 30001
+  # If deploying with Service backends only (no LLM workers), uncomment below
+  # so readiness does not wait for healthy inference workers:
+  # readinessProbe:
+  #   path: /liveness
+  gatewayApi:
+    enabled: true
+    gatewayClassName: "smg"
+    createGatewayClass: true
+    gatewayNamespace: "default"
+    gatewayName: "my-gateway"
+    leaseName: "smg-gateway-lease"
+    # Secret reads are off by default. Set to true if you also pass
+    # `--gateway-watch-secrets` in router.extraArgs (the controller performs a
+    # namespace-wide Secret watch in gatewayNamespace).
+    allowAllSecrets: false
+  extraArgs:
+    - "--gateway-api"
+    - "--gateway-name"
+    - "default/my-gateway"
+    - "--gateway-class-name"
+    - "smg"
+    - "--gateway-lease-name"
+    - "smg-gateway-lease"
+    - "--gateway-watch-backend-tls"
+    # Uncomment together with router.gatewayApi.allowAllSecrets: true to serve
+    # HTTPS listeners or Gateway backend client certificates from Secrets:
+    # - "--gateway-watch-secrets"

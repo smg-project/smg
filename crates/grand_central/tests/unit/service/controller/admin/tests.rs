@@ -243,7 +243,7 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     let (_, _, scrape) = get(app.clone(), "/metrics").await;
     assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
 
-    let load_limit = r#"{ "used": { "sent.requests": 1 }, "capacity": 4 }"#;
+    let load_limit = r#"{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
     let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
     store.apply(spec).expect("above the unbound start");
     let (_, _, scrape) = get(app, "/metrics").await;
@@ -286,7 +286,6 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
         "generation": 1,
         "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "enabled": true,
             "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "turns", "admission": "batch" }]

@@ -113,7 +113,7 @@ impl Peer {
         let (decide, decisions) = mpsc::unbounded_channel();
         let shared = &link.shared;
         let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
-        let number = seat.session;
+        let number = seat.session();
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
@@ -1509,7 +1509,7 @@ fn opening_under(
     let shared = &link.shared;
     let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
     let first = shared.hello(GATEWAY, floor, offered);
-    let frames = Box::pin(shared.session_frames(seat.session, first, reports));
+    let frames = Box::pin(shared.session_frames(seat.session(), first, reports));
     (seat, frames)
 }
 

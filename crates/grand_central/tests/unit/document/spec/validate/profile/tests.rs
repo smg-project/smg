@@ -86,8 +86,9 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
     let (old, fresh) = (rows(2_000_000), rows(0));
     let room = FilterStage::HasRoom(HasRoomParams {
         used: BTreeMap::from([("load.resident_tokens".to_string(), 1.0)]),
-        capacity: Capacity::Fixed(8_192.0),
+        capacity_per_worker: Some(Capacity::Fixed(8_192.0)),
         headroom: 0.0,
+        capacity: None,
     });
     for (limit_ms, reads_the_old_report) in [(None, true), (Some(1_000), false)] {
         let from = StageInputs {

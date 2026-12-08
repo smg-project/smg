@@ -14,7 +14,7 @@ use crate::{
         decision::{Decision, LiftedVeto, MAX_TARGETS},
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{
-            AffinityHolder, AffinityRows, Candidate, Constraints, Engines, Health, Identity,
+            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Engines, Health, Identity,
             PoolFacts, RequestFacts, WorkerId,
         },
         Scratch,
@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod held_side;
+mod looks;
 mod named_decode;
 
 /// A ready row at `position`, under an id and a stable key of its own.
@@ -137,7 +138,9 @@ fn by_the_pass(decision: &Decision) -> Option<u32> {
 /// places, and the presets that place a request by its pool alone place
 /// every one. A preset with its filters folds them into one test of a row,
 /// asked in one pass (`keep_folded`) behind its lead (`leads`): the lead
-/// sends a request held to places to the staged pass, which decides.
+/// sends a request held to places to the staged pass, whose opening asks
+/// that test of the rows at them (`keep_held`), and whose stages decide
+/// where it keeps none.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [
@@ -304,7 +307,7 @@ fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let mut rows = vec![Candidate::default(); fixed.len()];
     let mut write = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
     let (cx, mut scratch) = (stating(&[3, 40]), Scratch::new());
-    let _decision = engine.decide_drawn(
+    let _decision = engine.decide_drawn::<false>(
         drawn,
         &request,
         &unsaid,
@@ -523,6 +526,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 thin: false,
                 mean_in_flight: None,
                 tree: None,
+                cap: Cap::Unsaid,
             }),
             ..facts(seed)
         };

@@ -13,7 +13,7 @@
 //! run behind a gateway: no part of the reference, and held the same way.
 //! `docs/how-a-decision-works.md` is the page of one decision's steps and
 //! its answers, held as the try-it page is.
-//! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
+//! `docs/run-in-the-gateway.md` is the page of the gateway's four flags
 //! and its start, held as the try-it page is. Each page `docs/` gains beside
 //! these is held the same way with no row of its own here: a walk of the
 //! folder finds it, the design's pages aside, and its own mark states
@@ -259,11 +259,11 @@ const TENANT_DOCUMENTS: usize = 2;
 /// The mark on the line before a document that turns on a hold. It runs
 /// under a host that states each request's priority band and says that it
 /// holds requests, as an SMG gateway does with its priority scheduler off,
-/// and the stock catalog refuses it at the admission's `enabled`.
+/// and the stock catalog refuses it at the admission's name.
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 /// The documents the pages show under that mark: the three worked examples
-/// of the page of a hold, and its written entry of `bands`.
+/// of the page of a hold, and its hold of two queues.
 const HOLD_DOCUMENTS: usize = 4;
 
 /// The commands the README shows, counted as its documents are: the run of
@@ -389,7 +389,7 @@ fn how_a_decision_works() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/how-a-decision-works.md")
 }
 
-/// The page of running in the gateway: the three flags, what a start
+/// The page of running in the gateway: the four flags, what a start
 /// refuses and what changes for an operator's metrics.
 fn in_gateway() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/run-in-the-gateway.md")
@@ -629,8 +629,8 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 .err()
                 .map(|error| error.to_string());
             // The engine over worker lists counts a limit. A build without
-            // it refuses a limit of an admission that is on, at its
-            // `rate_limits`.
+            // it refuses a limit of an admission that a binding names, at
+            // its `rate_limits`.
             #[cfg(feature = "in-process")]
             assert_eq!(
                 refused, None,
@@ -638,8 +638,9 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
             );
             #[cfg(not(feature = "in-process"))]
             assert!(
-                refused.as_deref().is_some_and(|words| words
-                    .ends_with(".rate_limits: a rate limit of an admission that is on is not in this build")),
+                refused.as_deref().is_some_and(|words| words.ends_with(
+                    ".rate_limits: a rate limit of an admission that a binding names is not in this build"
+                )),
                 "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
             );
         }
@@ -671,11 +672,11 @@ fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
             }
             shown += 1;
             // The stock catalog states no priority band: it refuses the
-            // admission at its switch.
+            // admission at its name.
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".enabled: an admission that is on, under a host that states no priority band is not in this build"
+                    ": an admission that a binding names, under a host that states no priority band is not in this build"
                 )),
                 "the stock catalog on a document that holds of the {name} says {words:?}"
             );
@@ -691,11 +692,11 @@ fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
                 "a document that holds of the {name}, under a host that holds requests"
             );
             // A build without that engine holds no request, and refuses the
-            // admission at its `mode`.
+            // admission at its scheduler's `mode`.
             #[cfg(not(feature = "in-process"))]
             assert!(
                 refused.as_deref().is_some_and(|words| words.ends_with(
-                    ".mode: an admission in `enforce`, under a host that holds no request is not in this build"
+                    ".scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build"
                 )),
                 "a document that holds of the {name}, in a build without the engine over worker lists, says {refused:?}"
             );
@@ -842,7 +843,7 @@ const COMMAND_LINE: &str = include_str!("../src/service/controller/run.rs");
 fn flags() -> Vec<String> {
     [
         COMMAND_LINE,
-        include_str!("../src/service/controller/discovery/flags.rs"),
+        include_str!("../src/service/controller/workers/discovery/flags.rs"),
     ]
     .into_iter()
     .flat_map(declared)

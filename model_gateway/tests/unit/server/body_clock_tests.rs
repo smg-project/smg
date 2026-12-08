@@ -1,7 +1,8 @@
 //! The body clocks of the routes outside the typed group that read a whole
 //! body: a body that stops is ended at the stall timeout, as on the typed
-//! routes, on a plain route and on the upload route alike; an upload that
-//! keeps arriving is read past the request timeout.
+//! routes, on a plain route, on the upload route and on the WebRTC set-up
+//! route alike; an upload that keeps arriving is read past the request
+//! timeout.
 
 use std::{convert::Infallible, sync::OnceLock};
 
@@ -20,9 +21,12 @@ use super::*;
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
-    middleware::body_timeout::REQUEST_BODY_STALLED,
+    middleware::body_timeout::{REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE},
     policies::PolicyRegistry,
-    routers::{common::snapshot::WorkerRegistry, gateway::Gateway},
+    routers::{
+        common::snapshot::WorkerRegistry, factory::router_ids, gateway::Gateway,
+        http::router::Router as HttpRouter,
+    },
     server::health::ProbeState,
 };
 
@@ -39,12 +43,17 @@ fn app() -> Router {
 /// The data routes of a gateway with no worker and no serving key, under
 /// `router_config`.
 fn app_with(router_config: RouterConfig) -> Router {
-    let context = Arc::new(
+    let context = context_of(router_config);
+    let gateway = Gateway::new(context.worker_registry.clone());
+    app_of(context, gateway)
+}
+
+/// The context of a gateway with no worker, under `router_config`.
+fn context_of(router_config: RouterConfig) -> Arc<AppContext> {
+    Arc::new(
         AppContext::builder()
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .reasoning_parser_factory(None)
-            .tool_parser_factory(None)
             .worker_registry(Arc::new(WorkerRegistry::new()))
             .policy_registry(Arc::new(PolicyRegistry::new(router_config.policy.clone())))
             .router_config(router_config)
@@ -57,9 +66,14 @@ fn app_with(router_config: RouterConfig) -> Router {
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .expect("an app context"),
-    );
+    )
+}
+
+/// The data routes of `context` with no serving key, `gateway` choosing the
+/// router of each request.
+fn app_of(context: Arc<AppContext>, gateway: Gateway) -> Router {
     let state = Arc::new(AppState {
-        router: Arc::new(Gateway::new(context.worker_registry.clone())),
+        router: Arc::new(gateway),
         probe_state: ProbeState::new(context.inflight_tracker.clone()),
         context,
         admission_queue: None,
@@ -79,6 +93,20 @@ fn app_with(router_config: RouterConfig) -> Router {
         vec![],
     )
     .expect("the routes build")
+}
+
+/// The routes of [`app`] with the HTTP router choosing the worker of each
+/// request: it reads a WebRTC set-up body whole before it picks one.
+async fn app_with_http_router() -> Router {
+    let context = context_of(
+        RouterConfig::builder()
+            .stream_body_stall_timeout_secs(1)
+            .build_unchecked(),
+    );
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let router = HttpRouter::new(&context).await.expect("the HTTP router");
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(router));
+    app_of(context, gateway)
 }
 
 /// A POST to `path` whose body never sends a byte: the client keeps its
@@ -155,6 +183,35 @@ async fn a_stopped_upload_is_408_request_body_stalled() {
     .await;
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
+}
+
+/// So is a WebRTC set-up that stops, where the router of the gateway (here
+/// the HTTP router) reads the set-up body whole before it picks a worker.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_webrtc_set_up_is_408_request_body_stalled() {
+    let response = answer_of(
+        app_with_http_router().await,
+        stopped("/v1/realtime/calls", "application/sdp"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
+}
+
+/// A WebRTC set-up over the payload limit with no declared length is ended
+/// with the payload limit's own answer: 413 `request_body_too_large`.
+#[tokio::test(start_paused = true)]
+async fn a_chunked_webrtc_set_up_over_the_payload_limit_is_413_request_body_too_large() {
+    let pieces = std::iter::repeat_n(Bytes::from(vec![b'v'; 1 << 16]), 17);
+    let request = http::Request::post("/v1/realtime/calls")
+        .header(CONTENT_TYPE, "application/sdp")
+        .body(Body::from_stream(stream::iter(
+            pieces.map(Ok::<_, Infallible>),
+        )))
+        .expect("a request");
+    let response = answer_of(app_with_http_router().await, request).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(response).await, REQUEST_BODY_TOO_LARGE);
 }
 
 /// An upload that keeps arriving past the request timeout is read to its end
