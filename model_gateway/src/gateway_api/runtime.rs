@@ -28,6 +28,7 @@ use kube::{
 };
 use smg_gateway_api::{
     compiler::{CompiledGatewayState, CompilerConfig, SMG_CONTROLLER_NAME},
+    crds::GatewayStatusAddress,
     matcher::{
         AppProtocol, CompiledListener, ListenerProtocol as RouteListenerProtocol, RouteTable,
     },
@@ -112,6 +113,9 @@ pub struct GatewayApiRuntimeOptions {
     pub watch_backend_tls: bool,
     /// Opt-in watch for cluster `Namespace` labels (`allowedRoutes.namespaces.from: Selector`).
     pub watch_namespace_labels: bool,
+    /// Addresses published in `Gateway.status.addresses`. When empty, existing
+    /// addresses written by external controllers are left untouched.
+    pub gateway_addresses: Vec<GatewayStatusAddress>,
     /// Ports reserved for static SMG listeners (data, admin, probe, metrics, mesh)
     /// that dynamic Gateway API listeners must never attempt to bind.
     pub reserved_ports: BTreeSet<u16>,
@@ -136,6 +140,7 @@ impl Default for GatewayApiRuntimeOptions {
             watch_secrets: false,
             watch_backend_tls: false,
             watch_namespace_labels: false,
+            gateway_addresses: Vec::new(),
             reserved_ports: BTreeSet::new(),
             listener_config: ListenerSetConfig::default(),
             dispatcher_config: GatewayApiDispatcherConfig::default(),
@@ -165,6 +170,14 @@ impl GatewayApiRuntimeOptions {
                 field: "gateway_api.gateway_name (--gateway-name)".to_owned(),
             })?;
         let lease_name = gw_cfg.effective_lease_name()?;
+        let gateway_addresses = gw_cfg
+            .parsed_gateway_addresses()?
+            .into_iter()
+            .map(|addr| GatewayStatusAddress {
+                type_: Some(addr.kind.as_gateway_api_str().to_owned()),
+                value: addr.value,
+            })
+            .collect();
 
         let mut reserved_ports = BTreeSet::from([router_config.port]);
         if let Some(admin_port) = router_config.admin_port {
@@ -186,6 +199,7 @@ impl GatewayApiRuntimeOptions {
             watch_secrets: gw_cfg.watch_secrets,
             watch_backend_tls: gw_cfg.watch_backend_tls,
             watch_namespace_labels: false,
+            gateway_addresses,
             reserved_ports,
             listener_config: ListenerSetConfig {
                 bind_ip,
@@ -200,6 +214,25 @@ impl GatewayApiRuntimeOptions {
             dispatcher_config: GatewayApiDispatcherConfig::default(),
             service_proxy_config: ServiceProxyConfig::default(),
         })
+    }
+
+    /// Builds the [`GatewayControllerConfig`] derived from these runtime options.
+    pub fn controller_config(&self) -> GatewayControllerConfig {
+        GatewayControllerConfig {
+            compiler: CompilerConfig {
+                controller_name: self.controller_name.clone(),
+                gateway_addresses: self.gateway_addresses.clone(),
+                require_secret_objects: self.watch_secrets,
+                ..CompilerConfig::default()
+            },
+            namespace: self.namespace.clone(),
+            gateway: self.target_gateway.clone(),
+            watch_namespace_labels: self.watch_namespace_labels,
+            watch_backend_tls_policies: self.watch_backend_tls,
+            watch_tls_secrets: self.watch_secrets,
+            watch_config_maps: self.watch_backend_tls,
+            ..GatewayControllerConfig::default()
+        }
     }
 }
 
@@ -519,20 +552,7 @@ impl GatewayApiRuntime {
         let lease_cfg = LeaseElectorConfig::new(lease_ns, lease_name, holder_identity);
         let (elector, leadership) = LeaseElector::new(lease_cfg)?;
 
-        let controller_cfg = GatewayControllerConfig {
-            compiler: CompilerConfig {
-                controller_name: options.controller_name.clone(),
-                require_secret_objects: options.watch_secrets,
-                ..CompilerConfig::default()
-            },
-            namespace: options.namespace.clone(),
-            gateway: options.target_gateway.clone(),
-            watch_namespace_labels: options.watch_namespace_labels,
-            watch_backend_tls_policies: options.watch_backend_tls,
-            watch_tls_secrets: options.watch_secrets,
-            watch_config_maps: options.watch_backend_tls,
-            ..GatewayControllerConfig::default()
-        };
+        let controller_cfg = options.controller_config();
         let (controller, snapshot) =
             GatewayController::new(client.clone(), controller_cfg, Arc::new(leadership));
 

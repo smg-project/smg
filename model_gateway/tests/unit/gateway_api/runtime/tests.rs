@@ -548,6 +548,7 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
             watch_secrets: true,
             watch_backend_tls: true,
             lease_name: None,
+            gateway_addresses: vec!["10.20.30.40".to_owned(), "gw.example.com".to_owned()],
         },
         ..RouterConfig::default()
     };
@@ -572,6 +573,26 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
     assert_eq!(options.lease_namespace.as_deref(), Some("prod"));
     assert!(options.watch_secrets);
     assert!(options.watch_backend_tls);
+    let expected_addresses = vec![
+        GatewayStatusAddress {
+            type_: Some("IPAddress".to_owned()),
+            value: "10.20.30.40".to_owned(),
+        },
+        GatewayStatusAddress {
+            type_: Some("Hostname".to_owned()),
+            value: "gw.example.com".to_owned(),
+        },
+    ];
+    assert_eq!(options.gateway_addresses, expected_addresses);
+    let controller_cfg = options.controller_config();
+    assert_eq!(
+        controller_cfg.compiler.gateway_addresses,
+        expected_addresses
+    );
+    assert_eq!(
+        controller_cfg.gateway,
+        Some(ObjectKey::new("prod", "inference-gw"))
+    );
     assert_eq!(
         options.reserved_ports,
         BTreeSet::from([29000, 30000, 30001, 30002, 39527])
