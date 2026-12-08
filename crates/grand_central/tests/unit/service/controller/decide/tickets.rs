@@ -9,7 +9,7 @@ use super::*;
 fn holds_every_request(bed: &Bed) {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.generation = 2;
-    let lines = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
+    let lines = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity_per_worker": 1 }]);
     let spec = holding_with(document, lines, StageRegistry::builtin());
     bed.store.apply(spec).expect("above the bed's generation");
 }

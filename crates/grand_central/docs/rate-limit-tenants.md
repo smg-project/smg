@@ -45,7 +45,6 @@ profiles:
     pick: best
 admissions:
   shared:
-    enabled: true
     rate_limits:
       - by: tenant
         requests_per_minute: 600
@@ -64,7 +63,8 @@ All tenants together may send thirty million tokens a minute.
 That second limit is only counted, since `count-only` is its default.
 
 An admission may have rate limits alone, as here, or rate limits together with load limits.
-`enabled` switches both on.
+A binding that names the admission switches both on.
+The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
@@ -85,7 +85,6 @@ profiles:
     pick: best
 admissions:
   shared:
-    enabled: true
     rate_limits:
       - by: tenant
         requests_per_minute: 600
@@ -94,7 +93,6 @@ admissions:
       - by: admission
         tokens_per_minute: 30000000
   research:
-    enabled: true
     rate_limits:
       - by: tenant
         tokens_per_minute: 20000000
@@ -134,7 +132,7 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 A limit sets one amount at least, of the five, and a request needs room in each.
 [A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
 
-The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are settings of its hold, and switch no limit.
+The admission's `scheduler` holds the settings of its hold, and switches no limit.
 Its `share` counts for a limit too: it is the part of each budget that one gateway may hand out, and [Several gateways](#several-gateways) covers it.
 [One tenant's own budget](#one-tenants-own-budget) shows a binding with `match.tenant` that names another admission.
 
@@ -205,7 +203,7 @@ A controller keeps these budgets for each request that it decides: it charges a 
 4. The binding's profile chooses the worker.
 
 So a refused request never waits in the hold.
-A limit counts requests of every priority: `priority` lists only the [priority bands](hold-low-priority-requests.md#which-requests-it-holds) that may wait.
+A limit counts requests of every priority: a queue's `priority` lists only the [priority bands](hold-low-priority-requests.md#which-requests-it-holds) that may wait.
 
 ## What the client sees
 
@@ -315,11 +313,10 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 |---|---|
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME` | An admission that is on, with no load limit and no rate limit. |
-| `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no load limit. |
-| `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s`, `admissions.NAME.bands` | A hold setting that is written, in an admission with no load limit. |
+| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
+| `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 
 ## What can go wrong
 

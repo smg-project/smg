@@ -570,7 +570,7 @@ A request placed later than that finds its ticket ended: it is judged as a new o
 A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
 
 A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
-Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+Until then a waiting ticket counts toward the scheduler's cap, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
 
 Under a controller the same word promises the same four steps.
 `Asked::place` answers `Unplaced::Held` with the ticket the controller queued the request under, and the asked call places the request again.
@@ -591,7 +591,7 @@ The first ask of a band that the host's own spec holds under `enforce` is kept b
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
-The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+The link's credit and the scheduler's cap bound the asks that tickets keep.
 
 Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
 That wait ends one second on at the latest.

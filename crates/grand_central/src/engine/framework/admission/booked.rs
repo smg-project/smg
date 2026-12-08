@@ -68,24 +68,24 @@ use crate::{
 /// beside its pair's two. No part is booked on it.
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 
-/// What one entry of an admission's `bands` says of the tickets of its
-/// bands: each word is the entry's own, or the admission's where the entry
-/// states none.
+/// What one queue of an admission's scheduler says of the tickets of its
+/// bands: an entry. A queue that states the hold's own size and wait and
+/// nothing more gives none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BandTerms {
     /// The entry's bands, both inclusive.
     pub(crate) bands: (i32, i32),
     /// The longest a ticket of those bands waits, in milliseconds
-    /// (`queue_timeout_ms`).
+    /// (the queue's `timeout_ms`).
     pub(crate) queue_timeout_ms: u32,
     /// The age at which the first waiting ticket of those bands is
     /// starved, in milliseconds (`starvation_threshold_ms`): zero where
     /// the entry states none, and its tickets do not age.
     pub(crate) starvation_threshold_ms: u32,
-    /// The most tickets of those bands in one host (`queue_size`).
+    /// The most tickets of those bands in one host (the queue's `size`).
     pub(crate) queue_size: u16,
     /// The order in which the tickets of one of those bands take their
-    /// turns (`queue_order`): `fifo` where the entry states none.
+    /// turns (the queue's `order`): `fifo` where the queue states none.
     pub(crate) queue_order: QueueOrder,
     /// The share of every load limit that the bands under the entry leave
     /// free (`reserved_share`).
@@ -107,12 +107,12 @@ impl BandTerms {
     }
 }
 
-/// The entries of an admission's `bands`, in the document's order. A band
-/// that no entry names reads the admission's own words.
+/// The entries an admission's queues give, in the document's order. A band
+/// that no entry names reads the hold's own words.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
-    /// How many of them the document lists.
+    /// How many of them the document's queues give.
     listed: u8,
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
@@ -128,7 +128,7 @@ pub(crate) struct BandEntries {
     /// The part of a load limit's ceiling that a band of each level may
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
-    /// What the entries' orders (`queue_order`) ask of a turn, two bits:
+    /// What the entries' orders (a queue's `order`) ask of a turn, two bits:
     /// [`Self::CHOOSES`] where an entry says an order other than `fifo`,
     /// and [`Self::EVERY_TURN`] where such an order gives every turn of
     /// its bands ([`BandTerms::every_turn`]). One byte: a filing reads it
@@ -144,8 +144,8 @@ impl Default for BandEntries {
 }
 
 impl BandEntries {
-    /// The most entries an admission lists: the shape's check holds a
-    /// document to it.
+    /// The most entries an admission's queues give: the shape's check holds
+    /// a document to as many queues.
     pub(crate) const MOST: usize = 4;
 
     /// The levels a band may stand at: one for each count of entries that
@@ -158,7 +158,7 @@ impl BandEntries {
     /// The bit of an entry whose order gives every turn of its bands.
     const EVERY_TURN: u8 = 2;
 
-    /// No entry: every band reads the admission's own words.
+    /// No entry: every band reads the hold's own words.
     pub(crate) const NONE: Self = Self {
         entries: [BandTerms {
             bands: (0, 0),
@@ -283,21 +283,21 @@ impl BandEntries {
         (2 << self.reserving) - 1
     }
 
-    /// Whether the document lists no entry.
+    /// Whether the document's queues give no entry.
     pub(crate) const fn is_empty(&self) -> bool {
         self.listed == 0
     }
 
     /// Whether an entry ages: the one word of the entries that a turn's
     /// choice reads. Where none does, an order's turns are chosen as
-    /// under a document that lists no entry.
+    /// under a document whose queues give none.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
     }
 
     /// Whether an entry says an order other than `fifo`: the word of the
     /// entries that the filing of a ticket reads. Where none does, no
-    /// ticket passes another, as under a document that lists no entry. A
+    /// ticket passes another, as under a document whose queues give none. A
     /// band reads its own entry's order ([`Self::order_of`]). Such an
     /// entry ages: the validator refuses one that states no threshold.
     pub(crate) const fn chooses(&self) -> bool {
@@ -320,7 +320,7 @@ impl BandEntries {
         self.chosen & Self::EVERY_TURN != 0
     }
 
-    /// The order of the tickets of `band` (`queue_order`), with the age
+    /// The order of the tickets of `band` (its queue's `order`), with the age
     /// at which one of them is starved, in milliseconds: the words of the
     /// entry that names the band. A band that no entry names is `fifo`,
     /// and reads no age.
@@ -357,16 +357,16 @@ pub(crate) struct Hold {
     /// The part of a load limit's room this host may use (`share`): the whole
     /// of it for a host that reads no share.
     pub(crate) share: f64,
-    /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`):
-    /// the word of every band that no entry of `bands` names.
+    /// The longest a ticket waits, in milliseconds (a queue's `timeout_ms`):
+    /// the word of every band that no entry names.
     pub(crate) queue_timeout_ms: u32,
-    /// The most tickets the admission holds in one host (`queue_size`),
-    /// over every band.
+    /// The most tickets the admission holds in one host (the scheduler's
+    /// `size`, or its queues' sizes together), over every band.
     pub(crate) queue_size: u16,
     /// The range a refusal's retry hint is drawn from, in seconds
-    /// (`retry_after_s`).
+    /// (the scheduler's `retry_after_s`).
     pub(crate) retry_after_s: (u16, u16),
-    /// What the entries of `bands` say of their bands' tickets.
+    /// What the queues that give an entry say of their bands' tickets.
     pub(crate) entries: BandEntries,
 }
 
@@ -798,7 +798,7 @@ pub(crate) trait Booked: Copy {
     /// Whether the part's load limits read the tokens left to prefill.
     fn sized(self) -> bool;
 
-    /// How many entries of `bands` reserve room over the part's band
+    /// How many entries reserve room over the part's band
     /// ([`BandEntries::level_of`]). None for a part that states no level
     /// ([`Under`]): it is judged by each load limit's whole ceiling.
     #[inline(always)]
@@ -845,7 +845,7 @@ impl Booked for Left {
     }
 }
 
-/// A part of a band that `level` entries of `bands` lie over, under an
+/// A part of a band that `level` entries lie over, under an
 /// admission whose entries reserve room (`reserved_share`): each load limit
 /// is judged by the band's own ceiling ([`BandEntries::ceiling_of`]). The
 /// level is the part's type, as the word of [`Left`] is: the booking of a

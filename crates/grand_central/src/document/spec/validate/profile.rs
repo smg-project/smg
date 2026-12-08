@@ -786,32 +786,32 @@ fn filter_of(
     }
 }
 
-/// One worker's capacity as the field `capacity` under `at` writes it: a
+/// One worker's capacity as the field `field` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's load limit
-/// write the field alike.
+/// row's value scales it. The rule of `has-room` writes the field
+/// `capacity`, and an admission's load limit `capacity_per_worker`: the
+/// two hold one value alike.
 pub(super) fn capacity_of(
     capacity: &Capacity,
     signals: &[SignalColumn],
     at: &At,
+    field: &str,
 ) -> Result<(f64, Option<SignalColumn>), SpecError> {
     match capacity {
         Capacity::Fixed(capacity) if capacity.is_finite() && *capacity > 0.0 => {
             Ok((*capacity, None))
         }
-        Capacity::Fixed(capacity) => {
-            Err(at.bad("capacity", capacity, "a finite number above zero"))
-        }
+        Capacity::Fixed(capacity) => Err(at.bad(field, capacity, "a finite number above zero")),
         // A name is a declared signal's: no field of this build holds a
         // capacity.
         Capacity::Field(name) => match signal_named(name) {
             Some(signal) => {
                 let column = column_named(signals, signal)
-                    .ok_or_else(|| at.bad("capacity", name, "a signal the document declares"))?;
+                    .ok_or_else(|| at.bad(field, name, "a signal the document declares"))?;
                 Ok((1.0, Some(column.clone())))
             }
-            None => Err(at.bad("capacity", name, "a declared signal, written signal.<name>")),
+            None => Err(at.bad(field, name, "a declared signal, written signal.<name>")),
         },
     }
 }
@@ -859,7 +859,7 @@ fn has_room_of(
             None => request_tokens = coefficient,
         }
     }
-    let (capacity, capacity_signal) = capacity_of(&p.capacity, signals, at)?;
+    let (capacity, capacity_signal) = capacity_of(&p.capacity, signals, at, "capacity")?;
     // Under a capacity that is a number, the request's own values alone are
     // one answer for every row: such a rule reads nothing of a worker, and
     // it keeps every row or steps aside. A signal in the sum reads a worker,

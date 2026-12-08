@@ -444,8 +444,8 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
         "load.queued"
     };
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { decode: 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { decode: 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));

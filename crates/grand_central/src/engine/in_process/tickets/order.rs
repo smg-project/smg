@@ -1,5 +1,5 @@
 //! One model's waiting tickets in their order, and what the order of a
-//! band (`queue_order`) answers the band's pass.
+//! band (its queue's `order`) answers the band's pass.
 //!
 //! [`Order`] keeps the tickets by band and arrival: every order's one
 //! truth of the bands, the cap and the count. A band whose entry says an
@@ -152,7 +152,7 @@ pub(super) enum Look<'t> {
     End,
 }
 
-/// The order of one band's tickets (`queue_order`), over one pass: the
+/// The order of one band's tickets (its queue's `order`), over one pass: the
 /// one thing that the pass asks ([`super::File::pass`]). One type an
 /// order, which keeps where its pass stands.
 pub(super) trait Chooses: Sized {

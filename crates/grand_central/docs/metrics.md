@@ -432,11 +432,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
   Under `count-only`, `result` is `passed` or `would-hold`.
-  Under an admission that holds requests it is `passed`, `held`, `full` or `closed`, and `band-full` where it lists `bands`.
+  Under a scheduler that holds requests it is `passed`, `held`, `full`, `band-full` or `closed`.
 
-- `band-full` is a request shed at its band's entry's cap while the hold had room.
-  `full` counts the admission's cap, a request that found both caps reached, and one of a host that holds no request.
-  An admission that lists no entry of `bands` writes no `band-full` row.
+- `band-full` is a request shed at its queue's `size` while the scheduler's cap had room.
+  `full` counts the scheduler's cap, a request that found both caps reached, and one of a host that holds no request.
+
+- A scheduler of one queue that states its range, its `size` and its `timeout_ms` alone writes no `band-full` row.
 
 - `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` is a load limit's use over its ceiling in one model's pool.
   At 1 the load limit is crossed.
@@ -450,21 +451,21 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   The request takes no ticket there, so neither `held` nor `would-hold` grows by it.
 
 - The ratio can read over 1.
-  Under `count-only` every request is placed, and under `enforce` the bands that the admission does not hold are counted and not judged.
+  Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
 - `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
-  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages.
+  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.
 
 - `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
   `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
 
 - A controller counts `client` too for each ticket of a gateway that it lets go, and of one whose `Hello` says that it holds nothing.
 
-- An admission whose entries of `bands` state a `starvation_threshold_ms` writes a sixth end, `aged`.
+- An admission whose queues state a `starvation_threshold_ms` writes a sixth end, `aged`.
   It is a taken-up turn that came to its ticket starved, whether or not another ticket waited ahead of it.
   It counts in the place of `turn`.
 
@@ -475,7 +476,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
 
-- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds, or two such counts in a gateway under a controller, as below.
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that the scheduler's cap bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
@@ -503,7 +504,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A request with no such ticket counts nothing either behind a pick that the gateway gives up, under either mode: its controller judged it.
 
-- A spec that turns the admission to `count-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
+- A spec that turns the scheduler to `count-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
   It counts a request on the engine's own ticket so.
 
 - A controller's ticket that takes the own ticket's place keeps the request counted.
@@ -513,7 +514,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   The engine counts that request again where it later decides it.
 
 - `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
-  `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
+  The scheduler's cap bounds each of the two counts, so the gauge can read up to twice that.
 
 - The controller counts that request once a frame: the ticket keeps an ask still out, and a new frame leaves where none left or that ask ends with nothing decided.
   So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
@@ -549,10 +550,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
   No label names a tenant.
 
-- A band has its rows while the admission's range holds it.
+- A band has its rows while a queue of the admission takes it.
   Its ticket rows stay behind that where one of its tickets ended.
 
-- Each admission that is on has its series from the first scrape.
+- Each admission that a binding names has its series from the first scrape.
   A load limit has its two from the first request of its model, and a rate limit has its own from the first scrape.
 
 - A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
@@ -561,7 +562,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - A limit that gains its first kind of token, or loses its last, starts at zero too.
 
 - A classic gateway publishes no such family.
-  Neither does an engine whose spec turns no admission on.
+  Neither does an engine under a spec whose bindings name no admission.
 
 - On a controller the counts are a replica's own.
   A standby judges no request, so the fleet's count is the sum over the replicas' pages.
@@ -583,7 +584,7 @@ A crossing that is gone at that restate leaves no log line.
 A new spec's engine starts each load limit anew: it says again a load limit it finds crossed, and says no clearing of one the spec before left crossed.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
-It writes the line under a spec that turns an admission on, and wherever the close ended a ticket.
+It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
 
 ### A tenant's highest band
 

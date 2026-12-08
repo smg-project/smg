@@ -26,14 +26,16 @@ profiles:
     pick: best
 admissions:
   batch:
-    enabled: true
-    mode: enforce
     load_limits:
       - used: { load.queued: 1, sent.requests: 1 }
-        capacity: 4
-    queue_timeout_ms: 60000
-    queue_size: 500
-    retry_after_s: { min: 10, max: 30 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { max: -1 }
+          size: 500
+          timeout_ms: 60000
 bindings:
   - match: { model: "*" }
     profile: default

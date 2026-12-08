@@ -56,7 +56,7 @@ fn declaring(mut document: PolicySpec) -> PolicySpec {
 async fn a_value_that_lands_clears_a_crossed_load_limit_and_gives_a_ticket_its_turn() {
     // Two workers of 100 tokens each: the load limit's ceiling is 200.
     let load_limits =
-        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 100 }]);
+        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity_per_worker": 100 }]);
     let document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
     let engine = hosted(&document);
     let list = pool(2);
@@ -104,8 +104,8 @@ async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks(
     // Two workers: the first load limit's ceiling is 2000 sends, the
     // second's 200 tokens.
     let load_limits = json!([
-        { "used": { "sent.requests": 1 }, "capacity": 1000 },
-        { "used": { "signal.held": 1 }, "capacity": 100 },
+        { "used": { "sent.requests": 1 }, "capacity_per_worker": 1000 },
+        { "used": { "signal.held": 1 }, "capacity_per_worker": 100 },
     ]);
     let document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
     let engine = hosted(&document);
@@ -150,7 +150,7 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
     // request adds
     // 10. The workers state 120, so 80 is left: this host's half is 40.
     let load_limits =
-        json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity": 100 }]);
+        json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity_per_worker": 100 }]);
     let document = declaring(logging(stock("round_robin"), 1, load_limits, 0.5));
     let engine = log_hosted(&document);
     let list = pool(2);

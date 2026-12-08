@@ -278,7 +278,8 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
@@ -303,13 +304,13 @@ pub(crate) fn holding_at(
     catalog: StageRegistry,
 ) -> AppliedSpec {
     let written = serde_json::json!({
-        "enabled": true,
-        "mode": "enforce",
         "share": share,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);

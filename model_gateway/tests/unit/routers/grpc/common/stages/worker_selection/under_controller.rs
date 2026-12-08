@@ -1344,10 +1344,11 @@ async fn the_controller_places_a_retry(
 fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
-        "admissions":{"batch":{"enabled":true,"priority":{"max":0},
-            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
-            "queue_timeout_ms":60000,"queue_size":8,
-            "retry_after_s":{"min":3,"max":3}}},
+        "admissions":{"batch":{
+            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
+                "capacity_per_worker":64}],
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
+                "queues":[{"priority":{"max":0},"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
             "profiles":{"encode":"p","prefill":"p","decode":"p"},
             "admission":"batch"}]}"#;
@@ -2525,10 +2526,11 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["{SESSION_HEADER}"]}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-            "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},"capacity":1}}],
-                "queue_timeout_ms":{wait_ms},"queue_size":1,
-                "retry_after_s":{{"min":3,"max":3}}}}}},
+            "admissions":{{"batch":{{
+                "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
+                    "capacity_per_worker":1}}],
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profiles":{{"prefill":"p","decode":"p"}},"admission":"batch",
                 "sessions":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,

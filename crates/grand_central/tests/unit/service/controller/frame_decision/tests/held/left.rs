@@ -64,7 +64,7 @@ fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
         }}"#
     );
     let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
-    let load_limits = serde_json::json!([{ "used": { used: 1 }, "capacity": capacity }]);
+    let load_limits = serde_json::json!([{ "used": { used: 1 }, "capacity_per_worker": capacity }]);
     let served = Controller::served_catalog(StageRegistry::builtin());
     holding_with(document, load_limits, served)
 }

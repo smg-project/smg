@@ -116,7 +116,7 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 - `--admission enforced-queue` has every request take a ticket.
   Its load limit holds `--room` requests, one by default and fewer than the callers, or one under a single caller.
 
-- `--order` names the order of the requests' band by its `queue_order` word, in an entry that ages.
+- `--order` names the order of the requests' band by its queue's `order` word, in a queue that ages.
   A run of `enforced-queue` takes it, and so does a run that times one caller's ticket.
 
 - `--sizes` has the requests of `enforced-queue` state prompts of that many sizes.

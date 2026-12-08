@@ -301,6 +301,8 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "NamedPlugin",
         "Admission",
         "AdmissionLoadLimit",
+        "AdmissionScheduler",
+        "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
         "BindingAdmission",
@@ -426,11 +428,16 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(tenants["propertyNames"]["minLength"], 1);
     assert_eq!(defs["TenantSpec"].get("required"), None);
     assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
-    // The ranges of an admission's fields, of a load limit's and of a rate
-    // limit's. No field of an admission is required where it is read: the
-    // validator refuses one with a load limit that states no longest wait,
-    // no cap or no retry range, and a rate limit that states no amount.
+    // The ranges of an admission's fields, of a load limit's, of a
+    // scheduler's, of a queue's and of a rate limit's. No field of an
+    // admission, of a scheduler or of a queue is required where it is
+    // read: the validator refuses an admission with a load limit that
+    // states no scheduler, a scheduler that states no retry range, a queue
+    // that states no size or no longest wait, and a rate limit that states
+    // no amount.
     assert_eq!(defs["Admission"].get("required"), None);
+    assert_eq!(defs["AdmissionScheduler"].get("required"), None);
+    assert_eq!(defs["AdmissionQueue"].get("required"), None);
     assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
     assert_eq!(field("Admission", "load_limits")["maxItems"], 4);
     assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
@@ -446,9 +453,26 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         let word = format!("{kind}_tokens_per_minute");
         assert_eq!(field("AdmissionRateLimit", &word)["minimum"], 1, "{word}");
     }
-    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
-    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
-    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["minItems"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 4);
+    // A word that left the layout names no value: its schema is null alone.
+    let left = [
+        "enabled",
+        "mode",
+        "priority",
+        "queue_size",
+        "queue_timeout_ms",
+        "retry_after_s",
+        "bands",
+    ];
+    for word in left {
+        assert_eq!(field("Admission", word)["type"], "null", "{word}");
+    }
+    assert_eq!(field("AdmissionLoadLimit", "capacity")["type"], "null");
     assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
     assert_eq!(field("Admission", "share")["maximum"], 1);
     assert_eq!(field("AdmissionLoadLimit", "used")["minProperties"], 1);

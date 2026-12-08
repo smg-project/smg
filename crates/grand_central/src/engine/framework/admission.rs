@@ -126,7 +126,7 @@
 //!   limit's flag behind its read ([`LoadLimits::latched`]). It stores a
 //!   load limit's flag by an exchange from the value it read, and behind
 //!   its open it reads the flags once more and closes the latch where one
-//!   is set. Under entries of `bands` that reserve a share, a load limit
+//!   is set. Under queues that reserve a share, a load limit
 //!   crosses and clears for each level of bands by that level's own
 //!   ceiling: its flag and the latch keep one bit a level, and each bit is
 //!   marked, stored and opened so.
@@ -352,7 +352,7 @@ const CROSSED: u32 = 1;
 /// it goes to the file of tickets, and passes no ticket there. It stands
 /// over the bits of the levels.
 const WAITS: u32 = 1 << BandEntries::LEVELS;
-/// The bit of a model's latch that says an entry of the admission's `bands`
+/// The bit of a model's latch that says a queue of the admission's scheduler
 /// reserves room. It stands as long as the load limits do, over [`WAITS`]:
 /// the latch of such an admission is never zero, so its request reads its
 /// band's level behind the one word every request reads first
@@ -786,16 +786,16 @@ pub(crate) enum Judged {
     WouldHold,
     /// Under `enforce`: it took a ticket.
     Held,
-    /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed. A request of a host that holds none is
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed. A request of a host that holds none is
     /// counted here too, where it would have been held.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed.
     Closed,
-    /// Under `enforce`: the entry of the request's band held its own
-    /// `queue_size` tickets while the admission's hold had room, and the
+    /// Under `enforce`: the queue of the request's band held its own
+    /// `size` of tickets while the admission's hold had room, and the
     /// request was shed. Where both stand at their caps the request is
-    /// counted as [`Self::Full`]: a larger cap of the entry's would not
+    /// counted as [`Self::Full`]: a larger size of the queue's would not
     /// have held it. The last, so that each earlier answer keeps its cell.
     BandFull,
 }
@@ -826,7 +826,7 @@ pub(crate) enum TicketEnd {
     /// Its turn came, and no ask took it up within the turn's bound.
     Abandoned,
     /// The ask that followed its turn took the turn up, and the turn came
-    /// to it starved: past the age its entry of `bands` states
+    /// to it starved: past the age its queue states
     /// (`starvation_threshold_ms`), whether or not another ticket waited
     /// ahead of it. It stands in the place of [`Self::Turn`] for such a
     /// ticket.
@@ -2012,9 +2012,9 @@ impl Admitted {
         (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
-    /// The longest wait of `admission` (`queue_timeout_ms`), where it holds
+    /// The longest wait of `admission` (a queue's `timeout_ms`), where it holds
     /// requests of the band `priority` under `enforce`: the word of the
-    /// band's entry of `bands`, or the admission's own for a band that no
+    /// band's entry, or the hold's own for a band that no
     /// entry names. `None` for any other band or mode, and for a place that
     /// holds no admission. Read off the document's own table: no load limit
     /// is made for it, and no lock taken ([`Self::load_limits`]).
@@ -2556,8 +2556,8 @@ impl Admitted {
             for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
                 // An admission under `count-only` gives two answers, and one
                 // that holds requests the others. The answer of an entry's
-                // own cap is told where the admission lists an entry: a
-                // document without `bands` reads no row of it.
+                // own cap is told where the admission's hold keeps an entry: a
+                // document whose queues give none reads no row of it.
                 let hold = &admission.hold;
                 let told = |result: &AdmissionResult| match result {
                     AdmissionResult::Passed => true,
@@ -2787,7 +2787,7 @@ impl Engine {
 pub(crate) struct TicketCounts<'a> {
     /// The admission's name in its document.
     pub(crate) admission: &'a str,
-    /// Whether an entry of the admission's `bands` ages
+    /// Whether a queue of the admission's scheduler ages
     /// ([`BandEntries::ages`]): its tickets may end as
     /// [`TicketEnd::Aged`]. An admission whose document states no such
     /// word shows that end only where its name counted one.
@@ -2823,17 +2823,17 @@ pub enum AdmissionResult {
     WouldHold,
     /// Under `enforce`: the request took a ticket.
     Held,
-    /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed under `admission`.
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed under `admission`.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed
     /// under `admission-closed`.
     Closed,
-    /// Under `enforce`: the entry of the request's band in `bands` held
-    /// its own `queue_size` tickets while the admission's hold had room,
+    /// Under `enforce`: the queue of the request's band held
+    /// its own `size` of tickets while the admission's hold had room,
     /// and the request was shed under `admission`. A request that finds
-    /// both at their caps is counted as [`Self::Full`]. An admission that
-    /// lists no entry tells no count of it.
+    /// both at their caps is counted as [`Self::Full`]. An admission whose
+    /// queues give no entry tells no count of it.
     BandFull,
 }
 

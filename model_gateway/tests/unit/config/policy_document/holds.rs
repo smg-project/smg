@@ -12,10 +12,10 @@ use super::*;
 fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
-            r#""{name}":{{"enabled":true,"mode":"{mode}",
-                "load_limits":[{{"used":{{"sent.requests":1}},"capacity":4}}],
-                "queue_timeout_ms":1000,"queue_size":{cap},
-                "retry_after_s":{{"min":1,"max":2}}}}"#
+            r#""{name}":{{
+                "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":4}}],
+                "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
+                    "queues":[{{"priority":{{"max":-1}},"size":{cap},"timeout_ms":1000}}]}}}}"#
         )
     };
     let binding = |&(name, ..): &(&str, &str, u16)| {
@@ -63,13 +63,13 @@ fn hosted(scheduler: bool, in_flight: i32, spec: &PolicySpec) -> Result<(), Spec
 #[test]
 fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
     let spec = holding(&[("batch", "enforce", 8)]);
-    let refusal = refused("batch", "mode", "enforce", BESIDE_SCHEDULER);
+    let refusal = refused("batch", "scheduler.mode", "enforce", BESIDE_SCHEDULER);
     let beside = Some(BESIDE_SCHEDULER);
     assert_eq!(RouterConfig::holds_fit(&spec, beside, None), refusal);
     let answer = hosted(true, 0, &spec);
     assert_eq!(answer, refusal);
     let said = answer.expect_err("a refusal").to_string();
-    let begins = "admissions.batch.mode = enforce is not a mode this gateway takes while";
+    let begins = "admissions.batch.scheduler.mode = enforce is not a mode this gateway takes while";
     assert!(said.starts_with(begins), "{said}");
     let logs = holding(&[("batch", "count-only", 8)]);
     assert_eq!(RouterConfig::holds_fit(&logs, beside, None), Ok(()));
@@ -78,26 +78,40 @@ fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
 
 /// The caps of the admissions under `enforce` stay under the bound on
 /// requests in flight: a held request keeps its place there. The admission
-/// at which their sum reaches the bound is refused at its `queue_size`, in
-/// the order of their names. A cap of an admission that only logs is never
-/// counted, and with no bound no cap is refused. A cap the spec leaves out
-/// counts as none here: the spec's own check refuses that admission.
+/// at which their sum reaches the bound is refused at its scheduler's
+/// `size`, in the order of their names. A cap that the spec leaves out
+/// is no word of its file: the refusal's value says `unset`, and the sum
+/// of the queues' sizes. A cap that the spec writes is the value as it is
+/// written. A cap of an admission that only
+/// logs is never counted, and with no bound no cap is refused. An
+/// admission with no scheduler, one of rate limits alone, adds nothing to
+/// the sum.
 #[test]
 fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     let fits = holding(&[("a", "enforce", 8), ("b", "enforce", 7)]);
     assert_eq!(RouterConfig::holds_fit(&fits, None, Some(16)), Ok(()));
     let reaches = holding(&[("a", "enforce", 8), ("b", "enforce", 8)]);
-    let refusal = refused("b", "queue_size", "8", HOLDS_REACH_IN_FLIGHT);
+    let unset = "unset (its queues' sizes sum to 8)";
+    let refusal = refused("b", "scheduler.size", unset, HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&reaches, None, Some(16)), refusal);
     assert_eq!(hosted(false, 16, &reaches), refusal);
-    let alone = holding(&[("a", "enforce", 16)]);
-    let refusal = refused("a", "queue_size", "16", HOLDS_REACH_IN_FLIGHT);
+    let said = hosted(false, 16, &reaches)
+        .expect_err("a refusal")
+        .to_string();
+    let begins = "admissions.b.scheduler.size = unset (its queues' sizes sum to 8) is not a cap";
+    assert!(said.starts_with(begins), "{said}");
+    let mut alone = holding(&[("a", "enforce", 16)]);
+    let written = alone.admissions.get_mut("a").expect("the admission");
+    written.scheduler.as_mut().expect("a scheduler").size = Some(16);
+    let refusal = refused("a", "scheduler.size", "16", HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&alone, None, Some(16)), refusal);
-    let mut unwritten = alone;
-    let admission = unwritten.admissions.get_mut("a").expect("the admission");
-    admission.queue_size = None;
-    assert_eq!(RouterConfig::holds_fit(&unwritten, None, Some(16)), Ok(()));
-    assert!(hosted(false, 16, &unwritten).is_err());
+    let mut limited = alone;
+    let limits = r#"{"rate_limits":
+        [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
+    let limits = serde_json::from_str(limits).expect("an admission of rate limits alone");
+    limited.admissions.insert("a".to_owned(), limits);
+    assert_eq!(RouterConfig::holds_fit(&limited, None, Some(16)), Ok(()));
+    assert_eq!(hosted(false, 16, &limited), Ok(()));
     let logged = holding(&[
         ("a", "enforce", 8),
         ("b", "count-only", 900),
@@ -117,18 +131,18 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
 /// judge alone stands between its spec and a hold. Under a controller a
 /// cap is the whole fleet's, so one that reaches this gateway's bound on
 /// requests in flight is taken: the same spec is refused at its
-/// `queue_size` under no controller. An admission that only logs passes
-/// beside the scheduler.
+/// scheduler's `size` under no controller. An admission that only logs
+/// passes beside the scheduler.
 #[test]
 fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let spec = |mode: &str| -> PolicySpec {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-                "admissions":{{"batch":{{"enabled":true,"mode":"{mode}","priority":{{"max":0}},
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":1}}],
-                    "queue_timeout_ms":1000,"queue_size":1,
-                    "retry_after_s":{{"min":3,"max":3}}}}}},
+                "admissions":{{"batch":{{
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":1}}],
+                    "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
+                        "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
         );
         serde_json::from_str(&text).expect("a policy spec")
@@ -145,13 +159,14 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     };
     let enforce = spec("enforce");
     assert_eq!(under(false, 0, None, &enforce), Ok(()));
-    let refusal = refused("batch", "mode", "enforce", BESIDE_SCHEDULER);
+    let refusal = refused("batch", "scheduler.mode", "enforce", BESIDE_SCHEDULER);
     let says = StageRegistry::builtin().holding_requests();
     assert_eq!(under(true, 0, Some(says), &enforce), refusal);
     assert_eq!(under(true, 0, None, &enforce), refusal);
     assert_eq!(hosted(true, 0, &enforce), refusal);
     assert_eq!(under(false, 1, None, &enforce), Ok(()));
-    let reaches = refused("batch", "queue_size", "1", HOLDS_REACH_IN_FLIGHT);
+    let unset = "unset (its queues' sizes sum to 1)";
+    let reaches = refused("batch", "scheduler.size", unset, HOLDS_REACH_IN_FLIGHT);
     assert_eq!(hosted(false, 1, &enforce), reaches);
     assert_eq!(under(true, 0, None, &spec("count-only")), Ok(()));
 }

@@ -115,8 +115,8 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 400 | `unknown_policy_profile` | The request's `x-smg-policy-profile` header names a profile that its binding cannot use. |
 | 409 | `WORKER_CONTROLLER_OWNED` | A caller adds, changes or removes a worker on a gateway under a controller, which owns the worker list. |
 | 409 | `LOADS_CONTROLLER_OWNED` | A caller reads `/loads` or `/get_loads` on a gateway under a controller, which polls no worker's load. |
-| 429 | `policy_hold_full` | The hold that the request would wait in is full, or holds as many requests of its band as that band's entry of `bands` allows. |
-| 429 | `policy_hold_timeout` | A held request waited longer than `queue_timeout_ms`: its band's own, where an entry of `bands` states one. |
+| 429 | `policy_hold_full` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
+| 429 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. |
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding matches the request, or the first that matches has a plan that does not cover it. |
@@ -142,7 +142,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `profile-override` | The request names a profile that its binding cannot use. |
 | `binding-labels` | The binding asks for labels in `match.labels`, and no worker that could serve the request has them. |
 | `target-worker` | The request names a worker by number, and that worker cannot serve it. |
-| `admission` | The hold that the request would wait in is full, or holds as many requests of its band as that band's entry of `bands` allows. |
+| `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |

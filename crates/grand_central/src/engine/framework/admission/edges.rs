@@ -14,7 +14,7 @@
 //! ([`LoadLimits::counts_nothing`]). A host that asks a controller is such
 //! a host, and no line is written of that load limit there.
 //!
-//! Under entries of `bands` that reserve a share, a load limit crosses and
+//! Under queues that reserve a share, a load limit crosses and
 //! clears for the bands under a reserve by their own ceiling. Each such turn
 //! has a line of its own, in its own words: it states that ceiling, and the
 //! least band of the entry whose reserve the bands stand under. The line of

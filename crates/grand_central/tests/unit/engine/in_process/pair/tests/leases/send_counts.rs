@@ -108,15 +108,15 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     let lines = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
     ]);
     let written = serde_json::json!({
-        "enabled": true,
         "load_limits": lines,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;

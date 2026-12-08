@@ -48,12 +48,12 @@ fn bounds() -> Value {
 fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
-        "enabled": true,
-        "mode": mode,
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "scheduler": {
+            "mode": mode,
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let written = json!({
         "apiVersion": "smg.policy/v1",

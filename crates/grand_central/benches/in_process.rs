@@ -74,17 +74,17 @@
 //! an order that is woken while that load limit is full, and stops at its
 //! first ticket. One caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
-//! such a run list an entry of `bands` for the requests' band, with a cap
+//! such a run list a queue of its own for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
 //! and is counted under its entry. `--bands 2` has that entry state the age
 //! at which its first ticket is starved too: no ticket of the run waits so
 //! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
 //! filing takes a look at its part, and an order that stops reads on
 //! through its first ticket's band. `--order W` names the order by its
-//! `queue_order` word, in an entry that ages: for one caller's ticket,
+//! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
-//! keep the admission's cap and wait. `--reserve 1` has an admission that
-//! holds the requests' band list an entry of `bands` over that band, which
+//! keep the other bands' cap and wait. `--reserve 1` has an admission that
+//! holds the requests' band list a queue of its own over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
 //! band under the requests' instead: each request then reads its level
@@ -2077,8 +2077,8 @@ struct Run {
     elsewhere: bool,
     /// Whether that other model's admission keeps a load limit of its encoders.
     elsewhere_encoders: bool,
-    /// Whether the admission of a run that times a ticket lists an entry
-    /// of `bands` for the band of the cell's requests: the bench's
+    /// Whether the admission of a run that times a ticket lists a queue
+    /// of its own for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
     /// Whether that entry states the age at which its first ticket is
@@ -2087,11 +2087,11 @@ struct Run {
     /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
     /// under `--bands 2`.
     first_fit: bool,
-    /// The order that an entry of `bands` says for the band of the cell's
+    /// The order that a queue of its own says for the band of the cell's
     /// requests (`--order`), beside the age at which its first ticket is
     /// starved: the bench's `admitted` file reads it.
     order: Option<String>,
-    /// Where the cell's admission lists an entry of `bands` that reserves a
+    /// Where the cell's admission lists a queue of its own that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
