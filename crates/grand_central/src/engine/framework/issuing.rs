@@ -980,6 +980,16 @@ pub(crate) trait Issuing: Copy {
     /// A lease's end, told to the stages ([`Lifecycle::on_completed`]).
     fn completed(self, lease: &Lease, outcome: &Outcome);
 
+    /// Whether a stage of this hearer takes a lease's end
+    /// ([`Self::completed`]). The rule of a pair's words asks it ahead of
+    /// an end's word: an end that no stage and no count of sends takes is
+    /// told to nobody, and builds nothing for a word. A hearer that keeps
+    /// no such answer says yes, and is told every end.
+    #[inline(always)]
+    fn takes_completed(self) -> bool {
+        true
+    }
+
     /// A release whole, as [`Lifecycle::on_released`] tells it: the
     /// session table, then the stages.
     #[inline(always)]
@@ -1041,6 +1051,11 @@ impl Issuing for &Engine {
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         self.on_completed(lease, outcome);
     }
+
+    #[inline(always)]
+    fn takes_completed(self) -> bool {
+        !self.taking(EventKind::Completed).is_empty()
+    }
 }
 
 /// The engine itself, as a road out of line names it for a lease of its
@@ -1090,6 +1105,10 @@ impl Issuing for Apart<'_> {
 
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         self.0.on_completed(lease, outcome);
+    }
+
+    fn takes_completed(self) -> bool {
+        <&Engine as Issuing>::takes_completed(self.0)
     }
 }
 

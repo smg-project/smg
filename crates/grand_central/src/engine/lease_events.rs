@@ -445,7 +445,8 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 /// Inlined at each place that reads it: a pair's word builds this lease
 /// where it reads it, and pays no call for it. A prefill's dispatch reads
 /// none, and neither does its end. A decode's end builds it once, for the
-/// count's call and for the engine's word.
+/// count's call and for the stages' word, and builds none where neither
+/// takes that end.
 #[inline(always)]
 fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
@@ -495,7 +496,9 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
 /// - A completion ends the side its outcome names. The prefill's is told
 ///   under its lease as issued: every target of a pair's pick names the one
 ///   prefill. The decode's names the decode it went to. The counts of the
-///   engine in force hear that side's send end first ([`send_ended`]).
+///   engine in force hear that side's send end first ([`send_ended`]). A
+///   completion that no count takes and no stage of the issuing engine
+///   takes is told to nobody ([`Issuing::takes_completed`]).
 /// - A release ends the side it names, as issued, and with none both sides:
 ///   the session table hears each side it ends, then the stages do, the
 ///   prefill's first. It states no index of its own: the decode's names
@@ -668,10 +671,18 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // test of its byte and nothing else, and no dispatch pays it.
             // A side that no count took ends none (`ends_a_send`).
             let counts = hearers.sends.ends_sends();
+            // The stages hear the end where one of the issuing engine
+            // takes a completion. An end that no count and no stage takes
+            // is told to nobody: the rule ends here, ahead of the decode's
+            // lent lease and of the stages' word.
+            let stages = hearers.issuing.filter(|engine| engine.takes_completed());
+            if !counts && stages.is_none() {
+                return;
+            }
             // The decode's lent lease is read at a decode's end alone, by
-            // the count's call and by the engine's word: one build serves
+            // the count's call and by the stages' word: one build serves
             // both, ahead of the call. A prefill's end builds none.
-            let decode = if outcome.side == Side::Decode && (counts || hearers.issuing.is_some()) {
+            let decode = if outcome.side == Side::Decode {
                 decode_lent(held)
             } else {
                 None
@@ -699,7 +710,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     }
                 }
             }
-            match (hearers.issuing, outcome.side) {
+            match (stages, outcome.side) {
                 (Some(engine), Side::Prefill) => engine.completed(prefill, &outcome),
                 (Some(engine), Side::Decode) => {
                     let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
