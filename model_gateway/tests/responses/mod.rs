@@ -11,6 +11,7 @@ mod output_item_ids_test;
 mod responses_history_test;
 mod stored_response_persist_test;
 mod stored_stream_client_departure_test;
+mod tool_loop_put_out_test;
 mod unsupported_input_parts_test;
 
 mod websocket_test;

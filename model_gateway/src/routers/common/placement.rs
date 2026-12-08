@@ -862,27 +862,33 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             if !COUNTED {
                 request.issued_session = None;
             }
-            let seen = cache_trace::observe(lent.workers);
             let held: Option<AskedSingle<'k>> = answer.into();
             // The carrier's one pointer is the crate's answer.
             let held = held.map(|asked| *asked.0);
-            // The placement goes on behind one look at a miss: a ticket of the
-            // admission step is left for the route's hold there. A copy of
-            // this body built with no answer holds the engine's own call alone,
-            // under the profile the request names ([`place_named`]). An answer
-            // keeps the name its ask stated. Under its handler's watch the
-            // request may be put out ([`consenting`]): the call takes its
-            // words by value, so that none of them is kept in memory for it.
+            // A copy of this body built with no answer holds the engine's own
+            // call alone, under the profile the request names
+            // ([`place_named`]). An answer keeps the name its ask stated. Under
+            // its handler's watch the request may be put out ([`consenting`]):
+            // the call takes its words by value, so that none of them is kept
+            // in memory for it.
             let request = &*request;
-            let placed = consenting(engine, move || match held {
-                Some(_) => engine.place_by(request, held).0,
-                None => place_named(engine, request, inputs.headers),
-            });
-            let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
-            // A limit's refusal names its amount in the cell the request
-            // lends: the miss takes it while the request is at hand.
-            placed_of::<COUNTED>(policies, model_id, seen, placed)
-                .map_err(|miss| miss.naming(request.refusal_amount()))
+            // The list is read and the request placed where the keeper of the
+            // answer takes both: handed on by a name of its own, each was
+            // copied once more. The keeper looks at a miss first: a ticket of
+            // the admission step is left for the route's hold there. A limit's
+            // refusal names its amount in the cell the request lends: the miss
+            // takes it while the request is at hand.
+            placed_of::<COUNTED>(
+                policies,
+                model_id,
+                cache_trace::observe(lent.workers),
+                consenting(engine, move || match held {
+                    Some(_) => engine.place_by(request, held).0,
+                    None => place_named(engine, request, inputs.headers),
+                }),
+                |miss| RequestHold::keep(inputs.hold, engine, miss),
+            )
+            .map_err(|miss| miss.naming(request.refusal_amount()))
         }
     };
     // The answer says the session id the call was issued, off the value the
@@ -1012,16 +1018,20 @@ fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
 /// no selection with no engine either
 /// ([`OwnPlacer::select_single_uncounted`]). Everything else of an answer is
 /// kept for both.
+///
+/// `missed` is handed a miss ahead of its report: its caller's look at it.
 #[inline(always)]
 fn placed_of<const COUNTED: bool>(
     policies: &PolicyRegistry,
     model_id: &str,
     seen: Option<cache_trace::Observed>,
     answer: Result<Placement<'_>, Unplaced>,
+    missed: impl FnOnce(&Unplaced),
 ) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
+            missed(unplaced);
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
             return Err(SingleMiss::of(unplaced));
@@ -1053,22 +1063,30 @@ fn placed_of<const COUNTED: bool>(
     engine_row(seen, named, Some(&placement.worker));
     // A placement is moved whole only where the engine is owed the request's
     // events and keeps its side: of every other the worker is taken in place.
-    let owed = placement.owes_events();
+    if !placement.owes_events() {
+        return match answer {
+            Ok(Placement {
+                worker,
+                routing_key,
+                ..
+            }) => Ok(Placed::by_engine(worker, None, routing_key)),
+            // Answered above, with its report: this arm only completes the match.
+            Err(unplaced) => Err(SingleMiss::of(&unplaced)),
+        };
+    }
+    // What the route keeps of an owed placement is read where the answer
+    // stands, and the side's box is allocated ahead of the placement's move:
+    // moved first, the placement stood across the allocation, and a release
+    // build copied it once more. The side is then written into the box:
+    // boxed behind its making, it was copied once more on the stack.
+    let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
+    let boxed = Box::new_uninit();
     match answer {
-        Ok(placement) if owed => {
-            let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-            // The box is allocated first and the side written into it:
-            // boxed behind its making, a release build copied the side
-            // once more on the stack.
-            let side = Box::write(Box::new_uninit(), placement.kept().sides().0);
+        Ok(placement) => {
+            let side = Box::write(boxed, placement.kept().sides().0);
             Ok(Placed::by_engine(worker, Some(side), key))
         }
-        Ok(Placement {
-            worker,
-            routing_key,
-            ..
-        }) => Ok(Placed::by_engine(worker, None, routing_key)),
-        // Answered above, with its report: this arm only completes the match.
+        // Answered above too.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
 }
