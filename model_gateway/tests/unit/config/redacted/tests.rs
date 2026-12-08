@@ -99,6 +99,11 @@ fn configuration_with_every_secret() -> RouterConfig {
         .expect("an oracle config"),
     );
     config.ca_certificates = vec![b"-----BEGIN CERTIFICATE-----".to_vec()];
+    config.server_client_tls = Some(Box::new(crate::config::ServerClientTlsConfig {
+        ca_certs: vec![b"-----BEGIN CERTIFICATE-----".to_vec()],
+        auth_mode: Some(crate::config::TlsClientAuthMode::Required),
+        ..Default::default()
+    }));
     config
 }
 
@@ -150,6 +155,10 @@ fn the_view_carries_none_of_the_secrets_and_names_each_by_its_mask() {
         view["oracle"]
     );
     assert_eq!(view["ca_certificates"], json!(1));
+    assert_eq!(
+        view["server_client_tls"],
+        json!({ "ca_certs": 1, "auth_mode": "required" })
+    );
 }
 
 #[test]

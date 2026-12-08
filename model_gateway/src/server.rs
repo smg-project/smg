@@ -81,6 +81,7 @@ use smg_worker::{
     jobs::WorkerJobs,
     registry::WorkerId,
 };
+pub use tls::ClientCertIdentity;
 
 #[cfg(feature = "gateway-api")]
 use crate::gateway_api::runtime::{GatewayApiRuntime, InferencePoolIntegration};
@@ -2484,7 +2485,7 @@ fn bind_listeners(
 fn serve_listeners(
     listeners: BoundListeners,
     apps: GatewayApps,
-    tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    tls_state: Option<tls::ListenerTlsState>,
     router_config: &RouterConfig,
     handle: axum_server::Handle<std::net::SocketAddr>,
     admin_handle: axum_server::Handle<std::net::SocketAddr>,
@@ -2554,12 +2555,17 @@ fn serve_listeners(
                  admin, worker-registry and RL routes answer there, and 404 on {addr}"
             );
             let admin_app = admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            match tls_config.clone() {
-                Some(tls_config) => Box::pin(
-                    axum_server::from_tcp_rustls(admin_listener, tls_config)?
+            match tls_state.clone() {
+                Some(tls_state) => Box::pin(
+                    axum_server::from_tcp_rustls(admin_listener, tls_state.rustls_config)?
                         .map(|acceptor| {
                             ConnectionLimitAcceptor::new(
-                                tls_acceptor(acceptor, connection_timeouts),
+                                tls_acceptor(
+                                    acceptor,
+                                    tls_state.active_validation,
+                                    tls_state.client_auth,
+                                    connection_timeouts,
+                                ),
                                 BoundedListener::Admin,
                                 admin_max_connections,
                             )
@@ -2582,14 +2588,27 @@ fn serve_listeners(
         _ => Box::pin(std::future::ready(Ok(()))),
     };
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let data_serving: Serving = if let Some(tls_config) = tls_config {
-        info!("TLS enabled");
+    let data_serving: Serving = if let Some(tls_state) = tls_state {
+        if let Some(client_auth) = router_config.effective_server_client_auth() {
+            info!(
+                client_auth = client_auth.as_str(),
+                client_cas = router_config.server_client_ca_certs().len(),
+                "TLS enabled with inbound client certificate authentication (mTLS)"
+            );
+        } else {
+            info!("TLS enabled");
+        }
 
         Box::pin(
-            axum_server::from_tcp_rustls(listener, tls_config)?
+            axum_server::from_tcp_rustls(listener, tls_state.rustls_config)?
                 .map(|acceptor| {
                     ConnectionLimitAcceptor::new(
-                        tls_acceptor(acceptor, connection_timeouts),
+                        tls_acceptor(
+                            acceptor,
+                            tls_state.active_validation,
+                            tls_state.client_auth,
+                            connection_timeouts,
+                        ),
                         BoundedListener::Data,
                         max_connections,
                     )
@@ -2751,20 +2770,16 @@ pub async fn startup_with(
         )?;
     }
 
-    // The TLS material is parsed before anything binds: a certificate or key
-    // file the gateway could read but not use used to fail at the HTTP bind,
-    // after the metrics listener was up.
-    let tls_config = match (
-        &config.router_config.server_cert,
-        &config.router_config.server_key,
-    ) {
-        (Some(cert), Some(key)) => Some(
-            axum_server::tls_rustls::RustlsConfig::from_pem(cert.clone(), key.clone())
-                .await
-                .map_err(|e| format!("Failed to create TLS config: {e}"))?,
-        ),
-        _ => None,
-    };
+    // The TLS material (and optional inbound client CA bundle) is parsed
+    // before anything binds: a certificate, key, or client CA file the gateway
+    // could read but not use fails here, before any listener comes up.
+    let (tls_state, tls_reloader) =
+        match tls::build_rustls_config_from_router(&config.router_config)
+            .map_err(|e| format!("Failed to create TLS config: {e}"))?
+        {
+            Some(prepared) => (Some(prepared.listener), prepared.reloader),
+            None => (None, None),
+        };
 
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -3095,21 +3110,30 @@ pub async fn startup_with(
         },
     )
     .map(Arc::new);
-    // `--secrets-auto-reload`: the key files watched, a change reloading
-    // them as the route does; a directory that cannot be watched refuses the
-    // start. The sources record says which it is, and names the settings
-    // whose files are watched.
-    let secrets_auto_reload = match (config.secrets_auto_reload, &secrets) {
-        (false, _) => "off".to_string(),
-        (true, Some(reloader)) => {
+    // `--secrets-auto-reload`: the key files and server TLS files watched, a
+    // change reloading them without a restart; a directory that cannot be
+    // watched refuses the start. The sources record says which it is, and
+    // names the settings whose files are watched.
+    let secrets_auto_reload = if config.secrets_auto_reload {
+        let mut watched_names: Vec<&str> = Vec::new();
+        if let Some(reloader) = &secrets {
             start_auto_reload(Arc::clone(reloader))?;
-            let names: Vec<&str> = reloader.files().names().collect();
-            format!("on ({})", names.join(", "))
+            watched_names.extend(reloader.files().names());
         }
-        (true, None) => {
-            warn!("--secrets-auto-reload is set and no key came from a file: nothing to watch");
+        if let Some(reloader) = &tls_reloader {
+            tls::start_auto_reload(Arc::clone(reloader))?;
+            watched_names.extend(reloader.files().names());
+        }
+        if watched_names.is_empty() {
+            warn!(
+                "--secrets-auto-reload is set and no key or TLS file is configured: nothing to watch"
+            );
             "on (no file to watch)".to_string()
+        } else {
+            format!("on ({})", watched_names.join(", "))
         }
+    } else {
+        "off".to_string()
     };
 
     let app_state = Arc::new(AppState {
@@ -3320,7 +3344,7 @@ pub async fn startup_with(
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
-        tls_config,
+        tls_state,
         &config.router_config,
         handle,
         admin_handle,
@@ -4313,16 +4337,26 @@ pub(crate) fn http_acceptor(
 
 /// The TLS acceptor: Nagle buffering disabled on the accepted TCP socket
 /// before the handshake, as [`http_acceptor`] does for plain HTTP, so small
-/// streaming records need not wait for the client's delayed ACK; the
-/// connections that carry no request are bounded around the handshake.
+/// streaming records need not wait for the client's delayed ACK; peer client
+/// certificate identity (when presented) is parsed once per connection and
+/// attached as a [`ClientCertIdentity`] request extension; and connections
+/// that carry no request are bounded around the handshake.
 fn tls_acceptor(
     acceptor: axum_server::tls_rustls::RustlsAcceptor,
+    active_validation: tls::ActiveValidation,
+    client_auth: Option<crate::config::TlsClientAuthMode>,
     timeouts: ConnectionTimeouts,
 ) -> ConnectionTimeoutAcceptor<
-    axum_server::tls_rustls::RustlsAcceptor<axum_server::accept::NoDelayAcceptor>,
+    tls::ClientCertIdentityAcceptor<
+        axum_server::tls_rustls::RustlsAcceptor<axum_server::accept::NoDelayAcceptor>,
+    >,
 > {
     ConnectionTimeoutAcceptor::new(
-        acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new()),
+        tls::ClientCertIdentityAcceptor::new(
+            acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new()),
+            active_validation,
+            client_auth,
+        ),
         timeouts,
     )
 }
@@ -6576,6 +6610,8 @@ mod tests {
                 .with_cert_resolver(Arc::new(NoCertificate));
             let acceptor = tls_acceptor(
                 RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config))),
+                tls::active_validation(None),
+                None,
                 ConnectionTimeouts::disabled(),
             );
             assert!(acceptor.accept(socket, ()).await.is_err());

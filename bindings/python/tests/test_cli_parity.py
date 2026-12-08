@@ -619,6 +619,17 @@ def test_the_launcher_grand_central_choices_are_the_cli_choices(launcher):
     )
 
 
+def test_the_launcher_tls_client_auth_choices_are_the_cli_choices(launcher):
+    attribute = re.search(
+        r"value_parser\s*=\s*\[([^\]]+)\][^\]]*\)\]\s*tls_client_auth: Option<String>,",
+        cli_source(),
+    )
+    assert attribute, "the CLI's --tls-client-auth choices are missing"
+    assert list(launcher["--tls-client-auth"].choices) == re.findall(
+        r'"([a-z]+)"', attribute.group(1)
+    )
+
+
 def test_the_launchers_leave_policy_unset_and_describe_the_same_default(rust, launcher):
     option = launcher["--policy"]
     assert rust.flags["--policy"] is option.default is None

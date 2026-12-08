@@ -760,6 +760,10 @@ class RouterArgs:
     tenant_rate_limit_enabled: bool = False
     # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
     tenant_token_metrics_enabled: bool = False
+    # Inbound mTLS client certificate verification mode ("required" or "optional")
+    tls_client_auth: str | None = None
+    # CA certificate paths (PEM) for verifying inbound client TLS certificates (mTLS)
+    tls_client_ca_paths: list[str] = dataclasses.field(default_factory=list)
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -3253,6 +3257,28 @@ class RouterArgs:
             type=str,
             default=None,
             help="Path to server TLS private key (PEM format)",
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-ca-paths",
+            type=str,
+            nargs="*",
+            action="extend",
+            default=[],
+            help=(
+                "Path(s) to CA certificate(s) (PEM format) for verifying inbound client TLS"
+                " certificates (mTLS). Can specify multiple CAs. Requires --tls-cert-path and"
+                " --tls-key-path."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-auth",
+            type=str,
+            choices=["required", "optional"],
+            default=None,
+            help=(
+                "Inbound client certificate verification mode when --tls-client-ca-paths is set:"
+                " required (default when CAs are given) or optional."
+            ),
         )
 
         # Tracing configuration

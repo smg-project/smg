@@ -374,3 +374,142 @@ fn test_builder_storage_context_headers_round_trip() {
 
     assert_eq!(config.storage_context_headers, headers);
 }
+
+#[test]
+fn tls_client_ca_paths_requires_server_cert_and_key() {
+    let dir = tempdir().expect("temp dir");
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, b"dummy-ca").expect("write ca");
+    let err = RouterConfig::builder()
+        .add_server_client_ca_paths([ca.to_str().expect("utf8")])
+        .build()
+        .expect_err("client CAs without server cert/key must fail");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-cert-path")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn tls_client_auth_requires_client_ca_paths() {
+    let dir = tempdir().expect("temp dir");
+    let cert = dir.path().join("server.crt");
+    let key = dir.path().join("server.key");
+    std::fs::write(&cert, b"dummy-cert").expect("write cert");
+    std::fs::write(&key, b"dummy-key").expect("write key");
+
+    // Without server TLS at all
+    let err = RouterConfig::builder()
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Required))
+        .build()
+        .expect_err("client auth without CAs must fail");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {err}"
+    );
+
+    // With server cert/key but still no client CAs
+    let err = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Optional))
+        .build()
+        .expect_err("client auth without CAs must fail even with server TLS");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn tls_client_ca_paths_defaults_to_required_and_supports_optional() {
+    let dir = tempdir().expect("temp dir");
+    let cert = dir.path().join("server.crt");
+    let key = dir.path().join("server.key");
+    let ca1 = dir.path().join("ca1.pem");
+    let ca2 = dir.path().join("ca2.pem");
+    std::fs::write(&cert, b"cert-bytes").expect("write cert");
+    std::fs::write(&key, b"key-bytes").expect("write key");
+    std::fs::write(&ca1, b"ca1-bytes").expect("write ca1");
+    std::fs::write(&ca2, b"ca2-bytes").expect("write ca2");
+
+    let default_mode = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .add_server_client_ca_paths([ca1.to_str().expect("utf8"), ca2.to_str().expect("utf8")])
+        .build()
+        .expect("default client auth builds");
+    assert_eq!(default_mode.server_cert_path.as_deref(), cert.to_str());
+    assert_eq!(default_mode.server_key_path.as_deref(), key.to_str());
+    assert_eq!(default_mode.server_client_ca_paths().len(), 2);
+    assert_eq!(default_mode.server_client_ca_certs().len(), 2);
+    assert_eq!(
+        default_mode
+            .server_client_tls
+            .as_deref()
+            .and_then(|tls| tls.auth_mode),
+        None
+    );
+    assert_eq!(
+        default_mode.effective_server_client_auth(),
+        Some(TlsClientAuthMode::Required)
+    );
+
+    let optional_mode = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .add_server_client_ca_paths([ca1.to_str().expect("utf8")])
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Optional))
+        .build()
+        .expect("optional client auth builds");
+    assert_eq!(
+        optional_mode.effective_server_client_auth(),
+        Some(TlsClientAuthMode::Optional)
+    );
+}
+
+#[test]
+fn router_config_validate_enforces_server_tls_invariants() {
+    // Direct construction (bypassing builder) with unpaired cert/key
+    let cfg = RouterConfig {
+        server_cert: Some(b"cert".to_vec()),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    // Direct construction with client CAs but no server cert/key
+    let cfg = RouterConfig {
+        server_client_tls: Some(Box::new(ServerClientTlsConfig {
+            ca_certs: vec![b"ca".to_vec()],
+            ..ServerClientTlsConfig::default()
+        })),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    // Direct construction with client auth mode but no client CAs
+    let mut cfg = RouterConfig {
+        server_cert: Some(b"cert".to_vec()),
+        server_key: Some(b"key".to_vec()),
+        server_client_tls: Some(Box::new(ServerClientTlsConfig {
+            auth_mode: Some(TlsClientAuthMode::Required),
+            ..ServerClientTlsConfig::default()
+        })),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    // Direct construction with complete valid mTLS fields
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_certs: vec![b"ca".to_vec()],
+        auth_mode: Some(TlsClientAuthMode::Required),
+        ..ServerClientTlsConfig::default()
+    }));
+    assert!(cfg.validate().is_ok());
+}

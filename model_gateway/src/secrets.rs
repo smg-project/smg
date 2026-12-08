@@ -474,7 +474,7 @@ pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::
 /// its own kind (its reading of `ENOSPC` from `add_watch`, the directory
 /// attached) and the instance limit as the `EMFILE` that refused the inotify
 /// handle (nothing attached); neither names the flag or the limit to raise.
-fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
+pub(crate) fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     let limit = inotify_limit(&error.kind);
     // The kind alone: a path the error carries is the directory itself.
     let cause = notify::Error::new(error.kind);

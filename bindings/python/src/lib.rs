@@ -743,6 +743,8 @@ struct Router {
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
     tenant_token_metrics_enabled: bool,
+    tls_client_auth: Option<String>,
+    tls_client_ca_paths: Vec<String>,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -1634,6 +1636,13 @@ impl Router {
                 self.server_cert_path.as_ref(),
                 self.server_key_path.as_ref(),
             )
+            .add_server_client_ca_paths(self.tls_client_ca_paths.clone())
+            .maybe_server_client_auth(
+                self.tls_client_auth
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()?,
+            )
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
             .build()
     }
@@ -1858,6 +1867,8 @@ impl Router {
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
         tenant_token_metrics_enabled = false,
+        tls_client_auth = None,
+        tls_client_ca_paths = vec![],
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -2106,6 +2117,8 @@ impl Router {
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
         tenant_token_metrics_enabled: bool,
+        tls_client_auth: Option<String>,
+        tls_client_ca_paths: Vec<String>,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2410,6 +2423,8 @@ impl Router {
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
             tenant_token_metrics_enabled,
+            tls_client_auth,
+            tls_client_ca_paths,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,
