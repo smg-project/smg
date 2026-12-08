@@ -743,7 +743,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
   The field stands on the request's span: under such a selection every line that the gateway writes under that span behind the placement carries it, the record among them.
   A gateway that does not select the field writes it nowhere, and none writes a line of its own for such a request.
 
-- **The gateway lends the cell on each request that Grand Central places**, in its own process and under a controller.
+- **A gateway that selects the field lends the cell on each request that Grand Central places**, in its own process and under a controller.
   A request that it places in a task where no request's span is current writes nothing.
   A streamed Responses request that binds MCP servers is such, and so is a background response that is not streamed.
 

@@ -307,17 +307,27 @@ fn is_probe_path(path: &str) -> bool {
 /// is declared only where it is selected, `would_refuse`: a placement
 /// records it on the span that is current, with no selection at hand
 /// ([`would_refuse`]), and a span that does not declare a field takes no
-/// record of it.
+/// record of it. The first span that declares it says so to every
+/// placement ([`WOULD_REFUSE_ON`]): no request lends the amount's
+/// cell ahead of it.
 #[derive(Clone, Debug)]
 pub struct RequestSpan(pub AccessLogFields);
 
+/// Set once a span of this process declares `would_refuse`
+/// ([`RequestSpan`]), and never cleared. A placement lends the cell of that
+/// amount only behind it: a gateway whose access log does not select the
+/// field pays one test of this word a request that Grand Central places,
+/// and lends, tests and records nothing.
+pub(crate) static WOULD_REFUSE_ON: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
 /// The span of the site `$site`, which is one of two: where `$selected`
-/// holds, the site that declares `$field` behind the fields of `$site`. A
-/// span's fields are those of its macro site, so each set of fields has a
-/// site of its own.
+/// holds, the site that declares `$field` behind the fields of `$site`, and
+/// `$declared` is set there. A span's fields are those of its macro site, so
+/// each set of fields has a site of its own.
 macro_rules! declaring {
-    ($selected:expr, $field:ident, $($site:tt)*) => {
+    ($selected:expr, $field:ident, $declared:ident, $($site:tt)*) => {
         if $selected {
+            $declared.get_or_init(|| ());
             info_span!($($site)* $field = Empty)
         } else {
             info_span!($($site)*)
@@ -334,7 +344,7 @@ impl<B> MakeSpan<B> for RequestSpan {
         // Don't try to extract request ID here - it won't be available yet
         // The RequestIdLayer runs after TraceLayer creates the span
         let span = declaring!(
-            self.0.contains(AccessLogField::WouldRefuse), would_refuse,
+            self.0.contains(AccessLogField::WouldRefuse), would_refuse, WOULD_REFUSE_ON,
             target: "smg::otel-trace",
             "http_request",
             method = %request.method(),
