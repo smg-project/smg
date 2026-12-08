@@ -3561,3 +3561,254 @@ async fn a_forced_call_on_workers_that_do_not_say_reads_the_call_for_every_tool_
         }
     }
 }
+
+/// Build the usage spec through real Messages preparation, not an injected
+/// thinking flag. The output harness uses character IDs, not checkpoint IDs.
+async fn prepared_thinking_usage_spec(
+    controls: Value,
+    continues: bool,
+    native: bool,
+) -> MessagesResponseSpec {
+    use validator::Validate;
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{messages::MessagePreparationStage, testing::components_over},
+        },
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let vocabulary: serde_json::Map<String, Value> = (b' '..=b'~')
+        .enumerate()
+        .map(|(id, byte)| (char::from(byte).to_string(), json!(id)))
+        .collect();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &path,
+        json!({
+            "version":"1.0", "added_tokens":[], "normalizer":null,
+            "pre_tokenizer":{"type":"Whitespace"}, "post_processor":null, "decoder":null,
+            "model":{"type":"BPE", "vocab":vocabulary, "merges":[]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer: Arc<dyn Tokenizer> = if native {
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
+        )
+        .unwrap();
+        Arc::new(
+            llm_tokenizer::huggingface::HuggingFaceTokenizer::from_file(path.to_str().unwrap())
+                .unwrap(),
+        )
+    } else {
+        // No thinking capability: explicit enabled must keep its old zero detail.
+        let template = dir.path().join("template.jinja");
+        std::fs::write(&template, "<|im_start|>assistant\n").unwrap();
+        Arc::new(
+            llm_tokenizer::huggingface::HuggingFaceTokenizer::from_file_with_chat_template(
+                path.to_str().unwrap(),
+                Some(template.to_str().unwrap()),
+            )
+            .unwrap(),
+        )
+    };
+    const MODEL: &str = "sample-deployment";
+    let registry = Arc::new(TokenizerRegistry::new());
+    let to_load = Arc::clone(&tokenizer);
+    registry
+        .load(MODEL, MODEL, "test", || async move { Ok(to_load) })
+        .await
+        .unwrap();
+    let components = components_over(registry, Arc::new(WorkerRegistry::new()));
+    let mut body = json!({
+        "model":MODEL, "max_tokens":2048,
+        "messages":[{"role":"user","content":"hello"}]
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(controls.as_object().unwrap().clone());
+    if continues {
+        body["messages"].as_array_mut().unwrap().push(json!({
+            "role":"assistant", "content":"partial answer"
+        }));
+    }
+    let request: CreateMessageRequest = serde_json::from_value(body).unwrap();
+    request.validate().unwrap();
+    messages::validate_with_betas(&request, messages::MessagesBetas::default()).unwrap();
+    let request = Arc::new(request);
+    let mut ctx = RequestContext::for_messages_carrying_its_tools(
+        Arc::clone(&request),
+        None,
+        MODEL.into(),
+        components,
+    );
+    MessagePreparationStage::new(&[])
+        .execute(&mut ctx)
+        .await
+        .unwrap_or_else(|response| panic!("preparation: {}", response.status()));
+    let Some(PreparationOutput::Messages {
+        processed_messages,
+        mut spec,
+        ..
+    }) = ctx.state.preparation.take()
+    else {
+        panic!("no Messages preparation")
+    };
+    if continues {
+        assert!(processed_messages.continued_final_message);
+        assert!(!utils::messages_reasoning_starts_in_prefill(
+            &request,
+            processed_messages.continued_final_message,
+            &*tokenizer,
+        ));
+    }
+    // Only attach the reader: preserve the actual spec's usage/display state.
+    spec.symphony = assigned_message(
+        if native {
+            deepseek_v4_1()
+        } else {
+            qwen3(CallSyntax::Json)
+        },
+        &processed_messages.text,
+        false,
+    )
+    .symphony;
+    *spec
+}
+
+/// Both readers keep the parsed content and output total, and expose the
+/// thinking count for default/effort-enabled requests as for explicit ones.
+#[tokio::test]
+async fn implicit_messages_thinking_usage_reaches_unary_and_final_delta() {
+    for (name, controls, output, expected, continues, native) in [
+        (
+            "default",
+            json!({}),
+            "plan</think>OK",
+            Some(4u32),
+            false,
+            true,
+        ),
+        (
+            "effort",
+            json!({"output_config":{"effort":"high"}}),
+            "plan</think>OK",
+            Some(4),
+            false,
+            true,
+        ),
+        ("zero", json!({}), "</think>OK", Some(0), false, true),
+        (
+            "none",
+            json!({"output_config":{"effort":"none"}}),
+            "OK",
+            None,
+            false,
+            true,
+        ),
+        (
+            "disabled",
+            json!({"thinking":{"type":"disabled"}}),
+            "OK",
+            None,
+            false,
+            true,
+        ),
+        ("continuation", json!({}), "OK", Some(0), true, true),
+        (
+            "omitted",
+            json!({"thinking":{"type":"enabled","budget_tokens":1024,"display":"omitted"}}),
+            "plan</think>OK",
+            Some(4),
+            false,
+            true,
+        ),
+        (
+            "explicit-no-capability",
+            json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
+            "OK",
+            Some(0),
+            false,
+            false,
+        ),
+    ] {
+        let spec = prepared_thinking_usage_spec(controls, continues, native).await;
+        let mut frame = complete(0, "stop");
+        let tokens = output.chars().count() as u32;
+        if let Some(proto::generate_response::Response::Complete(complete)) = &mut frame.response {
+            complete.output_ids = output.chars().map(u32::from).collect();
+            complete.completion_tokens = tokens;
+        }
+        let (stream, server) = scripted_stream(vec![frame.clone()], "0").await;
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+        let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
+        let result = ResponseProcessor::new()
+            .process_non_streaming_messages_response(
+                context::ExecutionResult::Single {
+                    stream,
+                    dispatch_start: Instant::now(),
+                },
+                spec.clone(),
+                dispatch(),
+                &mut decoder,
+            )
+            .await;
+        server.abort();
+        let (message, _) =
+            result.unwrap_or_else(|response| panic!("{name}: {}", response.status()));
+        let unary = serde_json::to_value(message).unwrap();
+        let (result, events) = message_events(vec![chunk(0, output), frame], spec, None).await;
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let final_usage = &events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap()["usage"];
+        let blocks = message_blocks(&events);
+        let streamed_text: String = blocks
+            .iter()
+            .filter(|block| block.0 == "text")
+            .filter_map(|block| block.2.as_str())
+            .collect();
+        let unary_text: String = unary["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert_eq!(streamed_text, "OK", "{name}");
+        assert_eq!(unary_text, "OK", "{name}");
+        let visible_thought = if name == "omitted" || !output.starts_with("plan") {
+            ""
+        } else {
+            "plan"
+        };
+        let unary_thought: String = unary["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["thinking"].as_str())
+            .collect();
+        let streamed_thought: String = blocks
+            .iter()
+            .filter(|block| block.0 == "thinking")
+            .filter_map(|block| block.2.as_str())
+            .collect();
+        assert_eq!(unary_thought, visible_thought, "{name}");
+        assert_eq!(streamed_thought, visible_thought, "{name}");
+        for usage in [&unary["usage"], final_usage] {
+            assert_eq!(usage["output_tokens"], tokens, "{name}: {usage}");
+            assert_eq!(
+                usage["output_tokens_details"]["thinking_tokens"].as_u64(),
+                expected.map(u64::from),
+                "{name}: unary={}, stream={final_usage}",
+                unary["usage"]
+            );
+        }
+    }
+}
