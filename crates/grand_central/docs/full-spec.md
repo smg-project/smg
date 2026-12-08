@@ -17,6 +17,21 @@ Where this page and the field reference differ, the field reference is right.
 - `a | b` in a comment lists the values that a field takes.
 - A block such as `sessions` is unset by default, and the values inside it are what the block reads once it is written.
 
+## The words the comments use
+
+- A *host* is a program that embeds the engine: an SMG gateway, the standalone service, or a program that links the library.
+- A *routing key* is a value in the request, such as a header, that keeps related requests on one worker.
+- A *side* is one role of a plan, with a profile of its own.
+  The plan `single` has one side, `pd-pair` has `prefill` and `decode`, and `epd` has `encode` too.
+  A side's *pool* is its workers, for one model.
+- A request's *band* is its priority class as a number: 200, 100, 0 or -100, and 0 where the request names none.
+- A load limit's *use* is its `used`, added up over the workers that it counts.
+  Its *ceiling* is `(1 - headroom) × capacity_per_worker`, added up the same way.
+- A load limit is *crossed* once its use reaches its ceiling, and it clears once its use falls to `reopen` times the ceiling.
+  It has *room* for a request while it is not crossed and the request does not take its use past the ceiling.
+
+The [glossary](glossary.md) explains more of the words that these pages use.
+
 ## The twelve keys
 
 A spec has twelve top-level keys, in four groups.
@@ -284,7 +299,11 @@ The word acts where the scheduler's `mode` is `enforce`, and only on a request t
 An SMG gateway and the standalone service take the word and put no request out.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
-The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s`, `bands`, and the `capacity` of a load limit and of a `has-room` rule.
+Seven of the words stood directly under an admission's name: `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s` and `bands`.
+The two others are the `capacity` of a load limit and of a `has-room` rule.
+
+Elsewhere those names are fields in use: a rate limit's `mode` and the scheduler's, a queue's `priority` and `match.priority`, and the scheduler's `retry_after_s`.
+Two fields named `enabled` are written as before: a binding's `overload.enabled`, and the form `admission: { enabled: false }` on a binding, which names no admission.
 
 The value name `sent.uncached_tokens` belongs to a load limit alone.
 A load limit of the `single` side takes it in a host's own process and in the standalone service.
@@ -310,6 +329,9 @@ plans:
     decode: with-prefill           # with-prefill | after-prefill: when a pair's decode side is picked
 ```
 
+The block states the rules of the `pd-pair` plan once, for every binding of that plan.
+It takes no other plan's name, and its `pairing` rules the pair inside an `epd` binding too.
+
 ## 10. `bindings`: which requests use what
 
 The bindings are read in order, and the first match wins.
@@ -333,18 +355,18 @@ bindings:                          # default []; not empty where the spec has se
       uncached_tokens:             # the request's estimated uncached tokens, a closed range
         min:
         max:
-      labels: []                   # the binding's requests go only to workers that carry these labels
+      labels: []                   # chooses no request: a worker must carry every label; each listed in view.labels
 
     plan: single                   # single | pd-pair | epd: which roles one decision fills
     profile:                       # the profile of a single decision
-    profiles: {}                   # the profile of each side: single, or every side of the plan
-    admission:                     # an admission's name, or { enabled: false }
+    profiles: {}                   # a map of side to profile name: single, or every side of the plan
+    admission:                     # an admission's name; the form { enabled: false } is still read, and names none
     override: locked               # allowed | locked: may a request name the profile that decides it
-    shadow:                        # a second profile that decides beside the live one and is only counted
+    shadow:                        # a profile's name, or a map by side: it decides beside the live one and is only counted
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # the canary's profile under the single plan
-      profiles: {}                 # or the canary's profiles, by side
+      profiles: {}                 # or the canary's profiles, as a map of side to profile name
       percent:                     # the percent of routing keys the canary decides; 1 to 100
       tenants: []                  # the tenants whose requests the canary decides
       header:                      # a request header that selects the canary, as match.header
@@ -364,7 +386,8 @@ bindings:                          # default []; not empty where the spec has se
         - rid: true                # reads the request's own id; default false
         - header: x-forwarded-for  # example
           client: true             # the header tells one client from another, not one session; default false
-        # an entry with `target: true` picks one worker by its number and gives no key
+        - header: x-smg-target-worker  # example
+          target: true             # the header picks one worker by its number and gives no key; default false; one at most
       strip_lineage: false         # cut the turn and retry suffixes off a key
 
     sessions:                      # the sessions rule
@@ -377,11 +400,43 @@ bindings:                          # default []; not empty where the spec has se
       issue_session_id: false      # whether a request that carries no key is given one
       recovery: original           # original | latest: which of a key's two pins wins
       rule_placed: told            # told | untold: is a request the rule placed reported to the stages
-      sides:                       # prefill, decode or both; unset = both sides
+      sides:                       # a list such as [prefill]: prefill, decode or both; unset = both sides
 ```
 
+The field `match.labels` chooses no request: it holds the binding's requests to the workers that carry every label.
 A canary sets exactly one of `percent`, `tenants` and `header`.
-The field `match.uncached_tokens` is read where the engine estimates it: in an SMG gateway, and in the standalone controller on a `single` binding.
+The field `match.uncached_tokens` is read where the engine estimates it: in an SMG gateway, and in the standalone service on a `single` binding.
+
+### A `pd-pair` and an `epd` binding
+
+A `single` binding names its profile as `profile`, or as `profiles` with the key `single`.
+A `pd-pair` binding names a profile for `prefill` and for `decode`, and an `epd` binding names one for `encode` too.
+Under those two plans a shadow is a map by side, of `prefill`, `decode` or both.
+A canary's `profiles` take the same sides, and `encode` too under `epd`.
+
+```text
+bindings:                          # the words whose form differs under these two plans; the others stand as above
+  - match:
+      model: "chat-*"              # example
+    plan: pd-pair
+    profiles:                      # both sides, each with a profile's name
+      prefill: prefill-live        # example names
+      decode: decode-live
+    shadow:                        # prefill, decode or both; a profile that no live decision uses
+      decode: decode-shadow
+    canary:
+      profiles:                    # prefill, decode or both; a side left out keeps the binding's own
+        prefill: prefill-next
+      percent: 5
+
+  - match:
+      model: "vision-*"            # example
+    plan: epd
+    profiles:                      # all three sides
+      encode: encode-live
+      prefill: prefill-live
+      decode: decode-live
+```
 
 ## 11. `explain`
 
@@ -400,7 +455,7 @@ This table lists them, so that a reader can hold the places side by side.
 | A worker is too busy | `has-room` in a profile's filter, `load_limits` in an admission, and `overload` on a binding. |
 | A queue's size | Each queue's own `size`, and the scheduler's `size` over all its queues. |
 | Priority | A queue's `priority`, `match.priority` on a binding, and a tenant's `max_priority`. |
-| Whether anything is refused | A binding that names the admission, the scheduler's `mode`, and each rate limit's own `mode`; each `mode` is `count-only` by default. |
+| Whether anything is held or refused | A binding that names the admission, the scheduler's `mode` for holding, and each rate limit's own `mode` for refusing; each `mode` is `count-only` by default. |
 | A binding's profile | `profile` for the `single` plan, and `profiles` by side. |
 
 A queue that states no `priority` holds every band: `{ max: -1 }` holds the bands under 0 alone.
