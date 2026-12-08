@@ -142,13 +142,14 @@ async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks(
 /// Under `count-only` at a `share` under 1, this host's share is a part of
 /// the room that the workers' values leave on a load limit that names a signal.
 /// What the workers state is the reports' part of the load limit, and each pass
-/// books beside it. A value that lands moves that room: the next requests
-/// are judged against it, and none waits on a ticket.
+/// books beside it: this host places its share of the room and one part
+/// more. A value that lands moves that room: the next requests are judged
+/// against it, and none waits on a ticket.
 #[tokio::test(start_paused = true)]
 async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
     // Two workers of 100 each: the load limit's ceiling is 200, and a
-    // request adds
-    // 10. The workers state 120, so 80 is left: this host's half is 40.
+    // request adds 10. The workers state 120, so 80 is left: this host's
+    // half is 40. Four parts fill it, and a fifth passes beside them.
     let load_limits =
         json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity_per_worker": 100 }]);
     let document = declaring(logging(stock("round_robin"), 1, load_limits, 0.5));
@@ -162,24 +163,30 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
         engine.place(&request).expect("a placement")
     };
-    let passed = [place(), place(), place(), place()];
+    let passed = [place(), place(), place(), place(), place()];
     let over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 4, "its half");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        5,
+        "its half and one part more"
+    );
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
     assert_eq!(
         held(engine),
-        (vec![160.0], 4),
+        (vec![170.0], 5),
         "the values, and each pass ahead of its send"
     );
 
     // The workers state 40 less: 120 is left, and this host's half is 60.
+    // Its five parts stand inside that half, and so do six: two more pass,
+    // the second as the one part more.
     feed.publish(&stating(&[40.0, 40.0]));
     settle().await;
     let fits = [place(), place()];
     let over_again = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 7);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
-    assert_eq!(held(engine), (vec![140.0], 6));
+    assert_eq!(held(engine), (vec![150.0], 7));
     drop((passed, over, fits, over_again));
     assert_eq!(held(engine), (vec![80.0], 0), "the values alone");
     task.abort();

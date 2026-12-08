@@ -1400,8 +1400,9 @@ fn count_only_counts_by_the_part_that_enforce_books() {
 
 /// Under `count-only` at a `share` under 1 a pass books its estimate, as
 /// under `enforce`: this host's half of the load limit is a prompt and a half,
-/// so behind one whole send two requests of the held prompt pass and the
-/// third is counted `would-hold`. Sized whole, none would pass.
+/// so behind one whole send two requests of the held prompt fill it, a
+/// third passes beside them as the one part more, and the fourth is
+/// counted `would-hold`. Sized whole, a second would not pass.
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
@@ -1419,13 +1420,14 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     };
     let mut first = place(0);
     first.sent(Side::Single);
-    let booked = [place(-100), place(-100)];
-    let half = 1.5 * f64::from(PROMPT);
-    assert_eq!(held(engine), (vec![half], 2), "each at the floor");
+    let booked = [place(-100), place(-100), place(-100)];
+    // The half, and the floor of the one part more.
+    let stood = 1.75 * f64::from(PROMPT);
+    assert_eq!(held(engine), (vec![stood], 3), "each at the floor");
     let over = place(-100);
-    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![half], 2), "placed with no part");
+    assert_eq!(held(engine), (vec![stood], 3), "placed with no part");
     drop((booked, over));
     assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
 }
@@ -2045,19 +2047,21 @@ fn a_pair_is_judged_by_its_estimate_under_count_only_as_under_enforce() {
 /// prompt of one has no room, and the load limits read as they did. A pair
 /// of a prompt nobody holds is counted `would-hold`.
 ///
-/// At the whole `share` three prefill sends stand first, of 9,216 tokens
-/// together under a ceiling of 12,288. At the half `share` this host's part
-/// of the ceiling is 6,144, and one send of 4,096 stands first.
+/// Three prefill sends stand first, of 9,216 tokens together under a
+/// ceiling of 12,288. At a `share` of three quarters they are this host's
+/// whole part of the ceiling. A pair at the floor passes beside them as
+/// the host's one part more, and a kept booking would hold the next. A
+/// whole prompt is more than the room that is left, at either share.
 #[test]
 fn the_lists_own_decision_judges_a_pair_by_its_estimate_under_count_only() {
     let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
     let trace = [(0, &seen), (-100, &other), (-100, &seen)];
-    for (share, standing) in [(1.0, &trace[..]), (0.5, &trace[..1])] {
+    for share in [1.0, 0.75] {
         let presets = keyed_by_block(pair_presets());
         let engine = log_hosted(&logging(presets, 1, pair_load_limits(), share));
         let sides = Sides::two();
         let mut sent = Vec::new();
-        for &(priority, tokens) in standing {
+        for (priority, tokens) in trace {
             let entry = Entry(tokens);
             let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
             let mut pair = placed.map(Placement::kept).expect("room");
