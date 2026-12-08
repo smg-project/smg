@@ -4,8 +4,9 @@
 //! spec states each, and the controller turns its tickets by them. A
 //! starved ticket takes the next room ahead of a higher band's ticket.
 //! Under `first-fit` a request that fits is placed while its band's first
-//! one waits. Under `tenant-fair` another tenant's request is placed while
-//! a tenant's second one waits.
+//! one waits. Under `best-fit` the request that leaves the least room is
+//! placed past its band's first one. Under `tenant-fair` another tenant's
+//! request is placed while a tenant's second one waits.
 
 use futures::FutureExt;
 
@@ -326,6 +327,51 @@ async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_s
     let turned = tokio::time::timeout(WITHIN, second).await;
     let (_kept, placed) = turned.expect("the second request's turn comes");
     assert!(placed, "the second request is placed behind them");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// Under `best-fit` its controller places the request that leaves the
+/// least room, past its band's first one. The controller's spec sizes a
+/// request by its tokens on a load limit of ten tokens a worker, and its
+/// queue of the band -100 says `best-fit` ([`sized_spec`]). The gateway
+/// takes that spec, and every request is of the class `bulk`. Two requests
+/// of five and of four tokens are placed, so one token stays free. A
+/// request of two tokens then waits, and one of five tokens waits behind
+/// it: the controller's page counts two held requests.
+///
+/// The request of four tokens is let go. Five tokens are free, and both
+/// fit: the first would leave three of them free, and the later one none.
+/// The controller turns the later one's ticket past the band's first one,
+/// and that request is placed while the first still waits: no room is
+/// left. The first is placed once the other two are let go.
+#[tokio::test]
+async fn under_best_fit_its_controller_places_the_request_that_leaves_the_least_room() {
+    let url = "grpc://127.0.0.1:8450";
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), url)).await;
+    let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
+    let (stays, placed) = sized(5).await;
+    assert!(placed, "the load limit has room for five tokens");
+    let (leaves, placed) = sized(4).await;
+    assert!(placed, "the load limit has room for four more");
+
+    let mut small = sized(2);
+    until_held(&served, 1, &mut [&mut small]).await;
+    let mut snug = sized(5);
+    until_held(&served, 2, &mut [&mut small, &mut snug]).await;
+
+    drop(leaves);
+    let first = first_answered(&mut snug, &mut small).await;
+    let (kept, placed) = first.expect("the tighter request goes past the band's first one");
+    assert!(placed, "the tighter request is placed at its turn");
+    let waits_on = tokio::time::timeout(HELD, &mut small).await.is_err();
+    assert!(waits_on, "the band's first request still waits");
+
+    drop((stays, kept));
+    let turned = tokio::time::timeout(WITHIN, small).await;
+    let (_kept, placed) = turned.expect("the first request's turn comes");
+    assert!(placed, "the first request is placed behind them");
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
