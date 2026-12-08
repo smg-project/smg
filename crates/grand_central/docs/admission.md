@@ -2329,6 +2329,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    Built too: ageing, `starvation_threshold_ms`, in that engine.
    The gateway's cases read a threshold for a `single` request: with no controller, and under a controller over gRPC.
    None reads one for a pair or for an encode request.
+
    Built too: preemption's rule in that engine, for a host that takes the wait.
    Built too: the gateway's answer, and the controller's frame.
    The gateway's cases hold the 503 of a request and of a pair, and the end of a stream behind its head, each with no controller.
