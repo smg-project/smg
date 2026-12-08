@@ -21,8 +21,8 @@ use crate::engine::{
 /// side's sends, four of them a prefill and `decodes` a decode.
 fn load_limits(decodes: u32) -> Value {
     json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": decodes },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": decodes },
     ])
 }
 

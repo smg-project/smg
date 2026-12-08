@@ -29,7 +29,7 @@ const SAID: Said<'static> = (&[PLAIN; 1], &[1; 2]);
 /// tokens a minute, so a token fills again in a second.
 fn sixty() -> Value {
     let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
-    json!({ "enabled": true, "rate_limits": limits })
+    json!({ "rate_limits": limits })
 }
 
 /// The request's one item.
@@ -186,7 +186,8 @@ fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
 #[test]
 fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     // Two prefills of two sends each: this host's half of that room is two.
-    let load_limits = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits =
+        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     // A hundred and twenty tokens a minute: this host's half is sixty.
@@ -226,10 +227,7 @@ fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
         "output_tokens_per_minute": 30,
         "mode": "enforce"
     }]);
-    let engine = admitting(
-        by_turns(),
-        json!({ "enabled": true, "rate_limits": limits }),
-    );
+    let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
     let three = Three::of([2, 2, 1], |_, _| false);
     let place = |body_tokens: u32| engine.place(&sized(&three, body_tokens, Some(item())));
     let ends = |mut placed: Placement<'_>, outcome: Outcome| {

@@ -1020,7 +1020,6 @@ fn limited() -> InProcess {
         "generation": 1,
         "profiles": { "round_robin": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "enabled": true,
             "share": 0.5,
             "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
         } },

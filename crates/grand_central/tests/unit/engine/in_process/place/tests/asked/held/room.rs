@@ -12,8 +12,9 @@ const OTHER: &str = "\u{9}";
 /// ([`holding`]): longer than the second an ask with no answer pauses.
 fn patient() -> InProcess {
     let mut document = admitting("enforce");
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").queue_timeout_ms = Some(5_000);
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(5_000);
     holds(document)
 }
 

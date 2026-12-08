@@ -44,7 +44,7 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }"#;
+    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
         "profiles": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
@@ -75,16 +75,19 @@ fn holding_document(capacity: u32) -> PolicySpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "enabled": true,
-                "mode": "enforce",
-                "priority": {{ "min": 0, "max": 0 }},
                 "load_limits": [
-                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }},
-                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }}
+                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }},
+                     "capacity_per_worker": {capacity} }},
+                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }},
+                     "capacity_per_worker": {capacity} }}
                 ],
-                "queue_timeout_ms": 60000,
-                "queue_size": 2,
-                "retry_after_s": {{ "min": 1, "max": 2 }}
+                "scheduler": {{
+                  "mode": "enforce",
+                  "retry_after_s": {{ "min": 1, "max": 2 }},
+                  "queues": [{{
+                    "priority": {{ "min": 0, "max": 0 }}, "size": 2, "timeout_ms": 60000
+                  }}]
+                }}
               }} }},
               "bindings": [{{ "plan": "epd", "admission": "batch",
                 "profiles": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]

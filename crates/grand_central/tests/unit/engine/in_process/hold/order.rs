@@ -1,27 +1,31 @@
 //! The order inside a band in a host's own process, from the document to
-//! the turn: under an entry of `bands` that says `first-fit`, a request
-//! that fits passes a waiting ticket of its band that does not.
+//! the turn: under a queue that says `first-fit`, a request that fits
+//! passes a waiting ticket of its band that does not.
 
 use super::*;
 
-/// The engine of a document whose admission holds the band -100 under one
-/// entry, which ages and states `order`, or no order. Its one load limit
-/// reads the tokens sent: two workers of a hundred tokens each.
+/// The engine of a document whose admission holds the band -100 in a
+/// queue of its own, which ages and states `order`, or no order. Its one
+/// load limit reads the tokens sent: two workers of a hundred tokens each.
 fn ordered(order: Option<&str>) -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity": 100 }]);
-    let mut document = holding(stock("round_robin"), 1, load_limits, 3);
-    // The entry's own longest wait leaves its threshold far off: no
+    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
+    // The queue's own longest wait leaves its threshold far off: no
     // ticket of a case turns starved while the case runs.
-    let mut entry = json!({
+    let mut own = json!({
         "priority": { "min": -100, "max": -100 },
-        "queue_timeout_ms": 600_000,
+        "size": 3,
+        "timeout_ms": 600_000,
         "starvation_threshold_ms": 599_999,
     });
     if let Some(order) = order {
-        entry["queue_order"] = json!(order);
+        own["order"] = json!(order);
     }
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").bands = vec![serde_json::from_value(entry).expect("an entry")];
+    let queues = json!([
+        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
+        own,
+        { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     hosted(&document)
 }
 
@@ -29,7 +33,7 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
 /// does not fit. It passes no waiting ticket, so it reads a ticket. Under
 /// `first-fit` the order then chooses it: its turn comes at once, with
 /// its part booked, and the request placed again with the ticket passes
-/// on that booking. The first ticket waits on. Under an entry that states
+/// on that booking. The first ticket waits on. Under a queue that states
 /// no order the same request waits, and books nothing.
 #[tokio::test]
 async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {

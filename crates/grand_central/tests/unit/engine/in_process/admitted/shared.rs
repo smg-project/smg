@@ -43,7 +43,8 @@ fn at_a_share(document: PolicySpec, share: f64, load_limits: Value) -> PolicySpe
 fn sharing(document: PolicySpec, share: f64, load_limits: Value) -> &'static InProcess {
     let mut document = at_a_share(document, share, load_limits);
     for admission in document.admissions.values_mut() {
-        admission.mode = AdmissionMode::Enforce;
+        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
+        scheduler.mode = AdmissionMode::Enforce;
     }
     let catalog = StageRegistry::builtin()
         .stating_priorities()
@@ -57,7 +58,7 @@ fn sharing(document: PolicySpec, share: f64, load_limits: Value) -> &'static InP
 /// One load limit over the plan's one pool: the requests each worker's
 /// report says wait on it and this host's sends since, twelve a worker.
 fn queued_and_sent() -> Value {
-    json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 12 }])
+    json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 12 }])
 }
 
 /// The list of two workers of the cases over one pool, and the list as
@@ -249,8 +250,8 @@ fn an_ended_send_gives_its_share_back_at_the_next_pass() {
 #[test]
 fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 16 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 16 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = sharing(presets, 0.5, load_limits);
@@ -317,7 +318,8 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
 /// of the upkeep's pass and one behind it.
 #[test]
 fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
-    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 1200 }]);
+    let load_limits =
+        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1200 }]);
     let engine = hosted(&at_a_share(stock("round_robin"), 0.25, load_limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

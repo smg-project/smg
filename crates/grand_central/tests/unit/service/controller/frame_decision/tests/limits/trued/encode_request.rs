@@ -233,16 +233,15 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
 /// rate limit of [`sixty`].
 fn holding_encodes() -> PolicySpec {
     encodes_admitting(&json!({
-        "enabled": true,
-        "mode": "enforce",
-        "priority": { "min": 0, "max": 0 },
         "load_limits": [
-            { "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity": 1.0 },
-            { "pool": "decode", "used": { "sent.requests": 1.0 }, "capacity": 1.0 }
+            { "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 },
+            { "pool": "decode", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }
         ],
-        "queue_timeout_ms": 60000,
-        "queue_size": 2,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 2, "timeout_ms": 60000 }],
+        },
         "rate_limits": sixty()
     }))
 }
@@ -309,12 +308,11 @@ fn a_held_encode_requests_turn_keeps_the_word_made_again_under_its_lease() {
 #[test]
 fn a_charged_encode_request_is_judged_once_behind_its_charge() {
     let admission = json!({
-        "enabled": true,
-        "priority": { "min": 0, "max": 0 },
-        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 8, "timeout_ms": 1000 }],
+        },
         "rate_limits": sixty()
     });
     let bed = encode_bed_of(&encodes_admitting(&admission), 2);

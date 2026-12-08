@@ -32,7 +32,7 @@ use crate::{
 /// One load limit over the plan's one pool that counts this host's sends
 /// alone, eight a worker: a worker with no report is counted too.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity": 8 }])
+    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 8 }])
 }
 
 /// The stock `least_load` whose first binding names the admission
@@ -42,7 +42,8 @@ fn sends() -> Value {
 fn admitted_at(share: f64, mode: AdmissionMode) -> PolicySpec {
     let mut document = admitting(stock("least_load"), 1, sends());
     for admission in document.admissions.values_mut() {
-        (admission.share, admission.mode) = (share, mode);
+        admission.share = share;
+        admission.scheduler.as_mut().expect("a scheduler").mode = mode;
     }
     document
 }
