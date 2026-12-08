@@ -45,6 +45,26 @@ fn http_worker_controls_itself_with_its_negotiated_client() {
     );
     let info = view_over(vec![worker]).list().pop().expect("one worker");
     assert_eq!(info.control_url.as_deref(), Some("http://engine:30000"));
+    assert!(info.control_dial_url.is_none());
+    assert!(Arc::ptr_eq(&info.control_client.expect("client"), &client));
+}
+
+#[test]
+fn sni_pinned_http_worker_keeps_canonical_control_url_and_sets_dial_url() {
+    let client = Arc::new(http_client());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .connection_mode(ConnectionMode::Http)
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .http_client(Arc::clone(&client))
+            .build(),
+    );
+    let info = view_over(vec![worker]).list().pop().expect("one worker");
+    assert_eq!(info.control_url.as_deref(), Some("https://10.0.0.5:8443"));
+    assert_eq!(
+        info.control_dial_url.as_deref(),
+        Some("https://vllm.ml.svc:8443")
+    );
     assert!(Arc::ptr_eq(&info.control_client.expect("client"), &client));
 }
 

@@ -819,6 +819,41 @@ fn test_dp_aware_endpoint_url() {
 }
 
 #[test]
+fn test_endpoint_url_uses_http_request_base_url_override() {
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(plain.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(plain.http_base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        plain.endpoint_url("/v1/chat/completions"),
+        "https://10.0.0.5:8443/v1/chat/completions"
+    );
+
+    let sni_pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(sni_pinned.http_base_url(), "https://vllm.ml.svc:8443");
+    assert_eq!(
+        sni_pinned.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&sni_pinned).build());
+    assert_eq!(carried.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        carried.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+}
+
+#[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
         .dp_config(0, 2)

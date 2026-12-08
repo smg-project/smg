@@ -766,9 +766,26 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().base_url()
     }
 
-    /// Compose an endpoint URL for a specific route.
+    /// Base URL used for worker-directed HTTP requests (inference dispatch,
+    /// health probes, admin calls, native load and metrics scrapes, and label
+    /// refresh).
+    ///
+    /// Defaults to [`Self::base_url`]; overridden when a pinned TLS client
+    /// dials an IP-hosted backend using its `BackendTLSPolicy` SNI origin so
+    /// the TLS ClientHello carries wire SNI while [`Self::base_url`] retains
+    /// the canonical Pod-IP identity.
+    fn http_base_url(&self) -> &str {
+        self.base_url()
+    }
+
+    /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
+    /// one allocation sized to the base and the route.
     fn endpoint_url(&self, route: &str) -> String {
-        self.metadata().endpoint_url(route)
+        let base = self.http_base_url();
+        let mut url = String::with_capacity(base.len() + route.len());
+        url.push_str(base);
+        url.push_str(route);
+        url
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
@@ -951,7 +968,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             ConnectionMode::Http => {
                 admin_http_post(
                     admin_http_client(self, "flush_cache")?,
-                    self.endpoint_url("/flush_cache"),
+                    format!("{}/flush_cache", self.http_base_url()),
                     self.api_key(),
                     None,
                     "flush_cache",
@@ -984,7 +1001,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                 })?;
                 admin_http_post(
                     admin_http_client(self, "start_profile")?,
-                    self.endpoint_url("/start_profile"),
+                    format!("{}/start_profile", self.http_base_url()),
                     self.api_key(),
                     Some(body),
                     "start_profile",
@@ -1011,7 +1028,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             ConnectionMode::Http => {
                 admin_http_post(
                     admin_http_client(self, "stop_profile")?,
-                    self.endpoint_url("/stop_profile"),
+                    format!("{}/stop_profile", self.http_base_url()),
                     self.api_key(),
                     None,
                     "stop_profile",
@@ -1172,6 +1189,10 @@ pub struct BasicWorker {
     /// Worker-directed HTTP client, shared across same-config workers, built
     /// on first use (see [`LazyHttpClient`]).
     pub http_client: Arc<LazyHttpClient>,
+    /// Transient HTTP dial base URL (for example an SNI origin
+    /// `https://<sni>:<port>` paired with a Pod-IP-pinned TLS client). Never
+    /// serialized and distinct from canonical [`Worker::base_url`] identity.
+    pub http_request_base_url: Option<String>,
     /// Resolved resilience config (retry + circuit breaker settings).
     /// The breaker accounting reads its two status sets as they stand at the
     /// build.
@@ -1209,6 +1230,7 @@ impl Clone for BasicWorker {
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
             http_client: Arc::clone(&self.http_client),
+            http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
         }
@@ -1618,7 +1640,7 @@ impl BasicWorker {
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let health_url = format!("{}{}", self.base_url(), self.metadata.health_endpoint);
+        let health_url = format!("{}{}", self.http_base_url(), self.metadata.health_endpoint);
 
         // A host that built no client for the worker cannot ask it: the
         // probe fails with why, as the check does for a worker with no
@@ -1705,6 +1727,12 @@ impl Worker for BasicWorker {
 
     fn url(&self) -> &str {
         &self.metadata.spec.url
+    }
+
+    fn http_base_url(&self) -> &str {
+        self.http_request_base_url
+            .as_deref()
+            .unwrap_or_else(|| self.base_url())
     }
 
     fn redacted_url(&self) -> &str {

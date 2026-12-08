@@ -104,7 +104,7 @@ async fn fan_out(
         .map(|worker| {
             let client = worker.http_client().clone();
             let url = worker.base_url().to_string();
-            let full_url = format!("{url}/{endpoint}");
+            let full_url = format!("{}/{endpoint}", worker.http_base_url());
             let api_key = worker.api_key().cloned();
             let method = method.clone();
 

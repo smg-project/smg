@@ -77,6 +77,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     default_connector: PhantomData<fn() -> D>,
     /// Pre-built worker-directed HTTP client (if not set, a default is created).
     http_client: Option<Arc<reqwest::Client>>,
+    /// Optional HTTP request base URL override (e.g. SNI origin for IP-pinned
+    /// backend TLS clients).
+    http_request_base_url: Option<String>,
     /// Whether `http_client` speaks HTTP/2 prior knowledge.
     http2: bool,
     /// Resolved resilience config (if not set, defaults are used).
@@ -121,6 +124,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             engine_connector: None,
             default_connector: PhantomData,
             http_client: None,
+            http_request_base_url: None,
             http2: false,
             resilience: None,
             initial_status: None,
@@ -157,6 +161,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            builder
+                .http_request_base_url
+                .clone_from(&previous.http_request_base_url);
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
@@ -327,6 +334,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// the client's shared cache entry alive for the worker's lifetime.
     pub fn http_client(mut self, client: Arc<reqwest::Client>) -> Self {
         self.http_client = Some(client);
+        self
+    }
+
+    /// Set a transient HTTP request base URL (e.g. `https://<sni>:<port>` for
+    /// a Pod-IP-pinned backend TLS client) used for health, admin, metrics,
+    /// and label-refresh HTTP calls without altering [`Worker::base_url`].
+    pub fn http_request_base_url(mut self, url: impl Into<String>) -> Self {
+        self.http_request_base_url = Some(url.into());
         self
     }
 
@@ -525,6 +540,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,
+            http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),

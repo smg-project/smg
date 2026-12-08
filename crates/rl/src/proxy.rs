@@ -138,7 +138,7 @@ pub async fn call_worker(
     // Control is independent of the data transport: what matters is that the
     // gateway knows an HTTP control endpoint and has a client to reach it, or,
     // without one, that the worker's engine connection carries the calls.
-    let Some(base) = worker.control_url.as_deref() else {
+    let Some(control_url) = worker.control_url.as_deref() else {
         if let Some(calls) = &worker.control_calls {
             return call_over_engine_connection(state, worker, calls.as_ref(), req).await;
         }
@@ -153,7 +153,8 @@ pub async fn call_worker(
             &format!("no HTTP client for the control endpoint: {e}"),
         )
     })?;
-    let url = req.url_for(base);
+    let dial_base = worker.control_dial_url.as_deref().unwrap_or(control_url);
+    let url = req.url_for(dial_base);
     // The worker's client carries the gateway's request timeout; a refit
     // can outlive it, so the control deadline is set per request, as the
     // gateway's own flush/profile admin calls do.
@@ -249,7 +250,7 @@ pub async fn call_worker(
     );
     info!(
         target: "smg_rl",
-        worker_id = %worker.id, url = %worker.url, control_url = %base,
+        worker_id = %worker.id, url = %worker.url, control_url = %control_url,
         method = %req.method, path = %req.path, status,
         latency_ms = outcome.latency_ms, "rl.proxy"
     );

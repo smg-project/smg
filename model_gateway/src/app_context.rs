@@ -24,6 +24,7 @@ use smg_mcp::McpOrchestrator;
 use smg_worker::load::state::LoadReceiver;
 use smg_worker::{
     connection::{
+        backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry},
         engine::EngineConnector,
         http_client::{
             build_client, connect_timeout_secs_below, pool_idle_timeout, WorkerHttpClientCache,
@@ -31,6 +32,7 @@ use smg_worker::{
         },
     },
     health::liveness,
+    inference_pool::InferencePoolKey,
     settings::RegistrationSettings,
     workflow::WorkflowHost,
 };
@@ -207,6 +209,10 @@ pub struct AppContext {
     /// Worker-directed HTTP clients, shared across workers with the same
     /// effective connection config.
     pub worker_client_cache: Arc<WorkerHttpClientCache>,
+    /// Process-local Gateway API `BackendTLSPolicy` registry for
+    /// `InferencePool` worker probes and health checks. Empty unless populated
+    /// by the Gateway API runtime; TLS key material never enters `WorkerSpec`.
+    pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
     /// What the worker crate's registration steps read of the configuration.
     pub registration_settings: RegistrationSettings,
     pub inflight_tracker: Arc<InFlightRequestTracker>,
@@ -333,6 +339,10 @@ impl WorkflowHost for AppContext {
 
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         Arc::clone(&self.engine_connector)
+    }
+
+    fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.pool_backend_tls.get(key)
     }
 }
 
@@ -781,6 +791,7 @@ impl AppContextBuilder {
             wasm_manager: self.wasm_manager,
             worker_service,
             worker_client_cache,
+            pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
             registration_settings,
             inflight_tracker: InFlightRequestTracker::new(),
             kv_event_monitor: self.kv_event_monitor,
@@ -3455,6 +3466,7 @@ pub(crate) mod testing {
             worker_client_cache: Arc::new(WorkerHttpClientCache::new(
                 router_config.worker_http_client_settings(),
             )),
+            pool_backend_tls: Arc::new(super::PoolBackendTlsRegistry::new()),
             registration_settings: router_config.registration_settings(),
             worker_service: Arc::new(WorkerService::new(
                 worker_registry,
@@ -3587,3 +3599,8 @@ pub(crate) mod worker_follower_tests;
 #[cfg(test)]
 #[path = "../tests/unit/app_context/spec_file_watch_tests.rs"]
 mod spec_file_watch_tests;
+
+// The cases of per-InferencePool BackendTLSPolicy lookup and mTLS registration.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/pool_backend_tls_tests.rs"]
+mod pool_backend_tls_tests;
