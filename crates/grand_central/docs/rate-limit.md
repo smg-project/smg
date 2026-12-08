@@ -1159,7 +1159,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 16. **A count-only limit's amount, told to the request's host.**
     Built: the cell on a request in a host's own process, and the wire's field under a controller.
-    Not built: an SMG gateway's own read of that cell.
+    Built too: an SMG gateway's read of that cell, written in its access log as `would_refuse` where `--access-log-fields` lists it.
 
 17. **A burst of its own.**
     Built: the word `burst_s`, the counter's rule for it and its hint, in a host's own process and under a controller.
