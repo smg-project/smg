@@ -697,6 +697,7 @@ fn reason(number: i32) -> Result<ReleaseReason, Status> {
         Ok(Reason::CommitFailed) => Ok(ReleaseReason::CommitFailed),
         Ok(Reason::Expired) => Ok(ReleaseReason::Expired),
         Ok(Reason::WorkerRemoved) => Ok(ReleaseReason::WorkerRemoved),
+        Ok(Reason::Preempted) => Ok(ReleaseReason::Preempted),
         Ok(Reason::Unspecified) | Err(_) => Err(none("Released.reason", number)),
     }
 }

@@ -1574,6 +1574,7 @@ fn reports_preserve_each_side_class_and_release_reason() {
         (ReleaseReason::CommitFailed, Reason::CommitFailed),
         (ReleaseReason::Expired, Reason::Expired),
         (ReleaseReason::WorkerRemoved, Reason::WorkerRemoved),
+        (ReleaseReason::Preempted, Reason::Preempted),
     ] {
         for side in [Some(Side::Prefill), Some(Side::Decode), None] {
             let report = frame(lease, Side::Prefill, Said::Released(side, reason));

@@ -85,6 +85,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
         (4, Stated::ClientGone, true),
         (5, Stated::Expired, true),
         (6, Stated::WorkerRemoved, true),
+        (7, Stated::Preempted, true),
     ];
     for (key, reason, stays) in rows {
         let answer = bed.ask(keyed(key, 1_000 + key)).await;
