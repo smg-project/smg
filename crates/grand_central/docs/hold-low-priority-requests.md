@@ -314,6 +314,11 @@ A request of such a lower queue waits at its own part of a load limit, while the
 A starved request is the exception: it is tried against the load limit's whole ceiling.
 A queue reserves only where another queue's band lies under it: the example's second queue, `{ max: -1 }`, runs to the lowest band, so it may not.
 
+A queue may also say `can_preempt: true`.
+A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no byte of its answer.
+That request is refused with a retry hint of one second, and its room goes to the first waiting request.
+Only a request whose host waits for that word can be put out: an SMG gateway does not yet.
+
 ## Load limits
 
 A *load limit* compares how busy a *pool* is with a capacity that you write.
@@ -521,6 +526,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
+| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first byte, by their band and by the band that put them out. Written under `can_preempt`. |
 
 Under a queue's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
 

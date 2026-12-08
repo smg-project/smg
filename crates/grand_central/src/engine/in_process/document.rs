@@ -269,6 +269,25 @@ pub(in crate::engine) struct InForce {
     /// a lease of a document that states no limit of tokens tests it
     /// nowhere.
     pub(super) settles: bool,
+    /// Whether an admission of the document may put a placed request out:
+    /// a queue of its scheduler states the right, under `enforce`. The
+    /// engine lists a request whose host took the wait, and a listing ends
+    /// where its request's lease ends. So no word of a lease of such a
+    /// document is told in line ([`Self::tells_own`]): each takes the door
+    /// out of line, where the lease's last word ends the listing
+    /// ([`InProcess::told_listed`](super::InProcess)). A word of a lease of
+    /// any other document tests it nowhere but behind the compare that
+    /// tells another document's lease.
+    pub(super) lists: bool,
+    /// Whether the door out of line tells a lease of the document's own
+    /// with the limits' part and nothing more
+    /// ([`InProcess::told_settling`](super::InProcess)): the document
+    /// states a limit of tokens ([`Self::settles`]) and lists no request
+    /// ([`Self::lists`]). A document that does both is told on the
+    /// listing's road, which tells the limits' part itself. The door's
+    /// first test reads this word: a document that states a limit alone
+    /// runs the rows it ran.
+    pub(super) settles_alone: bool,
     /// Whether a leased placement of the document tells its end
     /// ([`Loaded::tells_ends`]): a stage or the session table takes the
     /// end of a lease ([`Self::takes`]), or the document states a limit of
@@ -638,6 +657,18 @@ pub(super) const fn rings_of(words: u8) -> bool {
     words & RINGS != 0
 }
 
+/// The bit of [`InForce::words`] that is set where an admission of the
+/// document may put a placed request out: a queue of its scheduler states
+/// the right, under `enforce`. The engine reads it itself, at the entry
+/// that takes a host's wait.
+const PUTS_OUT: u8 = 0b1000_0000;
+
+/// Whether the byte `words` says that an admission of its document may put
+/// a placed request out ([`InForce::words`]).
+pub(super) const fn puts_out_of(words: u8) -> bool {
+    words & PUTS_OUT != 0
+}
+
 /// The read depth, in block hashes, at or under which a document that
 /// reads a request's estimated uncached tokens is warned of at its start
 /// ([`InForce::warn_of_estimate_depth`]): the default of
@@ -750,6 +781,7 @@ impl InForce {
         let cuts_bands = engine.cuts_bands();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
+        let lists = on.is_some_and(|on| on.puts_out());
         let admits = on.is_some();
         let charges = on.is_some_and(|on| on.has_limits());
         let sizes = on.is_some_and(|on| on.sized());
@@ -795,6 +827,8 @@ impl InForce {
             held_bands: held_bands.unwrap_or((1, 0)),
             cuts_bands,
             settles,
+            lists,
+            settles_alone: settles && !lists,
             tells_ends,
             tells_in_line: spec.generation(),
             tells_own: spec.generation(),
@@ -844,6 +878,11 @@ impl InForce {
     /// line, where its end trues its request up. A document that holds
     /// requests and states no such limit tells its leases' words in
     /// line, by its own number.
+    ///
+    /// So does a document one of whose admissions may put a placed request
+    /// out ([`Self::lists`]): no lease's word is told in line, and each
+    /// lease's last word ends its request's listing at the door out of
+    /// line.
     pub(super) fn behind(mut self, standing: Option<&Self>) -> Self {
         let own = self.spec.generation();
         self.unborne = match standing {
@@ -856,18 +895,18 @@ impl InForce {
         };
         let unborne = self.unborne;
         let apart = |own: u64| own.checked_add(1).or(unborne).unwrap_or(own);
-        if self.pair_beside == PairBeside::Holds || self.settles {
+        if self.pair_beside == PairBeside::Holds || self.settles || self.lists {
             self.tells_in_line = apart(own);
         }
-        if self.settles {
+        if self.settles || self.lists {
             self.tells_own = self.tells_in_line;
         }
         let named = self.named.iter_mut();
         for named in named.filter_map(|named| named.document.as_mut()) {
-            if named.pair_beside == PairBeside::Holds || named.settles {
+            if named.pair_beside == PairBeside::Holds || named.settles || named.lists {
                 named.tells_in_line = apart(named.spec.generation());
             }
-            if named.settles {
+            if named.settles || named.lists {
                 named.tells_own = named.tells_in_line;
             }
         }
@@ -899,6 +938,9 @@ impl InForce {
     /// a ring. Under the feature `follower` the byte holds a sixth word,
     /// which the engine reads itself: the bit `HOLDS`, where the document
     /// may keep a request on a ticket of its host's own.
+    /// The byte's last bit is the engine's own too, under every build:
+    /// [`PUTS_OUT`], where an admission of the document may put a placed
+    /// request out.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
@@ -918,6 +960,7 @@ impl InForce {
         };
         let rings = if self.spec.needs().ring { RINGS } else { 0 };
         let words = pairing | samples | issues | names | rings;
+        let words = words | if self.lists { PUTS_OUT } else { 0 };
         #[cfg(feature = "follower")]
         {
             let engine = self.spec.engine();

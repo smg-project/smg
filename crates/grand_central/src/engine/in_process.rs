@@ -81,6 +81,7 @@ pub mod overlap;
 pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
+pub(super) mod put_out;
 pub(super) mod request;
 pub(super) mod request_hold;
 mod sample;
@@ -324,6 +325,10 @@ pub struct InProcess {
     /// own, for its life: a ticket stays with the admission of its name
     /// across the documents put in force.
     tickets: tickets::Tickets,
+    /// What the engine keeps of the requests it listed for an arrival to
+    /// put out, by the number of each one's lease ([`put_out::Listings`]):
+    /// a listing ends where its request's placement ends.
+    listings: put_out::Listings,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -1153,6 +1158,7 @@ impl InProcess {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
             tickets: tickets::Tickets::under(&document),
+            listings: put_out::Listings::default(),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
@@ -1413,15 +1419,47 @@ impl InProcess {
     /// that stands here, behind the compare that tells another
     /// document's lease: under a document that states no limit of tokens
     /// it is paid by a word of a later document's lease alone.
+    ///
+    /// A document one of whose admissions may put a placed request out
+    /// tells every word of its leases here too, on a road of its own
+    /// ([`Self::told_listed`]). And a request of an earlier document may
+    /// stand listed still: its lease's word is read for its listing behind
+    /// the telling, as its own document's would be ([`Self::lease_said`]).
     fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
-            return self.told_of(stood, document.spec.engine(), held, said);
+            self.told_of(stood, document.spec.engine(), held, said);
+            return self.lease_said(held, said);
         }
-        if document.settles {
+        if document.settles_alone {
             return self.told_settling(document, held, said);
         }
+        if document.lists {
+            return self.told_listed(document, held, said);
+        }
         self.told_own(document, held, said);
+    }
+
+    /// [`Self::told_own`] under a document one of whose admissions may put
+    /// a placed request out ([`InForce::lists`]). The word is told as
+    /// there, or with the limits' part under a document that states a
+    /// limit of tokens too ([`Self::told_settling`]). Behind it the engine
+    /// reads the word for the request it may have listed
+    /// ([`Self::lease_said`]): a request's placement ends with its lease's
+    /// last word, and no arrival puts out a request whose placement is
+    /// gone. The room of a request put out goes on there, behind the end
+    /// that the word told.
+    ///
+    /// A function of its own, out of line: a document whose admissions
+    /// state no such right runs none of it.
+    #[inline(never)]
+    fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        if document.settles {
+            self.told_settling(document, held, said);
+        } else {
+            self.told_own(document, held, said);
+        }
+        self.lease_said(held, said);
     }
 
     /// One word of a lease of `document`'s own, out of line: it is told
@@ -1682,6 +1720,18 @@ impl InProcess {
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether an admission of the document in force may put a placed
+    /// request out: a queue of its scheduler says `can_preempt`, under
+    /// `enforce`. One load, and the word turns where [`Self::pairing`]
+    /// turns. Under any other document the call that takes a host's wait
+    /// hands none and is the plain call ([`Self::preemptible`]). A host
+    /// that keeps a watch of its own for that wait asks here first, and
+    /// sets none up where the answer is `false`.
+    #[must_use]
+    pub fn can_preempt(&self) -> bool {
+        document::puts_out_of(self.words.load(Ordering::Acquire))
     }
 
     /// Whether the document in force may keep a request on a ticket of
@@ -3927,12 +3977,14 @@ impl DecisionEngine for InProcess {
     // read of a key sweeps the table. The records of sent prefixes take a
     // bounded step of the work they left waiting. A ticket's turn that no
     // ask followed ends here, and each order of tickets is woken: time is
-    // no event of an admission's load limits.
+    // no event of an admission's load limits. A listing that still owes its
+    // room leaves the engine behind that: the pass offered the room.
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
         self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
+        self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);
     }

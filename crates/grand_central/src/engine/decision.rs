@@ -1442,6 +1442,14 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 /// first ask alone: an ask that states a later attempt passes unjudged.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
+/// The name a placed request is refused under ([`ShedReason::Saturated`])
+/// where a request of a band that may preempt put it out, ahead of the
+/// first byte of its answer: a queue of its admission's scheduler says
+/// `can_preempt`. Its host hears the refusal where it waits for that word
+/// (`Preemptible::preempted`). A caller that reads the name answers that
+/// the request was preempted, with the retry hint.
+pub const ADMISSION_PREEMPTED: &str = "admission-preempted";
+
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
 /// and the name is of no profile that binding could name. Each call that
@@ -1456,7 +1464,8 @@ pub const PROFILE_OVERRIDE: &str = "profile-override";
 /// takes a host's stage of such a name, and no document can name that
 /// stage, so a host asks this of a name before it ships a stage. The public
 /// [`BINDING`], [`TARGET_WORKER`], [`PROFILE_OVERRIDE`], [`ADMISSION`],
-/// [`ADMISSION_CLOSED`] and [`ADMISSION_LIMIT`] are among the words. A
+/// [`ADMISSION_CLOSED`], [`ADMISSION_LIMIT`] and [`ADMISSION_PREEMPTED`]
+/// are among the words. A
 /// stock stage's name is none of them: the registry itself refuses a
 /// host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
@@ -1631,7 +1640,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 35] = [
+pub(crate) const KEPT: [&str; 36] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1640,6 +1649,7 @@ pub(crate) const KEPT: [&str; 35] = [
     ADMISSION,
     ADMISSION_CLOSED,
     ADMISSION_LIMIT,
+    ADMISSION_PREEMPTED,
     PROFILE_OVERRIDE,
     VISION,
     REFERENCES,

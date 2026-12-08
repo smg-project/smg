@@ -145,6 +145,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
+| `admission-preempted` | A request of a queue that says `can_preempt` put the placed request out before its first byte. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |
 | `partnered` | In a pair, the workers that passed one side's filters have no partner left on the other side: no worker they can pair with. |
 | `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and since the first pick its prefill worker left the worker list, its registration changed, or a new leader took over. |
