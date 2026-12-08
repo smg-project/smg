@@ -165,10 +165,7 @@ fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
         ],
     });
     let (_, built) = hold_of(&scheduler(written), 0.5);
-    let entries = BandEntries::of([
-        entry((0, i32::MAX), 4, 500),
-        entry((i32::MIN, -1), 6, 1000),
-    ]);
+    let entries = BandEntries::of([entry((0, i32::MAX), 4, 500), entry((i32::MIN, -1), 6, 1000)]);
     let counted = Hold {
         enforce: false,
         share: 0.5,
