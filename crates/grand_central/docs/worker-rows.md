@@ -68,8 +68,9 @@ A host's registration and removal steps write rows at a membership door, `worker
   A new row whose registration states none is read as a found worker is, by the registration's own `supports_vision` label.
   A registration that states none over a standing row keeps the row's bit, whatever its labels say.
 
-- A decision reads that bit of a decode on one runtime alone, as a gateway's own selection does: the runtime whose encoders push their output.
-  A decode whose runtime name the worker crate does not read keeps its bit too.
+- A decision reads that bit of a decode on one runtime alone: the runtime whose encoders push their output.
+  The worker crate's rule names it (`RuntimeType::decode_held_to_vision`), and a gateway's own selection calls the same method.
+  A decode of a runtime name that crate does not read keeps its bit.
 
 - A decode of any other runtime that the worker crate names is lent as one that takes images, whatever its bit says.
   Its row keeps the bit, and a registration's answer and a watch tell it.
