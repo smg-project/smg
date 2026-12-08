@@ -80,6 +80,31 @@ pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -
     label(SUPPORTS_VISION_LABEL).is_none_or(|says| says != "false")
 }
 
+/// Whether a holder lends a worker as one that takes images, where the
+/// worker's row says `own`: the row's word, but for a decode of a runtime
+/// that a gateway's own encode stage holds to no such word. That stage
+/// holds a decode to its `supports_vision` label on one runtime alone. A
+/// decode of every other runtime it names takes a request that forwards an
+/// image to its decode, whatever the label says. So a decode of such a
+/// runtime is lent as one that takes images, and its row keeps its word.
+///
+/// `kind` and `runtime` are the worker's own, as its object states them. A
+/// decode whose runtime name the worker crate reads as none keeps its
+/// row's word: a registering host may name a runtime of its own, and on
+/// such a runtime the row's word is the only one.
+///
+/// The engine applies no rule of a runtime's own: it holds every decode to
+/// the word its host says with the list
+/// ([`EncodeLists`](crate::engine::EncodeLists)). A gateway's own host
+/// says the same word of such a decode, so a request is decided alike in
+/// a gateway's own process and under a controller.
+#[cfg(feature = "in-process")]
+pub(super) fn lends_images(kind: WorkerType, runtime: RuntimeType, own: bool) -> bool {
+    let held_to_no_word =
+        kind == WorkerType::Decode && runtime.is_specified() && runtime != RuntimeType::Vllm;
+    own || held_to_no_word
+}
+
 /// The label that names the connector a worker states its role on.
 const EC_CONNECTOR_LABEL: &str = "ec_connector";
 

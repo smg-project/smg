@@ -43,7 +43,7 @@ use smg_worker::{
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
-use super::found::left_to_object;
+use super::found::{left_to_object, lends_images};
 #[cfg(feature = "in-process")]
 use super::members::{EncodeColumns, Members, MembersRing, Stated};
 #[cfg(feature = "in-process")]
@@ -2151,6 +2151,9 @@ impl Objects<Members> {
     /// What the holder's rows say of each of `members`, in their order:
     /// whether the worker takes images, the row's id, what the worker
     /// states for a request's hard demands, and who can dial the worker.
+    /// Whether it takes images is its row's word, but for a decode of a
+    /// runtime that a gateway's own encode stage holds to no such word:
+    /// that decode is lent as one that takes images ([`lends_images`]).
     /// Whether it takes a realtime session is asked of its object, by the
     /// worker crate's own test: no row states that fact beside its labels.
     /// `None` for a member the holder holds no row's object for, which is
@@ -2169,7 +2172,11 @@ impl Objects<Members> {
             }
             laid.map(|laid| Stated {
                 facts: FixedFacts {
-                    vision: laid.remainder.vision,
+                    vision: lends_images(
+                        *member.worker_type(),
+                        member.metadata().spec.runtime_type,
+                        laid.remainder.vision,
+                    ),
                     id: Some(laid.remainder.standing.row),
                     // What the row states (`demands_of`), but for one fact
                     // no registration's block states: whether the worker

@@ -17,8 +17,8 @@ use super::{
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        Constraints, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, Identity, InProcess,
-        PairLists, Phase, Request, RequestFacts, Role, WorkerId,
+        Constraints, Decision, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, Identity,
+        InProcess, PairLists, Phase, Request, RequestFacts, Role, ShedReason, WorkerId,
     },
     store::{EncodeHandoff, EncodeOffer, Registrant, WorkerFacts},
     worker_host::{facts, OpenAdmission},
@@ -343,6 +343,17 @@ fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
 /// prefill's decode and the item's encoders, each named by its place in
 /// its list and by its row's id. `None` where it picks no pair.
 fn item_placed(replica: &Replica) -> Option<(Place, Place, Vec<Place>)> {
+    item_decided(replica, false).ok()
+}
+
+/// What [`item_placed`] answers, for an item whose request forwards an
+/// image to its decode where `decode_images` says so. Where the decision
+/// picks no pair, the stage that shed the request with no endpoint stands
+/// in the pick's stead, and `None` behind any other answer.
+fn item_decided(
+    replica: &Replica,
+    decode_images: bool,
+) -> Result<(Place, Place, Vec<Place>), Option<&'static str>> {
     let preset = "least_load";
     let document = PolicySpec::epd_presets(preset, preset, preset).expect("the stock presets");
     let applied = || AppliedSpec::validate(&document).expect("the stock document");
@@ -383,21 +394,26 @@ fn item_placed(replica: &Replica) -> Option<(Place, Place, Vec<Place>)> {
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
+        decode_images,
         ..EncodeItems::default()
     };
     let mut placed = EncodePlaced::new();
     let now = Instant::now();
     let decision = lists.decide(&engine, None, now, &mut request, items, &mut placed);
 
-    let first = decision
-        .pick()
-        .and_then(|pick| pick.targets.iter().next())?;
-    let pair = first.pair?;
+    let shed = match &decision {
+        Decision::Shed(shed) if shed.reason == ShedReason::NoEndpoints => Some(shed.emptied_by),
+        _ => None,
+    };
+    let first = decision.pick().and_then(|pick| pick.targets.iter().next());
+    let (first, pair) = first
+        .and_then(|first| Some((first, first.pair?)))
+        .ok_or(shed)?;
     let prefill = (first.position, first.id);
     let decode = (pair.decode_position, pair.decode_id);
     let encoders = placed.encoders().iter();
     let encoders = encoders.map(|at| (at.position, at.id)).collect();
-    Some((prefill, decode, encoders))
+    Ok((prefill, decode, encoders))
 }
 
 /// One fleet under the stock encode document, decided over the three lists
@@ -476,4 +492,108 @@ fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
     let classes: Vec<u32> = columns.facts().iter().map(|end| end.class).collect();
     assert_eq!(classes, [0, 1], "the encoders' classes");
     assert_eq!(columns.prefill_classes(), [0, 1], "the prefills' classes");
+}
+
+/// A decode is lent with its row's word on images on one runtime alone, the
+/// one a gateway's own encode stage holds to that word: the runtime whose
+/// encode handoff is a push. A decode of every other runtime the worker
+/// crate names is lent as one that takes images, whatever its row says. A
+/// decode whose runtime name that crate reads as none keeps its row's word,
+/// and so does a worker of another role under every name.
+#[test]
+fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
+    use smg_worker::pd::encode::{encode_handoff, EncodeHandoff as Form};
+
+    // What a decode of each runtime is lent as where its row says that it
+    // takes no image. The match names every runtime and no rest: a runtime
+    // added later does not build until its row is decided here.
+    let lent_as = |runtime: RuntimeType| match runtime {
+        RuntimeType::Vllm | RuntimeType::Unspecified => false,
+        RuntimeType::Sglang
+        | RuntimeType::Trtllm
+        | RuntimeType::Mlx
+        | RuntimeType::TokenSpeed
+        | RuntimeType::Generic
+        | RuntimeType::External => true,
+    };
+    let named = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    for runtime in named {
+        // The one runtime held to the word is the one that pushes.
+        let pushes = encode_handoff(runtime) == Some(Form::Push);
+        let held_to_no_word = runtime.is_specified() && !pushes;
+        assert_eq!(lent_as(runtime), held_to_no_word, "{runtime}");
+    }
+    let names = named.map(|runtime| (runtime.as_str().to_string(), lent_as(runtime)));
+    // Two names the worker crate reads as no runtime.
+    let unread = [("one".to_string(), false), (String::new(), false)];
+    let sides = [
+        (DECODE, Role::Decode),
+        (PREFILL, Role::Prefill),
+        (ENCODE, Role::Encode),
+    ];
+    for (name, lent) in names.into_iter().chain(unread) {
+        for says in [false, true] {
+            let replica = Replica::new();
+            for (url, role) in sides {
+                let facts = WorkerFacts {
+                    vision: says,
+                    ..end(url, role, &name, EncodeOffer::default())
+                };
+                state(&replica, facts);
+            }
+            let generation = replica.generation();
+            let lent_of = |role: Role| replica.lent(&generation, role);
+            let decode = [(DECODE, says || lent)];
+            assert_eq!(lent_of(Role::Decode), decode, "a decode of {name:?}");
+            let prefill = [(PREFILL, says)];
+            assert_eq!(lent_of(Role::Prefill), prefill, "a prefill of {name:?}");
+            let encoder = [(ENCODE, says)];
+            assert_eq!(lent_of(Role::Encode), encoder, "an encoder of {name:?}");
+        }
+    }
+}
+
+/// One fleet whose decode says that it takes no image, under the stock
+/// encode document, for an item whose request forwards an image to its
+/// decode. Under a runtime whose decode a gateway's own encode stage holds
+/// to no such word, the decision picks the pair and places the item, as
+/// that stage does. Under the one runtime held to the word no decode takes
+/// the request: it is shed with no endpoint, under the stage of the
+/// decode's images.
+#[test]
+fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to_no_word() {
+    // What is decided over a fleet of `runtime` whose encoder and prefill
+    // state the two ends, beside the pick that names its three workers.
+    let decided = |runtime: RuntimeType, encoder: EncodeOffer, prefill: EncodeOffer| {
+        let replica = Replica::new();
+        let sides = [
+            (PREFILL, Role::Prefill, prefill, true),
+            (DECODE, Role::Decode, EncodeOffer::default(), false),
+            (ENCODE, Role::Encode, encoder, true),
+        ];
+        let rows = sides.map(|(url, role, offer, vision)| {
+            let facts = WorkerFacts {
+                max_running: Some(4_096),
+                vision,
+                ..end(url, role, runtime.as_str(), offer)
+            };
+            connected(&replica, facts)
+        });
+        let placed = ((0, rows[0]), (0, rows[1]), vec![(0, rows[2])]);
+        (item_decided(&replica, true), placed)
+    };
+    let (met, placed) = decided(RuntimeType::TokenSpeed, rendezvous(), rendezvous());
+    assert_eq!(met, Ok(placed), "a decode held to no word");
+    let ends = (push(Role::Encode, "c"), push(Role::Prefill, "c"));
+    let (pushed, _) = decided(RuntimeType::Vllm, ends.0, ends.1);
+    assert_eq!(pushed, Err(Some("decode-vision")), "a decode held to it");
 }

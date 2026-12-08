@@ -43,6 +43,19 @@ async fn encoded(
     model: &str,
     demands: Option<proto::Demands>,
 ) -> Result<Named, String> {
+    encoded_as(requests, answers, n, model, demands, false).await
+}
+
+/// What [`encoded`] answers, for a request that forwards an image to its
+/// decode where `forwards` says so (`EncodeItems.decode_images`).
+async fn encoded_as(
+    requests: &mpsc::Sender<DecideRequest>,
+    answers: &mut tonic::Streaming<proto::DecideAnswer>,
+    n: u32,
+    model: &str,
+    demands: Option<proto::Demands>,
+    forwards: bool,
+) -> Result<Named, String> {
     use smg_grand_central::service::proto::{identity::Form, EncodeItems, Identity, Phase};
     requests
         .send({
@@ -63,6 +76,7 @@ async fn encoded(
                     identity.form = Some(Form::Hash(u64::from(n)));
                     identity
                 }];
+                encode_items.decode_images = forwards;
                 encode_items
             });
             decide_request.demands = demands;
@@ -80,12 +94,14 @@ async fn encoded(
 /// What the encode frames of `model` are answered once eight in a row are
 /// answered alike: the served loop pays the builds its registrations owe at
 /// its first frames. `asked` numbers the frames, one stream's frames in one
-/// row.
+/// row. `forwards` says whether each request forwards an image to its
+/// decode ([`encoded_as`]).
 async fn settled(
     requests: &mpsc::Sender<DecideRequest>,
     answers: &mut tonic::Streaming<proto::DecideAnswer>,
     asked: &mut u32,
     model: &str,
+    forwards: bool,
 ) -> Result<Named, String> {
     let (mut last, mut alike) = (None, 0);
     loop {
@@ -93,7 +109,7 @@ async fn settled(
         if *asked >= 8_192 {
             return Err("no eight frames in a row are answered alike".to_owned());
         }
-        let now = encoded(requests, answers, *asked, model, None).await?;
+        let now = encoded_as(requests, answers, *asked, model, None, forwards).await?;
         if last.as_ref() == Some(&now) {
             alike += 1;
         } else {
@@ -691,6 +707,13 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
 /// and each of the model's frames names the encoder. The prefill then
 /// registers again with an empty block, which states no end: the model's
 /// frames are shed with no endpoint under `ec-compatible`.
+///
+/// A decode's word on images is read on one runtime alone, as a gateway's
+/// own encode stage reads it. Under one more model a decode of the
+/// rendezvous runtime says that it takes no image: a frame whose request
+/// forwards an image to its decode names the model's encoder all the same.
+/// Under another model a decode of the runtime whose encoders push says the
+/// same: such a frame is shed with no endpoint under `decode-vision`.
 #[tokio::test]
 async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its_end() {
     use std::collections::BTreeSet;
@@ -1007,7 +1030,7 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         }
         // Each frame of that model then names the encoder for its item.
         assert_eq!(
-            settled(&requests, &mut answers, &mut asked, MEETING).await,
+            settled(&requests, &mut answers, &mut asked, MEETING, false).await,
             Ok(Ok(vec![told[0].id])),
             "a prefill that states no end takes the item its runtime's encoder hands"
         );
@@ -1026,9 +1049,71 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         };
         assert_eq!(row.encode, None, "an empty block states no end");
         assert_eq!(
-            settled(&requests, &mut answers, &mut asked, MEETING).await,
+            settled(&requests, &mut answers, &mut asked, MEETING, false).await,
             Ok(Err("ec-compatible".to_owned())),
             "a prefill whose block states no end is handed no item"
+        );
+
+        // A decode's word on images is read on one runtime alone, as a
+        // gateway's own encode stage reads it. Three workers of the
+        // rendezvous runtime register under one more model. The encoder and
+        // the prefill say that they take images, and the decode says that
+        // it takes none: each answer tells the word its registration
+        // states. A frame whose request forwards an image to its decode
+        // still names the encoder for its item.
+        const SEEING: &str = "model-s";
+        let mut seen = Vec::new();
+        for (name, role, states, vision) in [
+            ("e5", proto::Role::Encode, meeting.clone(), true),
+            ("p2", proto::Role::Prefill, meeting, true),
+            ("d2", proto::Role::Decode, None, false),
+        ] {
+            let mut spec = meets(name, role, states);
+            spec.models = vec![SEEING.to_owned()];
+            spec.vision = Some(vision);
+            let added = register(spec, Mode::Add)
+                .await
+                .expect("the add is taken")
+                .into_inner();
+            let Some(Event::Registered(row)) = added.event else {
+                panic!("a registration's answer: {:?}", added.event);
+            };
+            assert_eq!(row.vision, vision, "{name} is told the word it states");
+            seen.push(row);
+        }
+        assert_eq!(
+            settled(&requests, &mut answers, &mut asked, SEEING, true).await,
+            Ok(Ok(vec![seen[0].id])),
+            "a decode of a runtime held to no word on images takes the request"
+        );
+
+        // The one runtime whose decode is held to its word is the one whose
+        // encoders push. Its three workers register alike under another
+        // model, on one connector: such a frame is shed with no endpoint,
+        // under the stage of the decode's images.
+        const PUSHING: &str = "model-p";
+        for (name, role, states, vision) in [
+            ("e6", proto::Role::Encode, Some(pushing(true)), true),
+            ("p3", proto::Role::Prefill, Some(pushing(false)), true),
+            ("d3", proto::Role::Decode, None, false),
+        ] {
+            let mut spec = worker(name, role, states);
+            spec.runtime = "vllm".to_owned();
+            spec.models = vec![PUSHING.to_owned()];
+            spec.vision = Some(vision);
+            let added = register(spec, Mode::Add)
+                .await
+                .expect("the add is taken")
+                .into_inner();
+            let Some(Event::Registered(row)) = added.event else {
+                panic!("a registration's answer: {:?}", added.event);
+            };
+            assert_eq!(row.vision, vision, "{name} is told the word it states");
+        }
+        assert_eq!(
+            settled(&requests, &mut answers, &mut asked, PUSHING, true).await,
+            Ok(Err("decode-vision".to_owned())),
+            "a decode of the one runtime held to its word takes no such request"
         );
 
         stop.send(()).expect("the serve is listening for the stop");

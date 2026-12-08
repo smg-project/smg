@@ -11,9 +11,12 @@
 //!
 //! A worker's facts are stated by its registration. Whether it takes images
 //! is the bit its row carries
-//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)). The rest
+//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)), as the
+//! host that lends the worker says it: a host that holds a decode of some
+//! runtime to no such bit says of that decode that it takes images. The
+//! rest
 //! ([`WorkerFacts::demand_facts`](crate::store::WorkerFacts::demand_facts))
-//! stand in a column beside its pool's rows. The crate compares what the
+//! stand in a column beside its pool's rows. The engine compares what the
 //! two sides state and derives nothing: it names no label and no runtime.
 //!
 //! A request that demands nothing reads no column and pays one test.
