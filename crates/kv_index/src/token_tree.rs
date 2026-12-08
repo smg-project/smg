@@ -2117,7 +2117,15 @@ impl TokenTree {
                     return pass;
                 }
                 heap.reserve(leaves.len());
-                for (node, tenant, ts) in leaves.drain(..) {
+                // The walk above asks every `CANCEL_CHECK_EVERY` nodes;
+                // building the heap is its own pass over the same leaves, so
+                // it asks on the same cadence instead of running to its end
+                // after the walk's last check.
+                for (at, (node, tenant, ts)) in leaves.drain(..).enumerate() {
+                    if at.is_multiple_of(CANCEL_CHECK_EVERY) && !keep_going() {
+                        pass.cancelled = true;
+                        return pass;
+                    }
                     let priority = self.compute_eviction_priority(&node, ts);
                     push(&mut heap, priority, node, tenant);
                 }

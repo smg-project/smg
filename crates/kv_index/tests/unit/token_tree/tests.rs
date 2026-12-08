@@ -3346,14 +3346,10 @@ fn test_eviction_stops_while_it_evicts() {
         tree.insert_tokens(&make_tokens(t * 100_000 + 1, 1), "tenant");
     }
     let full = tree.total_token_size();
-    // True at entry and through the walk's checks (3 × CANCEL_CHECK_EVERY
-    // nodes walked, asked 3 times), false from the first check of the
-    // evicting loop.
-    let asked = std::cell::Cell::new(0usize);
-    let walk_only = || {
-        asked.set(asked.get() + 1);
-        asked.get() <= 4
-    };
+    // True at entry, through the walk's checks and through the heap build's
+    // (the token tree builds the heap from the collected leaves, and asks on
+    // the same cadence there); false from the first check after an eviction.
+    let walk_only = || tree.total_token_size() == full;
     assert!(tree.evict_tenant_by_size_until(0, &walk_only));
     let left = tree.total_token_size();
     assert!(left < full, "the walk finished and eviction began");
