@@ -34,8 +34,9 @@
 //! - when `client_identity` is set, it must contain a certificate chain and
 //!   exactly one private key, installed for mTLS.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
+use arc_swap::ArcSwap;
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -49,7 +50,9 @@ use rustls::{
     RootCertStore, SignatureScheme,
 };
 
-use crate::connection::client_factory::install_crypto_provider;
+use crate::{
+    connection::client_factory::install_crypto_provider, inference_pool::InferencePoolKey,
+};
 
 /// RFC 5280 `id-ce-subjectAltName` (`2.5.29.17`) DER OID value bytes.
 const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
@@ -186,6 +189,44 @@ fn hash_u64(hasher: &mut blake3::Hasher, value: u64) {
 fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hash_u64(hasher, bytes.len() as u64);
     hasher.update(bytes);
+}
+
+/// Process-local registry mapping Gateway API [`InferencePoolKey`]s to their
+/// active [`BackendTlsPolicyConfig`].
+///
+/// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh
+/// sync and the admin API) so TLS key material never leaves the process.
+/// Readers take lock-free snapshots via [`ArcSwap`]; reconcilers publish
+/// complete snapshots atomically via [`Self::replace`].
+#[derive(Default)]
+pub struct PoolBackendTlsRegistry {
+    policies: ArcSwap<HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>>,
+}
+
+impl fmt::Debug for PoolBackendTlsRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snapshot = self.policies.load();
+        f.debug_struct("PoolBackendTlsRegistry")
+            .field("pool_count", &snapshot.len())
+            .finish()
+    }
+}
+
+impl PoolBackendTlsRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the active TLS policy for `key`, if any.
+    pub fn get(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.policies.load().get(key).cloned()
+    }
+
+    /// Atomically replace the entire policy map with `policies`.
+    pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
+        self.policies.store(Arc::new(policies));
+    }
 }
 
 /// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a
@@ -2138,5 +2179,47 @@ mod tests {
         assert!(tbs_extensions(&build_cert(Some(2), &[&subject_uid, &issuer_uid])).is_err());
         assert!(tbs_extensions(&build_cert(Some(2), &[&exts, &subject_uid])).is_err());
         assert!(tbs_extensions(&build_cert(Some(2), &[&issuer_uid, &issuer_uid])).is_err());
+    }
+
+    #[test]
+    fn pool_backend_tls_registry_get_replace_and_redacted_debug() {
+        let registry = PoolBackendTlsRegistry::new();
+        let pool_a = InferencePoolKey::new("ml", "pool-a").unwrap();
+        let pool_b = InferencePoolKey::new("ml", "pool-b").unwrap();
+
+        assert!(registry.get(&pool_a).is_none());
+        assert!(format!("{registry:?}").contains("pool_count: 0"));
+
+        let policy_a = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-a".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            client_identity: Some(b"SECRET-KEY-MATERIAL".to_vec()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        let policy_b = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-b".to_vec()],
+            sni_hostname: Some("pool-b.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+
+        registry.replace(HashMap::from([
+            (pool_a.clone(), Arc::clone(&policy_a)),
+            (pool_b.clone(), Arc::clone(&policy_b)),
+        ]));
+        assert!(Arc::ptr_eq(&registry.get(&pool_a).unwrap(), &policy_a));
+        assert!(Arc::ptr_eq(&registry.get(&pool_b).unwrap(), &policy_b));
+        let dbg = format!("{registry:?}");
+        assert!(dbg.contains("pool_count: 2"), "{dbg}");
+        assert!(!dbg.contains("SECRET-KEY-MATERIAL"), "{dbg}");
+
+        // Atomic replace rotates pool_a and drops pool_b.
+        let policy_a_v2 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-a-v2".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_a_v2))]));
+        assert!(Arc::ptr_eq(&registry.get(&pool_a).unwrap(), &policy_a_v2));
+        assert!(registry.get(&pool_b).is_none());
     }
 }

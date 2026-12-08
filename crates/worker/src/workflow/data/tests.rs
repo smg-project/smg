@@ -204,3 +204,179 @@ fn a_new_registration_holds_its_spec_mode_host_and_asker() {
     assert!(data.final_labels.is_empty());
     assert!(data.actual_workers.is_none());
 }
+
+#[test]
+fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid() {
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{
+            extension::{BasicConstraints, KeyUsage},
+            X509Builder, X509NameBuilder,
+        },
+    };
+
+    use crate::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::ScriptedConnector,
+        workflow::host::{registration_client, testing::ProbingHost},
+    };
+
+    fn dummy_ca_pem(cn: &str) -> Vec<u8> {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(7).unwrap())
+            .unwrap();
+        builder
+            .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        builder
+            .append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        builder.build().to_pem().unwrap()
+    }
+
+    let host = ProbingHost::new(false, ScriptedConnector::default());
+    let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
+    let default_client = host
+        .worker_client_cache()
+        .get(&WorkerSpec::new("https://10.0.0.1:8443").http_pool, false)
+        .unwrap();
+
+    // 1. https:// (and uppercase HTTPS://) inference-pool worker without a policy fails closed.
+    for url in ["https://10.0.0.1:8443", "HTTPS://10.0.0.1:8443"] {
+        let mut spec = WorkerSpec::new(url);
+        spec.labels.insert(
+            DISCOVERY_PROVIDER_LABEL.to_string(),
+            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+        );
+        spec.labels
+            .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+
+        let err = registration_client(host.as_ref(), &spec, false).unwrap_err();
+        assert_eq!(err, "no BackendTLSPolicy for InferencePool ml/llama");
+
+        let data = WorkerRegistrationWorkflowData::new(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&host),
+            WorkerJobAsker::Api,
+        );
+        let wf_err = data.http_client("discover_metadata").unwrap_err();
+        assert!(
+            wf_err
+                .to_string()
+                .contains("no BackendTLSPolicy for InferencePool ml/llama"),
+            "{wf_err}"
+        );
+    }
+
+    // 2. https:// inference-pool worker with missing or malformed pool label fails closed.
+    let mut missing_label = WorkerSpec::new("https://10.0.0.1:8443");
+    missing_label.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    let err = registration_client(host.as_ref(), &missing_label, false).unwrap_err();
+    assert!(err.contains(INFERENCE_POOL_LABEL), "{err}");
+
+    let mut invalid_label = missing_label.clone();
+    invalid_label
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "not-a-valid-key".into());
+    let err = registration_client(host.as_ref(), &invalid_label, false).unwrap_err();
+    assert!(err.contains(INFERENCE_POOL_LABEL), "{err}");
+
+    // 3. Once a policy is populated, registration_client and data.http_client build the TLS client.
+    let policy = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![dummy_ca_pem("pool-ca-1")],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    host.pool_backend_tls()
+        .replace(HashMap::from([(pool_key.clone(), Arc::clone(&policy))]));
+
+    let mut pooled_https = WorkerSpec::new("https://10.0.0.1:8443");
+    pooled_https.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    pooled_https
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+
+    let tls_client = registration_client(host.as_ref(), &pooled_https, false).unwrap();
+    assert!(!Arc::ptr_eq(&tls_client, &default_client));
+    let data = WorkerRegistrationWorkflowData::new(
+        pooled_https.clone(),
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&host),
+        WorkerJobAsker::Api,
+    );
+    let via_data = data.http_client("create_worker").unwrap();
+    assert!(Arc::ptr_eq(&tls_client, &via_data));
+
+    // Rotating the CA produces a distinct cached TLS client.
+    let rotated = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![dummy_ca_pem("pool-ca-2")],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    host.pool_backend_tls()
+        .replace(HashMap::from([(pool_key.clone(), rotated)]));
+    let rotated_client = registration_client(host.as_ref(), &pooled_https, false).unwrap();
+    assert!(!Arc::ptr_eq(&tls_client, &rotated_client));
+
+    // 4. Non-pool https workers and plaintext pool workers keep the default client.
+    let manual_https = WorkerSpec::new("https://10.0.0.2:8443");
+    assert!(Arc::ptr_eq(
+        &registration_client(host.as_ref(), &manual_https, false).unwrap(),
+        &default_client
+    ));
+
+    let mut k8s_https = WorkerSpec::new("https://10.0.0.3:8443");
+    k8s_https
+        .labels
+        .insert(DISCOVERY_PROVIDER_LABEL.to_string(), "kubernetes".into());
+    k8s_https
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+    assert!(Arc::ptr_eq(
+        &registration_client(host.as_ref(), &k8s_https, false).unwrap(),
+        &default_client
+    ));
+
+    let mut pooled_http = WorkerSpec::new("http://10.0.0.4:8000");
+    pooled_http.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    pooled_http
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+    assert!(Arc::ptr_eq(
+        &registration_client(host.as_ref(), &pooled_http, false).unwrap(),
+        &default_client
+    ));
+}

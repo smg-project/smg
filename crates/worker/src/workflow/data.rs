@@ -10,7 +10,7 @@ use wfaas::{StepId, WorkflowData, WorkflowError, WorkflowResult};
 
 use super::{
     find_workers_to_remove::WorkerRemovalRequest,
-    host::{require_host, WorkflowHost},
+    host::{registration_client, require_host, WorkflowHost},
     registration::WORKER_REGISTRATION_WORKFLOW,
     removal::WORKER_REMOVAL_WORKFLOW,
 };
@@ -240,13 +240,13 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         if let Some(client) = &self.http_client_handle {
             return Ok(Arc::clone(client));
         }
-        require_host(self.host.as_ref())?
-            .worker_client_cache()
-            .get(&self.config.http_pool, self.http2.unwrap_or(false))
-            .map_err(|message| WorkflowError::StepFailed {
+        let host = require_host(self.host.as_ref())?;
+        registration_client(host.as_ref(), &self.config, self.http2.unwrap_or(false)).map_err(
+            |message| WorkflowError::StepFailed {
                 step_id: StepId::new(step_id),
                 message,
-            })
+            },
+        )
     }
 }
 

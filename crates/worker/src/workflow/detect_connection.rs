@@ -13,7 +13,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
+    host::{is_https_url, registration_client, require_host, WorkflowHost},
     reach::{http_reachable_with, try_grpc_reachable},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
@@ -41,7 +41,7 @@ impl HttpVersionPolicy {
         match declared {
             Some(http2) => Self::Fixed(http2),
             // TLS negotiates the version via ALPN; prior knowledge would pin it.
-            None if upstream_http2 && !url.starts_with("https://") => Self::Negotiate,
+            None if upstream_http2 && !is_https_url(url) => Self::Negotiate,
             None => Self::Fixed(false),
         }
     }
@@ -59,7 +59,6 @@ async fn probe_http<H: WorkflowHost>(
     timeout: u64,
 ) -> Result<HttpProbe, String> {
     let config = &data.config;
-    let cache = host.worker_client_cache();
     let policy = HttpVersionPolicy::resolve(
         &config.url,
         config.http_pool.http2,
@@ -70,13 +69,13 @@ async fn probe_http<H: WorkflowHost>(
     let key = config.api_key.as_deref();
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
-            let client = cache.get(&config.http_pool, http2)?;
+            let client = registration_client(host, config, http2)?;
             http_reachable_with(&config.url, timeout, &client, key).await?;
             Ok(HttpProbe { http2, client })
         }
         HttpVersionPolicy::Negotiate => {
-            let h2 = cache.get(&config.http_pool, true)?;
-            let h1 = cache.get(&config.http_pool, false)?;
+            let h2 = registration_client(host, config, true)?;
+            let h1 = registration_client(host, config, false)?;
             let (h2_result, h1_result) = tokio::join!(
                 http_reachable_with(&config.url, timeout, &h2, key),
                 http_reachable_with(&config.url, timeout, &h1, key)

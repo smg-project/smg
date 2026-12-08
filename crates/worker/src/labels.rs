@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-pub use crate::inference_pool::INFERENCE_POOL_LABEL;
+pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::Worker,
