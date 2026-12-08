@@ -600,14 +600,14 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
 const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
     match order {
         QueueOrder::Fifo => None,
-        QueueOrder::FirstFit if ages => None,
+        QueueOrder::FirstFit | QueueOrder::BestFit if ages => None,
         QueueOrder::FirstFit => Some((
             "first-fit",
             "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
         )),
         QueueOrder::BestFit => Some((
             "best-fit",
-            "a built order: no build has `best-fit` yet, write `fifo` or `first-fit`",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
         )),
         QueueOrder::SmallestFirst => Some((
             "smallest-first",

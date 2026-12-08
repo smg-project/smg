@@ -194,7 +194,7 @@ Every other load limit refuses it.
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
-| `order` | string | `fifo` or `first-fit`; `first-fit` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first one, or the earliest that fits where the first one does not. |
+| `order` | string | `fifo`, `first-fit` or `best-fit`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, or the tightest fit. |
 
 A request whose band no queue takes is never held.
 A queue that states no `priority` takes every band, so it is its scheduler's one queue.

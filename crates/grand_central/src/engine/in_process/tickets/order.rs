@@ -127,6 +127,13 @@ impl Order {
         self.arrivals.first()
     }
 
+    /// The order's last ticket: the latest of its lowest band. Its band
+    /// says whether a band is the order's last, with no search.
+    #[inline(always)]
+    pub(super) fn last(&self) -> Option<&Key> {
+        self.arrivals.last()
+    }
+
     /// Whether no ticket waits.
     #[inline(always)]
     pub(super) fn is_empty(&self) -> bool {

@@ -1680,7 +1680,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the waiting tickets of each of the queue's bands:\n`fifo`, or `first-fit`, which needs the queue's\n`starvation_threshold_ms`. `best-fit`, `smallest-first` and\n`tenant-fair` are listed, and refused until a build has them. Left\nout, it is `fifo`.",
+          "description": "The order of the waiting tickets of each of the queue's bands:\n`fifo`, or `first-fit` or `best-fit`, each of which needs the\nqueue's `starvation_threshold_ms`. `smallest-first` and\n`tenant-fair` are listed, and refused until a build has them. Left\nout, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -1728,7 +1728,7 @@
           "const": "first-fit"
         },
         {
-          "description": "Listed, and not built: the validator refuses it.",
+          "description": "Of the band's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe band. A tie goes to the earliest. No ticket passes a starved\none.",
           "type": "string",
           "const": "best-fit"
         },

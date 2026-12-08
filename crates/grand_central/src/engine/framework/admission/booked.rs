@@ -571,6 +571,54 @@ impl LoadLimits {
         open && self.holds_booked(part, pools, true, false)
     }
 
+    /// The measure of a turn of a band of `level` ([`Measure`]): the
+    /// tightest of the load limits that size a request. A load limit's
+    /// room is its band's ceiling less its use, as a reader is told the
+    /// two ([`Self::used`]): what its workers hold and what this host
+    /// added, with no part that is only tried. The tightest is the one
+    /// whose room is the smallest share of its band's ceiling, and a tie
+    /// goes to the first listed. A load limit whose sum names no `sent.`
+    /// term is never the measure: no part adds to it. Neither is one that
+    /// counts no worker: no part fits there.
+    ///
+    /// The pass of a band that says `best-fit` reads it once a turn, and
+    /// sets each ticket's part against it ahead of the ticket's look. It
+    /// passes no part: the look does ([`Self::candidate`]). It tells the
+    /// parts that cannot fit on it, which need no look
+    /// ([`Measure::left_by`]). It writes no sum and marks no load limit
+    /// crossed.
+    ///
+    /// Out of line: that pass alone asks it.
+    #[inline(never)]
+    pub(crate) fn measure(&self, level: usize) -> Measure {
+        let mut measure = Measure::NONE;
+        let mut tightest = f64::INFINITY;
+        for (rule, sums) in self.rules.iter().zip(&self.sums) {
+            let terms = &rule.terms;
+            if terms.sent_requests == 0.0 && terms.sent_tokens == 0.0 && rule.uncached == 0.0 {
+                continue;
+            }
+            let (used, whole) = self.used(rule, sums);
+            let ceiling = self.hold.entries.ceiling_of(level, whole);
+            if ceiling <= 0.0 {
+                continue;
+            }
+            let room = ceiling - used;
+            if room / ceiling < tightest {
+                tightest = room / ceiling;
+                measure = Measure {
+                    room,
+                    whole,
+                    request: terms.sent_requests,
+                    token: terms.sent_tokens,
+                    uncached: rule.uncached,
+                    pool: 1 << rule.pool,
+                };
+            }
+        }
+        measure
+    }
+
     /// Books `part` on the load limits of `pools` again, with no test of room:
     /// the part of a request that passed once, which a word took off the
     /// load limits and its pair's state puts back ([`Admitted::books_again`]).
@@ -781,6 +829,89 @@ impl LoadLimits {
             self.latch.fetch_or(under, Release);
         }
         true
+    }
+}
+
+/// The measure of one turn of a band that says `best-fit`
+/// ([`LoadLimits::measure`]): the tightest load limit that sizes a
+/// request, as that turn finds it, with its room and the terms a part is
+/// sized by on it. The looks of one turn read one measure, so each
+/// ticket's part is set against the same room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Measure {
+    /// The room the load limit has for a part of the turn's band, in the
+    /// unit of its sum.
+    pub(crate) room: f64,
+    /// The load limit's whole ceiling, in that unit. A part that asks
+    /// more books only where the load limit stands low enough.
+    pub(crate) whole: f64,
+    /// What one request adds to the load limit's sum (`sent.requests`).
+    pub(crate) request: f64,
+    /// What a token of a prompt adds (`sent.tokens`).
+    pub(crate) token: f64,
+    /// What a token left to prefill adds (`sent.uncached_tokens`).
+    pub(crate) uncached: f64,
+    /// The bit of the pool the load limit reads: a part that books
+    /// nothing on that pool adds nothing to it.
+    pub(crate) pool: u8,
+}
+
+impl Measure {
+    /// No load limit sizes a request, or none of them counts a worker:
+    /// every part leaves the same, and the earliest candidate goes.
+    pub(crate) const NONE: Self = Self {
+        room: 0.0,
+        whole: 0.0,
+        request: 0.0,
+        token: 0.0,
+        uncached: 0.0,
+        pool: 0,
+    };
+
+    /// What a sum of the judgment may be off by, as a share of the load
+    /// limit's whole ceiling and the part: far over what its few additions
+    /// round by, and far under any part.
+    const ROUNDING: f64 = 1e-9;
+
+    /// Whether the measure load limit stands at its band's ceiling, or
+    /// over it. The judgment then holds no part of that band, whatever
+    /// the part asks ([`LoadLimits::candidate`]): a turn that reads such
+    /// a measure has no candidate. Never so where no load limit is the
+    /// measure ([`Self::NONE`]).
+    #[inline(always)]
+    pub(crate) fn full(&self) -> bool {
+        self.pool != 0 && self.room <= 0.0
+    }
+
+    /// The room that `part`, booked on `pools`, would leave on the
+    /// measure: its room less what the part adds there, as the part's
+    /// booking counts it ([`Left`]). A part over the load limit's whole
+    /// ceiling books where the load limit stands low enough
+    /// ([`LoadLimits::book`]): it leaves none, whatever the room reads. A
+    /// load term of a negative weight can lift the room over the ceiling.
+    ///
+    /// None where the part cannot fit there: it asks more than the room,
+    /// and no more than the whole ceiling. The judgment holds such a part
+    /// nowhere: what the part adds beside the host's own parts must stay
+    /// inside the room that this measure states, under any share the host
+    /// keeps to ([`LoadLimits::candidate`]). So its ticket needs no look.
+    /// A part within a rounding of either bound is left to the look, and
+    /// leaves none where it fits.
+    #[inline(always)]
+    pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
+        let asked = if pools & self.pool == 0 {
+            0.0
+        } else {
+            let Part { tokens, uncached } = Left(part).whole();
+            let whole = self.request + f64::from(tokens) * self.token;
+            whole + f64::from(uncached) * self.uncached
+        };
+        let left = self.room - asked;
+        if left >= 0.0 && asked <= self.whole {
+            return Some(left);
+        }
+        let rounding = Self::ROUNDING * (self.whole + asked);
+        (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
     }
 }
 
