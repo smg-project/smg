@@ -3237,6 +3237,7 @@ pub async fn startup_with(
         Some(InferencePoolIntegration {
             data: apps.data.clone(),
             host: (!under_controller).then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
+            pool_backend_tls: Arc::clone(&app_context.pool_backend_tls),
         }),
     )
     .await?;

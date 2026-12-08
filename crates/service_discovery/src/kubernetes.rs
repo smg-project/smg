@@ -766,6 +766,7 @@ fn compute_desired_state(pods: &[Arc<Pod>], config: &ServiceDiscoveryConfig) -> 
                 kv_role: None,
                 kv_engine_id: info.kv_engine_ids.get(index).cloned().flatten(),
                 pairing_protocol: info.pairing_protocol.clone(),
+                transport_tag: None,
                 compat_labels: BTreeMap::from([
                     (POD_NAME_LABEL.to_string(), info.name.clone()),
                     (POD_UID_LABEL.to_string(), info.uid.clone()),

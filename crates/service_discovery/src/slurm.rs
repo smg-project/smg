@@ -384,6 +384,7 @@ async fn poll(
                 kv_role: None,
                 kv_engine_id: None,
                 pairing_protocol: None,
+                transport_tag: None,
                 compat_labels: BTreeMap::new(),
             });
         }

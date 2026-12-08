@@ -266,6 +266,7 @@ impl ManifestWorker {
             // The manifest has no pairing protocol field: only the one an
             // engine reports about itself applies.
             pairing_protocol: None,
+            transport_tag: None,
             compat_labels: BTreeMap::new(),
         })
     }

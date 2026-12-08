@@ -99,6 +99,31 @@ impl fmt::Display for InferencePoolTargetError {
 
 impl std::error::Error for InferencePoolTargetError {}
 
+/// Transport policy governing how workers projected from an
+/// [`InferencePoolTarget`] are probed and registered.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PoolTransport {
+    /// Plaintext transport (`http://` for HTTP pools, `grpc://` for h2c pools).
+    #[default]
+    Plaintext,
+    /// TLS/mTLS transport governed by a `BackendTLSPolicy` whose effective
+    /// configuration hashes to `digest`.
+    ///
+    /// Projects `https://` endpoints for HTTP pools and feeds a short digest
+    /// tag into the worker's discovery fingerprint so CA or client-certificate
+    /// rotation triggers an in-place worker upsert.
+    Tls {
+        /// Deterministic 32-byte digest of the effective TLS policy material
+        /// (CA certificates, SNI/SANs, and any Gateway client certificate).
+        digest: [u8; 32],
+    },
+    /// The pool's TLS policy is invalid, unresolved, or unsupported (for
+    /// example a per-port `sectionName` policy on an `InferencePool`):
+    /// projection fails closed and emits no endpoints so owned workers are
+    /// removed.
+    Invalid,
+}
+
 /// One `InferencePool` spec, checked and ready to select Pods.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolTarget {
@@ -106,6 +131,7 @@ pub struct InferencePoolTarget {
     selector: LabelSelectorMatcher,
     target_ports: Vec<u16>,
     connection_mode: ConnectionMode,
+    transport: PoolTransport,
 }
 
 impl InferencePoolTarget {
@@ -157,7 +183,15 @@ impl InferencePoolTarget {
             selector,
             target_ports: ports,
             connection_mode,
+            transport: PoolTransport::Plaintext,
         })
+    }
+
+    /// Set the transport policy for endpoints projected from this pool.
+    #[must_use]
+    pub fn with_transport(mut self, transport: PoolTransport) -> Self {
+        self.transport = transport;
+        self
     }
 
     pub fn key(&self) -> &InferencePoolKey {
@@ -174,6 +208,11 @@ impl InferencePoolTarget {
 
     pub fn connection_mode(&self) -> ConnectionMode {
         self.connection_mode
+    }
+
+    /// The transport policy governing endpoints projected from this pool.
+    pub fn transport(&self) -> &PoolTransport {
+        &self.transport
     }
 
     /// Whether the pool selects `pod`: in the pool's namespace, by label.
@@ -193,13 +232,16 @@ pub struct InferencePoolEndpoint {
     pub ip: IpAddr,
     pub port: u16,
     pub connection_mode: ConnectionMode,
+    pub transport: PoolTransport,
 }
 
 impl InferencePoolEndpoint {
-    /// `http://ip:port` or `grpc://ip:port`, an IPv6 address in brackets.
+    /// `http://ip:port`, `https://ip:port`, or `grpc://ip:port`, an IPv6
+    /// address in brackets.
     pub fn url(&self) -> String {
-        let scheme = match self.connection_mode {
-            ConnectionMode::Grpc => "grpc",
+        let scheme = match (self.connection_mode, &self.transport) {
+            (ConnectionMode::Grpc, _) => "grpc",
+            (_, PoolTransport::Tls { .. }) => "https",
             _ => "http",
         };
         format!("{scheme}://{}", SocketAddr::new(self.ip, self.port))
@@ -213,6 +255,9 @@ impl InferencePoolEndpoint {
 
 /// The endpoints `targets` publish from `pods`, pools in key order, Pods in
 /// the order given, ports in each pool's order.
+///
+/// Pools with [`PoolTransport::Invalid`] and gRPC (`kubernetes.io/h2c`) pools
+/// with [`PoolTransport::Tls`] fail closed and project no endpoints.
 pub fn project_inference_pool_endpoints(
     targets: &[InferencePoolTarget],
     pods: &[Arc<Pod>],
@@ -221,6 +266,24 @@ pub fn project_inference_pool_endpoints(
     ordered.sort_by(|a, b| a.key.cmp(&b.key));
     let mut endpoints = Vec::new();
     for target in ordered {
+        match (&target.transport, target.connection_mode) {
+            (PoolTransport::Invalid, _) => {
+                debug!(
+                    pool = %target.key,
+                    "InferencePool has invalid TLS policy; projecting no endpoints (fail-closed)"
+                );
+                continue;
+            }
+            (PoolTransport::Tls { .. }, ConnectionMode::Grpc) => {
+                warn!(
+                    pool = %target.key,
+                    "BackendTLSPolicy on gRPC (kubernetes.io/h2c) InferencePool is not yet \
+                     supported; projecting no endpoints (fail-closed)"
+                );
+                continue;
+            }
+            _ => {}
+        }
         for pod in pods {
             if !target.selects(pod) {
                 continue;
@@ -236,6 +299,7 @@ pub fn project_inference_pool_endpoints(
                     ip,
                     port: *port,
                     connection_mode: target.connection_mode,
+                    transport: target.transport.clone(),
                 });
             }
         }
@@ -298,6 +362,18 @@ fn routable_pod(pod: &Pod) -> Option<(&str, &str, IpAddr)> {
     Some((name, uid, ip))
 }
 
+/// Lowercase hex encoding of the first 16 bytes (128 bits) of a 32-byte
+/// transport policy digest.
+fn transport_digest_tag(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut tag = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(&mut tag, "{byte:02x}");
+    }
+    tag
+}
+
 /// Turn projected endpoints into reconciler [`DiscoveredWorker`] records.
 ///
 /// Callers that also want [`shadowed_inference_pool_endpoints`] project once
@@ -309,6 +385,13 @@ pub(crate) fn inference_pool_workers(
     endpoints
         .into_iter()
         .filter_map(|endpoint| {
+            let transport_tag = match (&endpoint.transport, endpoint.connection_mode) {
+                (PoolTransport::Plaintext, _) => None,
+                (PoolTransport::Tls { digest }, ConnectionMode::Http) => {
+                    Some(transport_digest_tag(digest))
+                }
+                (PoolTransport::Invalid, _) | (PoolTransport::Tls { .. }, _) => return None,
+            };
             let url = endpoint.url();
             let Ok(parsed) = Endpoint::parse(&url) else {
                 warn!(
@@ -327,6 +410,7 @@ pub(crate) fn inference_pool_workers(
                 kv_role: None,
                 kv_engine_id: None,
                 pairing_protocol: None,
+                transport_tag,
                 // The pool label rides in `compat_labels`, which do not move
                 // the fingerprint. It stays correct only because the pool is
                 // part of `discovery_id`: a backend that changes pools gets a
