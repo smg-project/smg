@@ -113,6 +113,7 @@ use crate::{
 mod canary_by_request;
 mod count_only_by_tenant;
 mod pair_decodes;
+mod put_out;
 mod tenant_band;
 mod ticket_order;
 
