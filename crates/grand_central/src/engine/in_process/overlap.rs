@@ -16,7 +16,12 @@
 //! the engine's own pair decision fills one from the same data and can
 //! write the record behind the pair's pick, under either kind of index
 //! (`decide_by_columns`). So can a single decision whose profile
-//! is named no row and is handed its column whole.
+//! is named no row and is handed its column whole. Under a tree index
+//! such a single decision that reads sent prefixes is decided inside the
+//! token tree its host lends the place, where the model's index holds no
+//! block and the request carries no list of hashes
+//! (`Table::column_tree`): the tree's match fills its column, and the
+//! record is neither read nor written.
 //!
 //! Behind a single decision the pick states what its first target holds of
 //! the request ([`Overlap`]): the worker's entry of the rows the decision was
@@ -495,6 +500,20 @@ pub trait CacheIndexes: Send + Sync {
     /// the record. A host lends a side's tree from its start: where a
     /// list's earlier table was lent none, the one decision that reads
     /// the first table lent one is decided by the record still.
+    ///
+    /// A DECISION HANDED ITS COLUMN WHOLE. A request asked alone whose
+    /// profile is named no row and reads sent prefixes is decided inside
+    /// the tree lent for its place the same way: a request of token ids
+    /// that carries no list of block hashes and whose host names its
+    /// entry, where the model's index holds no block. The match fills its
+    /// column and stores the request for the worker of the first target
+    /// its caller sends to. The record of sent prefixes is neither read
+    /// nor written for it. A request that carries its list of hashes is
+    /// read by that list, in the record, and so is every other request of
+    /// such a profile. The two roads do not see each other's sends: a host
+    /// hands its list for every request of a place, or for none. At a
+    /// side's phase the tree is the side's own: the request and the pair's
+    /// side each read there what the other sent.
     ///
     /// `None`, the default, where the host keeps none: no request is then
     /// decided inside a token tree. This question lends the one tree a
@@ -1434,6 +1453,18 @@ struct Table {
     ///
     /// [`Engine::side_reads_sent`]: crate::engine::Engine::side_reads_sent
     side_lent: bool,
+    /// Under a tree index, the place's own profile is named no row and
+    /// reads sent prefixes ([`Engine::reads_sent_for`]): its decision is
+    /// handed its column whole. Such a decision can be decided inside the
+    /// token tree its host lends the place ([`Self::column_tree`]), and
+    /// that tree is asked for it ([`Self::sent`]). The word stands where
+    /// the table holds that tree: a decision tests it alone. `false` for
+    /// the table of a later set of rows, whose profile is named them, and
+    /// for a profile that reads no sent prefix: it reads nothing of a
+    /// record its pool keeps for another reader, and nothing of a tree.
+    ///
+    /// [`Engine::reads_sent_for`]: crate::engine::Engine::reads_sent_for
+    column_lent: bool,
     /// Under a tree index, the reader of a single decision over the place
     /// reads its request's holders in a tree alone: a scorer of it reads
     /// sent prefixes, and no stage of it reads a request's holders from
@@ -1485,7 +1516,9 @@ struct Table {
     /// reader of a tree alone: the text's kind alone holds it, and the
     /// index decides a request of token ids. A request whose host names
     /// its entry is decided inside its kind's tree, which one load reads.
-    /// The handle is the host's own tree, kept while the table stands.
+    /// A decision that is handed its column whole is decided inside the
+    /// tree of token ids alone ([`Self::column_tree`]). The handle is the
+    /// host's own tree, kept while the table stands.
     sent: [Option<Arc<TokenTree>>; 2],
     /// The host's string tree for the place, where it lends one and the
     /// profile reads a record: a request hashed by its text whose host
@@ -1558,7 +1591,7 @@ fn count(blocks: usize) -> u32 {
 /// stands for that many tokens, by one rule for both counts: the pages
 /// the ids fill, less the marker's. A page the marker ends inside is the
 /// marker's, and a last page the ids do not fill is none, as the tree
-/// holds none of it. Both walks of a lent tree count by this.
+/// holds none of it. Every walk of a lent tree counts by this.
 #[inline]
 fn tokens_behind(
     sent: &TokenTree,
@@ -1700,6 +1733,7 @@ impl Table {
             reader: Reader::EVENTS,
             side_reader: Reader::EVENTS,
             side_lent: false,
+            column_lent: false,
             tree_alone: false,
             lookup: false,
             hashes: false,
@@ -1889,6 +1923,12 @@ impl Table {
             // decided inside the token tree its host lends for the side's
             // phase: the tree is asked for it too.
             table.side_lent = !hash && engine.side_reads_sent(model, phase);
+            // A decision that is handed its column whole and reads sent
+            // prefixes can be decided inside the token tree its host lends
+            // the place: the tree is asked for it too. The list's own
+            // table says it: a later set of rows is named them.
+            let whole = !LATER && cap == 0 && !hash;
+            table.column_lent = whole && engine.reads_sent_for(model, phase);
             let single = cap != 0 && !hash;
             if single {
                 // A reader of its holders in a tree alone is named nothing
@@ -1898,11 +1938,17 @@ impl Table {
                     |by| by.tree_alone,
                 );
             }
-            if (single || table.side_lent) && (!table.holds || table.tree_alone) {
+            let lends = single || table.side_lent || table.column_lent;
+            if lends && (!table.holds || table.tree_alone) {
                 // A request of either kind is decided inside the one tree.
                 let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
                 table.sent = [tree.clone(), tree];
             }
+            // The column's word stands where its tree does, so a decision
+            // tests the one word: a table that holds no tree for its
+            // column sends every request down the record's road.
+            let held = table.sent[sent_slot(HashKind::Token)].is_some();
+            table.column_lent = table.column_lent && held;
             if single {
                 // A request of text reads no index: its tree is asked for
                 // beside one too.
@@ -3006,13 +3052,16 @@ impl Table {
         warming.sort_unstable();
     }
 
-    /// Fills a pair's side's `column` from the match of the token tree its
-    /// host lends for the side ([`walk_side`]): what the table read of each
-    /// worker, as [`Self::fill`] stands it, and for the workers of the list
-    /// among `sent`, the tenants of the deepest node the request's prefix
-    /// reaches, its first `blocks` blocks as sent to them. A column has an
-    /// entry a row, so nothing is capped and nothing drawn. The index and
-    /// the record of sent prefixes are not asked.
+    /// Fills `column` from the match of a token tree its host lends: a
+    /// pair's side's, from the tree lent for the side ([`walk_side`]), and
+    /// a single decision's that is handed its column whole, from the tree
+    /// lent the place ([`Self::decide_by_column_in_tree`]). It holds what
+    /// the table read of each worker, as [`Self::fill`] stands it, and for
+    /// the workers of the list among `sent`, the tenants of the deepest
+    /// node the request's prefix reaches, its first `blocks` blocks as sent
+    /// to them. A column has an entry a row, so nothing is capped and
+    /// nothing drawn. The index and the record of sent prefixes are not
+    /// asked.
     fn fill_sent(
         &self,
         sent: &[TenantId],
@@ -3061,6 +3110,34 @@ impl Table {
     ) -> Option<(&Self, &TokenTree)> {
         let sent = self.side_tree()?;
         entry.names(sent.page_size()).then_some((self, sent))
+    }
+
+    /// The token tree a decision that is handed its column whole can be
+    /// decided inside ([`Self::decide_by_column_in_tree`]): its profile
+    /// reads sent prefixes under a tree index ([`Self::column_lent`]), the
+    /// model's index holds no block, and the host lends the place a token
+    /// tree. Under an index that holds a block such a decision reads the
+    /// index and the record, as a pair's side does ([`Self::side_tree`]).
+    fn column_tree(&self) -> Option<&TokenTree> {
+        if !self.column_lent || self.holds {
+            return None;
+        }
+        self.sent[sent_slot(HashKind::Token)].as_deref()
+    }
+
+    /// The token tree this table holds for a decision that is handed its
+    /// column whole ([`Self::column_tree`]) and the request's entry at
+    /// that tree's page: none where the host names no entry there. It
+    /// stands out of line, as the road it opens does
+    /// ([`Self::decide_by_column_in_tree`]): a request that carries its
+    /// list of hashes runs neither.
+    #[inline(never)]
+    fn column_key<'p>(
+        &self,
+        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    ) -> Option<(&TokenTree, TokenKey<'p>)> {
+        let sent = self.column_tree()?;
+        Some((sent, token_key(sent.page_size())?))
     }
 
     /// Fills `column`, one entry a worker of the list of `rows` workers in
@@ -4981,6 +5058,24 @@ impl Table {
     /// request is held to no places: its own draw asks the test, and it is
     /// asked once more where the draw refused the naming
     /// ([`Self::asked_again`], [`Self::sent_drawn`]).
+    ///
+    /// A profile that is named no row is handed its column whole
+    /// ([`Self::decide_by_column`]). Where its table holds a token tree for
+    /// it ([`Self::column_tree`]), a request of token ids that carries no
+    /// list of hashes and whose host names its entry at that tree's page
+    /// is decided inside the tree's match
+    /// ([`Self::decide_by_column_in_tree`]): no block of it is hashed, and
+    /// the record is neither read nor written. The road follows what the
+    /// request carries: one that carries its list is read by it, in the
+    /// record, since its host paid for the hashes. So are a request of
+    /// text, one that names no entry there and every request of a table
+    /// that holds no such tree. A made list holds a hash wherever the
+    /// prompt holds a token: a prompt under one block is hashed as one
+    /// block of what it has. So such a prompt keeps the record's road
+    /// where it carries its list, and handed with none it takes the
+    /// tree's, where a match under one block names nobody, as the record
+    /// keys nothing of such a prompt. Each ask of a call carries what its
+    /// first carried, so it is decided by the table that stands at it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
@@ -5005,7 +5100,22 @@ impl Table {
             return decide(facts, false);
         }
         if self.cap == 0 {
-            // The fill reads the prompt's hashes: the list is asked for.
+            // Inside the token tree its host lends the place, where the
+            // request carries no list of hashes and names its entry
+            // there: no block of it is hashed. A request that carries its
+            // list is read by it, on the other road: it pays these tests
+            // and nothing of the tree's road, which stands out of line.
+            let unlisted = facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+            if self.column_lent && unlisted {
+                if let Some((sent, key)) = self.column_key(token_key) {
+                    let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
+                    let tree = (sent, &key);
+                    return self
+                        .decide_by_column_in_tree(tree, workers, facts, buffers, sends_to, decide);
+                }
+            }
+            // On the other road the fill reads the prompt's hashes: the
+            // list is asked for.
             let whole = hashed().map(|hashes| hashes.over(facts));
             let facts = whole.as_ref().unwrap_or(facts);
             // A column says no cap.
@@ -5571,8 +5681,9 @@ impl Table {
         decision
     }
 
-    /// One decision of a profile that reads the column whole: the fill, the
-    /// decision over the column, and the record's write behind a pick.
+    /// One decision of a profile that reads the column whole, on the road
+    /// that reads the list of hashes: the fill, the decision over the
+    /// column, and the record's write behind a pick.
     fn decide_by_column(
         &self,
         facts: &RequestFacts<'_>,
@@ -5619,6 +5730,68 @@ impl Table {
                 write_picked(record, buffers, &read.read, held, target.id, stamp);
             }
         }
+        decision
+    }
+
+    /// One decision of a profile that reads the column whole, inside the
+    /// match of the token tree its host lends the place
+    /// ([`Self::column_tree`]), as a pair's side is decided inside its own
+    /// ([`walk_side`]). The tree's walk hands its match here: the column is
+    /// filled from it ([`Self::fill_sent`]), by the request's whole blocks
+    /// the match holds behind the marker's ids, and the decision is made
+    /// over the column. The pick states its worker's entry of that column,
+    /// where the table states one. The same descent then writes the
+    /// request for the worker it goes to, the first target of the pick its
+    /// caller sends to (`sends_to`): for nobody, where the decision answers
+    /// none. The tree holds no lock across the decision. The request
+    /// carries no list of hashes and none is made: no block of it is
+    /// hashed, and the record of sent prefixes is neither read nor
+    /// written. The road stands out of line: a decision on the record's
+    /// road runs no instruction of it, and keeps the code it had.
+    #[inline(never)]
+    fn decide_by_column_in_tree(
+        &self,
+        (sent, key): (&TokenTree, &TokenKey<'_>),
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        buffers: &mut Buffers,
+        sends_to: impl Fn(&Target) -> bool,
+        mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        // The column leaves the buffers for the length of the walk.
+        let mut column = mem::take(&mut buffers.column);
+        let mut over = |column: &Column| {
+            let mut decision = decide(&mut RequestFacts {
+                affinity: column.rows(),
+                ..*facts
+            });
+            if self.states {
+                state(
+                    &mut decision,
+                    Feed::Column(column.rows()),
+                    facts,
+                    self.block,
+                );
+            }
+            decision
+        };
+        let mut decided = None;
+        sent.match_and_insert_with(&key.tokens, |found| {
+            // The marker is no part of the prompt.
+            let (matched, _) = tokens_behind(sent, key, found);
+            let blocks = self.blocks_of(matched, facts);
+            self.fill_sent(&found.matched_tenants, blocks, workers, facts, &mut column);
+            let decision = decided.insert(over(&column));
+            sent_address(workers, decision, &sends_to)
+        });
+        // The tree asks for the worker once, so the decision was made
+        // there. Were it not asked, the request is decided here over the
+        // column as the table stands it, and nothing is written.
+        let decision = decided.unwrap_or_else(|| {
+            self.fill_sent(&[], 0, workers, facts, &mut column);
+            over(&column)
+        });
+        buffers.column = column;
         decision
     }
 }

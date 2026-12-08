@@ -174,6 +174,15 @@ A supplied spec's record carries none.
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
 
+- A single request whose profile reads sent prefixes and is handed a whole column is decided inside the token tree lent for its place.
+  Its column holds the match in whole blocks, and its pick states its worker's entry of that column (`OverlapSource::Predictor`).
+
+- That road is for a request its host hands with no list of block hashes.
+  A request handed with its list is read by that list, in the engine's own record.
+
+- A host hands its list for every request of a place or for none.
+  Requests on the two roads do not see each other's sends.
+
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 
 - `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.

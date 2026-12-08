@@ -29,6 +29,8 @@ use crate::{
 
 mod asked_again;
 mod column;
+#[path = "lent/column_tree.rs"]
+mod column_tree;
 mod hash_index;
 mod index;
 mod kept_writes;
@@ -557,6 +559,19 @@ fn holds(blocks: u16, of: u16, source: OverlapSource) -> Overlap {
     }
 }
 
+/// Gives `profile` a second warm-up stage that rules by another window
+/// than the preset's, so the profile is named no row ([`handed_whole`]).
+fn ruled_twice(profile: &mut ProfileSpec) {
+    profile.score.push(
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 1.0,
+            secs: Some(7),
+            ..WarmupSliceParams::default()
+        })
+        .into(),
+    );
+}
+
 /// The cache-aware preset with a second warm-up stage that rules by another
 /// window: no one ruling names its warming rows, so the profile is named no
 /// row and its decision is handed the column whole.
@@ -572,14 +587,7 @@ fn named_no_row(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
         .profiles
         .get_mut("cache_aware")
         .expect("the preset's profile");
-    profile.score.push(
-        ScoreStage::WarmupSlice(WarmupSliceParams {
-            weight: 1.0,
-            secs: Some(7),
-            ..WarmupSliceParams::default()
-        })
-        .into(),
-    );
+    ruled_twice(profile);
     let spec = AppliedSpec::validate(&change(document)).expect("the document validates");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 0);
     spec

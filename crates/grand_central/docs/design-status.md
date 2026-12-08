@@ -153,10 +153,12 @@ The record writer and its tests are 3,354 more.
   Such a request, where no tree decides it and the index does not name it, is named no holder.
   A pair's side reads that record, with its three faults, where its host lends it no token tree, and for a request given as text: a side that is lent a token tree is decided inside it for a request of token ids.
   The gateway lends each side of a pair a token tree of its own.
-  A single decision that is handed its column whole can still read that record too.
+  A single decision that is handed its column whole and reads sent prefixes is decided inside its lent token tree the same way, for a request that carries no list of hashes.
+  Every other decision that is handed its column whole can still read that record, a request that carries its list among them.
   A request its host holds as text can be decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events.
   The gateway lends its string trees, and names the entry by classic's own key.
   The crate's controller lends a token tree of its own, keyed by block hashes (section 4.5).
+  Every frame carries its block hashes, so under the controller a decision handed its column whole still reads the record.
   This row describes an index of the kind `tree`;
   section 4.5 speaks of the kind `hash`, under which a single request of token ids can be decided inside a placement map its host lends
 

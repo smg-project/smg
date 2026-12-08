@@ -52,6 +52,8 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   On a pair's side the record can speak for every worker on a request given as text, or under a side's profile that reads the record alone (`source: predictor`).
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
   While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5).
+  A single request whose profile reads sent prefixes and is handed its column whole still reads the record here.
+  Every frame carries its block hashes, and such a decision is decided inside a lent tree only for a request that carries no list.
   A single request hashed by its text can be decided in that tree whatever the index holds
 
 - leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), where they list them;
