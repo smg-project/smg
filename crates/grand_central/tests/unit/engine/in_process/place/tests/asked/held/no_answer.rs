@@ -469,7 +469,8 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     let first = unasked(&host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 32 }]);
+    let by_report =
+        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
     let mut next = limited("enforce", by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin()
@@ -519,7 +520,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let host = Host::of(holds(limited("enforce", sends)), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
@@ -556,7 +557,8 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let first = unasked(host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 32 }]);
+    let by_report =
+        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
     let mut next = limited("enforce", by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin()
