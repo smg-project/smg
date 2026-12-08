@@ -29,6 +29,7 @@ use crate::{
     engine::{
         decision::{Decision, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
+        demands::Demands,
         framework::{AloneAsks, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
@@ -181,7 +182,9 @@ fn placed_owing<'a, const RULE: bool, const ASK: bool>(
 /// ([`DecisionRefused::Faulted`]).
 ///
 /// Every other request is asked as under any document. One that is not
-/// plain is asked a decision at once ([`single`]). One that states a rule
+/// plain is asked a decision at once ([`single`]), but for one that a hard
+/// demand its whole list meets keeps from plain: it is placed as a plain
+/// one ([`not_plain`]). One that states a rule
 /// is asked its decision ahead of this ask, by the call's own test
 /// ([`placed_under`]), and never comes here: where its rule is asked is
 /// its call's asks' to say. One whose pick keeps nobody is asked its
@@ -216,7 +219,7 @@ pub(super) fn place_ahead<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
     let Some(plain) = plain_of(request, &[], None) else {
-        return single(engine, request, Some(list), &mut Call::default());
+        return not_plain(engine, request, Some(list), &mut Call::default());
     };
     let began = (request.budget_micros != 0).then(Instant::now);
     let pick = engine.caught(|| {
@@ -772,7 +775,8 @@ pub(super) fn drawn_ahead<'a>(
 ///
 /// Every other request that states no rule is asked as under any document
 /// ([`single`]): one that is not plain, and one of a model the document
-/// names no place for.
+/// names no place for. A request that a hard demand its whole list meets
+/// keeps from plain is drawn as a plain one ([`not_plain`]).
 ///
 /// A model whose requests find their bindings by their own facts has no
 /// word of its list. Under a document that draws each of its single
@@ -803,7 +807,7 @@ fn drawn_unruled<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a ruled request is drawn apart");
     let Some(plain) = plain_of(request, &[], None) else {
-        return single(engine, request, Some(list), &mut Call::default());
+        return not_plain(engine, request, Some(list), &mut Call::default());
     };
     // The draw's instant on the engine's clock, as the draw wrote it into
     // its facts: the send owed states that count, and the instant is
@@ -1157,7 +1161,9 @@ enum KeyAnswer {
 /// no source is read a second time. So is the decision of a request whose
 /// pick keeps nobody, and it asks no pick again. Every other request is
 /// asked as under any document ([`single`]): one that is not plain, and
-/// one that states a rule.
+/// one that states a rule. A request that states no rule and that a hard
+/// demand its whole list meets keeps from plain is asked as a plain one
+/// ([`not_plain`]).
 ///
 /// The pick runs under the engine's catch, as a decision does, and so does
 /// the follow. A request that states a budget has the budget's instant
@@ -1177,6 +1183,9 @@ pub(super) fn key_ahead<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let unruled = request.admits.is_none();
     let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+        if unruled {
+            return not_plain(engine, request, Some(list), &mut Call::default());
+        }
         return single(engine, request, Some(list), &mut Call::default());
     };
     let began = (request.budget_micros != 0).then(Instant::now);
@@ -1470,6 +1479,145 @@ pub(super) fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     ask_seeded::<RULE, ASKED_AHEAD, _>(engine, request, list, call, |_| ())
+}
+
+/// The decision of a call's single request that an ask ahead of its maker
+/// did not find plain ([`plain_of`]) and that states no route's rule: that
+/// ask's last call, with the four arguments its decision took
+/// ([`single`]). So an ask's own lines are what they were, but for the
+/// name called.
+///
+/// A request that states no hard demand is handed to its decision at
+/// once: one test of its demand here, and nothing built for it. A request
+/// that states one is asked whether its list meets it ([`demanding`]).
+///
+/// Out of line. With the demand's test in an ask's own lines the compiler
+/// formed that ask's test of a plain request anew, and a plain request
+/// paid 6 to 8 instructions more, counted with Callgrind. With other
+/// arguments than its decision's at an ask's last call, a plain request
+/// paid 2 more.
+#[inline(never)]
+fn not_plain<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
+    if request.demands.is_none() {
+        return single(engine, request, list, call);
+    }
+    demanding(engine, request, list, call)
+}
+
+/// [`not_plain`] of a request that states a hard demand.
+///
+/// A hard demand that every worker of the request's list meets narrows
+/// nothing: the request's decision would keep every worker the demand is
+/// judged of. Such a request is asked again as one that states none, where
+/// that makes it plain ([`met`]). Every other is handed to its decision,
+/// as it was.
+///
+/// Two tests here hand most of those others on early. A retry is never
+/// plain ([`plain_of`]), so it leaves ahead of the list's entry: a host
+/// may state a retry's runtime as a demand, and a list of one runtime
+/// meets that. Then the demand's runtime alone is judged of the list
+/// ([`list_meets`]), the first of a request's demands
+/// ([`Demands::unmet_by`]): a list of two runtimes fails it. The whole
+/// demand is judged behind both ([`met`]), so neither test decides what a
+/// request is answered.
+///
+/// Out of line: a request that states no demand runs none of it. The
+/// whole demand is not judged here, and no demand behind the runtime is
+/// judged here alone. Judged at once, the whole demand read every field
+/// ahead of its first compare, in a frame of six saved registers: a
+/// request whose list failed the runtime paid 54 instructions more than
+/// its decision, counted with Callgrind. Judged here one demand after
+/// another, the later demands were left as calls, and the frame they
+/// need was built for every request: that request paid 44 more, and one
+/// whose list failed the last demand 145.
+#[inline(never)]
+fn demanding<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let first = request.attempt == 0 && request.tried.is_empty();
+    let runtime = Demands {
+        runtime: request.demands.runtime,
+        ..Demands::default()
+    };
+    if first && list_meets(engine, list, runtime) {
+        return met(engine, request, list, call);
+    }
+    single(engine, request, list, call)
+}
+
+/// Whether every worker of `list` meets `demands`: the runtime a request
+/// states alone ([`demanding`]), or the whole of what it states ([`met`]).
+/// `false` where no list is lent.
+///
+/// The list says so by its own entry, one judgement for the list and no
+/// row read
+/// ([`PoolRecords::all_meet`](crate::engine::records::PoolRecords::all_meet)).
+/// The entry is read where the list's records stand
+/// ([`Loaded::members_kept`]): nothing is made here, so the test refuses
+/// no list lent wrong and stands under no catch.
+///
+/// So a request that states a demand is decided, as it was, in three
+/// cases, whatever its list states. A list's first such request is, where
+/// nothing made the list's records ahead of it: its decision makes them.
+/// A request that names its profile is, each time: a list's cell takes
+/// the value of the document in force first. And so is each such request
+/// over a list that its host published ahead of the document in force,
+/// until the host publishes the list again.
+///
+/// In its caller's own lines: it calls nothing.
+#[inline(always)]
+fn list_meets(engine: Loaded<'static, '_>, list: Option<LentList<'_>>, demands: Demands) -> bool {
+    let records = list.and_then(|lent| engine.members_kept(lent));
+    let records = records.and_then(|members| members.records.get());
+    records.is_some_and(|records| records.all_meet(demands))
+}
+
+/// [`demanding`] of a first attempt whose list meets the runtime it
+/// demands.
+///
+/// Where every worker of the list meets the whole demand ([`list_meets`])
+/// and the request is plain but for it ([`plain_of`]), a copy of the
+/// request with the demand cleared takes the road the document asks of a
+/// plain request ([`placed_under`]), as a request whose band is cut is
+/// asked by a copy ([`placed_cut`]): it is placed where the plain request
+/// is, and no decision is made for it. Every other request is handed to
+/// its decision, as it was: one whose demand a worker fails, and one that
+/// is not plain for another reason too.
+///
+/// The whole demand is judged, and not the part of it that the request's
+/// role holds ([`Demands::held_by`]): a list that meets the whole meets
+/// each part, and a request whose role holds less is decided, as it was.
+///
+/// Both tests stand ahead of the copy that is asked: a request that is
+/// decided pays for none. Out of line: [`demanding`] builds no frame.
+///
+/// [`placed_under`]: super::placed_under
+/// [`placed_cut`]: super::placed_cut
+#[inline(never)]
+fn met<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let undemanding = || PlaceRequest {
+        demands: Demands::default(),
+        ..*request
+    };
+    let met = list_meets(engine, list, request.demands);
+    if !met || plain_of(&undemanding(), &[], None).is_none() {
+        return single(engine, request, list, call);
+    }
+    super::placed_under(engine, &undemanding())
 }
 
 /// The first ask of a call for a single request over `list` ([`ask`]),
