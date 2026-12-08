@@ -7,7 +7,7 @@
   "xhigh": 75,
   "max": 100
  },
- "current_revision": "2cba9e42",
+ "current_revision": "314113f8",
  "current_effort_tiers": {
   "low": 50,
   "high": 75,
@@ -1113,7 +1113,7 @@
   {
    "name": "thinking_default_effort_current",
    "oracle": "hf",
-   "encoder_revision": "2cba9e42",
+   "encoder_revision": "314113f8",
    "messages": [
     {
      "role": "user",
@@ -1130,7 +1130,7 @@
   {
    "name": "thinking_low_current",
    "oracle": "hf",
-   "encoder_revision": "2cba9e42",
+   "encoder_revision": "314113f8",
    "messages": [
     {
      "role": "user",
@@ -1147,7 +1147,7 @@
   {
    "name": "continue_final_message_current",
    "oracle": "hf",
-   "encoder_revision": "2cba9e42",
+   "encoder_revision": "314113f8",
    "messages": [
     {
      "role": "user",
@@ -1165,6 +1165,51 @@
    "drop_thinking": true,
    "continue_final_message": true,
    "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>r</think>Sure,"
+  },
+  {
+   "name": "tool_round_keeps_its_reasoning_current",
+   "oracle": "hf",
+   "encoder_revision": "314113f8",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q1"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "r1",
+     "content": "a1"
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "r2",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "value"
+    }
+   ],
+   "tools": null,
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "drop_thinking": true,
+   "continue_final_message": false,
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>"
   }
  ]
 }
