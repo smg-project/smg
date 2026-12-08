@@ -236,14 +236,27 @@ impl CliArgs {
         }
     }
 
-    /// Discovery turns IGW on unless the operator selected the native SGLang EPD pipeline.
-    /// Returns whether this call turned it on.
-    pub(crate) fn enable_igw_for_discovery(&mut self) -> bool {
-        let enable = self.selected_discovery_provider().is_some()
-            && !self.routing.enable_igw
-            && !self.is_sglang_epd();
-        self.routing.enable_igw |= enable;
-        enable
+    /// A gateway whose workers arrive at run time turns IGW on, unless the
+    /// operator selected the native SGLang EPD pipeline: one with a
+    /// discovery provider, and one that follows a controller's worker list
+    /// (`--grand-central-address`). The wire of such workers is not known
+    /// at the start. Without IGW, a gateway with no start-up worker URL
+    /// mounts the HTTP router family alone, and a gRPC worker its controller
+    /// lists would take no request. Returns why this call turned IGW on,
+    /// where it did.
+    pub(crate) fn enable_igw_for_runtime_workers(&mut self) -> Option<&'static str> {
+        if self.routing.enable_igw || self.is_sglang_epd() {
+            return None;
+        }
+        let why = if self.selected_discovery_provider().is_some() {
+            "service discovery is turned on"
+        } else if self.routing.grand_central_address.is_some() {
+            "the gateway follows its controller's worker list (--grand-central-address)"
+        } else {
+            return None;
+        };
+        self.routing.enable_igw = true;
+        Some(why)
     }
 
     /// The `key=value` entries of a discovery label selector as a map. One
@@ -1522,12 +1535,12 @@ impl CliArgs {
     )]
     pub(crate) fn announce(
         &self,
-        igw_enabled_for_discovery: bool,
+        igw_turned_on: Option<&str>,
         prefill_urls: &[(String, Option<u16>)],
         encode_urls: &[(String, Option<u16>)],
     ) {
-        if igw_enabled_for_discovery {
-            println!("INFO: IGW mode automatically enabled because service discovery is turned on");
+        if let Some(why) = igw_turned_on {
+            println!("INFO: IGW mode automatically enabled because {why}");
         }
         version::print_banner(&self.routing.host, self.routing.port, &self.banner_mode());
         if self.routing.enable_igw {
