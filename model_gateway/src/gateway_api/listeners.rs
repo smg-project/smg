@@ -18,7 +18,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     task::{Context, Poll},
@@ -225,10 +225,16 @@ struct ActiveClientValidation {
     verifier: Arc<dyn ClientCertVerifier>,
 }
 
+/// Bounded fallback deadline for closing a stale HTTP/2 connection if the peer
+/// withholds DATA flow-control credit so the `421` body never completes.
+const STALE_H2_FORCE_CLOSE_DEADLINE: Duration = Duration::from_secs(1);
+
 /// Per-connection coordination handle allowing [`ArmCloseOnDropBody`] to force
 /// an HTTP/2 connection closed after its `421 Misdirected Request` response
-/// body has finished queuing and the underlying transport flushes, so pooled
-/// HTTP/2 clients do not remain stuck receiving `421` indefinitely.
+/// body has finished queuing and a post-arm transport flush completes — or
+/// after [`STALE_H2_FORCE_CLOSE_DEADLINE`] if the peer withholds HTTP/2 DATA
+/// flow-control credit indefinitely — so pooled HTTP/2 clients do not remain
+/// stuck receiving `421`.
 ///
 /// Note: because hyper/axum-server does not expose per-connection HTTP/2
 /// `GOAWAY` control to Tower services, signaling read-EOF closes the HTTP/2
@@ -238,11 +244,15 @@ struct ActiveClientValidation {
 struct StaleCloseHandle {
     /// Incremented on every non-empty transport write.
     write_seq: AtomicU64,
-    /// Snapshot of `write_seq` observed when the transport flush completed.
-    flushed_write_seq: AtomicU64,
-    /// Target `flushed_write_seq` at or above which reads return EOF (`u64::MAX`
-    /// while unarmed).
+    /// Target `write_seq` at or above which a post-arm `poll_flush` closes the
+    /// stream (`u64::MAX` while unarmed).
     close_after_seq: AtomicU64,
+    /// Set once a post-arm flush has satisfied `close_after_seq`, or once the
+    /// bounded fallback deadline expires.
+    closed: AtomicBool,
+    /// Set when an HTTP/2 `421` response is created so [`CloseOnStaleStream`]
+    /// starts its bounded fallback deadline independently of DATA credit.
+    deadline_armed: AtomicBool,
     read_waker: AtomicWaker,
 }
 
@@ -250,8 +260,9 @@ impl Default for StaleCloseHandle {
     fn default() -> Self {
         Self {
             write_seq: AtomicU64::new(0),
-            flushed_write_seq: AtomicU64::new(0),
             close_after_seq: AtomicU64::new(u64::MAX),
+            closed: AtomicBool::new(false),
+            deadline_armed: AtomicBool::new(false),
             read_waker: AtomicWaker::new(),
         }
     }
@@ -262,12 +273,20 @@ impl StaleCloseHandle {
         self.write_seq.load(Ordering::Acquire)
     }
 
+    fn arm_deadline(&self) {
+        if !self.deadline_armed.swap(true, Ordering::SeqCst) {
+            self.read_waker.wake();
+        }
+    }
+
     fn arm_close_after(&self, seq_before_send: u64) {
         let target = seq_before_send.saturating_add(1);
         self.close_after_seq.fetch_min(target, Ordering::SeqCst);
-        if self.flushed_write_seq.load(Ordering::SeqCst) >= target {
-            self.read_waker.wake();
-        }
+        // Always wake the connection task so h2 runs a post-arm poll_complete
+        // -> poll_flush cycle; only that post-arm flush sets `closed`, so an
+        // unrelated pre-arm flush on another worker thread cannot cut off the
+        // queued 421 DATA/END_STREAM frame.
+        self.read_waker.wake();
     }
 
     fn on_written(&self) {
@@ -275,23 +294,34 @@ impl StaleCloseHandle {
     }
 
     fn on_flushed(&self) {
-        let written = self.write_seq.load(Ordering::Acquire);
-        self.flushed_write_seq.store(written, Ordering::SeqCst);
-        if written >= self.close_after_seq.load(Ordering::SeqCst) {
+        let written = self.write_seq.load(Ordering::SeqCst);
+        if written >= self.close_after_seq.load(Ordering::SeqCst)
+            && !self.closed.swap(true, Ordering::SeqCst)
+        {
+            self.read_waker.wake();
+        }
+    }
+
+    fn force_close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
             self.read_waker.wake();
         }
     }
 
     fn is_closed(&self) -> bool {
-        self.flushed_write_seq.load(Ordering::SeqCst) >= self.close_after_seq.load(Ordering::SeqCst)
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_deadline_armed(&self) -> bool {
+        self.deadline_armed.load(Ordering::Acquire)
     }
 }
 
 /// Response body wrapper for stale HTTP/2 `421` rejections that arms
 /// [`StaleCloseHandle`] only on drop — after hyper has polled and queued the
-/// final `END_STREAM` frame of the `421` response — so unrelated concurrent
-/// writes/flushes on a busy HTTP/2 connection cannot cut off the `421` response
-/// before it is queued.
+/// final `END_STREAM` frame of the `421` response — and waits for a post-arm
+/// transport flush so unrelated concurrent writes/flushes on a busy HTTP/2
+/// connection cannot cut off the `421` response before it is flushed.
 struct ArmCloseOnDropBody {
     inner: Body,
     close: Arc<StaleCloseHandle>,
@@ -341,16 +371,34 @@ impl Drop for ArmCloseOnDropBody {
 }
 
 /// Stream wrapper that cleanly reports EOF to the reader once a `421` stale
-/// HTTP/2 response has finished queuing and been flushed.
+/// HTTP/2 response has finished queuing and been flushed (or once the bounded
+/// fallback deadline expires if the peer withholds DATA flow-control credit).
 #[derive(Debug)]
 struct CloseOnStaleStream<S> {
     inner: S,
     close: Arc<StaleCloseHandle>,
+    force_close_after: Duration,
+    force_close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> CloseOnStaleStream<S> {
     fn new(inner: S, close: Arc<StaleCloseHandle>) -> Self {
-        Self { inner, close }
+        Self {
+            inner,
+            close,
+            force_close_after: STALE_H2_FORCE_CLOSE_DEADLINE,
+            force_close_deadline: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_deadline(inner: S, close: Arc<StaleCloseHandle>, force_close_after: Duration) -> Self {
+        Self {
+            inner,
+            close,
+            force_close_after,
+            force_close_deadline: None,
+        }
     }
 }
 
@@ -366,6 +414,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for CloseOnStaleStream<S> {
         self.close.read_waker.register(cx.waker());
         if self.close.is_closed() {
             return Poll::Ready(Ok(()));
+        }
+        if self.close.is_deadline_armed() {
+            let after = self.force_close_after;
+            let sleep = self
+                .force_close_deadline
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
+            if sleep.as_mut().poll(cx).is_ready() {
+                self.close.force_close();
+                return Poll::Ready(Ok(()));
+            }
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
@@ -597,6 +655,7 @@ where
                         .insert(CONNECTION, HeaderValue::from_static("close"));
                     resp
                 } else {
+                    self.close_handle.arm_deadline();
                     let body =
                         ArmCloseOnDropBody::new(Body::from(MSG), Arc::clone(&self.close_handle));
                     let mut resp = Response::new(Body::new(body));

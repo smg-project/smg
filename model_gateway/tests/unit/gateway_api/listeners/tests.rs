@@ -22,6 +22,7 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, Notify},
 };
@@ -2411,6 +2412,54 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
 }
 
 #[tokio::test]
+async fn stale_close_stream_requires_post_arm_flush_and_enforces_deadline() {
+    // 1. A pre-arm unrelated write+flush must NOT mark the stream closed; only
+    //    a post-arm flush that satisfies the write target triggers EOF.
+    let (mut client, server_io) = tokio::io::duplex(128);
+    let handle = Arc::new(StaleCloseHandle::default());
+    let mut server =
+        CloseOnStaleStream::with_deadline(server_io, Arc::clone(&handle), Duration::from_secs(5));
+
+    let before = handle.current_write_seq();
+    server.write_all(b"other-stream-frame").await.unwrap();
+    server.flush().await.unwrap();
+
+    handle.arm_close_after(before);
+    assert!(
+        !handle.is_closed(),
+        "pre-arm flush of unrelated frames must not close before post-arm flush"
+    );
+
+    client.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 8];
+    let n = server.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"ping");
+
+    // Once h2 performs its post-arm flush, the stream closes on the next read.
+    server.flush().await.unwrap();
+    assert!(handle.is_closed());
+    assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+
+    // 2. If the peer withholds HTTP/2 DATA flow-control credit so the 421 body
+    //    never drops, the bounded fallback deadline still closes the stream.
+    let (_client2, server_io2) = tokio::io::duplex(128);
+    let handle2 = Arc::new(StaleCloseHandle::default());
+    let mut server2 = CloseOnStaleStream::with_deadline(
+        server_io2,
+        Arc::clone(&handle2),
+        Duration::from_millis(50),
+    );
+    handle2.arm_deadline();
+    let mut buf2 = [0u8; 8];
+    let eof = tokio::time::timeout(Duration::from_secs(1), server2.read(&mut buf2))
+        .await
+        .expect("deadline must trigger EOF even without DATA credit")
+        .unwrap();
+    assert_eq!(eof, 0);
+    assert!(handle2.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_connection() {
     let server = generate_self_signed("mtls.example.com", &["mtls.example.com"], 260);
     let ca_v1 = generate_test_ca("h2-ca-v1", 261);
@@ -2423,6 +2472,7 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         263,
     );
 
+    let (stop_stream_tx, stop_stream_rx) = watch::channel(false);
     let router = Router::new()
         .route(
             "/whoami",
@@ -2437,28 +2487,37 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
                 },
             ),
         )
+        .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/stream",
-            get(|| async move {
-                let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "short-lived test stream task terminates when receiver drops or loop finishes"
-                )]
-                tokio::spawn(async move {
-                    for i in 0..200u32 {
-                        if tx
-                            .send(Ok(Bytes::from(format!("chunk-{i}\n"))))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+            get({
+                let stop_stream_rx = stop_stream_rx.clone();
+                move || {
+                    let stop_stream_rx = stop_stream_rx.clone();
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test stream producer exits once gate flips or receiver drops"
+                        )]
+                        tokio::spawn(async move {
+                            let mut seq = 0u64;
+                            while !*stop_stream_rx.borrow() {
+                                if tx
+                                    .send(Ok(Bytes::from(format!("chunk-{seq}\n"))))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                seq += 1;
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        });
+                        let stream = ReceiverStream::new(rx);
+                        Body::from_stream(stream)
                     }
-                });
-                let stream = ReceiverStream::new(rx);
-                Body::from_stream(stream)
+                }
             }),
         );
     let cfg = ListenerSetConfig {
@@ -2662,6 +2721,7 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         body4.contains("reconnect required"),
         "full 421 body must arrive even with concurrent active H2 stream: {body4:?}"
     );
+    let _ = stop_stream_tx.send(true);
     drop(active_stream);
 
     let mut revoked_redial_failed = false;
@@ -2680,6 +2740,97 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     assert!(
         revoked_redial_failed,
         "revoked-CA HTTP/2 connection must close after 421 so pooled client redials"
+    );
+
+    // Zero-window H2 peer withholding DATA credit (holding the 421 Response
+    // unread so hyper never receives credit to send the 421 body): the bounded
+    // fallback deadline must still close the stale connection so a subsequent
+    // request redials and fails TLS auth instead of looping 421 indefinitely.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v1.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    let zero_win_h2 = {
+        install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&server.cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&client_v1.cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&client_v1.key_pem).unwrap();
+        let mut tls_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs, key)
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        http_client_builder()
+            .use_preconfigured_tls(tls_cfg)
+            .http2_initial_stream_window_size(0)
+            .resolve("mtls.example.com", addr)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+    };
+    let z0 = zero_win_h2
+        .get(format!("https://mtls.example.com:{port}/empty"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(z0.version(), Version::HTTP_2);
+    assert_eq!(z0.status(), StatusCode::NO_CONTENT);
+
+    // Revoke ca_v1 -> ca_v2 while the zero-window H2 connection stays open.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v2.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+
+    // Receive 421 HEADERS and intentionally keep `_held_421` alive without
+    // reading its body so the client grants zero DATA flow-control credit.
+    let _held_421 = zero_win_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(_held_421.version(), Version::HTTP_2);
+    assert_eq!(_held_421.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    let mut zero_win_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if zero_win_h2
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err()
+        {
+            zero_win_closed = true;
+            break;
+        }
+    }
+    assert!(
+        zero_win_closed,
+        "stale zero-window HTTP/2 connection must close at bounded deadline"
     );
 
     manager.shutdown_all().await;
