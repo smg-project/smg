@@ -1286,12 +1286,13 @@ impl File {
     }
 
     /// [`Self::chosen`] over the order that the ticket of `asked` just
-    /// joined, behind its filing ([`Tickets::admit_choosing`]). An arrival
-    /// passes no waiting ticket of its band, so it takes a ticket, and its
-    /// order may then choose it. The pass gives the earliest tickets that
-    /// fit their turns: the new one among them, where it stands inside its
-    /// band's reach and behind no starved one. Its request reads the
-    /// ticket, and then that turn.
+    /// joined, behind its filing and under the filing's own hold of the
+    /// file's lock ([`Tickets::admit`]). An arrival passes no waiting
+    /// ticket of its band, so it takes a ticket, and its order may then
+    /// choose it. The pass gives the earliest tickets that fit their turns:
+    /// the new one among them, where it stands inside its band's reach and
+    /// behind no starved one. Its request reads the ticket, and then that
+    /// turn.
     ///
     /// A look at the new part comes first: a ticket that would not fit
     /// asks no pass. On the room of the document in force alone, as an
@@ -1539,6 +1540,13 @@ impl Tickets {
     /// filed it at this ask ([`Admitted::Held`]): the hold counts a held
     /// request there, under a number it kept as under a new one.
     ///
+    /// Under an entry that says an order other than `fifo`, the order may
+    /// choose a ticket filed at this ask at once ([`File::fits_behind`]),
+    /// under the same hold of the file's lock: the answer is the ticket
+    /// all the same, and its request reads it, then the turn that came. An
+    /// ask that states its waiting ticket again files nothing, and runs no
+    /// pass.
+    ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
     #[inline(never)]
@@ -1730,37 +1738,16 @@ impl Tickets {
                 waiter,
             },
         );
+        // The filing's pass, under this hold and out of line: a document
+        // whose entries all say `fifo` runs none of it.
+        if entries.chooses() {
+            file.fits_behind(asked, room, rooms.number(), now);
+        }
         Admitted::Held {
             id,
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
             filed: true,
         }
-    }
-
-    /// [`Self::admit`] under a document whose entries say `first-fit`.
-    /// Where the ask filed a ticket, its order may choose it at once
-    /// ([`File::fits_behind`]): the answer is the ticket all the same, and
-    /// its request reads it, then the turn that came. An ask that states
-    /// its waiting ticket again files nothing, and runs no pass.
-    ///
-    /// Out of line and apart from [`Self::admit`], which keeps its own
-    /// rows: the pass takes the file's lock again behind it, and a
-    /// document that does not say the word runs none of this.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn admit_choosing(
-        &self,
-        asked: &Asked<'_>,
-        room: &dyn Room,
-        rooms: &impl Rooms,
-        now: Instant,
-    ) -> Admitted {
-        let answer = self.admit(asked, room, rooms, now);
-        if let Admitted::Held { filed: true, .. } = answer {
-            let mut file = self.file.lock();
-            file.fits_behind(asked, room, rooms.number(), now);
-        }
-        answer
     }
 
     /// What the host of ticket `id` waits on: `None` where the ticket is

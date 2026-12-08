@@ -2,6 +2,10 @@
 //! order for the band's next ticket, books the part of each one it is
 //! given, and tells the order what became of it. An order that gives its
 //! band's every turn goes ahead of the band's earliest ticket.
+//!
+//! Each filing of the cases takes one look at its own part
+//! ([`File::fits_behind`]). A case that counts the looks of a turn sets the
+//! count to nothing behind its filings.
 
 use super::*;
 use crate::engine::{
@@ -167,6 +171,7 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
 
     spec.pool().free.set(1);
     spec.pool().largest.set(PART.tokens);
+    spec.pool().looks.set(0);
     HEARD.take();
     turn(&tickets, spec.pool(), now + AGE, true);
     assert_eq!(stands(&tickets, small), None, "it fits, and waits");
@@ -188,6 +193,7 @@ fn behind_the_pass_a_turn_tries_the_earliest_ticket_by_arrival() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let [first, second, last] = three(&tickets, &spec, now);
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
     spec.pool().loses.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
