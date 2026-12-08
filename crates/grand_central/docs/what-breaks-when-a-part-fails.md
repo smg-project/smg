@@ -129,8 +129,8 @@ This table says what each section of this page means for such a gateway:
 - The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
 - A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing.
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
-- So in the minute that a budget takes to refill, a tenant can spend five budgets.
-- A full counter and that minute's refill are two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
+- So in the minute that a budget takes to refill, a tenant can spend five budgets, with no [`burst_s`](rate-limit.md#the-bucket) written.
+- A full counter and that minute's refill are then two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
 
 ## The leader changes
 
@@ -171,7 +171,7 @@ What a new leader does not keep:
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 
-In the minute that a budget takes to refill, a tenant can spend five budgets, as [after a restart](#the-controller-restarts).
+In the minute that a budget takes to refill, a tenant can spend five budgets with no `burst_s` written, as [after a restart](#the-controller-restarts).
 
 A *pair* is a request that two workers serve together: one reads the prompt (prefill), and another writes the answer (decode).
 Under `plans.pd-pair.decode: after-prefill`, a pair's decode worker is picked a second time once its prefill has answered: [Pick the decode after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill) has the rules.
