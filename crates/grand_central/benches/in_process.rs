@@ -1383,6 +1383,17 @@ const CELLS: &[Cell] = &[
         document: || preset("round_robin"),
         ..Cell::PLAIN
     },
+    // The `round_robin` cell with a request that bounds its completion: a
+    // hard demand every worker of the list meets, since no worker of a run
+    // states a window. Such a request is made and decided whole: its count
+    // is what a demand that narrows nothing costs a single request, and
+    // `round_robin_on_runtime` is the demand whose walk stands.
+    Cell {
+        name: "round_robin_bounded",
+        document: || preset("round_robin"),
+        request: bounded,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "round_robin_by_size",
         document: || sized("round_robin"),
@@ -1961,6 +1972,16 @@ fn plain(seed: u64) -> Request<'static> {
 fn on_runtime(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     request.constraints.demands.runtime = 1;
+    request
+}
+
+/// A request that bounds its completion, as a host states a request's
+/// budget: only a worker whose window holds the bound takes it. No worker
+/// of a run states a window, so each of them meets it. Such a request is
+/// not plain: the engine makes it and decides it whole.
+fn bounded(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    request.constraints.demands.output_window = 256;
     request
 }
 
