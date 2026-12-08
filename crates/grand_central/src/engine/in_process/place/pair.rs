@@ -838,10 +838,10 @@ impl Ahead {
         if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
             return Ok(Self::default());
         }
-        call.begin(request);
         if demanding_alone(request) {
             return Self::among(engine, request, lists, request.demands, call);
         }
+        call.begin(request);
         let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
         let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
         Ok(Self::kept(lists, prefills, decodes))
@@ -870,7 +870,14 @@ impl Ahead {
     /// that meet the demand ([`meeting`]). Where the request lends a cell
     /// and its caller states no place, the rule's word is the cell's, cut
     /// by those workers ([`cut_by`]): the rule is asked of a list where
-    /// the cell holds no word of it yet ([`kept_ahead`]). A fault of the
+    /// the cell holds no word of it yet ([`kept_ahead`]). The count of the
+    /// call's budget starts here, ahead of the walk, with no cell read and
+    /// where the cell does not hold the rule's word of each list yet: the
+    /// rule may then be asked on this call, and the walk ahead of it is
+    /// the request's time too. So it is over a cell whose decodes are
+    /// never asked, behind prefills none of which pairs with a decode:
+    /// each such request reads one clock here. A request that reads the
+    /// rule's word of both lists reads no clock for it. A fault of the
     /// walk answers the call. Out of line: a request that states no
     /// demand runs none of it.
     #[cold]
@@ -883,9 +890,17 @@ impl Ahead {
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
         let mut meets = [Vec::new(), Vec::new()];
-        let among = meeting(engine, demands, lists, &mut meets)?;
         let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
         let cell = request.admits_kept.filter(|_| whole);
+        // The rule is asked on this call with no cell read, and may be
+        // where the cell does not hold its word of each list yet: the walk
+        // ahead of such an ask is the request's time too, and the count
+        // starts here. A cell that holds both words is read with no clock.
+        let asked = |cell: &RuleCell| cell.prefills.get().is_some() && cell.decodes.get().is_some();
+        if !cell.is_some_and(asked) {
+            call.begin(request);
+        }
+        let among = meeting(engine, demands, lists, &mut meets)?;
         let prefills = match cell {
             Some(cell) => {
                 let taken = kept_ahead(request, lists.prefill, &cell.prefills, call);
@@ -1365,10 +1380,14 @@ fn demanding_alone(request: &PlaceRequest<'_>) -> bool {
 /// the one test of the workers a hard demand leaves a call. Where
 /// `demands` state nothing no record is read, and each list keeps the
 /// places stated for it. A list whose role is held to no part of the
-/// demands keeps them too, and so does one whose every worker meets them:
-/// its value is read all the same, so a list lent wrong is refused where
-/// this read makes its value, and its records are not walked. The places a
-/// demand narrows are written into `kept`, a list a side.
+/// demands keeps them too, and so does one whose every worker meets them.
+/// The value of such a list is read all the same, so a list lent wrong is
+/// refused where this read makes its value. Its records are not walked
+/// where its role is held to no part, nor where the list's own entry
+/// meets the demands
+/// ([`PoolRecords::all_meet`](crate::engine::records::PoolRecords::all_meet)):
+/// a demand every worker meets is judged once a list. The places a demand
+/// narrows are written into `kept`, a list a side.
 ///
 /// A request's decision holds each side to these workers at its own door.
 /// A call reads them where it asks the route's rule of a pair's own
@@ -1405,7 +1424,10 @@ pub(super) fn meeting<'m>(
                 Ok(judged.map(|(list, role, among, kept)| {
                     let records = engine.members_of(list).records(spec, &engine.clock);
                     let demands = demands.held_by(role);
-                    if demands.is_none() {
+                    // No part of the demands is the role's, or every
+                    // worker of the list meets them by the list's own
+                    // entry: no row is judged, and nothing is grown.
+                    if demands.is_none() || records.all_meet(demands) {
                         return false;
                     }
                     // Grown once, to the places judged: the walk writes
