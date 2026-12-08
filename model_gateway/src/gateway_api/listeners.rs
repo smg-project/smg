@@ -18,7 +18,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
     task::{Context, Poll},
@@ -27,6 +27,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use axum::{
+    body::Body,
     http::{header::CONNECTION, HeaderValue, StatusCode, Version},
     response::{IntoResponse, Response},
     Extension, Router,
@@ -37,8 +38,10 @@ use axum_server::{
     tls_rustls::RustlsConfig,
     Handle,
 };
+use bytes::Bytes;
 use futures::{future::join_all, task::AtomicWaker};
 use futures_util::future::{ready, Either, Ready};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use rustls::{
     crypto::ring,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, UnixTime},
@@ -214,66 +217,131 @@ impl ClientCertIdentity {
 /// [`ActiveHttpsState`] and every [`ClientCertService`] on that listener.
 #[derive(Clone, Debug)]
 struct ActiveClientValidation {
+    /// Monotonic per-manager generation (starting at `1`, never reused) so a
+    /// freshly accepted connection can skip duplicate chain verification on its
+    /// first request when the active policy has not changed since accept.
+    generation: u64,
     digest: [u8; 32],
     verifier: Arc<dyn ClientCertVerifier>,
 }
 
-const STREAM_OPEN: u8 = 0;
-const STREAM_CLOSE_ARMED: u8 = 1;
-const STREAM_CLOSE_AFTER_FLUSH: u8 = 2;
-const STREAM_CLOSED: u8 = 3;
-
-/// Per-connection coordination handle allowing [`ClientCertService`] to force
-/// an HTTP/2 connection closed right after its `421 Misdirected Request`
-/// response is written and flushed, so pooled HTTP/2 clients do not remain
-/// stuck receiving `421` indefinitely.
-#[derive(Debug, Default)]
+/// Per-connection coordination handle allowing [`ArmCloseOnDropBody`] to force
+/// an HTTP/2 connection closed after its `421 Misdirected Request` response
+/// body has finished queuing and the underlying transport flushes, so pooled
+/// HTTP/2 clients do not remain stuck receiving `421` indefinitely.
+///
+/// Note: because hyper/axum-server does not expose per-connection HTTP/2
+/// `GOAWAY` control to Tower services, signaling read-EOF closes the HTTP/2
+/// connection as a whole (including any other in-flight streams on that
+/// connection).
+#[derive(Debug)]
 struct StaleCloseHandle {
-    state: AtomicU8,
+    /// Incremented on every non-empty transport write.
+    write_seq: AtomicU64,
+    /// Snapshot of `write_seq` observed when the transport flush completed.
+    flushed_write_seq: AtomicU64,
+    /// Target `flushed_write_seq` at or above which reads return EOF (`u64::MAX`
+    /// while unarmed).
+    close_after_seq: AtomicU64,
     read_waker: AtomicWaker,
 }
 
+impl Default for StaleCloseHandle {
+    fn default() -> Self {
+        Self {
+            write_seq: AtomicU64::new(0),
+            flushed_write_seq: AtomicU64::new(0),
+            close_after_seq: AtomicU64::new(u64::MAX),
+            read_waker: AtomicWaker::new(),
+        }
+    }
+}
+
 impl StaleCloseHandle {
-    fn request_close_after_flush(&self) {
-        let _ = self.state.compare_exchange(
-            STREAM_OPEN,
-            STREAM_CLOSE_ARMED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    fn current_write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    fn arm_close_after(&self, seq_before_send: u64) {
+        let target = seq_before_send.saturating_add(1);
+        self.close_after_seq.fetch_min(target, Ordering::SeqCst);
+        if self.flushed_write_seq.load(Ordering::SeqCst) >= target {
+            self.read_waker.wake();
+        }
     }
 
     fn on_written(&self) {
-        let _ = self.state.compare_exchange(
-            STREAM_CLOSE_ARMED,
-            STREAM_CLOSE_AFTER_FLUSH,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.write_seq.fetch_add(1, Ordering::Release);
     }
 
     fn on_flushed(&self) {
-        if self
-            .state
-            .compare_exchange(
-                STREAM_CLOSE_AFTER_FLUSH,
-                STREAM_CLOSED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
+        let written = self.write_seq.load(Ordering::Acquire);
+        self.flushed_write_seq.store(written, Ordering::SeqCst);
+        if written >= self.close_after_seq.load(Ordering::SeqCst) {
             self.read_waker.wake();
         }
     }
 
     fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == STREAM_CLOSED
+        self.flushed_write_seq.load(Ordering::SeqCst) >= self.close_after_seq.load(Ordering::SeqCst)
+    }
+}
+
+/// Response body wrapper for stale HTTP/2 `421` rejections that arms
+/// [`StaleCloseHandle`] only on drop — after hyper has polled and queued the
+/// final `END_STREAM` frame of the `421` response — so unrelated concurrent
+/// writes/flushes on a busy HTTP/2 connection cannot cut off the `421` response
+/// before it is queued.
+struct ArmCloseOnDropBody {
+    inner: Body,
+    close: Arc<StaleCloseHandle>,
+    seq_before_send: u64,
+}
+
+impl ArmCloseOnDropBody {
+    fn new(inner: Body, close: Arc<StaleCloseHandle>) -> Self {
+        let seq_before_send = close.current_write_seq();
+        Self {
+            inner,
+            close,
+            seq_before_send,
+        }
+    }
+}
+
+impl HttpBody for ArmCloseOnDropBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let before = self.close.current_write_seq();
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(poll, Poll::Ready(Some(Ok(_)))) {
+            self.seq_before_send = before;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ArmCloseOnDropBody {
+    fn drop(&mut self) {
+        self.close.arm_close_after(self.seq_before_send);
     }
 }
 
 /// Stream wrapper that cleanly reports EOF to the reader once a `421` stale
-/// HTTP/2 response has been written and flushed.
+/// HTTP/2 response has finished queuing and been flushed.
 #[derive(Debug)]
 struct CloseOnStaleStream<S> {
     inner: S,
@@ -382,6 +450,13 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
+        // Capture the active policy generation BEFORE the handshake begins so
+        // a concurrent CA rotation can never cause a pre-rotation handshake to
+        // skip re-verification on its first request (`update_in_place` reloads
+        // `RustlsConfig` before publishing the new generation).
+        let accept_gen = (**self.active_validation.load())
+            .as_ref()
+            .map_or(0, |v| v.generation);
         let active_validation = Arc::clone(&self.active_validation);
         let inner = self.inner.accept(stream, service);
         Box::pin(async move {
@@ -389,7 +464,7 @@ where
             let close_handle = Arc::new(StaleCloseHandle::default());
             Ok((
                 CloseOnStaleStream::new(stream, Arc::clone(&close_handle)),
-                ClientCertService::new(service, active_validation, close_handle),
+                ClientCertService::new(service, accept_gen, active_validation, close_handle),
             ))
         })
     }
@@ -411,11 +486,12 @@ type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
 /// whenever the active client-CA digest changes. Connections whose peer
 /// certificate is missing or no longer trusted are rejected with
 /// `421 Misdirected Request` and closed cleanly (HTTP/1.x `Connection: close`,
-/// HTTP/2 stream close after flush).
+/// HTTP/2 stream close after the `421` body finishes queuing and flushing).
 #[derive(Clone, Debug)]
 struct ClientCertService<S> {
     inner: S,
     identity: Arc<OnceLock<Option<ClientCertIdentity>>>,
+    accept_gen: u64,
     verified_for: VerificationCache,
     active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
     close_handle: Arc<StaleCloseHandle>,
@@ -424,12 +500,14 @@ struct ClientCertService<S> {
 impl<S> ClientCertService<S> {
     fn new(
         inner: S,
+        accept_gen: u64,
         active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
         close_handle: Arc<StaleCloseHandle>,
     ) -> Self {
         Self {
             inner,
             identity: Arc::new(OnceLock::new()),
+            accept_gen,
             verified_for: Arc::new(ArcSwap::from_pointee(None)),
             active_validation,
             close_handle,
@@ -465,6 +543,20 @@ where
         if let Some(active) = (**active).as_ref() {
             let is_valid = match **self.verified_for.load() {
                 Some(entry) if entry.digest == active.digest => entry.valid,
+                None if self.accept_gen != 0
+                    && self.accept_gen == active.generation
+                    && identity.is_some() =>
+                {
+                    // Handshake already succeeded under this exact active
+                    // verifier generation; seed the cache without verifying
+                    // the peer chain a second time.
+                    self.verified_for
+                        .store(Arc::new(Some(VerificationCacheEntry {
+                            digest: active.digest,
+                            valid: true,
+                        })));
+                    true
+                }
                 _ => {
                     let valid = if identity.is_none() {
                         false
@@ -497,17 +589,20 @@ where
                 }
             };
             if !is_valid {
-                let mut resp = (
-                    StatusCode::MISDIRECTED_REQUEST,
-                    "client certificate validation policy changed; reconnect required",
-                )
-                    .into_response();
-                if req.version() < Version::HTTP_2 {
+                const MSG: &str =
+                    "client certificate validation policy changed; reconnect required";
+                let resp = if req.version() < Version::HTTP_2 {
+                    let mut resp = (StatusCode::MISDIRECTED_REQUEST, MSG).into_response();
                     resp.headers_mut()
                         .insert(CONNECTION, HeaderValue::from_static("close"));
+                    resp
                 } else {
-                    self.close_handle.request_close_after_flush();
-                }
+                    let body =
+                        ArmCloseOnDropBody::new(Body::from(MSG), Arc::clone(&self.close_handle));
+                    let mut resp = Response::new(Body::new(body));
+                    *resp.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+                    resp
+                };
                 return Either::Left(ready(Ok(resp)));
             }
         }
@@ -877,7 +972,10 @@ struct ReconcilePlan {
     seen_ports: HashSet<u16>,
 }
 
-fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, ListenerError> {
+fn prepare_desired(
+    desired: Vec<ListenerBinding>,
+    next_validation_generation: &AtomicU64,
+) -> Result<ReconcilePlan, ListenerError> {
     let mut prepared = Vec::with_capacity(desired.len());
     let mut seen_ports = HashSet::with_capacity(desired.len());
     for binding in desired {
@@ -893,6 +991,7 @@ fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, Liste
                     .as_ref()
                     .map(|cv| {
                         Ok(ActiveClientValidation {
+                            generation: next_validation_generation.fetch_add(1, Ordering::Relaxed),
                             verifier: build_client_verifier(cv)?,
                             digest: cv.digest,
                         })
@@ -935,6 +1034,7 @@ pub struct ListenerManager {
     /// Always acquired after `active` (never before).
     draining: Mutex<Vec<PendingDrain>>,
     next_bind_generation: AtomicU64,
+    next_validation_generation: AtomicU64,
 }
 
 impl ListenerManager {
@@ -947,6 +1047,7 @@ impl ListenerManager {
             active: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
             next_bind_generation: AtomicU64::new(1),
+            next_validation_generation: AtomicU64::new(1),
         }
     }
 
@@ -968,7 +1069,7 @@ impl ListenerManager {
         let ReconcilePlan {
             prepared,
             seen_ports,
-        } = prepare_desired(desired)?;
+        } = prepare_desired(desired, &self.next_validation_generation)?;
         let _lifecycle = self.lifecycle.lock().await;
 
         let mut removed = Vec::new();

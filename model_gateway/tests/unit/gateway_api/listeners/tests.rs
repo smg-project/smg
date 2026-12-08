@@ -5,7 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{routing::get, Router};
+use axum::{extract::ConnectInfo, routing::get, Router};
+use bytes::Bytes;
 use openssl::{
     asn1::Asn1Time,
     bn::BigNum,
@@ -24,6 +25,7 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, Notify},
 };
+use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
 fn http_client_builder() -> reqwest::ClientBuilder {
@@ -2228,12 +2230,16 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
 
     let router = Router::new().route(
         "/whoami",
-        get(|id: Option<Extension<ClientCertIdentity>>| async move {
-            match id {
-                Some(Extension(id)) => id.subject,
-                None => "none".to_owned(),
-            }
-        }),
+        get(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+             id: Option<Extension<ClientCertIdentity>>| async move {
+                let subject = match id {
+                    Some(Extension(id)) => id.subject,
+                    None => "none".to_owned(),
+                };
+                format!("{peer}|{subject}")
+            },
+        ),
     );
     let cfg = ListenerSetConfig {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -2298,7 +2304,7 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         .await
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
-    assert_eq!(r1.text().await.unwrap(), "none");
+    assert!(r1.text().await.unwrap().ends_with("|none"));
 
     // Enable mTLS with ca_v1 in-place (same bind_generation).
     manager
@@ -2334,7 +2340,9 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         .await
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
-    assert!(r3.text().await.unwrap().contains("CN=keepalive-v1"));
+    let body3 = r3.text().await.unwrap();
+    let (peer_before, subject_before) = body3.split_once('|').unwrap();
+    assert!(subject_before.contains("CN=keepalive-v1"), "body={body3}");
 
     // Add-only CA rotation ([ca_v1] -> [ca_v1, ca_v2]) keeps the existing
     // keep-alive connection working without interruption.
@@ -2364,7 +2372,13 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         StatusCode::OK,
         "add-only CA rotation must keep valid existing connections alive"
     );
-    assert!(r3b.text().await.unwrap().contains("CN=keepalive-v1"));
+    let body3b = r3b.text().await.unwrap();
+    let (peer_after, subject_after) = body3b.split_once('|').unwrap();
+    assert_eq!(
+        peer_after, peer_before,
+        "add-only CA rotation must reuse the original TCP/TLS connection without reconnecting"
+    );
+    assert!(subject_after.contains("CN=keepalive-v1"), "body={body3b}");
 
     // Removing ca_v1 ([ca_v1, ca_v2] -> [ca_v2]) rejects the existing
     // keep-alive connection with 421 + Connection: close.
@@ -2409,15 +2423,44 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         263,
     );
 
-    let router = Router::new().route(
-        "/whoami",
-        get(|id: Option<Extension<ClientCertIdentity>>| async move {
-            match id {
-                Some(Extension(id)) => id.subject,
-                None => "none".to_owned(),
-            }
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/whoami",
+            get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                 id: Option<Extension<ClientCertIdentity>>| async move {
+                    let subject = match id {
+                        Some(Extension(id)) => id.subject,
+                        None => "none".to_owned(),
+                    };
+                    format!("{peer}|{subject}")
+                },
+            ),
+        )
+        .route(
+            "/stream",
+            get(|| async move {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "short-lived test stream task terminates when receiver drops or loop finishes"
+                )]
+                tokio::spawn(async move {
+                    for i in 0..200u32 {
+                        if tx
+                            .send(Ok(Bytes::from(format!("chunk-{i}\n"))))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                let stream = ReceiverStream::new(rx);
+                Body::from_stream(stream)
+            }),
+        );
     let cfg = ListenerSetConfig {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         graceful_shutdown_timeout: Duration::from_secs(2),
@@ -2480,7 +2523,7 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         .unwrap();
     assert_eq!(r0.version(), Version::HTTP_2);
     assert_eq!(r0.status(), StatusCode::OK);
-    assert_eq!(r0.text().await.unwrap(), "none");
+    assert!(r0.text().await.unwrap().ends_with("|none"));
 
     // Enable mTLS with ca_v1 in-place.
     manager
@@ -2541,7 +2584,9 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         .unwrap();
     assert_eq!(r2.version(), Version::HTTP_2);
     assert_eq!(r2.status(), StatusCode::OK);
-    assert!(r2.text().await.unwrap().contains("CN=h2-v1"));
+    let body2 = r2.text().await.unwrap();
+    let (h2_peer_before, h2_subject_before) = body2.split_once('|').unwrap();
+    assert!(h2_subject_before.contains("CN=h2-v1"), "body={body2}");
 
     // Add-only rotation [ca_v1] -> [ca_v1, ca_v2] keeps the H2 connection alive.
     manager
@@ -2567,9 +2612,30 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         .unwrap();
     assert_eq!(r3.version(), Version::HTTP_2);
     assert_eq!(r3.status(), StatusCode::OK);
-    assert!(r3.text().await.unwrap().contains("CN=h2-v1"));
+    let body3 = r3.text().await.unwrap();
+    let (h2_peer_after, h2_subject_after) = body3.split_once('|').unwrap();
+    assert_eq!(
+        h2_peer_after, h2_peer_before,
+        "add-only CA rotation must reuse the original HTTP/2 connection without reconnecting"
+    );
+    assert!(h2_subject_after.contains("CN=h2-v1"), "body={body3}");
 
-    // Removal rotation [ca_v1, ca_v2] -> [ca_v2] rejects with 421 and closes H2.
+    // Start an actively streaming second H2 stream on the SAME connection before
+    // removing ca_v1 so concurrent DATA frames are in flight while 421 fires.
+    let mut active_stream = v1_h2
+        .get(format!("https://mtls.example.com:{port}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(active_stream.version(), Version::HTTP_2);
+    assert_eq!(active_stream.status(), StatusCode::OK);
+    assert!(
+        active_stream.chunk().await.unwrap().is_some(),
+        "concurrent H2 stream must be actively delivering chunks"
+    );
+
+    // Removal rotation [ca_v1, ca_v2] -> [ca_v2] rejects new requests on the
+    // busy H2 connection with full 421 status + body, then closes the H2 conn.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2591,7 +2657,12 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     assert_eq!(r4.version(), Version::HTTP_2);
     assert_eq!(r4.status(), StatusCode::MISDIRECTED_REQUEST);
     assert!(r4.headers().get(CONNECTION).is_none());
-    let _ = r4.text().await;
+    let body4 = r4.text().await.unwrap();
+    assert!(
+        body4.contains("reconnect required"),
+        "full 421 body must arrive even with concurrent active H2 stream: {body4:?}"
+    );
+    drop(active_stream);
 
     let mut revoked_redial_failed = false;
     for _ in 0..10 {

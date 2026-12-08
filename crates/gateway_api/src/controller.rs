@@ -111,13 +111,13 @@ pub struct GatewayControllerConfig {
 }
 
 impl GatewayControllerConfig {
-    /// Returns the effective [`CompilerConfig`] after folding in the
+    /// Returns the effective [`CompilerConfig`] after applying the
     /// controller's watch flags.
     pub(crate) fn effective_compiler_config(&self) -> CompilerConfig {
         let mut compiler = self.compiler.clone();
         compiler.require_secret_objects |= self.watch_tls_secrets;
-        compiler.config_maps_watched |= self.watch_config_maps;
-        compiler.backend_tls_policies_watched |= self.watch_backend_tls_policies;
+        compiler.config_maps_watched = self.watch_config_maps;
+        compiler.backend_tls_policies_watched = self.watch_backend_tls_policies;
         compiler
     }
 }
@@ -1471,5 +1471,28 @@ mod tests {
                 "ReferenceGrant",
             ]
         );
+
+        // Disabled controller watches override pre-set compiler flags so
+        // unwatched features are never advertised.
+        let unwatched = GatewayControllerConfig {
+            compiler: CompilerConfig {
+                config_maps_watched: true,
+                backend_tls_policies_watched: true,
+                ..CompilerConfig::default()
+            },
+            watch_config_maps: false,
+            watch_backend_tls_policies: false,
+            ..Default::default()
+        };
+        let effective = unwatched.effective_compiler_config();
+        assert!(!effective.config_maps_watched);
+        assert!(!effective.backend_tls_policies_watched);
+        let state = compile(&effective, &inputs, &now);
+        let features: Vec<&str> = state.status.gateway_classes["smg"]
+            .supported_features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(features, vec!["Gateway", "HTTPRoute", "ReferenceGrant"]);
     }
 }
