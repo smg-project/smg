@@ -2078,7 +2078,8 @@ A worker object built from a membership row carries no credential, and no row, l
   Where it gave either, they hold two: the found one and its own.
 
 - The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
-  A worker object builds a client of its own only where the controller's clients build none, and one warning a process says so.
+  A worker object builds a client of its own only where the controller's clients build none.
+  A warning says so, once a process, or once a found worker.
 
 - A host built with `worker-host` has no door that gives its worker objects a key.
   Its registration line, `worker_host::registration_into_store`, keeps none.
