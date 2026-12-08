@@ -310,7 +310,10 @@ That room can come late or not at all: [The policy spec](policy-spec.md#admissio
 The word acts where the scheduler's `mode` is `enforce`, and only on a request whose host waits for that word.
 A Rust program that links the library runs the word through `InProcess::preemptible`: in its own process, and for a request that a controller's answer placed.
 The standalone service, as a controller, chooses the request and tells the gateway that holds it.
-An SMG gateway takes the word and puts no request out: alone, or at its controller's word.
+
+An SMG gateway waits for the word too, alone and beneath a controller, until an answer's first data frame.
+[The hold guide](hold-low-priority-requests.md#which-requests-it-holds) lists the requests that it never puts out.
+No case proves the word yet on an `epd` binding or beneath a controller: [What works where](what-works-where.md) has each row.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
 Seven of the words stood directly under an admission's name: `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s` and `bands`.
