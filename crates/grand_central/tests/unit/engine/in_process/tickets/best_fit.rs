@@ -168,6 +168,23 @@ fn a_ticket_that_cannot_fit_on_the_measure_gets_no_look() {
     assert_eq!(spec.pool().looks.get(), 1, "one look, at the one that fits");
 }
 
+/// An order of one ticket runs no pass: there is nothing to choose among.
+/// Its ticket goes by arrival, as the pass would give it, and no look is
+/// taken.
+#[test]
+fn an_order_of_one_ticket_goes_by_arrival() {
+    let spec = packing();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [lone] = filed(&tickets, &spec, now, [16]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(32);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now), "by arrival");
+    assert_eq!(spec.pool().looks.get(), 0, "nothing to choose among");
+    assert_eq!(spec.pool().booked.get(), 16, "the turn books its part");
+}
+
 /// A turn that booked reads the band's next ticket into its reach. The
 /// ticket that fills the room stands behind 32 smaller ones: the first
 /// turn does not read it, and the second one takes it.

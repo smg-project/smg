@@ -234,6 +234,32 @@ fn a_pass_ends_at_a_full_measure() {
     assert_eq!(spec.pool().looks.get(), 1, "the first ticket's alone");
 }
 
+/// An order of one ticket runs no pass: there is nothing to choose among.
+/// Where its ticket does not fit, the turns try it by arrival alone, and no
+/// look is taken. Once room opens, it takes its turn by arrival.
+#[test]
+fn an_order_of_one_ticket_runs_no_pass() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [lone] = of_sizes(&tickets, &spec, now, [64]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(56);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), None, "it asks 64 of the 8 left");
+    assert_eq!(spec.pool().looks.get(), 0, "nothing to choose among");
+
+    spec.pool().booked.set(0);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now), "by arrival");
+    assert_eq!(
+        spec.pool().looks.get(),
+        0,
+        "a turn by arrival looks at none"
+    );
+}
+
 /// The pass reads the measure again behind each ticket it gave: that
 /// ticket's turn booked its part. Of 16 tokens left, the second ticket
 /// takes 8. The third asks 16 and gets no look, and the fourth takes the
