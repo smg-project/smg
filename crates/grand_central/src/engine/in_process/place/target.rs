@@ -790,8 +790,9 @@ pub(super) fn pair<'a>(
 /// A binding whose decode side alone is a plain hash ring's has its number
 /// counted inside a pair's decision ([`decode_alone`]). An encode
 /// request's decision counts it too, among the decodes its encode pass
-/// admits. Under a binding that lists labels it counts none yet: such a
-/// request is shed under [`TARGET_WORKER`], for the decode's side.
+/// admits. Under a binding that lists labels it goes on counting those
+/// decodes, whatever their labels, and takes the one it reaches only
+/// where that decode carries them.
 ///
 /// The header's read stands under the engine's catch here, for every
 /// request with three lists, as the read of such a request's headers did

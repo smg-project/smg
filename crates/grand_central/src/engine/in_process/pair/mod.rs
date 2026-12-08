@@ -762,8 +762,9 @@ impl<'a> PairLists<'a> {
             unmet: None,
         };
         let sides = [side(self.prefill_places), side(self.decode_places)];
-        // An encode request names no decode by a number: nothing is
-        // counted beside its sides.
+        // An encode request's door states the places its number counts
+        // to the decision's scratch itself, the decodes its host lent:
+        // nothing is counted beside its sides here.
         let ([prefills, decodes], _) = held_to_labels(sides, mask, records, kept, (true, false));
         let lists = PairLists {
             prefill_places: prefills.places,

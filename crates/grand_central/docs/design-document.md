@@ -96,7 +96,7 @@ A request with no item reads no encoder.
 A draw asks about any worker of its list, so the pair of a labelled binding is asked by no draw (`Engine::hold_to_labels`).
 A labelled pair whose decode's side alone reads a number counts it among the decodes its host lent, whatever their labels, and takes the decode it reaches only where that decode carries them (`Constraints::counted`).
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
-A labelled encode request whose decode's side alone reads a number is shed so whatever the number: its count among the lent decodes is **[planned]**.
+A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::counted_places`).
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
 The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.

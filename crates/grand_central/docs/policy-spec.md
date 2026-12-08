@@ -1503,6 +1503,7 @@ The second binding takes none of them.
 
 - Where the decode's side alone reads the number, it counts every decode the same way.
   The prefill is the profile's pick among the prefills that carry the labels.
+  An encode request named so counts its decodes the same way, and its items go to encoders that carry the labels.
 
 - The standalone service and the SMG gateway take the field.
 
@@ -2060,7 +2061,9 @@ bindings:
   For a request whose decode needs to take images it counts those that take them alone.
   A number that reaches none of them sheds the request under `target-worker`, for the decode's side.
 
-- Under a binding that lists labels, such a request is shed that way whatever its number.
+- Under a binding that lists labels, the number still counts those decodes, whatever their labels.
+  One that reaches a decode that carries them is placed there, behind a prefill and with an encoder that carry them.
+  One that reaches a decode they leave out is shed that way too.
 
 - A standalone controller counts such a request's number as it counts a pair's, under no route's rule.
   Where the prefill's side reads the number, a number that reaches a worker on each side that reads it gets one decision, held to those workers.

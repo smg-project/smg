@@ -1367,9 +1367,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// its number, behind the prefill its profile picks: its decision
     /// counts the number among the decodes its encode pass admits. A
     /// number that reaches none of them sheds the request so too, for the
-    /// decode's side, and so does every number under a binding that lists
-    /// labels. This process's one call answers each the same way where its
-    /// host states no rule of its route
+    /// decode's side. Under a binding that lists labels it goes on
+    /// counting those decodes, whatever their labels, and takes the one it
+    /// reaches only where that decode carries them. This process's one
+    /// call answers each the same way where its host states no rule of its
+    /// route
     /// ([`InProcess::place`](crate::engine::InProcess::place)). A
     /// controller older than this read places the request by the rest of
     /// its document, and its session tells no difference: both speak one
