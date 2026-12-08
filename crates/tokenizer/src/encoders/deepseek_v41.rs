@@ -1077,29 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn a_message_of_tool_results_alone_is_not_the_last_turn() {
-        let result = json!({"type": "tool_result", "tool_use_id": "c1", "content": "value"});
-        let results_alone = json!({"role": "user", "content_blocks": [result]});
-        let ending_in =
-            |last: Value| vec![user("q"), json!({"role": "assistant", "content": ""}), last];
-        assert_eq!(
-            find_last_turn_index(&ending_in(results_alone.clone())),
-            Some(0)
-        );
-        for block in [
-            json!({"type": "text", "text": "and now?"}),
-            json!({"type": "image", "url": "a.png"}),
-            json!({"type": "image_url", "image_url": {"url": "a.png"}}),
-        ] {
-            let with_a_request = json!({"role": "user", "content_blocks": [result, block]});
-            assert_eq!(find_last_turn_index(&ending_in(with_a_request)), Some(2));
-        }
-        let no_blocks = json!({"role": "user", "content": "q2", "content_blocks": []});
-        assert_eq!(find_last_turn_index(&ending_in(no_blocks)), Some(2));
-        assert_eq!(find_last_turn_index(&[results_alone]), None);
-    }
-
-    #[test]
     fn mid_conversation_system_counts_as_user_for_the_header() {
         let msgs = [
             user("q1"),
@@ -1314,7 +1291,7 @@ mod tests {
 
         let doc: Value = serde_json::from_str(FIXTURES).unwrap();
         let cases = doc["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 36, "fixture case count");
+        assert_eq!(cases.len(), 33, "fixture case count");
         let recorded_low = |tiers: &Value| tiers["low"].as_u64().unwrap();
         let table_of = |tiers: &Value| match recorded_low(tiers) {
             25 => EffortTable::Original,

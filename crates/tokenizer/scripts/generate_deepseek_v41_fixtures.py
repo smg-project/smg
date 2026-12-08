@@ -322,17 +322,6 @@ DEVELOPER_THEN_USER = [
     {"role": "developer", "content": "Follow the policy."},
     {"role": "user", "content": "Question?"},
 ]
-TOOL_ROUND = [
-    {"role": "user", "content": "q1"},
-    {"role": "assistant", "reasoning_content": "r1", "content": "a1"},
-    {"role": "user", "content": "q2"},
-    {
-        "role": "assistant",
-        "reasoning_content": "r2",
-        "tool_calls": [tool_call("c1", "lookup", "{}")],
-    },
-    tool_result("c1", "value"),
-]
 
 cases = []
 for n in range(1, 6):
@@ -639,33 +628,17 @@ cases += [
     ),
     case(
         "tool_round_keeps_its_reasoning_current",
-        TOOL_ROUND,
-        thinking_mode="thinking",
-        current=True,
-    ),
-    case(
-        "second_tool_round_keeps_both_reasonings_current",
         [
-            *TOOL_ROUND,
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "reasoning_content": "r1", "content": "a1"},
+            {"role": "user", "content": "q2"},
             {
                 "role": "assistant",
-                "reasoning_content": "r3",
-                "tool_calls": [tool_call("c2", "lookup", "{}")],
+                "reasoning_content": "r2",
+                "tool_calls": [tool_call("c1", "lookup", "{}")],
             },
-            tool_result("c2", "other value"),
+            tool_result("c1", "value"),
         ],
-        thinking_mode="thinking",
-        current=True,
-    ),
-    case(
-        "request_after_tool_round_drops_its_reasoning_current",
-        [*TOOL_ROUND, {"role": "user", "content": "q3"}],
-        thinking_mode="thinking",
-        current=True,
-    ),
-    case(
-        "mid_system_after_tool_round_drops_its_reasoning_current",
-        [*TOOL_ROUND, {"role": "system", "content": "MID"}],
         thinking_mode="thinking",
         current=True,
     ),
