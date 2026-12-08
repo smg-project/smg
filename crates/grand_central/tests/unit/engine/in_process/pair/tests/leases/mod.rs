@@ -596,10 +596,11 @@ fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
 /// The word of a hearer of a lease's words for whether a stage of its
 /// own takes a lease's end ([`Issuing::takes_completed`]), which the rule
 /// of a pair's words asks ahead of an end's word. The engine says yes
-/// under a document whose one stage takes a completion, and so does what
-/// a later engine kept of the stages that stood. Each says no under a
-/// document whose stage takes another kind of word, and under one that
-/// hears no word of a lease.
+/// under a document whose one stage takes a completion, and so does the
+/// engine whole as a controller names it for a lease of the document's
+/// own generation. Each says no under a document whose stage takes
+/// another kind of word. Under one that hears no word of a lease the
+/// engine says no, and so does what it kept of an earlier generation.
 #[test]
 fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
     use crate::engine::framework::Issuing;
@@ -614,8 +615,17 @@ fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
         let document = host.engine.in_force();
         let takes = Issuing::takes_completed(document.spec.engine());
         assert_eq!(takes, kind == EventKind::Completed, "{kind:?}");
-        let stood = Issuing::takes_completed(document.stood_at(1));
-        assert_eq!(stood, kind == EventKind::Completed, "{kind:?}: what stood");
+        // The engine whole, as a controller names it: every profile
+        // stood, so the list's answer is the walk's.
+        #[cfg(feature = "controller")]
+        {
+            let whole = Issuing::takes_completed(document.spec.engine().stands());
+            assert_eq!(
+                whole,
+                kind == EventKind::Completed,
+                "{kind:?}: the engine whole"
+            );
+        }
     }
     let mut plain =
         PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
