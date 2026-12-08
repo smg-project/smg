@@ -389,14 +389,15 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         let cfg = fast_config();
         let registry = Arc::new(WorkerRegistry::new());
         let host = app_context_for_tests(cfg.clone(), Arc::clone(&registry));
+        let valid_policy = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![server_ca_pem],
+            sni_hostname: Some("vllm.ml.svc".to_string()),
+            client_identity: Some(client_identity_pem(&client_ca, &client_ca_key, "smg-gw")),
+            ..BackendTlsPolicyConfig::default()
+        });
         host.pool_backend_tls.replace(HashMap::from([(
             pool_key.clone(),
-            Arc::new(BackendTlsPolicyConfig {
-                ca_certificates: vec![server_ca_pem],
-                sni_hostname: Some("vllm.ml.svc".to_string()),
-                client_identity: Some(client_identity_pem(&client_ca, &client_ca_key, "smg-gw")),
-                ..BackendTlsPolicyConfig::default()
-            }),
+            Arc::clone(&valid_policy),
         )]));
         let engine = WorkflowEngine::new();
         engine
@@ -467,6 +468,43 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
             "unexpected /v1/models status: {}",
             models_resp.status()
         );
+
+        // InferencePool outbound resolution with an attached BackendTLSPolicy
+        // must compose cleanly with an SNI-pinned worker whose `http_base_url()`
+        // differs from its canonical Pod-IP `base_url()`.
+        #[cfg(feature = "gateway-api")]
+        {
+            use crate::routers::inference_pool::{outbound, InferencePoolScope, PoolTlsContext};
+
+            let tls_ctx = Arc::new(
+                PoolTlsContext::new((*valid_policy).clone())
+                    .expect("valid policy builds PoolTlsContext"),
+            );
+            let scope = InferencePoolScope::new(pool_key.clone(), Some(tls_ctx));
+            let resolved = outbound(
+                worker.as_ref(),
+                "/v1/chat/completions",
+                Some(&scope),
+                &host.worker_client_cache,
+            )
+            .expect("outbound() must resolve suffix against http_base_url()");
+            assert_eq!(
+                resolved.url(),
+                format!("https://vllm.ml.svc:{port}/v1/chat/completions")
+            );
+            let scoped_resp = resolved
+                .client()
+                .post(resolved.url())
+                .json(&json!({ "model": "mtls-test-model", "messages": [] }))
+                .send()
+                .await
+                .expect("scoped outbound request must carry wire SNI");
+            assert!(
+                scoped_resp.status().is_success(),
+                "unexpected scoped outbound status: {}",
+                scoped_resp.status()
+            );
+        }
 
         // Post-registration native `/v1/loads` polling must also dial via the SNI origin
         // while indexing the resulting load snapshot under the canonical Pod-IP URL.

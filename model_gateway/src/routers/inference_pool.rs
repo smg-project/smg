@@ -358,11 +358,11 @@ pub(crate) fn outbound<'w>(
     }
 
     let endpoint_url = worker.endpoint_url(route);
-    let Some(suffix) = endpoint_url.strip_prefix(base_url) else {
+    let Some(suffix) = endpoint_url.strip_prefix(worker.http_base_url()) else {
         warn!(
             pool = %scope.key(),
             worker = %worker.redacted_url(),
-            "worker endpoint URL does not start with worker base URL"
+            "worker endpoint URL does not start with worker HTTP base URL"
         );
         return Err(backend_tls_failed(
             "failed to derive backend TLS request path from worker URL",

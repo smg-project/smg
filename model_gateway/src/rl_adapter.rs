@@ -89,19 +89,30 @@ impl RegistryRlView {
     /// Where control calls for `worker` go and which client carries them.
     ///
     /// HTTP workers are controlled through themselves, with the client the
-    /// gateway negotiated for them. Other transports need an advertised or
-    /// operator-supplied `rl.control_url`, resolved against the worker's own
-    /// host, and use the shared control client for their pool config.
+    /// gateway negotiated for them. Discovery keeps the canonical
+    /// `worker.base_url()` as `control_url`; when the worker dials an
+    /// SNI-rewritten origin (`http_base_url() != base_url()`), the SNI origin
+    /// rides separately in `control_dial_url` for the gateway's pinned proxy
+    /// client. Other transports need an advertised or operator-supplied
+    /// `rl.control_url`, resolved against the worker's own host, and use the
+    /// shared control client for their pool config.
     fn control_endpoint(
         &self,
         worker: &Arc<dyn Worker>,
-    ) -> (Option<String>, Result<Arc<reqwest::Client>, String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Result<Arc<reqwest::Client>, String>,
+    ) {
         let spec = &worker.metadata().spec;
         if *worker.connection_mode() == ConnectionMode::Http {
             let client = worker
                 .http_client_handle_if_initialized()
                 .unwrap_or_else(|| Arc::new(worker.http_client().clone()));
-            return (Some(worker.http_base_url().to_string()), Ok(client));
+            let base = worker.base_url();
+            let http_base = worker.http_base_url();
+            let dial_url = (http_base != base).then(|| http_base.to_string());
+            return (Some(base.to_string()), dial_url, Ok(client));
         }
         let url = spec
             .labels
@@ -109,13 +120,13 @@ impl RegistryRlView {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
             .map(|advertised| resolve_control_url(advertised, worker.base_url()));
-        (url, self.control_client(&spec.http_pool))
+        (url, None, self.control_client(&spec.http_pool))
     }
 
     fn info(&self, worker: &Arc<dyn Worker>) -> Option<RlWorkerInfo> {
         let id = self.registry.get_id_by_url(worker.url())?;
         let spec = &worker.metadata().spec;
-        let (control_url, control_client) = self.control_endpoint(worker);
+        let (control_url, control_dial_url, control_client) = self.control_endpoint(worker);
         // A TokenSpeed engine on the direct ZMQ lane takes the RL routes as
         // control calls on the worker's own connection, when its handshake
         // declared the control reply: a connected engine that declared none
@@ -147,6 +158,7 @@ impl RegistryRlView {
             dp_size: worker.dp_size(),
             labels: spec.labels.clone(),
             control_url,
+            control_dial_url,
             control_client,
             control_calls,
         })

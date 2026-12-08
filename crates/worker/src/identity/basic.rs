@@ -779,8 +779,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
-    /// one allocation sized to the base and the route, matching
-    /// [`WorkerMetadata::endpoint_url`].
+    /// one allocation sized to the base and the route.
     fn endpoint_url(&self, route: &str) -> String {
         let base = self.http_base_url();
         let mut url = String::with_capacity(base.len() + route.len());
