@@ -34,12 +34,13 @@
 //! new tenant passes uncounted, until a counter is dropped. The upkeep's
 //! pass drops a counter that has filled again ([`Limit::sweep`]): a tenant
 //! with no counter has its whole budget, so the table holds the tenants
-//! whose budget is not full again and no others, each a minute behind its
-//! last charge at the most, and longer only where a lease's end left it
-//! in debt ([`true_up`]). A request that states no tenant passes such a
-//! limit uncounted too. The log says each of the two causes once a
-//! document, from the upkeep's pass and never from a request
-//! ([`Limit::say`]).
+//! whose budget is not full again and no others. Where the host holds the
+//! whole share, that is a minute behind a tenant's last charge at the
+//! most. It is longer where a charge over the host's share left the
+//! counter in debt, or a lease's end did ([`true_up`]). A request that
+//! states no tenant passes such a limit uncounted too. The log says each
+//! of the two causes once a document, from the upkeep's pass and never
+//! from a request ([`Limit::say`]).
 //!
 //! **Across a pushed document.** A limit's counters and its counts are
 //! one value, which the limit at the same place of the next document

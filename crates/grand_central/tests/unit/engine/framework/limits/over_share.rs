@@ -120,6 +120,46 @@ fn four_hosts_of_a_quarter_each_pass_one_request_of_the_whole_amount() {
     }
 }
 
+/// What one minute hands out at its worst where four hosts hold a quarter
+/// of sixty thousand tokens each: five amounts, one more than the hosts.
+/// Each host hands out its own part in small requests and then one request
+/// of the whole amount. With no seconds of burst stated, a request takes
+/// the bucket of 15,000 at an instant, the counter stands full again a
+/// minute on, and a request of 60,000 passes it: 75,000 a host between the
+/// two ends of one minute. Under ten seconds of burst the same order runs
+/// inside the minute: the bucket of 2,500, then the refill as it comes for
+/// forty-nine seconds, then nothing for ten, and the large request at the
+/// fifty-ninth: 74,750 a host. The rate does not move: each host then
+/// keeps its key out for four minutes, as the case above reads.
+#[test]
+fn one_minute_hands_out_one_amount_more_than_the_hosts() {
+    // What the host passes of one request: its tokens, or nothing.
+    let passed = |host: &Limit, tokens: u32, now: u64| match hint(host, tokens, now) {
+        None => tokens,
+        Some(_) => 0,
+    };
+    let (mut whole_minute, mut inside) = (0, 0);
+    for _ in 0..4 {
+        let host = shared(60_000, 0.25);
+        whole_minute += passed(&host, 15_000, MINUTE);
+        let early = 2 * MINUTE - SECOND - SECOND / 2;
+        assert_eq!(hint(&host, 60_000, early), Some(2), "not full yet");
+        whole_minute += passed(&host, 60_000, 2 * MINUTE);
+
+        let host = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.25);
+        let host = host.bursting(10).enforcing(true);
+        inside += passed(&host, 2_500, MINUTE);
+        for second in 1..=49 {
+            inside += passed(&host, 250, MINUTE + second * SECOND);
+        }
+        let early = MINUTE + 57 * SECOND + SECOND / 2;
+        assert_eq!(hint(&host, 60_000, early), Some(2), "not full yet");
+        inside += passed(&host, 60_000, MINUTE + 59 * SECOND);
+    }
+    assert_eq!(whole_minute, 5 * 60_000, "five amounts over four hosts");
+    assert_eq!(inside, 5 * 60_000 - 1_000, "inside fifty-nine seconds");
+}
+
 /// A limit that states requests and tokens, in a host that holds an eighth
 /// of it: ten requests and 7,500 tokens. A request of 8,000 tokens fits the
 /// requests' amount and asks more than the tokens' budget, so it needs the

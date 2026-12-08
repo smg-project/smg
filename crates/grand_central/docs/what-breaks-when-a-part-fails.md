@@ -131,6 +131,7 @@ This table says what each section of this page means for such a gateway:
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
 - So in the minute that a budget takes to refill, a tenant can spend five budgets, with no [`burst_s`](rate-limit.md#the-bucket) written.
 - A full counter and that minute's refill are then two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
+- Requests that ask more than one gateway's `share` of a budget can raise that sum, by one budget for each further gateway: [Several gateways](rate-limit-tenants.md#several-gateways) says how.
 
 ## The leader changes
 
@@ -172,6 +173,7 @@ What a new leader does not keep:
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 
 In the minute that a budget takes to refill, a tenant can spend five budgets with no `burst_s` written, as [after a restart](#the-controller-restarts).
+Requests that ask more than one gateway's `share` of a budget can raise that sum, as the same list says.
 
 A *pair* is a request that two workers serve together: one reads the prompt (prefill), and another writes the answer (decode).
 Under `plans.pd-pair.decode: after-prefill`, a pair's decode worker is picked a second time once its prefill has answered: [Pick the decode after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill) has the rules.

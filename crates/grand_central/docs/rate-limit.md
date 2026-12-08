@@ -264,8 +264,9 @@ Its answers may hold 400,000 tokens.
 - **Under a `share`, one request can take more than its gateway's part.**
   Each gateway passes one request of up to the limit's amount on a full counter: together, as many amounts at once as there are gateways.
 
-- Each such gateway then refuses that key until the refill has paid what crossed its bucket.
-  So the rate across those minutes stays the limit's.
+- **The rate across those minutes stays the limit's.**
+  Each such gateway then refuses that key until the refill has paid what crossed its bucket.
+  A request of the whole amount takes up to one over `share` minutes to pay.
 
 - **An end can add to it**: [the true-up](#the-true-up-at-a-requests-end) can leave a debt, which the refill pays.
   Under a short burst the same debt stands against a smaller bucket, so an amount charged at the end closes its limit sooner.
@@ -586,6 +587,11 @@ At the default that is four budgets.
 A leader's change adds one bucket more in its minute: the new leader's counters start full.
 A debt that an end leaves comes on top: it is bounded by the requests in flight, as [What can go wrong](#what-can-go-wrong) says.
 
+That sum holds while no request asks more than a gateway's part.
+One that does passes on a gateway's full counter, up to the limit's amount, beside that gateway's refill.
+So with N gateways the minute can reach N + 3 budgets: two of refill, the controller's full counter, and one at each gateway.
+The rate stays two budgets a minute: each such gateway then refuses that key until the refill has paid.
+
 - One value and one field are new on the wire.
   The value is the shed's name: the client's door keeps `admission-limit` among the names it reads, as it keeps `binding`.
   A door without it reads `controller`, and its gateway answers 503, as today.
@@ -837,7 +843,8 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A limit holds 65,536 at most, an admission four limits and a spec 16 admissions: 4,194,304 counters.
   A limit by admission keeps one.
 
-- **A limit by tenant** keeps a counter while its tenant's budget is not full again: it spent within the last minute, or an end left it in debt.
+- **A limit by tenant** keeps a counter while its tenant's budget is not full again: it spent within the last minute, or it is in debt.
+  An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
 - **Their bytes.**
   A full limit takes 4,325,632 bytes with its tables where its tenants fall evenly on its 16 tables: 66 bytes a tenant.
