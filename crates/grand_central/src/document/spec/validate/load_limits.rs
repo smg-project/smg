@@ -32,8 +32,8 @@ use super::{
 };
 use crate::{
     document::spec::{
-        AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_QUEUES,
+        AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, AdmissionScheduler,
+        BindingAdmission, BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
         admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
