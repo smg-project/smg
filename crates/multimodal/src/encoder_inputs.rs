@@ -448,6 +448,17 @@ impl EncoderInput {
         }
     }
 
+    /// Release spare backing capacity so long-lived storage (such as the pixel
+    /// cache) retains no more than its logical bytes.
+    pub fn shrink_to_fit(&mut self) {
+        match self {
+            Self::Wire { bytes, .. } => bytes.shrink_to_fit(),
+            Self::U8 { patches, .. } => shrink_array(patches),
+            Self::F32(array) => shrink_array(array),
+            Self::SharedWire { .. } => {}
+        }
+    }
+
     /// Share the wire allocation so independent cache entries can view its rows.
     pub fn share_wire(&mut self, max_capacity: usize) -> bool {
         match self {
@@ -725,6 +736,31 @@ impl EncoderInput {
             _ => None,
         }
     }
+}
+
+/// Release any spare backing capacity on `array` while preserving its shape
+/// and logical elements.
+fn shrink_array<T: Copy + Default>(array: &mut ArrayD<T>) {
+    let shape = array.raw_dim();
+    let len = array.len();
+    let owned = std::mem::replace(array, ArrayD::default(IxDyn(&[0])));
+    let mut vec = if owned.is_standard_layout() {
+        let (mut vec, offset) = owned.into_raw_vec_and_offset();
+        if len == 0 {
+            vec.clear();
+        } else {
+            let start = offset.unwrap_or(0);
+            if start > 0 {
+                vec.copy_within(start..start + len, 0);
+            }
+            vec.truncate(len);
+        }
+        vec
+    } else {
+        owned.iter().copied().collect()
+    };
+    vec.shrink_to_fit();
+    *array = ArrayD::from_shape_vec(shape.clone(), vec).unwrap_or_else(|_| ArrayD::default(shape));
 }
 
 /// Copy large byte batches into disjoint output bands on the shared pool.
@@ -2494,6 +2530,129 @@ mod tests {
         let pixels = wire(vec![10; 3], EncoderDtype::Uint8, &[3]);
         assert!(pixels.slice_axis0(1, 1).is_err());
         assert_eq!(pixels.slice_axis0(0, 3).unwrap().shape(), &[3]);
+    }
+
+    #[test]
+    fn shrink_to_fit_releases_spare_capacity_across_variants() {
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [127.5; 3],
+            divisor: [127.5; 3],
+            channel_block: 4,
+        };
+
+        // Oversized U8 backing (e.g. power-of-two buffer_pool class).
+        let u8_len = 6 * 12;
+        let mut raw_u8 = Vec::with_capacity(4096);
+        raw_u8.extend((0..u8_len).map(|i| (i * 29 % 256) as u8));
+        let expected_u8 = raw_u8.clone();
+        let mut u8_input = EncoderInput::bytes(
+            ndarray::Array2::from_shape_vec((6, 12), raw_u8).unwrap(),
+            norm,
+        );
+        u8_input.shrink_to_fit();
+        assert_eq!(u8_input.shape(), &[6, 12]);
+        assert_eq!(u8_input.pixel_norm(), Some(norm));
+        assert_eq!(u8_input.nbytes(), u8_len);
+        let EncoderInput::U8 { patches, .. } = u8_input else {
+            panic!("expected U8 variant");
+        };
+        let (shrunk_u8, offset) = patches.into_raw_vec_and_offset();
+        assert_eq!(offset, Some(0));
+        assert_eq!(shrunk_u8, expected_u8);
+        assert_eq!(shrunk_u8.capacity(), u8_len);
+
+        // Sliced/offset U8 and empty U8 with spare capacity.
+        let base = ndarray::Array2::from_shape_vec((4, 6), (0..24u8).collect()).unwrap();
+        let sliced = base.slice_axis(Axis(0), Slice::from(1..3)).to_owned();
+        let mut sliced_buf = Vec::with_capacity(512);
+        sliced_buf.extend(0..24u8);
+        let mut offset_arr = ndarray::Array2::from_shape_vec((4, 6), sliced_buf)
+            .unwrap()
+            .into_dyn();
+        offset_arr.slice_axis_inplace(Axis(0), Slice::from(1..3));
+        let mut offset_input = EncoderInput::U8 {
+            patches: offset_arr,
+            norm,
+        };
+        offset_input.shrink_to_fit();
+        let EncoderInput::U8 { patches, .. } = offset_input else {
+            panic!("expected U8 variant");
+        };
+        assert_eq!(patches.shape(), &[2, 6]);
+        assert_eq!(patches, sliced.into_dyn());
+        let (shrunk_offset, offset) = patches.into_raw_vec_and_offset();
+        assert_eq!(offset, Some(0));
+        assert_eq!(shrunk_offset.capacity(), 12);
+
+        let empty_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut empty_input = EncoderInput::U8 {
+            patches: ArrayD::from_shape_vec(IxDyn(&[0, 12]), empty_buf).unwrap(),
+            norm,
+        };
+        empty_input.shrink_to_fit();
+        let EncoderInput::U8 { patches, .. } = empty_input else {
+            panic!("expected U8 variant");
+        };
+        assert_eq!(patches.shape(), &[0, 12]);
+        assert_eq!(patches.into_raw_vec_and_offset().0.capacity(), 0);
+
+        // Oversized F32 backing (standard and non-standard layout).
+        let f32_len = 5 * 7;
+        let mut raw_f32 = Vec::with_capacity(2048);
+        raw_f32.extend((0..f32_len).map(|i| i as f32 * 0.25));
+        let expected_f32 = raw_f32.clone();
+        let mut f32_input =
+            EncoderInput::from(ndarray::Array2::from_shape_vec((5, 7), raw_f32).unwrap());
+        f32_input.shrink_to_fit();
+        assert_eq!(f32_input.shape(), &[5, 7]);
+        let EncoderInput::F32(array) = f32_input else {
+            panic!("expected F32 variant");
+        };
+        let (shrunk_f32, offset) = array.into_raw_vec_and_offset();
+        assert_eq!(offset, Some(0));
+        assert_eq!(shrunk_f32, expected_f32);
+        assert_eq!(shrunk_f32.capacity(), f32_len);
+
+        let mut transposed_raw = Vec::with_capacity(1024);
+        transposed_raw.extend((0..12).map(|i| i as f32));
+        let transposed = ndarray::Array2::from_shape_vec((3, 4), transposed_raw)
+            .unwrap()
+            .reversed_axes()
+            .into_dyn();
+        assert!(!transposed.is_standard_layout());
+        let expected_transposed = transposed.clone();
+        let mut transposed_input = EncoderInput::F32(transposed);
+        transposed_input.shrink_to_fit();
+        let EncoderInput::F32(array) = transposed_input else {
+            panic!("expected F32 variant");
+        };
+        assert_eq!(array, expected_transposed);
+        assert!(array.is_standard_layout());
+        assert_eq!(array.into_raw_vec_and_offset().0.capacity(), 12);
+
+        // Oversized Wire backing.
+        let mut wire_bytes = Vec::with_capacity(4096);
+        wire_bytes.extend(0..24u8);
+        let expected_wire = wire_bytes.clone();
+        let mut wire_input =
+            EncoderInput::wire(wire_bytes, EncoderDtype::BFloat16, vec![3, 4], norm).unwrap();
+        wire_input.shrink_to_fit();
+        assert_eq!(wire_input.shape(), &[3, 4]);
+        assert_eq!(wire_input.pixel_norm(), Some(norm));
+        let EncoderInput::Wire { bytes, dtype, .. } = &wire_input else {
+            panic!("expected Wire variant");
+        };
+        assert_eq!(*dtype, EncoderDtype::BFloat16);
+        assert_eq!(bytes, &expected_wire);
+        assert_eq!(bytes.capacity(), 24);
+
+        // SharedWire is left intact.
+        assert!(wire_input.share_wire(usize::MAX));
+        let alloc = wire_input.shared_allocation();
+        wire_input.shrink_to_fit();
+        assert_eq!(wire_input.shared_allocation(), alloc);
+        assert_eq!(wire_input.write_as(EncoderDtype::BFloat16), expected_wire);
     }
 }
 
