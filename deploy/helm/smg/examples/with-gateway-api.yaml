@@ -73,6 +73,10 @@ router:
     # Uncomment to publish an external IP or hostname in Gateway.status.addresses:
     # - "--gateway-address"
     # - "gw.example.com"
+    # Uncomment for GAIE <=v1.5 InferencePools whose required endpointPickerRef
+    # names SMG's own router Service (<fullname>-router:<router.port>):
+    # - "--gateway-endpoint-picker"
+    # - "smg-router:30000"
     # Uncomment together with router.gatewayApi.allowAllSecrets: true to serve
     # HTTPS listeners or Gateway backend client certificates from Secrets:
     # - "--gateway-watch-secrets"

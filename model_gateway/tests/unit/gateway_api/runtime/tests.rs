@@ -549,6 +549,7 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
             watch_backend_tls: true,
             lease_name: None,
             gateway_addresses: vec!["10.20.30.40".to_owned(), "gw.example.com".to_owned()],
+            endpoint_picker: Some("prod/smg-router:30000".to_owned()),
         },
         ..RouterConfig::default()
     };
@@ -584,10 +585,20 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
         },
     ];
     assert_eq!(options.gateway_addresses, expected_addresses);
+    let expected_picker = Some(SelfEndpointPicker {
+        name: "smg-router".to_owned(),
+        namespace: Some("prod".to_owned()),
+        port: Some(30000),
+    });
+    assert_eq!(options.self_endpoint_picker, expected_picker);
     let controller_cfg = options.controller_config();
     assert_eq!(
         controller_cfg.compiler.gateway_addresses,
         expected_addresses
+    );
+    assert_eq!(
+        controller_cfg.compiler.self_endpoint_picker,
+        expected_picker
     );
     assert_eq!(
         controller_cfg.gateway,

@@ -352,3 +352,102 @@ fn gateway_addresses_parse_deduplicate_and_reject_invalid_values() {
         );
     }
 }
+
+#[test]
+fn endpoint_picker_parses_and_rejects_invalid_values() {
+    let mut cfg = valid_enabled_config();
+    assert_eq!(cfg.parsed_endpoint_picker().unwrap(), None);
+
+    for (raw, expected) in [
+        (
+            "smg-router",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: None,
+                port: None,
+            },
+        ),
+        (
+            "prod/smg-router",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: Some("prod".to_string()),
+                port: None,
+            },
+        ),
+        (
+            "smg-router:8080",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: None,
+                port: Some(8080),
+            },
+        ),
+        (
+            "prod/smg-router:8080",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: Some("prod".to_string()),
+                port: Some(8080),
+            },
+        ),
+        (
+            "1team/a:65535",
+            SelfEndpointPicker {
+                name: "a".to_string(),
+                namespace: Some("1team".to_string()),
+                port: Some(65535),
+            },
+        ),
+    ] {
+        cfg.endpoint_picker = Some(raw.to_string());
+        cfg.validate(30000, Some(9001), None).unwrap();
+        assert_eq!(cfg.parsed_endpoint_picker().unwrap(), Some(expected));
+    }
+
+    // Disabled config skips validation even if endpoint_picker is malformed.
+    let disabled = GatewayApiConfig {
+        enabled: false,
+        endpoint_picker: Some("http://bad".to_string()),
+        ..GatewayApiConfig::default()
+    };
+    disabled.validate(30000, None, None).unwrap();
+
+    let long_label = "a".repeat(64);
+    let long_ns = format!("{long_label}/smg-router");
+    for bad in [
+        "",
+        ":8080",
+        "UPPER",
+        "NS/smg-router",
+        "ns/",
+        "/smg-router",
+        "smg-router:",
+        "ns/smg-router:",
+        "smg-router:0",
+        "smg-router:70000",
+        "smg-router:+8080",
+        "smg-router:abc",
+        "http://x",
+        "a/b/c",
+        "smg-router:8080:9090",
+        "ns:8080/smg-router",
+        "123-svc",
+        "-smg-router",
+        "smg-router-",
+        "ns.dot/smg-router",
+        "smg.router",
+        " smg-router",
+        "smg-router ",
+        long_label.as_str(),
+        long_ns.as_str(),
+    ] {
+        let mut bad_cfg = valid_enabled_config();
+        bad_cfg.endpoint_picker = Some(bad.to_string());
+        let err = bad_cfg.validate(30000, Some(9001), None).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { .. }),
+            "bad endpoint_picker {bad:?} gave {err:?}"
+        );
+    }
+}
