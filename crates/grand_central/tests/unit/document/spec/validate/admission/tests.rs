@@ -640,10 +640,10 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
 /// and its digest, and another number is written back as it was written.
 #[test]
 fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
-    // The admission is on, and its host states no tenant: each limit is the
-    // admission's own.
+    // No binding names the admission: the word's shape is checked in every
+    // build, also in one that runs no limit.
     let stating = |seconds: Value| json!({ "by": "admission", "requests_per_minute": 600, "burst_s": seconds });
-    let limit = |written: Value| holding(json!({ "rate_limits": [written] }));
+    let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
     let none = limit(json!({ "by": "admission", "requests_per_minute": 600 }));
     assert!(none.validate().is_ok());
     let unstated = &none.admissions["held"].rate_limits[0];

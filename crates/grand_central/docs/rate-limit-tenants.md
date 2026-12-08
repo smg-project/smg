@@ -140,6 +140,11 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 
 - Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
 - A full bucket holds `burst_s` seconds of the amount: a minute's where the limit does not write the word.
+- For example, `requests_per_minute: 600` with `burst_s: 10` passes 100 requests at once from a full bucket, and then 10 a second.
+- With several gateways and a `share`, each gateway's bucket is `burst_s` seconds of its own part of the amount.
+- So one minute can take the amount and one full bucket more: twice the amount where the limit writes no `burst_s`.
+- A request that asks more than a full bucket, and no more than a minute's amount, passes where the bucket is full.
+  It is charged whole and keeps that charge where it fails, and the next requests are refused until the refill has paid.
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
 - An `x-smg-routing-tokens` header sets no charge: a limit of tokens reads the body's own size, never that header's ids.
 - A request with no token count is charged one request, and no token the first time a worker is sought for it.
@@ -281,6 +286,9 @@ A gateway there still decides some requests by itself, for example when the cont
 It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
+
+At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
+With no `burst_s` that is four budgets, and a change of leader adds a fifth.
 
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
