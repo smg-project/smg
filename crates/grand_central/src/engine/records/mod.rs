@@ -97,7 +97,7 @@ pub(crate) use self::single::{
     decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
 };
 use super::{
-    demands::{DemandFacts, Demands, UnmetDemand},
+    demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
@@ -982,6 +982,12 @@ pub struct PoolRecords {
     /// ([`FixedFacts::demands`]), and none where no worker of the list
     /// states one: such a list allocates no column.
     demand_facts: Option<Box<[DemandFacts]>>,
+    /// What every worker of the list states at the least for a request's
+    /// hard demands ([`LeastStated`]): one entry a list, folded here from
+    /// the rows and the column above. A demand it meets is met by every
+    /// worker of the list, and no row is judged for it
+    /// ([`Self::all_meet`]).
+    least: LeastStated,
     /// The ids in their own order, each with its worker's position
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
     /// id.
@@ -1205,6 +1211,14 @@ impl PoolRecords {
                 object.downcast_ref::<BasicWorker>()?.runtime_state()
             })
             .collect();
+        // What every worker states at the least: a demand it meets is
+        // judged once for the list.
+        let column = demand_facts.as_deref().unwrap_or_default();
+        let stated = |(place, row): (usize, &Candidate)| {
+            let facts = column.get(place).copied().unwrap_or_default();
+            (row.vision, facts)
+        };
+        let least = LeastStated::of(fixed.iter().enumerate().map(stated));
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
@@ -1212,6 +1226,7 @@ impl PoolRecords {
             fixed,
             ids,
             demand_facts,
+            least,
             places: places.into(),
             carrying,
             engine_rows,
@@ -1551,6 +1566,24 @@ impl PoolRecords {
             Some(places) => places.iter().copied().for_each(&mut judge),
         }
         unmet
+    }
+
+    /// Whether every worker of the list meets `demands`, by the list's own
+    /// entry ([`LeastStated`]): one judgement for the list, and no row
+    /// read. It is what [`Self::meeting`] answers `None` for over every
+    /// place, and so over any places among them. `false` says nothing:
+    /// workers that state different things may each meet the demands, and
+    /// that walk then judges them. The demands are judged as they are
+    /// handed, as the walk judges them. A build with debug assertions
+    /// holds the entry's word to the walk.
+    #[must_use]
+    pub(crate) fn all_meet(&self, demands: Demands) -> bool {
+        let met = demands.met_by(self.least.vision, self.least.facts);
+        debug_assert!(
+            !met || self.meeting(demands, None, &mut Vec::new()).is_none(),
+            "a demand the list's entry meets is met by every worker of the list"
+        );
+        met
     }
 
     /// The places of the list whose worker carries every label selector of
