@@ -642,13 +642,12 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
 /// Why a queue may not state `order`, with the word as it is written:
 /// `None` for an order the queue may state. Every order but `fifo` lets a
 /// ticket pass an earlier one of its band, and only a starved ticket ends
-/// that, so such an order needs the queue's threshold (`ages`). An order
-/// that is listed and that no build has is refused in its own words,
-/// whatever else the queue states.
+/// that, so such an order needs the queue's threshold (`ages`). Every
+/// order that the word lists is built.
 const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
     match order {
         QueueOrder::Fifo => None,
-        QueueOrder::FirstFit | QueueOrder::BestFit if ages => None,
+        QueueOrder::FirstFit | QueueOrder::BestFit | QueueOrder::SmallestFirst if ages => None,
         QueueOrder::FirstFit => Some((
             "first-fit",
             "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
@@ -659,7 +658,7 @@ const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &
         )),
         QueueOrder::SmallestFirst => Some((
             "smallest-first",
-            "a built order: no build has `smallest-first` yet, write `fifo` or `first-fit`",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
         )),
         QueueOrder::TenantFair if ages => None,
         QueueOrder::TenantFair => Some((

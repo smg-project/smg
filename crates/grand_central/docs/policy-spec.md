@@ -482,6 +482,7 @@ No reserve holds such a ticket back: it is tried against each load limit's whole
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
 Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
+Under `smallest-first` the smallest ticket of a band that fits goes first.
 Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
@@ -546,7 +547,7 @@ admissions:                          # at most 16
           timeout_ms:                # required; the longest that a ticket of the queue waits
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
-          order: fifo                # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
+          order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over another queue's band
 ```
 
@@ -599,8 +600,8 @@ A queue states what the scheduler keeps for a range of bands:
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit` or `tenant-fair` in a queue that ages. | `fifo` |
-| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first byte. `true` only over another queue's band. | `false` |
+| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
+| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -695,6 +696,19 @@ A queue states what the scheduler keeps for a range of bands:
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
+- Under `order: smallest-first` the smallest ticket of the band that fits takes the turn, and a tie goes to the earliest.
+  A turn reads the band's 32 smallest tickets, and each one that fits takes its turn.
+  Where one went, the turn reads the 32 smallest that then wait.
+
+- A ticket's size is its tokens left to prefill where a load limit of the admission reads them, and else its prompt's tokens.
+  So a long prompt that a worker holds already goes ahead of a shorter one that no worker holds.
+
+- Under `smallest-first`, where none of the band's 32 smallest tickets fits, its earliest ticket takes its turn if it fits, as under every order.
+  So a ticket outside those 32 can go, as where one load limit reads the tokens left to prefill and another the prompt's tokens.
+
+- Behind a controller's change of leader, a ticket that the new leader files ahead of a waiting one is not ordered by size.
+  While it is the band's earliest, the band goes by arrival.
+
 - Under `order: tenant-fair` a band's tenants take turns in a ring, each with its earliest ticket.
   The next tenant whose earliest ticket fits takes one turn and goes to the ring's back.
   A tenant whose earliest ticket does not fit keeps its place.
@@ -715,13 +729,10 @@ A queue states what the scheduler keeps for a range of bands:
   While such a ticket is the band's earliest, the ring gives no turn.
 
 - No ticket passes one that waited the queue's `starvation_threshold_ms`: past that age the band is `fifo` again.
-  So a queue that says `first-fit`, `best-fit` or `tenant-fair` states a threshold, and the validator refuses one that states none.
+  So a queue that says `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` states a threshold, and the validator refuses one that states none.
 
 - Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
   A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
-
-- `order` lists `smallest-first` too.
-  The validator refuses it by its name until a build has it.
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
   A request that was put out is refused with a retry hint of one second.
@@ -2996,7 +3007,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
-| `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit` or `tenant-fair`. |
+| `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `count-only`. |
 | `tenants` | An entry, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
