@@ -426,10 +426,10 @@ pub(super) fn asked_of_its_admission<'m>(
 /// prefills' column is asked nothing here: `sized` is filled with its load
 /// limits and its road ([`SizedRoad`]), no limit charged it, no part of it
 /// is booked, and the word answered is of no use. Its pick states what its
-/// prefill holds, as a pair's does ([`PairStep::sizes`]), so its prefill's
-/// send counts what that worker leaves. Every other request is asked as
-/// ever, at its whole prompt under such load limits too, and `sized` stands
-/// as it was handed.
+/// prefill holds, as every encode request's does where its prefill profile
+/// reads who holds the prompt, so its prefill's send counts what that worker
+/// leaves. Every other request is asked as ever, at its whole prompt under
+/// such load limits too, and `sized` stands as it was handed.
 ///
 /// One test of the document's word for an encode request (`sizes_encode`)
 /// stands in this ask for the term, behind the tests that leave a request
@@ -680,15 +680,17 @@ pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
 /// request is sized by its prefills' column, as a pair is
 /// ([`pair_inside`](super::super::hold::pair_inside)). Its part is its
 /// pair's, with an item as with none: its estimate on the prefills, and
-/// its whole prompt on the decodes.
+/// its whole prompt on the decodes. Its pick states what its prefill holds,
+/// as every encode request's does where its prefill profile reads who
+/// holds the prompt, so its prefill's send counts what that worker leaves.
 ///
 /// `None` for every other request, which is asked as ever, at its whole
 /// prompt under such load limits too: a request whose own binding is of
 /// another plan than `epd`, which its decision declines, and a request of
-/// a band that its admission does not hold. Such a request's pick states no
-/// holding, so its prefill's send counts whole, where a pair's send counts
-/// what its prefill leaves. An entry that a deciding thread asks does not
-/// call here: a host of frames sizes no request of more lists than one.
+/// a band that its admission does not hold. Nothing sizes that last one,
+/// and its prefill's send counts what that worker leaves all the same, as
+/// such a pair's does. An entry that a deciding thread asks does not call
+/// here: a host of frames sizes no request of more lists than one.
 ///
 /// `pair` are the request's prefills and decodes as its ask reads them
 /// ([`asked_sizing`]). `gated` says that its load limits may read the
@@ -1255,7 +1257,7 @@ fn decided_sizing<'p>(
         |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
                 let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
-                super::super::hold::encode_step(own, load_limits, facts, road, late, now, left)
+                super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },
     );
@@ -1279,7 +1281,7 @@ fn decided_sizing<'p>(
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
         let whole = load_limits.left(facts.prompt_size(), 0);
-        super::super::hold::encode_step(own, load_limits, facts, road, late, now, whole)
+        super::super::hold::sized_step(own, load_limits, facts, road, late, now, whole)
     });
     let booking = match step {
         Step::Answer(decision) => {

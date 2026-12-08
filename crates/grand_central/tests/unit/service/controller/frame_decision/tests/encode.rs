@@ -46,6 +46,7 @@ use crate::{
 
 mod admitted;
 mod canary;
+mod credited;
 mod labelled;
 mod named;
 mod sessions;

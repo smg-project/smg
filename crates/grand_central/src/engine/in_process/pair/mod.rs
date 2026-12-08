@@ -1814,11 +1814,12 @@ pub(super) trait PairStep {
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
 
-    /// Whether the step sizes its request by its prefills' column. An
-    /// encode request's pass states what its prefill holds for such a
-    /// request alone ([`overlap::state`]), so its send counts what its step
-    /// booked for. A pair's pass states it for every pair, and asks nothing
-    /// here. [`NoStep`] sizes none.
+    /// Whether the step sizes its request by its prefills' column. Such a
+    /// request's own profile reads who holds the prompt at the prefill
+    /// phase, so an encode request's pass states what its prefill holds
+    /// for it ([`overlap::state`]) with no test of that profile. For every
+    /// other encode request the pass tests it, as a pair's pass does for
+    /// every pair. A step of [`NoStep`]'s type sizes none.
     #[inline(always)]
     fn sizes(&self) -> bool {
         false
