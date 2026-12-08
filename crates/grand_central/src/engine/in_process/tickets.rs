@@ -1968,7 +1968,13 @@ impl File {
             let Some(order) = held.and_then(|held| held.orders.get_mut(&*model)) else {
                 continue;
             };
-            let says = entries.is_some_and(BandEntries::every_turn);
+            // The word itself, of an entry that ages as every entry that
+            // says it does: a document that says `best-fit` or
+            // `tenant-fair` and not this word reads no order again.
+            let says = entries.is_some_and(|entries| {
+                let by_size = |entry: &BandTerms| entry.queue_order == QueueOrder::SmallestFirst;
+                entries.ageing().any(by_size)
+            });
             if !says && !order.keeps_by_size() {
                 continue;
             }
@@ -2021,12 +2027,18 @@ impl File {
     /// ([`Turned::left`]): no session is told the turn of a ticket that
     /// is gone, and a list that no session takes holds no more than the
     /// file does.
-    fn leave(&mut self, id: u64) -> Option<Ticket> {
+    ///
+    /// It answers the ticket, and whether it waited and left its order
+    /// with no ticket: such an order takes no turn behind it
+    /// ([`Self::left`]).
+    fn leave(&mut self, id: u64) -> Option<(Ticket, bool)> {
         let ticket = self.tickets.remove(&id)?;
+        let mut emptied = false;
         if ticket.stands == Stands::Waiting {
             if let Some(held) = self.held.get_mut(&*ticket.admission) {
                 if let Some(order) = held.orders.get_mut(&*ticket.model) {
                     order.leave(&(Reverse(ticket.band), id), &ticket);
+                    emptied = order.is_empty();
                 }
                 held.waiting = held.waiting.saturating_sub(1);
             }
@@ -2035,7 +2047,7 @@ impl File {
                 turned.left(place);
             }
         }
-        Some(ticket)
+        Some((ticket, emptied))
     }
 
     /// Behind a ticket that left: its `end` is counted, with the instant
@@ -2051,9 +2063,16 @@ impl File {
     /// does ([`Rooms::unheld`]), as the end it was, and a starved turn's
     /// as aged ([`Ticket::counted_as`]). The push's own pass finds the
     /// ticket on file no more.
+    ///
+    /// `emptied` says that the ticket waited and left its order with no
+    /// ticket ([`Self::leave`]). No turn follows then: the room hears that
+    /// none waits, as a turn's last row tells it, on the document in force
+    /// alone ([`Self::wake`]). A turn over an order that holds no ticket
+    /// did that and nothing else, behind two lookups of the order.
     fn left(
         &mut self,
         ticket: &Ticket,
+        emptied: bool,
         (end, until): (TicketEnd, Instant),
         rooms: &impl Rooms,
         now: Instant,
@@ -2068,6 +2087,12 @@ impl File {
         ticket.ended(&room, end, until);
         if matches!(ticket.stands, Stands::Turned(_, Some(on)) if on == room.number()) {
             room.unbook(ticket.part, ticket.pools);
+        }
+        if emptied {
+            if rooms.number() == self.under {
+                room.waits(false);
+            }
+            return;
         }
         let ages = room.entries().ages();
         self.wake(
@@ -2094,8 +2119,8 @@ impl File {
     #[cfg(any(test, feature = "controller"))]
     fn leave_as_given_up(&mut self, gone: Vec<u64>, rooms: &impl Rooms, now: Instant) {
         for id in gone {
-            if let Some(ticket) = self.leave(id) {
-                self.left(&ticket, (TicketEnd::Client, now), rooms, now);
+            if let Some((ticket, emptied)) = self.leave(id) {
+                self.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
             }
         }
     }
@@ -2414,7 +2439,7 @@ impl Tickets {
             }
             // Its own at its turn, or a ticket that is not its own.
             Some((id, plan, ..)) => {
-                if let Some(ticket) = file.leave(id) {
+                if let Some((ticket, emptied)) = file.leave(id) {
                     // A turned ticket is its request's by its model and
                     // pools. The request had its turn: no admission holds
                     // it again, whichever one the document in force names
@@ -2441,7 +2466,7 @@ impl Tickets {
                     } else {
                         TicketEnd::Client
                     };
-                    file.left(&ticket, (end, now), rooms, now);
+                    file.left(&ticket, emptied, (end, now), rooms, now);
                     if own {
                         return Admitted::Passed { booked: None };
                     }
@@ -2453,12 +2478,17 @@ impl Tickets {
             return Admitted::Arrived { booked: None };
         }
         let mut terms = room.terms();
-        let held = file.held.get(asked.admission);
-        let mut full = held.is_some_and(|held| held.waiting >= u32::from(terms.queue_size));
-        let mut first = held
-            .and_then(|held| held.orders.get(asked.model))
-            .and_then(Order::first)
-            .copied();
+        // The admission's record and the model's order, each with the key
+        // it stands under: a ticket filed below bears those two names, and
+        // joins by them with no second lookup of either.
+        let mut on_file = file.held.get_key_value(asked.admission);
+        let mut order_on_file =
+            on_file.and_then(|(_, held)| held.orders.get_key_value(asked.model));
+        let mut full = on_file.is_some_and(|(_, held)| held.waiting >= u32::from(terms.queue_size));
+        let mut first = order_on_file.and_then(|(_, order)| order.first()).copied();
+        // The two names, cloned early on one road alone: the pass of the
+        // starved tickets below takes the file whole.
+        let mut names = None;
         // A band's own words, where the admission's hold keeps an
         // entry: its ticket's longest wait, and its entry's cap, which
         // refuses as the admission's does. The answer says where the
@@ -2471,12 +2501,21 @@ impl Tickets {
             // it under a document whose entries do not age. That pass
             // answers what the arrival reads of the file behind it.
             let of_entry = if entries.ages() && first.is_some() {
+                // A waiting ticket says that both records stand. Their
+                // keys are cloned here and not read again behind the pass:
+                // a second read of either map in this body took both out
+                // of line, and every filing paid for the two calls,
+                // counted with Callgrind.
+                names = on_file
+                    .zip(order_on_file)
+                    .map(|((admission, _), (model, _))| (Arc::clone(admission), Arc::clone(model)));
+                (on_file, order_on_file) = (None, None);
                 let lent = (rooms.number(), terms.queue_size);
                 let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now);
                 (full, first) = (filled, heads);
                 of_entry
             } else {
-                Held::of_entry(held, asked.band, entries)
+                Held::of_entry(on_file.map(|(_, held)| held), asked.band, entries)
             };
             match of_entry {
                 OfEntry::Unnamed => {}
@@ -2522,15 +2561,18 @@ impl Tickets {
             file.issued += 1;
             number(asked.minted_under, file.issued, file.base)
         });
-        let admission = match file.held.get_key_value(asked.admission) {
-            Some((admission, _)) => Arc::clone(admission),
-            None => Arc::from(asked.admission),
-        };
+        let (admission, model) = names.unwrap_or_else(|| {
+            let admission = match on_file {
+                Some((admission, _)) => Arc::clone(admission),
+                None => Arc::from(asked.admission),
+            };
+            let model = match order_on_file {
+                Some((model, _)) => Arc::clone(model),
+                None => Arc::from(asked.model),
+            };
+            (admission, model)
+        });
         let held = file.held.entry(Arc::clone(&admission)).or_default();
-        let model = match held.orders.get_key_value(asked.model) {
-            Some((model, _)) => Arc::clone(model),
-            None => Arc::from(asked.model),
-        };
         held.waiting += 1;
         held.orders
             .entry(Arc::clone(&model))
@@ -2906,8 +2948,8 @@ impl Tickets {
         if rooms.number() < file.under {
             return;
         }
-        if let Some(ticket) = file.leave(id) {
-            file.left(&ticket, (TicketEnd::Client, now), rooms, now);
+        if let Some((ticket, emptied)) = file.leave(id) {
+            file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
         }
     }
 
@@ -2930,8 +2972,8 @@ impl Tickets {
         }
         let own = |ticket: &Ticket| ticket.gateway == by;
         if file.tickets.get(&id).is_some_and(own) {
-            if let Some(ticket) = file.leave(id) {
-                file.left(&ticket, (TicketEnd::Client, now), rooms, now);
+            if let Some((ticket, emptied)) = file.leave(id) {
+                file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
             }
         }
         true
@@ -3028,9 +3070,9 @@ impl Tickets {
         if file.tickets.get(&id)?.stands != Stands::Waiting {
             return None;
         }
-        let ticket = file.leave(id)?;
+        let (ticket, emptied) = file.leave(id)?;
         let end = (TicketEnd::Waited, ticket.waiter.deadline);
-        file.left(&ticket, end, rooms, now);
+        file.left(&ticket, emptied, end, rooms, now);
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
         Some(terms.hint(ticket.waiter.seed))
@@ -3190,12 +3232,12 @@ impl Tickets {
             .map(|(&id, _)| id)
             .collect();
         for id in gone {
-            if let Some(ticket) = file.leave(id) {
+            if let Some((ticket, emptied)) = file.leave(id) {
                 let end = match ticket.stands {
                     Stands::Turned(..) => TicketEnd::Abandoned,
                     Stands::Waiting | Stands::Closed => TicketEnd::Waited,
                 };
-                file.left(&ticket, (end, ticket.waiter.deadline), rooms, now);
+                file.left(&ticket, emptied, (end, ticket.waiter.deadline), rooms, now);
             }
         }
         // A room that a request put out left owed goes to its order first,
