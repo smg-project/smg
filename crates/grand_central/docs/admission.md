@@ -2358,7 +2358,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 
     Built so far: the term on a load limit of the `single` side, with a request's part at its estimate by the controller's own index of cache events.
-    The cases are the controller's own, over frames that hash tokens: no case of the gateway runs the term under a controller yet.
+    The cases are the controller's own, over frames that hash tokens, and one of the gateway's: a generation over gRPC, under `count-only`.
 
     Built too: the match on a `single` binding, by the same index over the controller's own list.
     No frame carries an estimate: the controller takes it where it decides a single request's frame.
