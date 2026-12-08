@@ -6009,8 +6009,11 @@ impl Engine {
     /// that picks in a list's order ([`PICKS_IN_ORDER`]), by its builder's
     /// word ([`Self::made_by_a_catalog`]). No for a position past this
     /// document's profiles. The call that places a request asks it behind
-    /// a pick its route's rule refused, and nowhere else: under such a
-    /// picker the rule is asked on of the list in its order.
+    /// a pick its route's rule refused: under such a picker the rule is
+    /// asked on of the list in its order. A retry's one pick asks it too,
+    /// where the retry states a rule and names a worker it tried: that
+    /// walk leaves no worker out, so such a pick keeps each worker tried
+    /// ahead of it (`in_process::single::alone_retried`).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn picks_in_order(&self, position: u16) -> bool {
@@ -13118,6 +13121,48 @@ impl Engine {
             && self.row_tests[at].is_some_and(|tests| {
                 tests.tests_tried() && tests.health_or(RowTests::held_by_a_pass(Phase::Single))
             })
+    }
+
+    /// Whether a retry of the profile at `position` is one pick of its
+    /// picker over a pool ([`Picker::pick_alone`]), and what that pick
+    /// holds beside a worker's health: `Some(true)` where the profile lists
+    /// the filter of the workers tried ([`RowTests::tests_tried`]), so the
+    /// pick leaves them, and `Some(false)` where it does not list it, and
+    /// so keeps them. The whole pass keeps the same workers either way, and
+    /// the picker picks among them by the rule it picks alone by: the
+    /// crate's own that picks in a list's order names the first of them,
+    /// and one that draws draws among them ([`OwnPicker`]).
+    ///
+    /// `None` where the whole pass alone answers the retry. So it is under
+    /// the crate's own rotation: its retry turns the set of the workers it
+    /// is left, and no turn of its pool ([`Self::turns_at_rest`]). So it is
+    /// under a host's own picker, which is asked for its `pick` at a retry
+    /// as ever: no word a picker says of itself tells that its pick over
+    /// the workers a test keeps is the one its whole decision names. So it
+    /// is under a scorer, under a filter that is no test of a row's health,
+    /// and for every profile of an engine built in code
+    /// ([`Self::made_by_a_catalog`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn retries_alone(&self, position: u16) -> Option<bool> {
+        let at = usize::from(position);
+        let own = self.own_picker(position)?;
+        if own == OwnPicker::Turns || !self.profiles.get(at)?.scorers.is_empty() {
+            return None;
+        }
+        let tests = (*self.row_tests.get(at)?)?;
+        tests
+            .health_or(RowTests::held_by_a_pass(Phase::Single))
+            .then(|| tests.tests_tried())
+    }
+
+    /// Whether a profile of the document answers a retry by one pick
+    /// ([`Self::retries_alone`]). A walk of the profiles: the document in
+    /// force keeps the answer, and no request asks it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn some_retry_alone(&self) -> bool {
+        (0..self.profiles.len())
+            .filter_map(|at| u16::try_from(at).ok())
+            .any(|at| self.retries_alone(at).is_some())
     }
 
     /// Whether every profile of the document answers a retry over a list

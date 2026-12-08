@@ -212,6 +212,18 @@ pub(in crate::engine) struct InForce {
     /// this one's `None`. Read once, here: under any other document a
     /// request made pays one test of this word.
     pub(super) picks_labelled: bool,
+    /// Whether one pick may decide a retry's place for a request the
+    /// engine's own call states
+    /// ([`single::alone_retried`](super::single::alone_retried)): a profile
+    /// of the document answers a retry by one pick of its picker
+    /// ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)),
+    /// and the document takes no word on a lease and keeps no sample
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
+    /// once, here. A single request that is not plain and is held to no
+    /// place pays one test of this word, a retry or not: under any other
+    /// document it is made as before, and under this one a first attempt
+    /// pays the test of its attempt beside.
+    pub(super) picks_retries: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), a binding of it holds its workers to labels
@@ -830,6 +842,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,

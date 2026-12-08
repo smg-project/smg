@@ -693,6 +693,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where it refuses that worker, the call decides again among the workers the rule takes.
    Under the crate's own `passthrough`, which picks in the list's order, the call decides no second time there: the rule is asked on of the list in that order, from the worker behind the pick, and the first eligible worker it takes is the request's place.
    A document that keeps a sample of its decisions or takes a word on a lease, a host's own picker and a call that holds places already keep the second decision.
+   A retry that one pick answers is picked among the workers its rule takes (a retry, below).
 
    A pair and an encode request take the full path, and they are held to their rule's workers the same way where a picker that may decide a side of the pair takes turns.
    The rule is asked of every prefill and then of every decode ahead of the first decision.
@@ -898,7 +899,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
 11. The answer is the decision with its lease.
 
-**A retry** names the workers it tried and takes the full path.
+**A retry** names the workers it tried and takes the full path, but for the two below that a set's turn or one pick answers.
 How its tried workers are widened:
 
 - Where its list holds several workers of one engine, the ranks of a data-parallel engine, the engine over worker lists names every worker of a tried worker's engine as tried before the key's pin is read and the filters run.
@@ -913,6 +914,25 @@ Over a list whose every worker is available, no record is written and no worker 
 The workers it has not tried take their own rotation's turn, read off the list's fixed rows.
 Over any other list of 16 workers or more, every record is written at once and the full path decides.
 The answer is the full path's either way, to its targets and its trace.
+
+The one call for a request (`InProcess::place`) picks one more retry with no request built, on its first ask.
+It does so where no stage, count of sends or session table takes a lease's events and no sample is kept.
+That is a retry that is plain but for its attempt, the workers it tried, its route's rule and a hard demand that every worker of its list meets.
+Its place is one that a pick decides for every request, under the built-in `passthrough`, `random` or `best`.
+The pick is the picker's own rule over the list (step 1's table), held off the workers tried where the profile lists `not-tried`.
+`passthrough` so takes the first eligible worker that the retry did not try, and a draw is uniform over those workers.
+The pick is made among the workers the route's rule takes.
+The rule is asked of each worker the pick lands on that is eligible and that the retry did not try, and of the pick once more.
+It is asked there of four workers at the most, as many as a decision names targets.
+Where it refuses all four, the pick names nobody: the rule is asked of the whole list only behind a decision, as before.
+A rule that refuses the pick at that second call sends the retry on as a first attempt whose pick it refuses.
+Under `passthrough` the rule is then asked on of the workers behind the pick, a walk that leaves no worker out.
+So a retry that states a rule is picked there only where each worker it tried stands ahead of the pick.
+No road then hands a retry a worker it tried while another can be sent to.
+Where the pick names nobody, the retry takes the full path, which hands a tried worker again where no other is left.
+A retry that names a worker it tried, over a list of ranks and under a profile that lists `not-tried`, takes the full path too.
+So does one under a host's own picker or beside a scorer.
+So does one whose demand a worker of its list fails: the full path holds it to the workers that meet the demand.
 
 Every other retry is decided as a first attempt is, by the full path where its draw keeps nobody.
 That is a retry under a document that holds a profile of another kind, and one under 16 workers over a list where a worker is not available.
