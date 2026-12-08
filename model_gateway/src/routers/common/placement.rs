@@ -2248,8 +2248,8 @@ pub(crate) fn turn(hold: RequestHold, policies: &impl Borrow<PolicyRegistry>) ->
 /// Under a controller's address a gateway keeps fewer held requests at one
 /// time than its bound on requests in flight
 /// ([`PolicyRegistry::wait_place`]). A held request keeps its place in
-/// flight, and a pushed spec's `queue_size` is the whole fleet's, which no
-/// check holds under this gateway's bound. A request takes one place, at
+/// flight, and a pushed spec's cap is the whole fleet's, which no check
+/// holds under this gateway's bound. A request takes one place, at
 /// its first wait, on a controller's ticket or on one of the gateway's
 /// own. Its wait keeps the box and answers it inside the next hold, so
 /// the place stands across the ask again, and a later wait reads the room
