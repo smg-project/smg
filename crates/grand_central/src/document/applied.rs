@@ -902,7 +902,7 @@ impl AppliedSpec {
     /// that hands the engine less than a body as the prompt states that
     /// size apart (`Stated::sized`) for every request while this
     /// generation stands, and reads a body that it would send on unread.
-    /// An admission no binding names counts too.
+    /// An admission that no binding names is off, and does not count.
     ///
     /// A host that counts no limit holds no such generation: its
     /// validator refuses an admission that is on and states a limit.
