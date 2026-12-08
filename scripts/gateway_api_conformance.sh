@@ -258,10 +258,6 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
     CREATE_GATEWAY_CLASS=false
     GATEWAY_INDEX=$((GATEWAY_INDEX + 1))
   done
-  if [ "${GATEWAY_INDEX}" = "0" ]; then
-    echo "error: GATEWAY_NAMES is empty" >&2
-    exit 1
-  fi
 
   echo "==> Waiting for GatewayClass '${GATEWAY_CLASS_NAME}' to be Accepted"
   if ! kubectl wait --for=condition=Accepted "gatewayclass/${GATEWAY_CLASS_NAME}" --timeout=60s; then

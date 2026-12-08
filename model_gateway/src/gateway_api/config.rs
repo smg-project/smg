@@ -31,7 +31,7 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_SUBDOMAIN_LEN: usize = 253;
 
 /// Gateway API v1 address type reported in `Gateway.status.addresses`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GatewayAddressType {
     IpAddress,
     Hostname,
@@ -48,7 +48,7 @@ impl GatewayAddressType {
 }
 
 /// Validated address published in `Gateway.status.addresses`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GatewayAddress {
     pub kind: GatewayAddressType,
     pub value: String,
