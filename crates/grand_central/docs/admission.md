@@ -1424,7 +1424,7 @@ Log lines come at an edge, and none at a request:
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
 | Held requests fill a gateway. | Each takes a connection, memory and a permit. A gateway keeps them under its concurrency bound: its start checks the caps' sum, and under a controller it counts them. |
 | A queue states no `priority`. | It holds every band, band 0 and each unmarked request too. A queue that writes `{ max: -1 }` holds the sheddable bands alone. |
-| Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
+| Work that nobody marked floods the pool. | Not answered by a queue of the bands under 0: a request with no band is in band 0. A queue whose range takes band 0 holds it. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
