@@ -568,6 +568,8 @@ The `client` feature turns on `follower` and `controller` together.
 - A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
   It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
 
+- A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
+
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
   Each side's dispatch and end are reported on the session.

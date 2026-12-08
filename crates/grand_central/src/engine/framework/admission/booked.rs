@@ -128,12 +128,13 @@ pub(crate) struct BandEntries {
     /// The part of a load limit's ceiling that a band of each level may
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
-    /// What the entries' orders (a queue's `order`) ask of a turn, two bits:
-    /// [`Self::CHOOSES`] where an entry says an order other than `fifo`,
-    /// and [`Self::EVERY_TURN`] where such an order gives every turn of
-    /// its bands ([`BandTerms::every_turn`]). One byte: a filing reads it
-    /// whole ([`Self::chooses`]), and a turn by one compare
-    /// ([`Self::walks`]).
+    /// What the entries' orders (a queue's `order`) ask of a turn and of
+    /// a filing, three bits: [`Self::CHOOSES`] where an entry says an
+    /// order other than `fifo`, [`Self::EVERY_TURN`] where such an order
+    /// gives every turn of its bands ([`BandTerms::every_turn`]), and
+    /// [`Self::BY_TENANT`] where one files its tickets by tenant. One
+    /// byte: a filing reads it whole ([`Self::chooses`]), and a turn by
+    /// one compare ([`Self::walks`]).
     chosen: u8,
 }
 
@@ -157,6 +158,12 @@ impl BandEntries {
 
     /// The bit of an entry whose order gives every turn of its bands.
     const EVERY_TURN: u8 = 2;
+
+    /// The bit of an entry whose order files a ticket by its request's
+    /// tenant: `tenant-fair`. Such an order gives every turn too. The
+    /// byte's top bit: a filing that read the byte for an order other
+    /// than `fifo` reads this word off the same test.
+    const BY_TENANT: u8 = 0x80;
 
     /// No entry: every band reads the hold's own words.
     pub(crate) const NONE: Self = Self {
@@ -189,6 +196,9 @@ impl BandEntries {
             }
             if BandTerms::every_turn(entry.queue_order) {
                 entries.chosen |= Self::EVERY_TURN;
+            }
+            if entry.queue_order == QueueOrder::TenantFair {
+                entries.chosen |= Self::BY_TENANT;
             }
         }
         // The entries that age, the lowest band's first: the order a pass
@@ -318,6 +328,15 @@ impl BandEntries {
     /// its earliest ticket's own turn.
     pub(crate) const fn every_turn(&self) -> bool {
         self.chosen & Self::EVERY_TURN != 0
+    }
+
+    /// Whether an entry's order files a ticket by its request's tenant
+    /// (a queue's `order: tenant-fair`): the filing of a ticket under such
+    /// entries has it join its tenant's line, and their document reads
+    /// each request's tenant. A band reads its own entry's order
+    /// ([`Self::order_of`]).
+    pub(crate) const fn by_tenant(&self) -> bool {
+        self.chosen & Self::BY_TENANT != 0
     }
 
     /// The order of the tickets of `band` (its queue's `order`), with the age

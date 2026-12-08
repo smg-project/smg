@@ -2789,6 +2789,15 @@ impl Engine {
         admitted.is_some_and(|admitted| admitted.limits_by_tenant())
     }
 
+    /// Whether an admission that is on orders a queue's tickets by tenant
+    /// (`order: tenant-fair`): the order files a ticket by its request's
+    /// tenant ([`BandEntries::by_tenant`]), so the document reads one
+    /// ([`Self::asks_of_callers`]).
+    pub(crate) fn orders_by_tenant(&self) -> bool {
+        let mut admissions = self.admitted.iter().flat_map(|on| &on.admissions);
+        admissions.any(|of| of.hold.entries.by_tenant())
+    }
+
     /// The admission that the bindings of `model` at `phase` name, where
     /// it is on and states a load limit, and whether every binding a request
     /// of the model can take there names it. A document's check holds

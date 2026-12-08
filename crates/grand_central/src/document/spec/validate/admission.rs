@@ -78,6 +78,10 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 /// limit by tenant would count nobody there.
 const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
 
+/// What this build lacks under a host that states no request's tenant: an
+/// order by tenant would find every ticket in the one line there.
+const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
+
 /// What an admission with a load limit is held to: it states a scheduler.
 const NO_SCHEDULER: &str =
     "a scheduler with one queue or more: an admission with a load limit states one";
@@ -283,6 +287,14 @@ pub(super) fn check_admissions(
         if let Some(index) = admission.rate_limits.iter().position(unstated) {
             let path = format!("{}.rate_limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
+        }
+        // The same rule for a queue's order by tenant: the first queue of
+        // the list that says it.
+        let fair = |queue: &AdmissionQueue| queue.order == Some(QueueOrder::TenantFair);
+        let mut queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+        if let Some(index) = queues.position(fair).filter(|_| !host.states_tenants) {
+            let path = format!("{}.scheduler.queues[{index}].order", at.0);
+            deferred.note(path, TENANT_FAIR_WITH_NO_TENANT);
         }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
@@ -628,9 +640,10 @@ const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &
             "smallest-first",
             "a built order: no build has `smallest-first` yet, write `fifo` or `first-fit`",
         )),
+        QueueOrder::TenantFair if ages => None,
         QueueOrder::TenantFair => Some((
             "tenant-fair",
-            "a built order: no build has `tenant-fair` yet, write `fifo` or `first-fit`",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
         )),
     }
 }
