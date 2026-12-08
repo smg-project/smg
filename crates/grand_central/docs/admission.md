@@ -396,7 +396,7 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
 
 - **The sums.**
   A load limit's *use* is `used` summed over the pool's workers.
-  Its *ceiling* is `(1 - headroom) * capacity`, summed the same way.
+  Its *ceiling* is `(1 - headroom) * capacity_per_worker`, summed the same way.
 
 - **A signal in a load limit.**
   A `signal.<name>` term reads each worker's value, which lands with its report.
