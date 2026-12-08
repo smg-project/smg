@@ -30,7 +30,7 @@ A spec has twelve top-level keys, in four groups.
 
 A request takes the first binding that matches it.
 That binding names the profiles that pick the request's workers.
-It may also name one admission, which holds the rate limits, the load limits and the queues.
+It may also name one admission, which holds the rate limits, the load limits and the scheduler.
 
 The sections below follow the order of the file.
 
@@ -267,7 +267,7 @@ admissions:                        # at most 16
           timeout_ms:              # required; the longest that a request of the queue's bands waits
           reserved_share: 0        # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms: # the age at which a waiting request is tried first; unset = no ageing
-          order: fifo              # fifo | first-fit | best-fit; each but fifo needs starvation_threshold_ms
+          order: fifo              # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
 ```
 
 The scheduler's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
@@ -282,7 +282,7 @@ The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `
 
 The value name `sent.uncached_tokens` belongs to a load limit alone.
 A load limit of the `single` side takes it in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` side takes it in a host's own process, where `pd-pair` bindings alone name its admission.
+A load limit of the `prefill` or `decode` side takes it in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
 ## 8. `tenants`
