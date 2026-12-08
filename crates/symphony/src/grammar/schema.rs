@@ -479,7 +479,7 @@ const ONE_SCHEMA: [&str; 11] = [
 ];
 /// The keywords whose value maps names to schemas (`dependencies` to a schema or a list of
 /// names, which passes as it is).
-const NAMED_SCHEMAS: [&str; 6] = [
+pub(super) const NAMED_SCHEMAS: [&str; 6] = [
     "properties",
     "patternProperties",
     "dependentSchemas",

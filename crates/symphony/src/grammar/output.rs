@@ -1112,7 +1112,10 @@ impl OutputSpelling {
                     b.leaf(Grammar::ConstString(value.to_string()))
                 }
                 Source::Schema(schema) => match schema.get("pattern").and_then(Value::as_str) {
-                    Some(pattern) if values::compiles(pattern) => {
+                    // An empty JSON Schema pattern constrains nothing, while xgrammar's
+                    // structural-tag `regex` leaf rejects an empty string; omit it here without
+                    // marking the pattern unenforced.
+                    Some(pattern) if !pattern.is_empty() && values::compiles(pattern) => {
                         b.leaf(Grammar::Regex(pattern.to_string()))
                     }
                     _ => text(),

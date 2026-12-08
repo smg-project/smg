@@ -1036,3 +1036,88 @@ fn values_past_the_size_bound_are_not_measured() {
         "values measured: {measured}, of 1,000 values"
     );
 }
+
+#[test]
+fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
+    let format = table(true);
+    let start = format!("user{OPENER}");
+    let run = |schema: Value, strict: bool| {
+        let mut t = tool("f", schema);
+        t.function.strict = Some(strict);
+        let tools = [t];
+        format.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start))
+    };
+
+    // Empty patterns constrain nothing: strict tools are not refused, and top-level string
+    // parameters omit the empty `regex` leaf (falling back to `any_text`).
+    for schema in [
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "const": "ok", "pattern": ""}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "enum": ["a", "b"], "pattern": ""}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]}}, "required": ["o"]}),
+    ] {
+        let grammar = run(schema.clone(), true)
+            .unwrap_or_else(|why| panic!("strict empty pattern refused for {schema}: {why}"))
+            .expect("grammar");
+        let text = grammar.payload_text();
+        assert!(
+            !text.contains(r#""type":"regex","pattern":"""#),
+            "empty regex leaf emitted for {schema}: {text}"
+        );
+        assert!(
+            !text.contains(r#""pattern":"""#),
+            "empty pattern kept in emitted JSON schema for {schema}: {text}"
+        );
+    }
+
+    // Grouped anchored alternatives at whole-string boundaries remain enforceable on strict tools
+    // and emit a `regex` leaf carrying the exact pattern under test.
+    for pattern in [r"(?:^red$|^blue$)", r"(^\d{5}$)|(^\d{5}-\d{4}$)"] {
+        let schema = json!({"type": "object", "properties": {"v": {"type": "string", "pattern": pattern}}, "required": ["v"]});
+        let grammar = run(schema, true)
+            .unwrap_or_else(|why| panic!("strict grouped anchor refused for {pattern:?}: {why}"))
+            .expect("grammar");
+        let text = grammar.payload_text();
+        let expected_leaf = format!(
+            r#"{{"type":"regex","pattern":{}}}"#,
+            serde_json::to_string(pattern).unwrap()
+        );
+        assert!(
+            text.contains(&expected_leaf),
+            "expected regex leaf {expected_leaf} for {pattern:?}: {text}"
+        );
+    }
+
+    // Properties named `default`, `const`, `enum`, or `examples`, referenced `$defs.default`
+    // entries, `enum`/`const` with an uncompilable sibling `pattern`, interior/quantified anchors,
+    // greedy `\x`, numeric/octal/NUL/non-ECMA escapes, and non-ASCII escapes must be refused on
+    // strict tools while non-strict still builds a grammar.
+    for schema in [
+        json!({"type": "object", "properties": {"default": {"type": "string", "pattern": "^[a\nb]+$"}}, "required": ["default"]}),
+        json!({"type": "object", "properties": {"const": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["const"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"default": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["default"]}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"type": "string", "const": "blue", "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"$ref": "#/$defs/Color"}}, "required": ["color"], "$defs": {"Color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?<name>root$|user)[0-9]*$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:^a)+"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:a$|b)c"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?<id>\x41B)$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[\123]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"[a-\Ş]"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\e$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"a\0b"}}, "required": ["v"]}),
+    ] {
+        let err = run(schema.clone(), true).unwrap_err();
+        assert!(
+            err.contains("a pattern xgrammar"),
+            "unexpected strict refusal for {schema}: {err}"
+        );
+        assert!(
+            run(schema.clone(), false).unwrap().is_some(),
+            "expected non-strict grammar for {schema}"
+        );
+    }
+}
