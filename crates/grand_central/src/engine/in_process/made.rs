@@ -42,6 +42,7 @@ use crate::{
         prefix_hash::HeadRule,
     },
     store::GatewayId,
+    tracking::KeyRead,
 };
 
 /// One request as the engine makes it of what its caller stated: the one
@@ -172,6 +173,13 @@ pub(super) struct Made<'r, 'a> {
     /// False for every other request, and under a document whose making
     /// leaves no list out.
     pub(super) side_trees: bool,
+    /// The kind of source the last making derived the routing value from,
+    /// in the clear or not: none where it derived none. None too under a
+    /// document no sessions rule of which can override a picker
+    /// ([`Engine::a_rule_overrides`](crate::engine::Engine::a_rule_overrides)):
+    /// no placement under it states a word. The walk that makes the
+    /// request's placement reads it there (`place::states_key_read`).
+    pub(super) key_from: Cell<KeyRead>,
     /// The number a pair's request names its decode by, where the decision
     /// counts it behind the prefill it picks ([`Call::named_decode`]): the
     /// request made states it ([`Constraints::target_worker`]). `None` for
@@ -305,6 +313,7 @@ impl<'r, 'a> Made<'r, 'a> {
             held_first: 0,
             sized: false,
             side_trees: false,
+            key_from: Cell::new(KeyRead::NONE),
             named_decode: None,
         }
     }
