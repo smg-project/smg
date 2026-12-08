@@ -306,7 +306,7 @@
 use std::{
     sync::{
         atomic::{
-            AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, Weak,
@@ -648,6 +648,13 @@ impl LoadLimitRule {
         (capacity > 0.0).then_some((used, self.bound * capacity, sends))
     }
 
+    /// Whether the load limit counts a worker by its report alone
+    /// ([`Self::part`]): its sum names a field of a load report or a
+    /// signal, or its capacity is a signal's.
+    fn reads_report(&self) -> bool {
+        self.loads || !self.signals.is_empty() || self.capacity.is_some()
+    }
+
     /// What `part` adds to the load limit's use.
     fn asked(&self, part: Part) -> f64 {
         self.terms.sent_requests + f64::from(part.tokens) * self.terms.sent_tokens
@@ -954,6 +961,11 @@ pub(crate) struct LoadLimits {
     /// it ([`LoadLimits::number`]).
     number: u64,
     counts: Arc<Counts>,
+    /// Whether the host of these load limits hears no load report: it asks
+    /// a controller, which alone hears them ([`Admitted::hear_no_report`]).
+    /// A load limit that reads a report counts nothing there
+    /// ([`Self::counts_nothing`]).
+    hears_no_report: AtomicBool,
 }
 
 impl LoadLimits {
@@ -1000,6 +1012,7 @@ impl LoadLimits {
             name: name.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
+            hears_no_report: AtomicBool::new(false),
         }
     }
 
@@ -1073,15 +1086,27 @@ impl LoadLimits {
     }
 
     /// Whether a load limit of these counts a worker by its report alone
-    /// ([`LoadLimitRule::part`]): its sum names a field of a load report
-    /// or a signal, or its capacity is a signal's. A host that hears no
-    /// load report counts no worker on such a load limit, which stands
-    /// crossed there for as long as its spec stands.
+    /// ([`LoadLimitRule::reads_report`]). A host that hears no load report
+    /// counts no worker on such a load limit, which stands crossed there
+    /// for as long as its spec stands.
     pub(crate) fn reads_reports(&self) -> bool {
-        let reports = |rule: &LoadLimitRule| {
-            rule.loads || !rule.signals.is_empty() || rule.capacity.is_some()
-        };
-        self.rules.iter().any(reports)
+        self.rules.iter().any(LoadLimitRule::reads_report)
+    }
+
+    /// Whether the host of these load limits hears no load report
+    /// ([`Admitted::hear_no_report`]): it asks a controller. A request
+    /// that states no ticket is then held under no load limit that reads a
+    /// report, whichever call brings it (`hold::step`).
+    pub(crate) fn hears_no_report(&self) -> bool {
+        self.hears_no_report.load(Relaxed)
+    }
+
+    /// Whether `rule` counts nothing in this host: it reads a report, and
+    /// the host hears none. Such a load limit is told nowhere. No turn of
+    /// it is said ([`Self::edges`]), and no series shows it
+    /// ([`Admitted::uses_told`]).
+    fn counts_nothing(&self, rule: &LoadLimitRule) -> bool {
+        rule.reads_report() && self.hears_no_report()
     }
 
     /// Counts `judged` for a request of the band `priority`: the answer
@@ -1627,6 +1652,10 @@ pub(crate) struct Admitted {
     /// Whether an admission keeps a booking ([`Hold::keeps`]): said once,
     /// where the admission is turned on ([`Self::holds`]).
     keeps: bool,
+    /// Whether the engine's host hears no load report: it asks a controller
+    /// ([`Self::hear_no_report`]). The load limits made behind the word
+    /// bear it from their making ([`Self::load_limits`]).
+    hears_no_report: AtomicBool,
 }
 
 impl Admitted {
@@ -1649,6 +1678,7 @@ impl Admitted {
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
             keeps: false,
+            hears_no_report: AtomicBool::new(false),
         }
     }
 
@@ -2021,6 +2051,21 @@ impl Admitted {
         }
     }
 
+    /// The engine's host hears no load report: it asks a controller, and a
+    /// controller alone hears them. A load limit that reads a report then
+    /// counts no worker for as long as its spec stands, so it counts
+    /// nothing here. No series shows it ([`Self::uses_told`]), no turn of
+    /// it is said ([`LoadLimits::edges`]), and it holds no request that
+    /// states no ticket (`hold::step`). The load limits made so far are
+    /// told, and those made later bear the word ([`Self::load_limits`]). A
+    /// second call changes nothing.
+    pub(crate) fn hear_no_report(&self) {
+        self.hears_no_report.store(true, Relaxed);
+        for known in &self.kept.lock().known {
+            known.load_limits.hears_no_report.store(true, Relaxed);
+        }
+    }
+
     /// The load limits of `admission` for `model`, made at the model's first
     /// ask: an admission keeps its load limits' sums for each model.
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
@@ -2033,6 +2078,12 @@ impl Admitted {
         let counts = of.counts.load_full();
         let load_limits = LoadLimits::new(&of.name, of.bands, &of.rules, of.hold, &counts);
         let load_limits = Arc::new(load_limits);
+        // Under a host that hears no load report they bear the word from
+        // their making: their first restate says no turn of a load limit
+        // that reads one.
+        if self.hears_no_report.load(Relaxed) {
+            load_limits.hears_no_report.store(true, Relaxed);
+        }
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -2575,7 +2626,8 @@ impl Admitted {
     }
 
     /// Tells `each` every load limit of each model that was asked: its use, its
-    /// ceiling and the workers it counts.
+    /// ceiling and the workers it counts. A load limit that counts nothing
+    /// in this host is told to nobody ([`LoadLimits::counts_nothing`]).
     pub(crate) fn uses(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         self.uses_told(|load_limit, _| each(load_limit));
     }
@@ -2592,6 +2644,11 @@ impl Admitted {
             };
             let load_limits = &known.load_limits;
             for (load_limit, (rule, sums)) in load_limits.limits().enumerate() {
+                // A load limit that counts nothing in this host is told to
+                // nobody: the next one keeps its own place's number.
+                if load_limits.counts_nothing(rule) {
+                    continue;
+                }
                 let (used, ceiling) = load_limits.used(rule, sums);
                 let workers = sums.workers.load(Relaxed);
                 let idle = workers == 0

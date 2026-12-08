@@ -490,7 +490,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | What | What happens, and what to do |
 |---|---|
 | The load reports stop. | A load limit that reads a `load.` name has no room: under `enforce` each request that may wait is held. Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
-| A gateway under a controller shows a load limit with no worker. | It hears no load report, so its own metrics endpoint can show `smg_policy_admission_load_limit_workers` 0 and `smg_policy_admission_load_limit_use_ratio` 1, with one warning in its log. Alert on the controller's series. |
+| A gateway under a controller shows no gauge of a load limit. | It hears no load report, so a load limit that reads one counts nothing there: its page shows no gauge, its log no warning. Alert on the controller's series. |
 | Requests end sooner than reports come. | A load limit counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
 | A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts requests that ended since its report, beside `sent.requests` for those in flight: about twice the requests in service, more as load falls. Find the ceiling under `count-only`. |
 | A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands in `priority` are checked: every other request is sent and counted. |

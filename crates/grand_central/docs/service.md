@@ -677,6 +677,9 @@ The `client` feature turns on `follower` and `controller` together.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
 
+- A load limit of that engine that reads a load report holds the count on no ticket.
+  No load report reaches that gateway.
+
 - On the gRPC routes a request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
 

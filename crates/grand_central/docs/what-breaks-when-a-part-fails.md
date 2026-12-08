@@ -78,7 +78,7 @@ This table says what each section of this page means for such a gateway:
 - A restarted controller remembers none of the workers it had before the restart.
 - A controller built with *discovery* looks for its workers by itself, for example through Kubernetes or a file, and registers each of them again.
 - It registers a worker once it has dialed it, so one that is still starting returns later: [What a pass writes](service.md#what-a-pass-writes) has the waits.
-- A worker whose engine answers none of the calls that describe it returns once one answers, and never where none does.
+- A worker whose engine gives nothing of itself while a describing call fails or hangs returns once one answers, and never where none does.
 - A worker can also be registered by a call to the controller, `RegisterWorker`.
 - A worker registered by that call is gone until a caller registers it again: [Give the controller its workers](run-as-a-service.md#2-give-the-controller-its-workers) has the call.
 - Each gateway keeps the worker list it had, and decides its requests by itself while it has no link to the controller.
@@ -301,6 +301,7 @@ A refusal says which stage or check removed the last worker.
 - A load limit leaves out each worker with no fresh report.
 - Where no worker is left, the admission's low-priority requests wait, up to their longest wait.
 - `smg_policy_admission_load_limit_workers` then reads 0 for that load limit.
+- A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
 - The age limit does not reach the overload check: its verdicts can still rest on older reports.
 
 Without `view.max_report_age_ms`, a report counts at any age.

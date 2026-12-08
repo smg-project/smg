@@ -9,6 +9,11 @@
 //! ([`LoadLimits::say`]): at a load report, at a change of a pool's lists and
 //! at the upkeep's pass.
 //!
+//! A load limit that counts nothing in its host has no turn to say: one
+//! that reads a report, under a host that hears none
+//! ([`LoadLimits::counts_nothing`]). A host that asks a controller is such
+//! a host, and no line is written of that load limit there.
+//!
 //! Under entries of `bands` that reserve a share, a load limit crosses and
 //! clears for the bands under a reserve by their own ceiling. Each such turn
 //! has a line of its own, in its own words: it states that ceiling, and the
@@ -100,6 +105,11 @@ impl LoadLimits {
         let entries = &self.hold.entries;
         let load_limits = self.rules.iter().zip(&self.sums).zip(said).enumerate();
         for (load_limit, ((rule, sums), said)) in load_limits {
+            // A load limit that counts nothing in this host has no turn to
+            // tell: `said` keeps what stood.
+            if self.counts_nothing(rule) {
+                continue;
+            }
             let stale = sums.workers.load(Relaxed) == 0;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
             if (stale, idle) != (said.stale, said.idle) {

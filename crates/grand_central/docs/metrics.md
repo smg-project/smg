@@ -443,6 +443,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A load limit that counts no worker reads 1.
   An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
 
+- A gateway under a controller writes no row of either gauge for a load limit that reads a load report.
+  It hears none, so that load limit counts nothing there: read it on the controller's page.
+
+- That gateway's own engine counts no answer of a request that it decides under an admission with such a load limit.
+  The request takes no ticket there, so neither `held` nor `would-hold` grows by it.
+
 - The ratio can read over 1.
   Under `count-only` every request is placed, and under `enforce` the bands that the admission does not hold are counted and not judged.
   A report's figure also counts work that ended since.
@@ -565,6 +571,7 @@ The engine also writes a log line where a load limit turns, and none at a reques
 It warns where a load limit counts no worker, and says where it counts one again.
 Such a load limit stands crossed from the warning until its clearing is said.
 It says where a load limit crosses and where it clears, with the use and the ceiling.
+A gateway under a controller writes none of these lines for a load limit that reads a load report.
 
 It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
