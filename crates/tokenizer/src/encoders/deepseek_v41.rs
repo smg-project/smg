@@ -409,25 +409,37 @@ fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
 /// mid-conversation system message counts as a user turn here. Returns
 /// `None` where Python returns -1.
 fn find_last_turn_index(messages: &[Value]) -> Option<usize> {
-    for index in (0..messages.len()).rev() {
-        let role = messages[index].get("role").and_then(|v| v.as_str());
+    (0..messages.len()).rev().find(|&index| {
+        let message = &messages[index];
+        let role = message.get("role").and_then(|v| v.as_str());
         let counts = matches!(role, Some("user") | Some("developer"))
             || (role == Some("system") && index > 0);
-        if counts {
-            return Some(index);
-        }
-    }
-    None
+        counts && !holds_tool_results_alone(message)
+    })
+}
+
+fn holds_tool_results_alone(message: &Value) -> bool {
+    message
+        .get("content_blocks")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            !blocks.is_empty()
+                && !blocks
+                    .iter()
+                    .any(|block| matches!(text(block, "type"), "text" | "image" | "image_url"))
+        })
 }
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
 /// reference's order, then the transition to the next turn.
+#[expect(clippy::too_many_arguments)]
 fn render_message<'m>(
     index: usize,
     messages: &'m [Value],
     carried_tools: Option<&Option<Vec<&'m Value>>>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
+    last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
 ) -> Result<String, DsEncodingError> {
@@ -435,7 +447,6 @@ fn render_message<'m>(
     if let Some(tools) = carried_tools {
         turn.tools.clone_from(tools);
     }
-    let last_user_idx = find_last_turn_index(messages);
     let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
         "system" => render_system(&turn, &mut prompt),
@@ -773,6 +784,7 @@ pub(crate) fn render_messages(
         .as_deref()
         .map(tools_from_openai_format)
         .filter(|tools| !tools.is_empty());
+    let last_user_idx = find_last_turn_index(&full_messages);
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(
             idx,
@@ -780,6 +792,7 @@ pub(crate) fn render_messages(
             (carrier == Some(idx)).then_some(&carried_tools),
             thinking_mode,
             effective_drop_thinking,
+            last_user_idx,
             params.reasoning_effort,
             params.effort_table,
         )?);
@@ -1027,6 +1040,66 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_in_progress_keeps_its_reasoning_across_tool_results() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"},
+        });
+        let tool_round = vec![
+            user("q1"),
+            json!({"role": "assistant", "reasoning_content": "r1", "content": "a1"}),
+            user("q2"),
+            json!({"role": "assistant", "reasoning_content": "r2", "tool_calls": [call]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "value"}),
+        ];
+        let out = encode_messages(&tool_round, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert!(out.contains("<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜>"));
+        assert!(!out.contains("r1"), "{out}");
+        assert!(
+            out.contains("<｜User｜>q2<｜Assistant｜><think>r2</think>"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("<｜User｜><tool_result>value</tool_result><｜Assistant｜><think>"),
+            "{out}"
+        );
+
+        let mut next_turn = tool_round;
+        next_turn.push(user("q3"));
+        let out = encode_messages(&next_turn, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert!(!out.contains("r2"), "{out}");
+        assert!(out.contains("<｜User｜>q2<｜Assistant｜></think>"), "{out}");
+        assert!(
+            out.ends_with("<tool_result>value</tool_result>\n\nq3<｜Assistant｜><think>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_message_of_tool_results_alone_is_not_the_last_turn() {
+        let result = json!({"type": "tool_result", "tool_use_id": "c1", "content": "value"});
+        let results_alone = json!({"role": "user", "content_blocks": [result]});
+        let ending_in =
+            |last: Value| vec![user("q"), json!({"role": "assistant", "content": ""}), last];
+        assert_eq!(
+            find_last_turn_index(&ending_in(results_alone.clone())),
+            Some(0)
+        );
+        for block in [
+            json!({"type": "text", "text": "and now?"}),
+            json!({"type": "image", "url": "a.png"}),
+            json!({"type": "image_url", "image_url": {"url": "a.png"}}),
+        ] {
+            let with_a_request = json!({"role": "user", "content_blocks": [result, block]});
+            assert_eq!(find_last_turn_index(&ending_in(with_a_request)), Some(2));
+        }
+        let no_blocks = json!({"role": "user", "content": "q2", "content_blocks": []});
+        assert_eq!(find_last_turn_index(&ending_in(no_blocks)), Some(2));
+        assert_eq!(find_last_turn_index(&[results_alone]), None);
+    }
+
+    #[test]
     fn mid_conversation_system_counts_as_user_for_the_header() {
         let msgs = [
             user("q1"),
@@ -1215,6 +1288,7 @@ mod tests {
             None,
             ThinkingMode::Chat,
             true,
+            find_last_turn_index(&msgs),
             None,
             EffortTable::Rescaled,
         )
@@ -1240,7 +1314,7 @@ mod tests {
 
         let doc: Value = serde_json::from_str(FIXTURES).unwrap();
         let cases = doc["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 32, "fixture case count");
+        assert_eq!(cases.len(), 36, "fixture case count");
         let recorded_low = |tiers: &Value| tiers["low"].as_u64().unwrap();
         let table_of = |tiers: &Value| match recorded_low(tiers) {
             25 => EffortTable::Original,
