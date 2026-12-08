@@ -72,7 +72,10 @@
 //! limit a single request fills: a request that takes a ticket and gives it
 //! up, and a ticket's turn taken up. `--admission enforced-stopped` times
 //! an order that is woken while that load limit is full, and stops at its
-//! first ticket. One caller asks the one call (`--entry
+//! first ticket. `--admission enforced-reach` times an order that is woken
+//! while that load limit is full over 32 tickets that stand to the run's
+//! end, a full reach, under the order the run names (`--order`). One
+//! caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list a queue of its own for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words

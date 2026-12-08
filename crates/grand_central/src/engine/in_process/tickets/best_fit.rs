@@ -20,7 +20,7 @@ use std::cmp::Reverse;
 use rustc_hash::FxHashMap;
 
 use super::{
-    order::{Asks, Chooses, Key, Look, Order, REACH},
+    order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
     Part, Room, Ticket,
 };
 
@@ -68,6 +68,9 @@ pub(super) struct BestFit {
     given: usize,
     /// How many bookings lost their room.
     gone: usize,
+    /// Which tickets are starved at the pass's instant ([`Starved`]):
+    /// taken at the pass's first fill, the first to hear its asks.
+    starved: Option<Starved>,
 }
 
 impl BestFit {
@@ -78,9 +81,10 @@ impl BestFit {
     /// Nobody passes a starved ticket: the reach ends at the first ticket
     /// that waited its entry's `starvation_threshold_ms`, as the walk of
     /// `first-fit` does. Each ticket is asked its age as it is read, one
-    /// compare a ticket. The band's first ticket may be the younger one:
-    /// a new leader files an older leader's ticket ahead of its own, with
-    /// its age counted from that filing.
+    /// compare of its issue time with one time of the pass. The band's
+    /// first ticket may be the younger one: a new leader files an older
+    /// leader's ticket ahead of its own, with its age counted from that
+    /// filing.
     ///
     /// The pass's band is the order's first ([`super::File::chosen`]), so
     /// its tickets stand at the order's head. A pass's first fill reads
@@ -88,15 +92,12 @@ impl BestFit {
     /// for its place once, behind the last ticket read. Either walk ends
     /// at the first ticket of another band: the key says its band.
     #[inline(always)]
-    fn fill(
-        &mut self,
-        order: &Order,
-        tickets: &FxHashMap<u64, Ticket>,
-        (band, now, threshold): Asks,
-    ) {
+    fn fill(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>, asks: Asks) {
         if self.whole || self.held == REACH {
             return;
         }
+        let (band, ..) = asks;
+        let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));
         let mut next = if self.behind == u64::MIN {
             debug_assert!(
                 order.first().is_none_or(|at| at.0 == Reverse(band)),
@@ -119,7 +120,7 @@ impl BestFit {
             let Some(ticket) = tickets.get(&id) else {
                 continue;
             };
-            if now.saturating_duration_since(ticket.issued) >= threshold {
+            if starved.at(ticket.issued) {
                 self.whole = true;
                 return;
             }
@@ -150,6 +151,7 @@ impl Chooses for BestFit {
             whole: false,
             given: 0,
             gone: 0,
+            starved: None,
         }
     }
 
