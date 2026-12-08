@@ -1,5 +1,5 @@
 //! Unit and end-to-end registration tests for `AppContext::pool_backend_tls`
-//! and `WorkflowHost::backend_tls_for`.
+//! and `WorkflowHost::pool_backend_tls`.
 
 use std::{collections::HashMap, net::TcpListener as StdTcpListener, sync::Arc, time::Duration};
 
@@ -19,7 +19,8 @@ use openssl::{
 use rustls::{
     crypto::ring,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    server::WebPkiClientVerifier,
+    server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
+    sign::CertifiedKey,
     RootCertStore, ServerConfig,
 };
 use serde_json::json;
@@ -140,32 +141,49 @@ fn client_identity_pem(ca: &X509, ca_key: &PKey<Private>, cn: &str) -> Vec<u8> {
     pem
 }
 
+#[derive(Debug)]
+struct RequireSniResolver {
+    expected_sni: String,
+    key: Arc<CertifiedKey>,
+}
+
+impl ResolvesServerCert for RequireSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        (client_hello.server_name() == Some(self.expected_sni.as_str()))
+            .then(|| Arc::clone(&self.key))
+    }
+}
+
 fn spawn_mtls_worker_server(
     server_cert: &X509,
     server_key: &PKey<Private>,
     client_ca_pem: &[u8],
-) -> String {
+    required_sni: &str,
+) -> (String, u16) {
     install_crypto_provider();
     let cert_der = CertificateDer::from(server_cert.to_der().unwrap());
     let key_der =
         PrivateKeyDer::from_pem_slice(&server_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    let provider = Arc::new(ring::default_provider());
+    let signing_key = provider.key_provider.load_private_key(key_der).unwrap();
+    let certified = Arc::new(CertifiedKey::new(vec![cert_der], signing_key));
 
     let mut client_roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(client_ca_pem) {
         client_roots.add(cert.unwrap()).unwrap();
     }
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(client_roots),
-        Arc::new(ring::default_provider()),
-    )
-    .build()
-    .unwrap();
-    let server_tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
+    let server_tls = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+        .with_cert_resolver(Arc::new(RequireSniResolver {
+            expected_sni: required_sni.to_owned(),
+            key: certified,
+        }));
     let rustls_config = RustlsConfig::from_config(Arc::new(server_tls));
 
     let app = Router::new()
@@ -198,76 +216,29 @@ fn spawn_mtls_worker_server(
             .serve(app.into_make_service())
             .await;
     });
-    format!("https://{addr}")
+    (format!("https://{addr}"), addr.port())
 }
 
 #[test]
-fn backend_tls_for_gates_on_https_scheme_discovery_provider_and_pool_key() {
+fn pool_backend_tls_returns_only_configured_pool_policies() {
     let ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let pool_key = InferencePoolKey::new("ml", "llama-mtls").unwrap();
+    let other_key = InferencePoolKey::new("ml", "other").unwrap();
     let policy = Arc::new(BackendTlsPolicyConfig {
         ca_certificates: vec![b"ca-v1".to_vec()],
         sni_hostname: Some("llama.ml.svc".to_string()),
         ..BackendTlsPolicyConfig::default()
     });
+    assert!(ctx.pool_backend_tls(&pool_key).is_none());
+
     ctx.pool_backend_tls
         .replace(HashMap::from([(pool_key.clone(), Arc::clone(&policy))]));
 
-    // Matching https:// and uppercase HTTPS:// inference-pool specs return the policy.
-    for url in ["https://10.0.0.1:8443", "HTTPS://10.0.0.1:8443"] {
-        let mut spec = WorkerSpec::new(url);
-        spec.labels.insert(
-            DISCOVERY_PROVIDER_LABEL.to_string(),
-            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
-        );
-        spec.labels
-            .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-        assert!(Arc::ptr_eq(&ctx.backend_tls_for(&spec).unwrap(), &policy));
-    }
-
-    // Plaintext http:// returns None even with matching labels.
-    let mut plaintext = WorkerSpec::new("http://10.0.0.1:8000");
-    plaintext.labels.insert(
-        DISCOVERY_PROVIDER_LABEL.to_string(),
-        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
-    );
-    plaintext
-        .labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-    assert!(ctx.backend_tls_for(&plaintext).is_none());
-
-    // Missing or non-inference-pool discovery provider returns None.
-    let mut no_provider = WorkerSpec::new("https://10.0.0.1:8443");
-    no_provider
-        .labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-    assert!(ctx.backend_tls_for(&no_provider).is_none());
-
-    let mut k8s_provider = no_provider.clone();
-    k8s_provider
-        .labels
-        .insert(DISCOVERY_PROVIDER_LABEL.to_string(), "kubernetes".into());
-    assert!(ctx.backend_tls_for(&k8s_provider).is_none());
-
-    // Missing, malformed, or absent pool key returns None.
-    let mut no_pool = WorkerSpec::new("https://10.0.0.1:8443");
-    no_pool.labels.insert(
-        DISCOVERY_PROVIDER_LABEL.to_string(),
-        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
-    );
-    assert!(ctx.backend_tls_for(&no_pool).is_none());
-
-    let mut bad_pool = no_pool.clone();
-    bad_pool
-        .labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), "bad-key".into());
-    assert!(ctx.backend_tls_for(&bad_pool).is_none());
-
-    let mut other_pool = no_pool;
-    other_pool
-        .labels
-        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/other".into());
-    assert!(ctx.backend_tls_for(&other_pool).is_none());
+    assert!(Arc::ptr_eq(
+        &ctx.pool_backend_tls(&pool_key).unwrap(),
+        &policy
+    ));
+    assert!(ctx.pool_backend_tls(&other_key).is_none());
 }
 
 #[tokio::test]
@@ -286,7 +257,8 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         true,
         Some("vllm.ml.svc"),
     );
-    let url = spawn_mtls_worker_server(&server_cert, &server_key, &client_ca_pem);
+    let (url, port) =
+        spawn_mtls_worker_server(&server_cert, &server_key, &client_ca_pem, "vllm.ml.svc");
     let pool_key = InferencePoolKey::new("ml", "vllm-mtls").unwrap();
 
     let fast_config = || {
@@ -429,10 +401,15 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         let worker = registry
             .get_by_url(&url)
             .expect("mTLS InferencePool worker should be registered");
+        assert_eq!(worker.base_url(), url);
+        assert_eq!(
+            worker.http_base_url(),
+            format!("https://vllm.ml.svc:{port}")
+        );
         assert_eq!(worker.model_id(), "mtls-test-model");
         worker
             .check_health_async()
             .await
-            .expect("registered worker health check must reuse mTLS client");
+            .expect("registered worker health check must reuse mTLS + wire-SNI client");
     }
 }

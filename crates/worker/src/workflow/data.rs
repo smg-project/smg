@@ -155,6 +155,11 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     /// [`Self::http_client`]).
     #[serde(skip, default)]
     pub http_client_handle: Option<Arc<reqwest::Client>>,
+    /// Transient HTTP dial base URL (e.g. `https://<sni>:<port>` for a
+    /// Pod-IP-pinned TLS client), never serialized and distinct from
+    /// [`WorkerSpec::url`].
+    #[serde(skip, default)]
+    pub http_request_base_url: Option<String>,
     pub detected_runtime_type: Option<String>,
     /// What the worker's engine reports about itself, as labels. The metadata
     /// read writes it. For a worker whose engine reports nothing ahead of its
@@ -191,6 +196,7 @@ impl<H: WorkflowHost> Clone for WorkerRegistrationWorkflowData<H> {
             connection_mode: self.connection_mode,
             http2: self.http2,
             http_client_handle: self.http_client_handle.clone(),
+            http_request_base_url: self.http_request_base_url.clone(),
             detected_runtime_type: self.detected_runtime_type.clone(),
             discovered_labels: self.discovered_labels.clone(),
             dp_info: self.dp_info.clone(),
@@ -222,6 +228,7 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
             connection_mode: None,
             http2: None,
             http_client_handle: None,
+            http_request_base_url: None,
             detected_runtime_type: None,
             discovered_labels: HashMap::new(),
             dp_info: None,
@@ -234,19 +241,29 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         }
     }
 
+    /// The worker-directed HTTP client and optional SNI-origin dial base URL
+    /// for the resolved HTTP version, re-fetched from the host's cache when a
+    /// deserialize dropped the transient handles.
+    pub fn http_target(
+        &self,
+        step_id: &str,
+    ) -> WorkflowResult<(Arc<reqwest::Client>, Option<String>)> {
+        if let Some(client) = &self.http_client_handle {
+            return Ok((Arc::clone(client), self.http_request_base_url.clone()));
+        }
+        let host = require_host(self.host.as_ref())?;
+        let target = registration_client(host.as_ref(), &self.config, self.http2.unwrap_or(false))
+            .map_err(|message| WorkflowError::StepFailed {
+                step_id: StepId::new(step_id),
+                message,
+            })?;
+        Ok((target.client, target.request_base_url))
+    }
+
     /// The worker-directed client for the resolved HTTP version, re-fetched
     /// from the host's cache when a deserialize dropped the transient handle.
     pub fn http_client(&self, step_id: &str) -> WorkflowResult<Arc<reqwest::Client>> {
-        if let Some(client) = &self.http_client_handle {
-            return Ok(Arc::clone(client));
-        }
-        let host = require_host(self.host.as_ref())?;
-        registration_client(host.as_ref(), &self.config, self.http2.unwrap_or(false)).map_err(
-            |message| WorkflowError::StepFailed {
-                step_id: StepId::new(step_id),
-                message,
-            },
-        )
+        self.http_target(step_id).map(|(client, _)| client)
     }
 }
 

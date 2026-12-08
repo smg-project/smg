@@ -343,7 +343,8 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
     use rustls::{
         crypto::ring,
         pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-        server::WebPkiClientVerifier,
+        server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
+        sign::CertifiedKey,
         RootCertStore, ServerConfig,
     };
     use tokio_rustls::TlsAcceptor;
@@ -467,22 +468,41 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
     let server_key_der =
         PrivateKeyDer::from_pem_slice(&server_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
 
+    #[derive(Debug)]
+    struct RequireSniResolver {
+        expected_sni: &'static str,
+        key: Arc<CertifiedKey>,
+    }
+
+    impl ResolvesServerCert for RequireSniResolver {
+        fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            (client_hello.server_name() == Some(self.expected_sni)).then(|| Arc::clone(&self.key))
+        }
+    }
+
+    let provider = Arc::new(ring::default_provider());
+    let signing_key = provider
+        .key_provider
+        .load_private_key(server_key_der)
+        .unwrap();
+    let certified = Arc::new(CertifiedKey::new(vec![server_cert_der], signing_key));
+
     let mut client_roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&client_ca_pem) {
         client_roots.add(cert.unwrap()).unwrap();
     }
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(client_roots),
-        Arc::new(ring::default_provider()),
-    )
-    .build()
-    .unwrap();
-    let server_cfg = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
+    let server_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![server_cert_der], server_key_der)
-        .unwrap();
+        .with_cert_resolver(Arc::new(RequireSniResolver {
+            expected_sni: "pool-backend.internal",
+            key: certified,
+        }));
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -575,4 +595,8 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
     assert_eq!(result, StepResult::Success);
     assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
     assert!(ctx.data.http_client_handle.is_some());
+    assert_eq!(
+        ctx.data.http_request_base_url.as_deref(),
+        Some(format!("https://pool-backend.internal:{}", addr.port()).as_str())
+    );
 }

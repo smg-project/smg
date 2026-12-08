@@ -325,8 +325,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
 
         let detected = match connection_mode {
             ConnectionMode::Http => {
-                let client = context.data.http_client(DETECT_RUNTIME_STEP)?;
-                detect_http_runtime(&config.url, timeout, &client, config.api_key.as_deref())
+                let (client, request_base_url) = context.data.http_target(DETECT_RUNTIME_STEP)?;
+                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
+                detect_http_runtime(request_url, timeout, &client, config.api_key.as_deref())
                     .await
                     .map_err(|e| WorkflowError::StepFailed {
                         step_id: StepId::new(DETECT_RUNTIME_STEP),

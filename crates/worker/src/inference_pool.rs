@@ -44,7 +44,9 @@ pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 ///
 /// Checking this alongside [`INFERENCE_POOL_LABEL`] ensures hand-labelled
 /// admin, classic Kubernetes, or mesh-imported workers cannot join an
-/// `InferencePool` selection scope.
+/// `InferencePool` selection scope or pick up pool backend TLS policies.
+/// `smg_service_discovery::DiscoveryKind::InferencePool::as_label()` returns
+/// this exact constant.
 pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
 
 /// The longest namespace Kubernetes admits (an RFC 1123 label).

@@ -50,6 +50,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Ok(StepResult::Skip);
         }
 
+        let (http_client, http_request_base_url) = context.data.http_target("create_worker")?;
+        let http2 = context.data.http2.unwrap_or(false);
+
         let config = &context.data.config;
         let host = require_host(context.data.host.as_ref())?;
         let registry = host.worker_registry();
@@ -146,9 +149,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             settings.circuit_breaker_enabled,
             &config.resilience,
         );
-
-        let http_client = context.data.http_client("create_worker")?;
-        let http2 = context.data.http2.unwrap_or(false);
 
         let health_config = resolve_zmq_health_config(
             config.health.apply_to(&settings.health),
@@ -264,6 +264,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 }
                 if let Some(ref address) = config.zmq_handshake_address {
                     builder = builder.zmq_handshake_address(address.clone());
+                }
+                if let Some(ref req_base) = http_request_base_url {
+                    builder = builder.http_request_base_url(req_base.clone());
                 }
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));

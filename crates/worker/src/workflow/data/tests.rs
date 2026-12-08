@@ -31,6 +31,7 @@ fn registration() -> WorkerRegistrationWorkflowData<RegistryHost> {
         connection_mode: Some(ConnectionMode::Grpc),
         http2: Some(true),
         http_client_handle: None,
+        http_request_base_url: None,
         detected_runtime_type: Some("runtime-a".to_string()),
         discovered_labels: HashMap::from([("model_id".to_string(), "model-a".to_string())]),
         dp_info: Some(DpInfo {
@@ -122,6 +123,7 @@ fn a_saved_registration_reads_back_with_its_asker() {
     assert!(read.host.is_none());
     assert!(read.actual_workers.is_none());
     assert!(read.http_client_handle.is_none());
+    assert!(read.http_request_base_url.is_none());
 }
 
 const SAVED_REMOVAL: &str = concat!(
@@ -196,6 +198,7 @@ fn a_new_registration_holds_its_spec_mode_host_and_asker() {
     assert!(data.connection_mode.is_none());
     assert!(data.http2.is_none());
     assert!(data.http_client_handle.is_none());
+    assert!(data.http_request_base_url.is_none());
     assert!(data.detected_runtime_type.is_none());
     assert!(data.discovered_labels.is_empty());
     assert!(data.dp_info.is_none());
@@ -326,16 +329,63 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
         .labels
         .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
 
-    let tls_client = registration_client(host.as_ref(), &pooled_https, false).unwrap();
+    let tls_target = registration_client(host.as_ref(), &pooled_https, false).unwrap();
+    let tls_client = tls_target.client;
     assert!(!Arc::ptr_eq(&tls_client, &default_client));
+    assert_eq!(
+        tls_target.request_base_url.as_deref(),
+        Some("https://llama.ml.svc:8443")
+    );
     let data = WorkerRegistrationWorkflowData::new(
         pooled_https.clone(),
         WorkerRegistrationMode::Upsert,
         Arc::clone(&host),
         WorkerJobAsker::Api,
     );
-    let via_data = data.http_client("create_worker").unwrap();
+    let (via_data, via_data_base) = data.http_target("create_worker").unwrap();
     assert!(Arc::ptr_eq(&tls_client, &via_data));
+    assert_eq!(via_data_base.as_deref(), Some("https://llama.ml.svc:8443"));
+
+    // Base path is preserved on IPv4 and IPv6 Pod URLs with SNI override.
+    let mut ipv4_with_path = pooled_https.clone();
+    ipv4_with_path.url = "https://10.0.0.1:8443/v1/".to_string();
+    assert_eq!(
+        registration_client(host.as_ref(), &ipv4_with_path, false)
+            .unwrap()
+            .request_base_url
+            .as_deref(),
+        Some("https://llama.ml.svc:8443/v1")
+    );
+
+    let mut ipv6_pod = pooled_https.clone();
+    ipv6_pod.url = "https://[fd00::1]:8443".to_string();
+    assert_eq!(
+        registration_client(host.as_ref(), &ipv6_pod, false)
+            .unwrap()
+            .request_base_url
+            .as_deref(),
+        Some("https://llama.ml.svc:8443")
+    );
+
+    // DNS-addressed pool workers validate SNI hostname match (case-insensitively)
+    // and fail closed on mismatch.
+    let mut dns_match = pooled_https.clone();
+    dns_match.url = "https://LLAMA.ML.SVC:8443".to_string();
+    assert_eq!(
+        registration_client(host.as_ref(), &dns_match, false)
+            .unwrap()
+            .request_base_url,
+        None
+    );
+
+    let mut dns_mismatch = pooled_https.clone();
+    dns_mismatch.url = "https://other.ml.svc:8443".to_string();
+    let mismatch_err = registration_client(host.as_ref(), &dns_mismatch, false)
+        .expect_err("mismatched DNS host must fail closed");
+    assert!(
+        mismatch_err.contains("does not match worker host"),
+        "{mismatch_err}"
+    );
 
     // Rotating the CA produces a distinct cached TLS client.
     let rotated = Arc::new(BackendTlsPolicyConfig {
@@ -345,15 +395,31 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     });
     host.pool_backend_tls()
         .replace(HashMap::from([(pool_key.clone(), rotated)]));
-    let rotated_client = registration_client(host.as_ref(), &pooled_https, false).unwrap();
+    let rotated_client = registration_client(host.as_ref(), &pooled_https, false)
+        .unwrap()
+        .client;
     assert!(!Arc::ptr_eq(&tls_client, &rotated_client));
+
+    // IP pool worker without sni_hostname keeps request_base_url = None.
+    let no_sni = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![dummy_ca_pem("pool-ca-3")],
+        sni_hostname: None,
+        ..BackendTlsPolicyConfig::default()
+    });
+    host.pool_backend_tls()
+        .replace(HashMap::from([(pool_key.clone(), no_sni)]));
+    assert_eq!(
+        registration_client(host.as_ref(), &pooled_https, false)
+            .unwrap()
+            .request_base_url,
+        None
+    );
 
     // 4. Non-pool https workers and plaintext pool workers keep the default client.
     let manual_https = WorkerSpec::new("https://10.0.0.2:8443");
-    assert!(Arc::ptr_eq(
-        &registration_client(host.as_ref(), &manual_https, false).unwrap(),
-        &default_client
-    ));
+    let manual_target = registration_client(host.as_ref(), &manual_https, false).unwrap();
+    assert!(Arc::ptr_eq(&manual_target.client, &default_client));
+    assert!(manual_target.request_base_url.is_none());
 
     let mut k8s_https = WorkerSpec::new("https://10.0.0.3:8443");
     k8s_https
@@ -362,10 +428,9 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     k8s_https
         .labels
         .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-    assert!(Arc::ptr_eq(
-        &registration_client(host.as_ref(), &k8s_https, false).unwrap(),
-        &default_client
-    ));
+    let k8s_target = registration_client(host.as_ref(), &k8s_https, false).unwrap();
+    assert!(Arc::ptr_eq(&k8s_target.client, &default_client));
+    assert!(k8s_target.request_base_url.is_none());
 
     let mut pooled_http = WorkerSpec::new("http://10.0.0.4:8000");
     pooled_http.labels.insert(
@@ -375,8 +440,7 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     pooled_http
         .labels
         .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
-    assert!(Arc::ptr_eq(
-        &registration_client(host.as_ref(), &pooled_http, false).unwrap(),
-        &default_client
-    ));
+    let http_target = registration_client(host.as_ref(), &pooled_http, false).unwrap();
+    assert!(Arc::ptr_eq(&http_target.client, &default_client));
+    assert!(http_target.request_base_url.is_none());
 }

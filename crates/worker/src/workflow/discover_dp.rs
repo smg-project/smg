@@ -272,7 +272,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                         // keeps its own load source for the engine reads
                         // them there, and the route is not asked.
                         Some(info) if info.dp_size > 1 => {
-                            let client = context.data.http_client(DISCOVER_DP_STEP)?;
+                            let (client, request_base_url) =
+                                context.data.http_target(DISCOVER_DP_STEP)?;
+                            let request_url = request_base_url.as_deref().unwrap_or(&config.url);
                             let read = WorkerMonitor::<H::Generation>::read_engine_loads(
                                 host.engine_connector().as_ref(),
                                 // The runtime the creation gives the worker.
@@ -282,7 +284,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                                 &client,
                                 // The base the metadata read asked, which a
                                 // poll asks too: a bare address is HTTP.
-                                &http_base_url(&config.url),
+                                &http_base_url(request_url),
                                 config.api_key.as_deref(),
                             )
                             .await;

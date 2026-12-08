@@ -2569,7 +2569,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_vllm(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::vllm(&body)
             .map(Self::single_rank)
@@ -2582,7 +2582,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_sglang(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::sglang(&body)
             .map(Self::single_rank)

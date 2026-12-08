@@ -224,6 +224,11 @@ impl PoolBackendTlsRegistry {
     }
 
     /// Atomically replace the entire policy map with `policies`.
+    ///
+    /// Policies are read at worker registration time only: already-registered
+    /// workers retain their [`LazyHttpClient`](crate::connection::http_client::LazyHttpClient)
+    /// until re-registered via discovery upsert when the pool's policy digest
+    /// changes in the discovery spec hash (tracked in #8616).
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
         self.policies.store(Arc::new(policies));
     }

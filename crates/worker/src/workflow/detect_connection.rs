@@ -47,10 +47,12 @@ impl HttpVersionPolicy {
     }
 }
 
-/// A reachable HTTP worker: the version it answered and the client to keep.
+/// A reachable HTTP worker: the version it answered, the client to keep, and
+/// any SNI-origin dial base URL paired with an IP-pinned TLS client.
 struct HttpProbe {
     http2: bool,
     client: Arc<reqwest::Client>,
+    request_base_url: Option<String>,
 }
 
 async fn probe_http<H: WorkflowHost>(
@@ -69,21 +71,29 @@ async fn probe_http<H: WorkflowHost>(
     let key = config.api_key.as_deref();
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
-            let client = registration_client(host, config, http2)?;
-            http_reachable_with(&config.url, timeout, &client, key).await?;
-            Ok(HttpProbe { http2, client })
+            let target = registration_client(host, config, http2)?;
+            let probe_url = target.request_base_url.as_deref().unwrap_or(&config.url);
+            http_reachable_with(probe_url, timeout, &target.client, key).await?;
+            Ok(HttpProbe {
+                http2,
+                client: target.client,
+                request_base_url: target.request_base_url,
+            })
         }
         HttpVersionPolicy::Negotiate => {
             let h2 = registration_client(host, config, true)?;
             let h1 = registration_client(host, config, false)?;
+            let h2_url = h2.request_base_url.as_deref().unwrap_or(&config.url);
+            let h1_url = h1.request_base_url.as_deref().unwrap_or(&config.url);
             let (h2_result, h1_result) = tokio::join!(
-                http_reachable_with(&config.url, timeout, &h2, key),
-                http_reachable_with(&config.url, timeout, &h1, key)
+                http_reachable_with(h2_url, timeout, &h2.client, key),
+                http_reachable_with(h1_url, timeout, &h1.client, key)
             );
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
-                    client: h2,
+                    client: h2.client,
+                    request_base_url: h2.request_base_url,
                 }),
                 (Err(h2_err), Ok(())) => {
                     debug!(
@@ -93,7 +103,8 @@ async fn probe_http<H: WorkflowHost>(
                     );
                     Ok(HttpProbe {
                         http2: false,
-                        client: h1,
+                        client: h1.client,
+                        request_base_url: h1.request_base_url,
                     })
                 }
                 (Err(h2_err), Err(h1_err)) => Err(format!("HTTP/2: {h2_err}; HTTP/1.1: {h1_err}")),
@@ -108,6 +119,7 @@ fn record_http<H: WorkflowHost>(
 ) {
     context.data.http2 = Some(probe.http2);
     context.data.http_client_handle = Some(probe.client);
+    context.data.http_request_base_url = probe.request_base_url;
 }
 
 #[async_trait]

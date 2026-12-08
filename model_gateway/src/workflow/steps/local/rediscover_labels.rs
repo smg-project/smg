@@ -95,7 +95,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         let (fresh, _) = discover_engine_labels(
             worker.http_client(),
             app_context.engine_connector().as_ref(),
-            worker.base_url(),
+            worker.http_base_url(),
             connection_mode,
             spec.runtime_type.as_str(),
             spec.api_key.as_deref(),

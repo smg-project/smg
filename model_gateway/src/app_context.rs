@@ -32,10 +32,8 @@ use smg_worker::{
         },
     },
     health::liveness,
-    inference_pool::{InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
-    labels::DISCOVERY_PROVIDER_LABEL,
+    inference_pool::InferencePoolKey,
     settings::RegistrationSettings,
-    worker::WorkerSpec,
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -343,27 +341,8 @@ impl WorkflowHost for AppContext {
         Arc::clone(&self.engine_connector)
     }
 
-    fn backend_tls_for(&self, spec: &WorkerSpec) -> Option<Arc<BackendTlsPolicyConfig>> {
-        let is_https = spec
-            .url
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-        if !is_https {
-            return None;
-        }
-        if spec
-            .labels
-            .get(DISCOVERY_PROVIDER_LABEL)
-            .map(String::as_str)
-            != Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
-        {
-            return None;
-        }
-        let key = spec
-            .labels
-            .get(INFERENCE_POOL_LABEL)
-            .and_then(|raw| InferencePoolKey::parse(raw).ok())?;
-        self.pool_backend_tls.get(&key)
+    fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.pool_backend_tls.get(key)
     }
 }
 

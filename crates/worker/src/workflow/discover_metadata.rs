@@ -60,12 +60,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                         );
                         DEFAULT_RUNTIME.as_str()
                     });
-                let client = context.data.http_client(DISCOVER_METADATA_STEP)?;
+                let (client, request_base_url) =
+                    context.data.http_target(DISCOVER_METADATA_STEP)?;
+                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
                 discover_engine_labels(
                     &client,
                     connector.as_ref(),
-                    &config.url,
+                    request_url,
                     ConnectionMode::Http,
                     runtime,
                     config.api_key.as_deref(),

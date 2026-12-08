@@ -1,7 +1,12 @@
 //! What the steps of a worker workflow ask of the process that runs them.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
+use url::{Host, Url};
 use wfaas::{WorkflowError, WorkflowResult};
 
 use crate::{
@@ -45,13 +50,22 @@ pub trait WorkflowHost: Send + Sync + 'static {
     /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 
-    /// Per-backend TLS/mTLS policy for `spec`, when the host keeps one
-    /// process-locally (for example, Gateway API `BackendTLSPolicy` entries
-    /// for `InferencePool` workers whose key material must stay out of
-    /// [`WorkerSpec`]).
-    fn backend_tls_for(&self, _spec: &WorkerSpec) -> Option<Arc<BackendTlsPolicyConfig>> {
+    /// Per-`InferencePool` backend TLS/mTLS policy kept process-locally by the
+    /// host so TLS key material never enters [`WorkerSpec`].
+    ///
+    /// Scheme (`https://`), discovery-provider, and pool-label gating are
+    /// enforced centrally by `registration_client`; hosts only look up `key`.
+    fn pool_backend_tls(&self, _key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
         None
     }
+}
+
+/// Resolved HTTP client and optional SNI-origin dial base URL for a worker
+/// registration and its subsequent health/admin/metrics requests.
+#[derive(Debug)]
+pub(crate) struct RegistrationHttpTarget {
+    pub(crate) client: Arc<reqwest::Client>,
+    pub(crate) request_base_url: Option<String>,
 }
 
 /// Whether `url` starts with `https://`, matched ASCII case-insensitively.
@@ -60,25 +74,29 @@ pub(crate) fn is_https_url(url: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
-/// Build or fetch the worker-directed HTTP client used for registration probes
-/// and stored on the registered worker for subsequent health checks, load
-/// reads, and admin calls.
+/// Build or fetch the worker-directed HTTP client (and optional SNI-origin
+/// request base URL) used for registration probes and stored on the registered
+/// worker for subsequent health checks, load reads, label refresh, and admin
+/// calls.
 ///
 /// For `https://` workers owned by [`INFERENCE_POOL_DISCOVERY_PROVIDER`], a
 /// valid [`INFERENCE_POOL_LABEL`] and a matching [`BackendTlsPolicyConfig`]
-/// from [`WorkflowHost::backend_tls_for`] are required; missing or invalid
-/// labels and absent policies fail closed and never fall back to the process
-/// default client.
+/// from [`WorkflowHost::pool_backend_tls`] are required; missing or invalid
+/// labels, absent policies, and DNS host/SNI mismatches fail closed and never
+/// fall back to the process default client.
 ///
-/// Note on wire SNI: because pool worker URLs are Pod IP literals, `reqwest`
-/// does not send a TLS SNI extension on registration/health probes. Peer
-/// certificate verification still enforces `policy.sni_hostname` and
-/// `policy.subject_alt_names` via `BackendServerCertVerifier`.
+/// When a pool worker URL is an IPv4 or IPv6 literal and
+/// `policy.sni_hostname` is set, the client is pinned to the Pod's
+/// `SocketAddr` via [`WorkerHttpClientCache::get_or_build_with_tls_for_addrs`]
+/// and `request_base_url` carries `https://<sni>:<port><base_path>` so wire
+/// TLS SNI is sent on registration probes and post-registration HTTP calls
+/// while [`crate::identity::basic::Worker::base_url`] keeps the canonical Pod
+/// IP identity.
 pub(crate) fn registration_client<H: WorkflowHost>(
     host: &H,
     spec: &WorkerSpec,
     http2: bool,
-) -> Result<Arc<reqwest::Client>, String> {
+) -> Result<RegistrationHttpTarget, String> {
     let cache = host.worker_client_cache();
     let is_https = is_https_url(&spec.url);
     let is_inference_pool = spec
@@ -101,19 +119,72 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                     )
                 })
             })?;
-        let Some(policy) = host.backend_tls_for(spec) else {
+        let Some(policy) = host.pool_backend_tls(&key) else {
             return Err(format!("no BackendTLSPolicy for InferencePool {key}"));
         };
-        return cache.get_or_build_with_tls(&spec.http_pool, http2, &policy);
+        let parsed = Url::parse(&spec.url)
+            .map_err(|err| format!("invalid https InferencePool worker URL: {err}"))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| "missing port on https InferencePool worker URL".to_owned())?;
+        return match parsed.host() {
+            Some(Host::Ipv4(ip)) => {
+                build_ip_tls_target(cache, spec, http2, &policy, IpAddr::V4(ip), port, &parsed)
+            }
+            Some(Host::Ipv6(ip)) => {
+                build_ip_tls_target(cache, spec, http2, &policy, IpAddr::V6(ip), port, &parsed)
+            }
+            Some(Host::Domain(domain)) => {
+                if let Some(sni) = policy.sni_hostname.as_deref() {
+                    if !domain.eq_ignore_ascii_case(sni) {
+                        return Err(format!(
+                            "BackendTLSPolicy SNI hostname {sni:?} does not match worker host {domain:?}"
+                        ));
+                    }
+                }
+                let client = cache.get_or_build_with_tls(&spec.http_pool, http2, &policy)?;
+                Ok(RegistrationHttpTarget {
+                    client,
+                    request_base_url: None,
+                })
+            }
+            None => Err("missing host on https InferencePool worker URL".to_owned()),
+        };
     }
 
-    if is_https {
-        if let Some(policy) = host.backend_tls_for(spec) {
-            return cache.get_or_build_with_tls(&spec.http_pool, http2, &policy);
-        }
-    }
+    let client = cache.get(&spec.http_pool, http2)?;
+    Ok(RegistrationHttpTarget {
+        client,
+        request_base_url: None,
+    })
+}
 
-    cache.get(&spec.http_pool, http2)
+fn build_ip_tls_target(
+    cache: &WorkerHttpClientCache,
+    spec: &WorkerSpec,
+    http2: bool,
+    policy: &BackendTlsPolicyConfig,
+    ip: IpAddr,
+    port: u16,
+    parsed: &Url,
+) -> Result<RegistrationHttpTarget, String> {
+    if let Some(origin) = policy.sni_origin(port) {
+        let addr = SocketAddr::new(ip, port);
+        let client =
+            cache.get_or_build_with_tls_for_addrs(&spec.http_pool, http2, policy, &[addr])?;
+        let base_path = parsed.path().trim_end_matches('/');
+        let request_base_url = Some(format!("{origin}{base_path}"));
+        Ok(RegistrationHttpTarget {
+            client,
+            request_base_url,
+        })
+    } else {
+        let client = cache.get_or_build_with_tls(&spec.http_pool, http2, policy)?;
+        Ok(RegistrationHttpTarget {
+            client,
+            request_base_url: None,
+        })
+    }
 }
 
 /// The host a workflow's data was given, or the workflow's error for a run
@@ -139,13 +210,10 @@ pub(crate) mod testing {
             engine::EngineConnector,
             http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         },
-        inference_pool::{
-            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
-        },
-        labels::DISCOVERY_PROVIDER_LABEL,
+        inference_pool::InferencePoolKey,
         settings::{RegistrationSettings, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS},
         test_support::{CountingConnector, Members, ScriptedConnector, WorkerRegistry},
-        worker::{HttpPoolConfig, WorkerSpec},
+        worker::HttpPoolConfig,
     };
 
     /// Settings shared by the test hosts.
@@ -281,23 +349,8 @@ pub(crate) mod testing {
             connector
         }
 
-        fn backend_tls_for(&self, spec: &WorkerSpec) -> Option<Arc<BackendTlsPolicyConfig>> {
-            if !super::is_https_url(&spec.url) {
-                return None;
-            }
-            if spec
-                .labels
-                .get(DISCOVERY_PROVIDER_LABEL)
-                .map(String::as_str)
-                != Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
-            {
-                return None;
-            }
-            let key = spec
-                .labels
-                .get(INFERENCE_POOL_LABEL)
-                .and_then(|raw| InferencePoolKey::parse(raw).ok())?;
-            self.pool_backend_tls.get(&key)
+        fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+            self.pool_backend_tls.get(key)
         }
     }
 
