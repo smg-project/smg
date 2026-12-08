@@ -196,7 +196,7 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | hold | An admission's queues, in which low-priority requests wait while workers are busy. |
 | ticket | A held request's place in the queue. |
 | turn | The moment a held request may go on to its profile. |
-| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
+| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. A tenant's `max_priority` can cut it to a lower number. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
 | `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |

@@ -1265,6 +1265,7 @@ Each refusal names the field's path, its value and the reason.
   No request has that form then.
 
 - A `match.priority` range that holds none of the four bands.
+  The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 

@@ -218,7 +218,7 @@ A client's retry carries no mark, and counts as a second request.
 An [admission](policy-spec.md#admissions) is a named part of a spec that can make requests wait.
 In `enforce` mode it puts low-priority requests in its queues, called a hold, while the workers are too busy.
 
-Each request has a priority band, a number for its priority class: 200, 100, 0 or -100.
+Each request has a priority band, a number for its priority class: 200, 100, 0 or -100, or lower under [`max_priority`](policy-spec.md#tenants).
 The `x-smg-priority` header gives the class, up to the highest class that the gateway's settings allow the tenant (`max_class`).
 A request with no such header is in band 0, and a hold covers the bands that its queues name.
 A held request has a ticket, its place in the hold, and waits until its turn comes or its wait runs out: its queue's `timeout_ms`.
