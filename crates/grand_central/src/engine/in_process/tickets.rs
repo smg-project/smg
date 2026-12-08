@@ -1936,8 +1936,10 @@ impl File {
 ///   wrote them.
 /// - **Put out**: the named leases that ended as a host gives a request up
 ///   ahead of its first byte.
-/// - **Lost**: the named leases that ended any other way: nobody was put
-///   out. Mostly a byte went first.
+/// - **Lost**: the named leases that ended any other way. Mostly a byte
+///   went first, and nobody was put out. A gateway may refuse a request
+///   just as its worker's answer ends: that request was put out, and its
+///   lease counts here.
 /// - **Untold**: the names that no frame carried. The gateway's session
 ///   took no list, or its list was full ([`NAMED_MOST`]). Such a lease
 ///   counts as lost at its end too, as one told too late does.

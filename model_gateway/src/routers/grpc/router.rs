@@ -55,7 +55,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response,
+            json_response, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -502,6 +502,9 @@ impl GrpcRouter {
         request: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        // The work runs on behind the answer, so a queue's `can_preempt`
+        // lists no placing call of a background response.
+        placement::committed();
         let id = format!("resp_{}", Uuid::now_v7());
         let Some(slot) = ctx.background.admit(&id) else {
             warn!(

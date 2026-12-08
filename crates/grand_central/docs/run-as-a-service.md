@@ -328,7 +328,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
 | Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, and then takes the lease itself. |
 | Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
-| Put a placed request out before its first byte, `can_preempt` | The controller names the request's lease to its gateway, and an SMG gateway gives up no request for it. A gateway alone puts none out either. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |

@@ -120,6 +120,7 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding matches the request, or the first that matches has a plan that does not cover it. |
+| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out, before the head of its answer. The answer bears `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
 The gateway's own tenant rate limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell it from a spec's limit.

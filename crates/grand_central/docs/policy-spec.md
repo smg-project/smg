@@ -500,6 +500,7 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
 A shutdown answers each held request 503 under `server_shutting_down`.
+A placed request that a queue with `can_preempt` puts out answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
@@ -719,6 +720,7 @@ A queue states what the scheduler keeps for a range of bands:
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
   A request that was put out is refused with a retry hint of one second.
+  An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
 - An arrival puts one request out, and only where its ticket stands first in its order.
   The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
