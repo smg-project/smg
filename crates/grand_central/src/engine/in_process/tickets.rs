@@ -82,7 +82,7 @@ use tracing::info;
 use self::{
     best_fit::BestFit,
     first_fit::FirstFit,
-    order::{Asks, Chooses, Look, Order},
+    order::{Asks, Chooses, Look, Order, Starved},
     smallest_first::SmallestFirst,
     tenant_fair::TenantFair,
 };
@@ -1422,7 +1422,10 @@ impl File {
                     return false;
                 };
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-                let starved = now.saturating_duration_since(ticket.issued) >= threshold;
+                // One compare of two times, as an order's pass asks its
+                // tickets ([`Starved`]): the clock's own subtraction is a
+                // call.
+                let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
                 // Booked as the highest band: no entry lies over it, so a
                 // starved ticket reads each load limit's whole ceiling and
                 // takes the room that a reserve keeps from its own band.
@@ -1541,7 +1544,8 @@ impl File {
             let first = order.range(run).next();
             let first = first.and_then(|(_, id)| self.tickets.get(id));
             let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-            first.is_some_and(|first| now.saturating_duration_since(first.issued) >= threshold)
+            let starved = Starved::of((highest, now, threshold));
+            first.is_some_and(|first| starved.at(first.issued))
         });
         (!starved).then_some((ticket.part, ticket.pools, ticket.band))
     }
@@ -1738,7 +1742,11 @@ impl File {
     /// band's every turn, the band's earliest ticket is asked its age
     /// here, once a pass: one that waited its entry's
     /// `starvation_threshold_ms` ends the pass, and the band is `fifo`
-    /// until none is starved.
+    /// until none is starved. That test subtracts two clock times, a
+    /// call, where every other age test compares two ([`Starved`]): in
+    /// line here, the compare moved the compiler's lay of the pass, and
+    /// a full reach under `best-fit` read 80 instructions more in it,
+    /// counted with Callgrind.
     ///
     /// In line in its one caller: an order's pass is that order's own
     /// rows, as if it stood there.
