@@ -1460,10 +1460,12 @@ impl<'a> PairLists<'a> {
             let cut;
             let lending;
             let lent = if loaded.document.asks_ahead {
-                // A document that asks a word ahead and lists no label
-                // reads a named signal, or names an admission that is on.
-                // Neither is asked a second word: a side that reads no
-                // signal is lent nothing.
+                // A document that asks a word ahead lists a label, reads a
+                // named signal, or names an admission that is on. The
+                // labels and the signal have each a word of the document's
+                // own, tested here: under labels or an admission alone
+                // neither list is asked for its signal cells
+                // ([`InForce::signals`](super::document::InForce::signals)).
                 let labelled = loaded.document.holds_labels;
                 if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     // The request's own binding is found here, once, and
@@ -1487,7 +1489,7 @@ impl<'a> PairLists<'a> {
                     cut = None;
                     lending = None;
                 }
-                (!labelled || spec.needs().signal_cells).then(|| {
+                loaded.document.signals.then(|| {
                     let first = held.is_none();
                     signals::sides([prefill, decode], spec, clock, &live, facts.model, first)
                 })

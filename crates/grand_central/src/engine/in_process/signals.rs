@@ -642,8 +642,12 @@ pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
 ///
 /// Out of line: a document that reads no signal pays one test for it, in
 /// the pair's decision ([`PairLists::decide`]), which hands the engine's
-/// values of its two lists as `members`, the prefills' first.
+/// values of its two lists as `members`, the prefills' first. That test is
+/// of the document's own word ([`InForce::signals`]): a document that asks
+/// ahead for its labels or an admission alone makes no call here, and
+/// neither list is asked a word.
 ///
+/// [`InForce::signals`]: super::document::InForce::signals
 /// [`PairLists::decide`]: super::pair::PairLists::decide
 /// [`PoolRecords::cells`]: crate::engine::records::PoolRecords::cells
 #[inline(never)]
