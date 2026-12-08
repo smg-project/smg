@@ -364,8 +364,10 @@ fn a_draw_under_a_requests_binding_takes_every_worker_that_passes_and_no_other()
 }
 
 /// A request that states a route's rule, and a retry, are made under such
-/// a document as under any: the call asks neither a pick ahead of its
-/// maker. The rule takes one worker of eight and the retry has tried the
+/// a document: the call asks no pick of a ruled request ahead of its
+/// maker, and a retry's one pick is named by its list's word, which a
+/// model whose requests find their bindings by their own facts has none
+/// of. The rule takes one worker of eight and the retry has tried the
 /// seven others, so each lands on that worker, under the binding its
 /// facts find, and each is given a whole decision.
 #[test]

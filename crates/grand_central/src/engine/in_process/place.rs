@@ -589,7 +589,10 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// the place ahead of this decision ([`place_ahead`]), or it is a pair's,
 /// whose place no one pick decides. A request held ahead to the workers
 /// its route's rule takes is not plain: the decision asks `made` of the
-/// hold, and picks among those workers ([`Made::held`]).
+/// hold, and picks among those workers ([`Made::held`]). A retry is not
+/// plain either: on the call's first ask the decision asks `made` what
+/// the retry states, and picks among the workers its rule takes, off the
+/// workers it tried ([`Made::retried`]).
 ///
 /// The engine's catch is built into each ask of the call
 /// ([`InProcess::caught`]), and the decision's pass stands behind it in
@@ -1559,7 +1562,11 @@ impl InProcess {
     /// of the list in its order, and the first worker it takes that is
     /// eligible is the request's place, the worker that second decision
     /// would name. Where it takes none that is eligible, the call goes
-    /// on as above, among the workers the rule took.
+    /// on as above, among the workers the rule took. A retry whose place
+    /// one pick decides is picked among the workers the rule takes, off
+    /// the workers it tried: the rule is asked at the pick, of a few
+    /// workers at the most, and of the pick once more. A retry whose
+    /// pick keeps nobody is decided as above.
     /// A request whose rule takes no worker of a list is shed
     /// with no endpoint, under `admits`. A pair whose first decision shed
     /// it with no endpoint keeps that shed there but in the last case

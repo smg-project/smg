@@ -3,7 +3,9 @@
 //! that its pick is the one a decision makes, once a request, and what a
 //! request it does not place is asked behind it. The cases of a document
 //! that matches by a fact of the request stand apart ([`by_request`]):
-//! there the pick is under the binding a request's own facts find.
+//! there the pick is under the binding a request's own facts find. So do
+//! the cases of a retry's place, which is picked on its call's first ask
+//! and behind its maker ([`retried`]).
 
 use super::*;
 use crate::{
@@ -14,6 +16,7 @@ use crate::{
 mod by_request;
 mod lost;
 mod met_demand;
+mod retried;
 
 /// A picker that places by itself and takes turns of the pool's word: each
 /// pick alone steps the word once, whether or not it keeps a worker, and

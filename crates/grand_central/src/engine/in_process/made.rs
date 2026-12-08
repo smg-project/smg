@@ -25,7 +25,10 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     call::{Call, ASKED_AGAIN},
-    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
+    request::{
+        matched_of, plain_of, retried_of, shown, ByKeptName, PlaceRequest, Retried, Ticket,
+        WorkerRule,
+    },
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -382,6 +385,29 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
+    }
+
+    /// What a retry states on its call's first ask where it is plain but
+    /// for its attempt, the workers it tried, what it demands and its
+    /// route's rule ([`retried_of`]), with the three ([`Retried`]). The
+    /// engine's pass then asks one pick for its place, among the workers
+    /// the rule takes and off the workers tried, over a list every worker
+    /// of which meets the demands, and makes no whole decision where that
+    /// pick names a worker ([`super::single::alone_retried`]).
+    ///
+    /// `None` for every other request: a first attempt, a call's later
+    /// ask, which names the workers the call missed, a request held to
+    /// places of its list, and one that carries an encode item or asks its
+    /// decode again.
+    pub(super) fn retried(&self) -> Option<(Plain, Retried<'a>)> {
+        let request = self.request;
+        let plain = retried_of(request, self.missed, self.places)?;
+        let retried = Retried {
+            tried: request.tried,
+            demands: request.demands,
+            admits: request.admits,
+        };
+        Some((plain, retried))
     }
 
     /// Keeps the answer of a noted pick's one read of its worker
@@ -1501,6 +1527,27 @@ impl Made<'_, '_> {
         sent.keep(place, sendable);
         kept.set(sent);
         sendable
+    }
+
+    /// Whether the request's route's rule `admits` takes `worker`, asked
+    /// inside the engine's pass for a retry's one pick
+    /// ([`super::single::alone_retried`]), and `None` where the rule
+    /// panicked. The pass runs under the engine's catch, which counts a
+    /// panic as a fault of its own and answers a refusal. The rule's panic
+    /// is caught here first and kept, as that of a rule asked inside a
+    /// decision is ([`Self::asks`]): the call raises it behind the pass.
+    pub(super) fn asked_at_a_pick(
+        &self,
+        admits: WorkerRule<'_>,
+        worker: &dyn Worker,
+    ) -> Option<bool> {
+        match catch_unwind(AssertUnwindSafe(|| admits(worker))) {
+            Ok(admitted) => Some(admitted),
+            Err(panic) => {
+                drop(self.panicked.set(panic));
+                None
+            }
+        }
     }
 }
 
