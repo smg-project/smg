@@ -81,6 +81,7 @@
 use std::{
     array,
     collections::hash_map::Entry,
+    mem::MaybeUninit,
     sync::{
         atomic::{
             AtomicU64, AtomicU8, AtomicUsize,
@@ -403,7 +404,12 @@ impl Following {
     /// being a handful of stores, and then with its thread given up
     /// between two reads. A writer that lost its processor in a write is
     /// so waited out, and no reader spins a processor through its absence.
-    #[inline(always)]
+    ///
+    /// Out of line, and cold where a judgment calls it: the judgment of a
+    /// limit that follows no count runs straight past the call, and holds
+    /// no instruction of the read ([`Limit::budget`]).
+    #[cold]
+    #[inline(never)]
     fn read<const N: usize>(&self, own: &Budget) -> Budget {
         let mut budget = *own;
         let mut again = 0_u32;
@@ -440,15 +446,6 @@ impl Following {
     /// How many times a read that met a write reads again at once, ahead
     /// of giving its thread up between two reads.
     const SPINS: u32 = 64;
-
-    /// Runs `judge` under the budget in force, read once ([`Self::read`]).
-    /// Out of line: the judgment of a limit that follows the count of
-    /// hosts keeps that budget in this frame. The judgment of every other
-    /// limit reads its own budget in place, and holds no second one.
-    #[inline(never)]
-    fn under<const N: usize, R>(&self, own: &Budget, judge: impl FnOnce(&Budget) -> R) -> R {
-        judge(&self.read::<N>(own))
-    }
 
     /// Puts `budget` in force: every read behind the call's end reads it
     /// whole.
@@ -1299,15 +1296,23 @@ impl Limit {
         following.write(&self.budget.at_share(share).bursting(self.burst_s));
     }
 
-    /// The limit's budget as it stands, as far as a counter of `N` amounts
-    /// reads it: its own, or where it follows the count of hosts the one
-    /// in force ([`Following::read`]). A copy, for the upkeep's passes: a
-    /// judgment reads its budget in place ([`Self::charge_in`]).
-    fn standing<const N: usize>(&self) -> Budget {
+    /// The limit's budget for one judgment, as far as a counter of `N`
+    /// amounts reads it. A limit under a share that its document writes
+    /// as a number lends its own, in place, behind one test. One that
+    /// follows the count of hosts lends the budget in force, read once
+    /// ([`Following::read`]) into `held`, a place in the judgment's frame.
+    /// So a judgment has one body, which reads its budget by one address.
+    #[inline(always)]
+    fn budget<'a, const N: usize>(&'a self, held: &'a mut MaybeUninit<Budget>) -> &'a Budget {
         match &self.following {
-            None => self.budget,
-            Some(following) => following.read::<N>(&self.budget),
+            None => &self.budget,
+            Some(following) => held.write(following.read::<N>(&self.budget)),
         }
+    }
+
+    /// A copy of [`Self::budget`], for the upkeep's passes.
+    fn standing<const N: usize>(&self) -> Budget {
+        *self.budget::<N>(&mut MaybeUninit::uninit())
     }
 
     /// The limit in the mode its document writes: one that `enforces`
@@ -1425,11 +1430,7 @@ impl Limit {
         }
     }
 
-    /// [`Self::charge`] in `counters`, the limit's own, of `N` amounts,
-    /// under the limit's budget. A limit under a share that its document
-    /// writes as a number reads its own budget in place, behind one test.
-    /// One that follows the count of hosts reads the budget in force, out
-    /// of line ([`Following::under`]). Every judgment of a limit splits so.
+    /// [`Self::charge`] in `counters`, the limit's own, of `N` amounts.
     #[inline(always)]
     fn charge_in<const N: usize>(
         &self,
@@ -1440,30 +1441,8 @@ impl Limit {
         now: u64,
         lacked: impl FnOnce(LimitAmount),
     ) -> Answer {
-        match &self.following {
-            None => self.charge_under(&self.budget, counters, state, tenant, tokens, now, lacked),
-            Some(following) => following.under::<N, _>(&self.budget, |budget| {
-                self.charge_under(budget, counters, state, tenant, tokens, now, lacked)
-            }),
-        }
-    }
-
-    /// [`Self::charge_in`] under `budget`.
-    #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the budget beside the seven of `charge_in`, which a judge hands apart"
-    )]
-    fn charge_under<const N: usize>(
-        &self,
-        budget: &Budget,
-        counters: &Counters<N>,
-        state: &State,
-        tenant: u64,
-        tokens: impl Size,
-        now: u64,
-        lacked: impl FnOnce(LimitAmount),
-    ) -> Answer {
+        let mut held = MaybeUninit::uninit();
+        let budget = self.budget::<N>(&mut held);
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
@@ -1542,8 +1521,7 @@ impl Limit {
         self.enforce_in(counters, state, ask, longest, rest)
     }
 
-    /// [`Self::enforce`] in `counters`, the limit's own, of `N` amounts,
-    /// under the limit's budget ([`Self::charge_in`]).
+    /// [`Self::enforce`] in `counters`, the limit's own, of `N` amounts.
     fn enforce_in<W: Marks, S: Size, const N: usize>(
         &self,
         counters: &Counters<N>,
@@ -1552,25 +1530,8 @@ impl Limit {
         longest: &mut Wait,
         rest: &[Self],
     ) -> Passed<W> {
-        match &self.following {
-            None => self.enforce_under(&self.budget, counters, state, ask, longest, rest),
-            Some(following) => following.under::<N, _>(&self.budget, |budget| {
-                self.enforce_under(budget, counters, state, ask, longest, rest)
-            }),
-        }
-    }
-
-    /// [`Self::enforce_in`] under `budget`.
-    #[inline(always)]
-    fn enforce_under<W: Marks, S: Size, const N: usize>(
-        &self,
-        budget: &Budget,
-        counters: &Counters<N>,
-        state: &State,
-        ask: Ask<S>,
-        longest: &mut Wait,
-        rest: &[Self],
-    ) -> Passed<W> {
+        let mut held = MaybeUninit::uninit();
+        let budget = self.budget::<N>(&mut held);
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
@@ -1633,8 +1594,7 @@ impl Limit {
         self.true_up_in(counters, tenant, end, now, again);
     }
 
-    /// [`Self::true_up`] in `counters`, the limit's own, of `N` amounts,
-    /// under the limit's budget ([`Self::charge_in`]).
+    /// [`Self::true_up`] in `counters`, the limit's own, of `N` amounts.
     fn true_up_in<const N: usize>(
         &self,
         counters: &Counters<N>,
@@ -1643,24 +1603,8 @@ impl Limit {
         now: u64,
         again: bool,
     ) {
-        match &self.following {
-            None => Self::true_up_under(&self.budget, counters, tenant, end, now, again),
-            Some(following) => following.under::<N, _>(&self.budget, |budget| {
-                Self::true_up_under(budget, counters, tenant, end, now, again);
-            }),
-        }
-    }
-
-    /// [`Self::true_up_in`] under `budget`.
-    #[inline(always)]
-    fn true_up_under<const N: usize>(
-        budget: &Budget,
-        counters: &Counters<N>,
-        tenant: u64,
-        end: impl End,
-        now: u64,
-        again: bool,
-    ) {
+        let mut held = MaybeUninit::uninit();
+        let budget = self.budget::<N>(&mut held);
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
@@ -1696,21 +1640,11 @@ impl Limit {
         }
     }
 
-    /// [`Self::look`] in `counters`, the limit's own, of `N` amounts,
-    /// under the limit's budget ([`Self::charge_in`]).
+    /// [`Self::look`] in `counters`, the limit's own, of `N` amounts.
     #[inline(always)]
     fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
-        match &self.following {
-            None => Self::look_under(&self.budget, counters, ask),
-            Some(following) => following.under::<N, _>(&self.budget, |budget| {
-                Self::look_under(budget, counters, ask);
-            }),
-        }
-    }
-
-    /// [`Self::look_in`] under `budget`.
-    #[inline(always)]
-    fn look_under<S: Size, const N: usize>(budget: &Budget, counters: &Counters<N>, ask: Ask<S>) {
+        let mut held = MaybeUninit::uninit();
+        let budget = self.budget::<N>(&mut held);
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
@@ -1741,24 +1675,10 @@ impl Limit {
         }
     }
 
-    /// [`Self::keeps_out`] in `counters`, the limit's own, of `N` amounts,
-    /// under the limit's budget ([`Self::charge_in`]).
+    /// [`Self::keeps_out`] in `counters`, the limit's own, of `N` amounts.
     fn keeps_out_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask<Ahead>) -> bool {
-        match &self.following {
-            None => Self::keeps_out_under(&self.budget, counters, ask),
-            Some(following) => following.under::<N, _>(&self.budget, |budget| {
-                Self::keeps_out_under(budget, counters, ask)
-            }),
-        }
-    }
-
-    /// [`Self::keeps_out_in`] under `budget`.
-    #[inline(always)]
-    fn keeps_out_under<const N: usize>(
-        budget: &Budget,
-        counters: &Counters<N>,
-        ask: Ask<Ahead>,
-    ) -> bool {
+        let mut held = MaybeUninit::uninit();
+        let budget = self.budget::<N>(&mut held);
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
