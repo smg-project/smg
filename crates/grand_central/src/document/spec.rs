@@ -27,7 +27,7 @@ use std::{
 use schemars::{JsonSchema, Schema};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
 };
 
 // The crate's own paths through this module still name the type here.
@@ -1598,10 +1598,17 @@ const MAX_ADMISSION_QUEUES: usize = 4;
 /// by its text, a list by the count of its entries, a map by its fields.
 /// The field that keeps one stands for one release, only so that such a
 /// document is refused by the word's old path in a sentence that names
-/// its new place. Its schema is `null` alone, and a printed spec never
-/// writes it.
+/// its new place. Its schema is `null` alone, and a spec that validates
+/// never writes it. A spec that does write it is printed with the word,
+/// as its text, so that it is refused wherever it is read again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Written(pub(crate) String);
+
+impl Serialize for Written {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 impl<'de> Deserialize<'de> for Written {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1730,7 +1737,7 @@ pub struct AdmissionLoadLimit {
     pub reopen: f64,
     /// The word left the layout: it is written `capacity_per_worker`. A
     /// load limit that still writes it is refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) capacity: Option<Written>,
 }
@@ -2007,41 +2014,41 @@ pub struct Admission {
     /// The word left the layout: an admission is on where a binding names
     /// it, and off where none does. An admission that still writes it is
     /// refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) enabled: Option<Written>,
     /// The word left the layout: it is written `scheduler.mode`. An
     /// admission that still writes it is refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) mode: Option<Written>,
     /// The word left the layout: each queue states its own range,
     /// `scheduler.queues[N].priority`. An admission that still writes it
     /// is refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) priority: Option<Written>,
     /// The word left the layout: a queue states its `size` under
     /// `scheduler.queues`, and the cap over all queues is
     /// `scheduler.size`. An admission that still writes it is refused by
     /// this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) queue_size: Option<Written>,
     /// The word left the layout: a queue states its `timeout_ms` under
     /// `scheduler.queues`. An admission that still writes it is refused by
     /// this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) queue_timeout_ms: Option<Written>,
     /// The word left the layout: it is written `scheduler.retry_after_s`.
     /// An admission that still writes it is refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) retry_after_s: Option<Written>,
     /// The list left the layout: it is written `scheduler.queues`. An
     /// admission that still writes it is refused by this path.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) bands: Option<Written>,
 }
