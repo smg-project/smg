@@ -99,15 +99,31 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A band's queue order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: the spec lists `smallest-first`, and the validator refuses it by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
+- Cache events from an engine that asks for an API key: neither the gateway nor the controller sends a key on a gRPC channel.
 - An `overload` block chosen by the request.
   This one is not planned.
 
 ## Not built under a controller
 
-- A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
+The two controller columns of the tables above say where a spec feature or a kind of worker does not run under a controller.
+This list adds the limits that no table row holds.
+
+- A gateway that presents a certificate of its own to the controller, or a client certificate or an API key to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.
+- A rate limit's counts, kept when another controller replica becomes the leader.
+  The new leader does not have the old leader's counts.
+- The record of sent prefixes, kept when another controller replica becomes the leader.
+  A standby that takes the lead starts with an empty record.
+- A spec store with more than one controller.
+  A controller's start refuses `--spec-store` beside `--lease-file` or `--lease-name`: a standby gets its specs from a spec file only.
+- A leader's worker list that a standby copies under TLS.
+  A standby copies it only where the controllers start without `--tls-cert`.
+- A claim on the lease past one renew period, for the standby that a `StepDown` call names as its successor.
+  Every other standby that read the name waits one renew period for it, and then takes the lease itself.
+- A gateway's liveness veto of a worker, sent to the controller.
+  Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
 - A dry run of an audit.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.

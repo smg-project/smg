@@ -367,6 +367,7 @@ The rows under it say where that is refused, and often what runs beside it.
 
 - A spec store with more than one controller.
   A standby gets its documents from a file only.
+  A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
 
 - A leader's worker list copied by a standby under TLS.
   A standby copies it only where the controllers start without `--tls-cert`.
@@ -401,6 +402,7 @@ The rows under it say where that is refused, and often what runs beside it.
 - A second sessions rule on a binding.
   A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one.
   The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
+  A document meets the same lack at the validator, which prints "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out" at the path of that side's profile, the binding's own or its canary's.
 
 - A gateway that asks a standalone controller for an encode request with an item that names its worker.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
@@ -420,3 +422,32 @@ The rows under it say where that is refused, and often what runs beside it.
 - A certificate of its own on an SMG gateway's dial of its controller.
   Under `--grand-central-ca-cert-path` the gateway dials under TLS and proves the controller's certificate by that root.
   It presents none, so the controller takes the gateway's name as told (`--identity-as-told`).
+
+- A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.
+  The refusal prints "issuing a session id under `x-request-id`" at `bindings[N].sessions.issue_session_id`, and its way out: name another header ahead of it.
+
+- A `shadow` by one profile on a binding whose `match.phase` list leaves `single` out, at an SMG gateway: the gateway would load that shadow and never run it.
+  The refusal prints "a shadow outside the single phase" at `bindings[N].shadow`.
+
+- A field that needs a word of the host's stage catalog, under a host that does not say the word.
+  Each refusal names the field's path, and [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
+  The `tenants` section prints "a tenant's highest band": it needs `StageRegistry::stating_tenants`, `StageRegistry::stating_priorities` and a build with the `in-process` Cargo feature.
+  A binding's `match.labels` prints "the label matcher": it needs `StageRegistry::holding_labels`.
+  A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
+  A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
+  An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
+  That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
+  A rate limit `by: tenant` prints "a rate limit by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
+
+- A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.
+  The refusal prints "a plugin at two places of one profile" at the second place's path.
+
+- A rate limit in `enforce` whose amount times its admission's `share` is under 1, in an admission that a binding names: it would refuse every request.
+  The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
+
+- An admission with a load limit that the bindings of one model's requests do not state alike.
+  The bindings of one plan name one such admission or none, and the bindings of one admission state the same `match.labels` and the same `sent_ttl_ms` and `sent_report_delay_ms` on each side.
+  The refusal prints "a second admission among a model's bindings of one plan", "an admission whose bindings of one model state other `match.labels`" or "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`", at the later binding's `admission`.
+
+- An admission that a binding names, in a build of the crate without its `in-process` Cargo feature: no engine there keeps a load limit or counts a rate limit.
+  The refusal prints "a rate limit of an admission that a binding names" at `admissions.NAME.rate_limits`, or "an admission that a binding names" at `admissions.NAME`.
