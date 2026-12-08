@@ -762,13 +762,14 @@ impl LoadLimits {
     /// counts no worker: no part fits there.
     ///
     /// The pass of a band that says `best-fit` reads it once a turn, and
-    /// sets each ticket's part against it ahead of the ticket's look. It
-    /// passes no part: the look does ([`Self::candidate`]). It tells the
-    /// parts that cannot fit on it, which need no look
-    /// ([`Measure::left_by`]). It writes no sum and marks no load limit
-    /// crossed.
+    /// sets each ticket's part against it ahead of the ticket's look. A
+    /// pass of `first-fit` reads it behind its first look, and again
+    /// behind each ticket it gave. It passes no part: the look does
+    /// ([`Self::candidate`]). It tells the parts that cannot fit on it,
+    /// which need no look ([`Measure::left_by`]). It writes no sum and
+    /// marks no load limit crossed.
     ///
-    /// Out of line: that pass alone asks it.
+    /// Out of line: those passes alone ask it.
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
         let mut measure = Measure::NONE;
@@ -1021,11 +1022,11 @@ impl LoadLimits {
     }
 }
 
-/// The measure of one turn of a band that says `best-fit`
-/// ([`LoadLimits::measure`]): the tightest load limit that sizes a
-/// request, as that turn finds it, with its room and the terms a part is
-/// sized by on it. The looks of one turn read one measure, so each
-/// ticket's part is set against the same room.
+/// The measure of one turn of a band that says `best-fit`, or of a pass
+/// of `first-fit` behind its first look ([`LoadLimits::measure`]): the
+/// tightest load limit that sizes a request, as that turn finds it, with
+/// its room and the terms a part is sized by on it. The looks of one turn
+/// read one measure, so each ticket's part is set against the same room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
     /// The room the load limit has for a part of the turn's band, in the

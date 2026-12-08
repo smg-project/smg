@@ -81,6 +81,45 @@ fn again(band: i32, id: u64) -> Asked<'static> {
     }
 }
 
+/// A document whose one room counts tokens and holds 64 tickets, under one
+/// entry for band -100 that says `first-fit`: a part fits by its size, and
+/// the room's measure states the tokens that are left.
+fn sized() -> Spec {
+    let pool = Pool {
+        by_tokens: Cell::new(true),
+        entries: BandEntries::of([first_fit((-100, -100))]),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    Spec::default().with(ADMISSION, MODEL, pool)
+}
+
+/// The tickets of new arrivals of band -100 under `spec`, filed at `now`
+/// in the order of `sizes`: each one's part states its tokens.
+fn of_sizes<const N: usize>(
+    tickets: &Tickets,
+    spec: &Spec,
+    now: Instant,
+    sizes: [u32; N],
+) -> [u64; N] {
+    let mut seed = 0;
+    sizes.map(|tokens| {
+        seed += 1;
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        let asked = Asked {
+            part,
+            ..asked(-100, seed)
+        };
+        held(tickets.admit(&asked, spec.pool(), spec, now))
+    })
+}
+
 /// Where room opens that the band's first ticket does not fit, the
 /// earliest ticket behind it that fits takes its turn, and the first one
 /// waits on. The turn books the ticket's part as any turn does, and its
@@ -155,6 +194,94 @@ fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
     assert_eq!(spec.pool().looks.get(), 64);
 }
 
+/// Behind its first look a pass sets each part against the room's measure.
+/// A part that asks more than the measure's room fits nowhere, so its
+/// ticket gets no look, and the next one that can fit takes its turn.
+#[test]
+fn a_part_over_the_measures_room_gets_no_look() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first, over, small] = of_sizes(&tickets, &spec, now, [64, 32, 8]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(56);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "it fits");
+    assert_eq!(stands(&tickets, over), None, "it asks 32 of the 8 left");
+    assert_eq!(stands(&tickets, first), None);
+    let looks = spec.pool().looks.get();
+    assert_eq!(looks, 2, "the first ticket's, and the one that fits");
+}
+
+/// A measure that stands at its ceiling holds no part of the band: behind
+/// its first look the pass ends there, and reads no ticket more. A part
+/// over the load limit's whole ceiling is left to the look by the
+/// measure's room, and gets none here either.
+#[test]
+fn a_pass_ends_at_a_full_measure() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let waiting = of_sizes(&tickets, &spec, now, [8, 128, 8]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(64);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    for id in waiting {
+        assert_eq!(stands(&tickets, id), None, "no room is left");
+    }
+    assert_eq!(spec.pool().looks.get(), 1, "the first ticket's alone");
+}
+
+/// The pass reads the measure again behind each ticket it gave: that
+/// ticket's turn booked its part. Of 16 tokens left, the second ticket
+/// takes 8. The third asks 16 and gets no look, and the fourth takes the
+/// 8 that are left.
+#[test]
+fn the_measure_is_read_again_behind_a_turn() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first, second, over, last] = of_sizes(&tickets, &spec, now, [64, 8, 16, 8]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(48);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, second), Some(Wait::Now));
+    assert_eq!(stands(&tickets, last), Some(Wait::Now), "8 were left");
+    assert_eq!(stands(&tickets, over), None, "it asks 16 of the 8 left");
+    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(spec.pool().looks.get(), 3, "the first's, and one a turn");
+    assert_eq!(spec.pool().booked.get(), 64);
+}
+
+/// A look that meets a full load limit marks it crossed, and the measure
+/// marks nothing. Where a turn of the pass fills the room, the next ticket
+/// still takes its look, the first to meet that room, and the pass ends
+/// there: the ticket behind it gets none.
+#[test]
+fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first, second, third, last] = of_sizes(&tickets, &spec, now, [64, 8, 8, 8]);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(56);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, second), Some(Wait::Now), "8 were left");
+    for id in [first, third, last] {
+        assert_eq!(stands(&tickets, id), None, "the turn filled the room");
+    }
+    let looks = spec.pool().looks.get();
+    assert_eq!(
+        looks, 3,
+        "the first's, the turn's, and one at the full room"
+    );
+    assert_eq!(spec.pool().booked.get(), 64);
+}
+
 /// Nobody passes a starved ticket. At its threshold the band's first
 /// ticket is starved: it is tried first, and where it does not fit the
 /// band is `fifo` again. A millisecond under that age a ticket passes it.
@@ -191,6 +318,41 @@ fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
 
     spec.pool().looks.set(0);
     spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
+    for id in [first, starved, small] {
+        assert_eq!(stands(&tickets, id), None, "nobody passes ticket 2");
+    }
+}
+
+/// A ticket is asked its age ahead of the measure. A starved ticket whose
+/// part asks more than the measure's room ends the pass as any starved
+/// one does: the measure would have given it no look and let the pass go
+/// on, and the small ticket behind it would have passed it.
+#[test]
+fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
+    let spec = sized();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let file = |tokens, seed, at| {
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        let asked = Asked {
+            part,
+            ..asked(-100, seed)
+        };
+        held(tickets.admit(&asked, spec.pool(), &spec, at))
+    };
+    // The first ticket was filed half a second behind the second one's
+    // clock, as in the case above.
+    let first = file(64, 1, now + AGE);
+    let starved = file(32, 2, now);
+    let small = file(8, 3, now + AGE);
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(64);
+    spec.pool().booked.set(56);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
     for id in [first, starved, small] {
