@@ -958,6 +958,7 @@ pub(super) fn runs(run: &Run) -> bool {
     super::admitted::named(run, &mut document);
     let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    super::admitted::counted(run, engine);
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.
     // Under `--classes 2` a prefill pairs with the decodes of its own
