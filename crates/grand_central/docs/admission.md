@@ -2352,7 +2352,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
     Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
-    The two sides' cases are the crate's own: no case of the gateway runs the term there yet.
+    The two sides' cases are the crate's own, but for four gateway cases on a pair's prefill side.
     Built too: an encode request's statement in a band that its admission does not hold, and under no admission: its prefill's send counts what that worker leaves.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
