@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(feature = "in-process")]
 mod claims;
+mod fewest_sessions;
 mod named_rows;
 mod refused_rows;
 mod rotations;
@@ -522,7 +523,8 @@ fn a_picker_that_reads_no_score_draws_beside_least_requests_as_the_pass_picks() 
 /// The word of `least-requests` moves no preset's road: each preset's
 /// profile draws first or does not, as listed, whatever that scorer says.
 /// `prefix_hash` names it under `best` with no sample, which draws nothing,
-/// and no other preset names it.
+/// and no other preset names it. No preset names `fewest-sessions`, so its
+/// word moves none either.
 #[test]
 fn every_preset_draws_first_or_not_as_listed() {
     const DRAWS: [(&str, bool); 11] = [

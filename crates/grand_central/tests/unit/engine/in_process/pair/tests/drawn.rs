@@ -1174,6 +1174,54 @@ fn a_pair_that_picks_of_two_by_requests_is_decided_by_its_draws_as_the_whole_pas
     }
 }
 
+/// [`drawing`]'s host with `fewest-sessions` as each side's one scorer, as
+/// a document of an operator's own writes it. The scorer reads each row it
+/// is handed alone, so the binding's byte says that the pair is asked by
+/// its draws.
+fn drawing_by_sessions(prefills: usize, decodes: usize) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for side in ["prefill", "decode"] {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.score = vec!["fewest-sessions".into()];
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let (unsaid, plain) = (pool(&[]), Constraints::default());
+    let rows = [prefills, decodes];
+    let draws = drawn_in(spec.engine(), &facts(), &unsaid, rows, false, &plain);
+    assert!(draws, "over {prefills} and {decodes}");
+    Host::under((spec, Arc::default()), prefills, decodes)
+}
+
+/// A pair whose two sides pick of two by their session keys is decided by
+/// its draws as the whole pass decides it, seed for seed, in a pool where
+/// no place is refused: the whole pass hands a side's scorer the two rows
+/// its picker's narrowing draws, the rows the draw hands it. A decision
+/// writes two records a side, each with its worker's count of keys, where
+/// the whole pass counts the keys of every worker of both lists.
+#[test]
+fn a_pair_that_picks_of_two_by_sessions_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
+    for (prefills, decodes) in [(8_usize, 8_usize), (16, 16), (64, 64)] {
+        // Every count equal: the two rows a side draws tie, and the
+        // request's seed orders them.
+        let level = both_ways(&drawing_by_sessions(prefills, decodes), prefills, decodes);
+        // Counts that differ: the row that holds fewer keys leads, and
+        // two rows of one count still tie.
+        let host = drawing_by_sessions(prefills, decodes);
+        for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+            for key in 0..at % 3 {
+                worker.increment_routing_key_load(&format!("talk-{at}-{key}"));
+            }
+        }
+        let keyed = both_ways(&host, prefills, decodes);
+        assert_ne!(
+            level, keyed,
+            "the keys move a pick over {prefills} and {decodes}"
+        );
+    }
+}
+
 /// A snapshot of one report a worker of `host`, every queue empty.
 fn reported(host: &Host) -> Arc<LoadSnapshot> {
     let report = |side: &str, at| {

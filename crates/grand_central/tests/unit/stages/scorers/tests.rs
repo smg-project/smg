@@ -625,6 +625,35 @@ fn least_requests_scores_drawn_rows_as_the_same_rows_ascending() {
     assert_eq!(score(&[3, 4, 1]), [0.0, 1.0, 0.5]);
 }
 
+/// `fewest-sessions` reads each row it is handed alone, so it may be handed
+/// the rows a picker drew: rows in a draw's order score as the same rows
+/// handed ascending, row for row. The counts of session keys are
+/// normalized over the rows handed, and a row that is not handed moves no
+/// score. A row's requests in flight move none either.
+#[test]
+fn fewest_sessions_scores_drawn_rows_as_the_same_rows_ascending() {
+    let keys = [9u16, 4, 0, 6, 2, 30];
+    let pool: Vec<Candidate> = (0u32..)
+        .zip(keys)
+        .map(|(at, active_sessions)| Candidate {
+            active_sessions,
+            ..candidate(at, 40 - at)
+        })
+        .collect();
+    assert!(FewestSessions.row_wise());
+    let score = |rows: &[u32]| {
+        let mut out = vec![0.0f32; rows.len()];
+        let band = FewestSessions.score(&RequestFacts::default(), &pool, rows, &mut out);
+        assert_eq!(band, TieBand::NORMALIZED);
+        out
+    };
+    // The rows of 4, 6 and 2 keys: the span is theirs, whatever the rows of
+    // none and of 30 hold.
+    assert_eq!(score(&[1, 3, 4]), [0.5, 0.0, 1.0]);
+    assert_eq!(score(&[4, 1, 3]), [1.0, 0.5, 0.0]);
+    assert_eq!(score(&[3, 4, 1]), [0.0, 1.0, 0.5]);
+}
+
 pub(crate) fn report(running: u32, waiting_uncached_tokens: u32) -> LoadRow {
     LoadRow {
         running,

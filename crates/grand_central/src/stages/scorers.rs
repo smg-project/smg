@@ -368,6 +368,13 @@ impl Scorer for FewestSessions {
         false
     }
 
+    /// The rows a picker drew are scored among themselves: each row's
+    /// count of session keys is read off that row alone, and the scores
+    /// are normalized over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         _: &RequestFacts<'_>,

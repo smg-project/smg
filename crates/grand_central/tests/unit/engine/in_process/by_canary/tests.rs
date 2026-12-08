@@ -1205,7 +1205,7 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
     // rows behind a profile that reads none, the one shape taken.
     let own_rows = Some((
         "bindings[0].canary.profile".to_owned(),
-        "a canary profile that reads affinity rows another way than its binding's profile",
+        "a canary profile that reads affinity rows another way than its binding's profile (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)",
     ));
     // Neither profile is named a row. The canary's reads no column, or the
     // column whole with no warming row to rule.

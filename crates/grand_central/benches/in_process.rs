@@ -1052,9 +1052,18 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pick of two's pair by the session keys a worker holds a request
+    // in flight for: each side's draw counts the keys of the two workers
+    // it compares, and of no other worker.
+    Cell {
+        name: "pair_power_of_two_fewest_sessions",
+        document: || pair_two_by("fewest-sessions"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_power_of_two_requests",
-        document: pair_two_by_requests,
+        document: || pair_two_by("least-requests"),
         request: pair::request,
         ..Cell::PLAIN
     },
@@ -1303,6 +1312,14 @@ const CELLS: &[Cell] = &[
         validated: stating_tenants,
         ..Cell::PLAIN
     },
+    // The `power_of_two` cell by the session keys a worker holds a request
+    // in flight for: the draw counts the keys of the two workers it
+    // compares, and of no other worker.
+    Cell {
+        name: "power_of_two_fewest_sessions",
+        document: || two_by("fewest-sessions"),
+        ..Cell::PLAIN
+    },
     // The `power_of_two_by_size` document under the callers and the host
     // of `cache_aware_held`, then the same with the estimate asked in the
     // size's place. A turn's binding is found by its request in both. By
@@ -1335,7 +1352,7 @@ const CELLS: &[Cell] = &[
     },
     Cell {
         name: "power_of_two_requests",
-        document: two_by_requests,
+        document: || two_by("least-requests"),
         ..Cell::PLAIN
     },
     // The `power_of_two` cell's request at its second attempt: what a
@@ -1355,9 +1372,21 @@ const CELLS: &[Cell] = &[
         request: retried,
         ..Cell::PLAIN
     },
+    // The `prefix_affinity_requests` cell with `fewest-sessions` in that
+    // scorer's place: a turn that names its holders is decided over the
+    // rows its sample draws and the holders, each by its own count of keys.
+    Cell {
+        name: "prefix_affinity_fewest_sessions",
+        document: || affinity_by("fewest-sessions"),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "prefix_affinity_requests",
-        document: affinity_by_requests,
+        document: || affinity_by("least-requests"),
         behind: conversations::lends,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -1825,23 +1854,27 @@ fn resident_work() -> PolicySpec {
     PolicySpec::power_of_two(metric).expect("a form of the preset")
 }
 
-/// The `power_of_two_requests` cell's document, one an operator writes: the
-/// `power_of_two` preset's profile with `least-requests` as its one scorer.
-/// The picker's two draws are compared by their requests in flight.
-fn two_by_requests() -> PolicySpec {
+/// The document of the `power_of_two_requests` and
+/// `power_of_two_fewest_sessions` cells, one an operator writes: the
+/// `power_of_two` preset's profile with `scorer` as its one scorer. The
+/// picker's two draws are compared by their requests in flight under
+/// `least-requests`, and under `fewest-sessions` by the session keys each
+/// holds a request in flight for.
+fn two_by(scorer: &str) -> PolicySpec {
     let mut document = preset("power_of_two");
     let profile = document.profiles.get_mut("power_of_two");
     let profile = profile.expect("the preset's profile");
-    profile.score = vec!["least-requests".into()];
+    profile.score = vec![scorer.into()];
     document
 }
 
-/// The `pair_power_of_two_requests` cell's document: the pair of that
-/// profile, `least-requests` as the one scorer of each side.
-fn pair_two_by_requests() -> PolicySpec {
+/// The document of the `pair_power_of_two_requests` and
+/// `pair_power_of_two_fewest_sessions` cells: the pair of that profile,
+/// `scorer` as the one scorer of each side.
+fn pair_two_by(scorer: &str) -> PolicySpec {
     let mut document = pair::of("power_of_two");
     for profile in document.profiles.values_mut() {
-        profile.score = vec!["least-requests".into()];
+        profile.score = vec![scorer.into()];
     }
     document
 }
@@ -1881,19 +1914,19 @@ fn handed_whole() -> PolicySpec {
     document
 }
 
-/// The `prefix_affinity_requests` cell's document, one an operator writes:
-/// the `cache_aware` preset's profile with two scorers, its
-/// `prefix-affinity` and `least-requests`, under the preset's picker,
-/// `best` over a sample of 16. The cell's callers are the `cache_aware`
-/// cell's.
-fn affinity_by_requests() -> PolicySpec {
+/// The document of the `prefix_affinity_requests` and
+/// `prefix_affinity_fewest_sessions` cells, one an operator writes: the
+/// `cache_aware` preset's profile with two scorers, its `prefix-affinity`
+/// and `scorer`, under the preset's picker, `best` over a sample of 16.
+/// The cells' callers are the `cache_aware` cell's.
+fn affinity_by(scorer: &str) -> PolicySpec {
     let mut document = preset("cache_aware");
     let profile = document.profiles.get_mut("cache_aware");
     let profile = profile.expect("the preset's profile");
     let affinity = r#"{"prefix-affinity":{"weight":4}}"#;
     profile.score = vec![
         serde_json::from_str(affinity).expect("a scorer"),
-        "least-requests".into(),
+        scorer.into(),
     ];
     document
 }

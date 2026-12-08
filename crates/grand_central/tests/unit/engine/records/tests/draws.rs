@@ -1363,3 +1363,91 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .drawn_for(&facts, &unsaid, pool.len())
         .is_none());
 }
+
+/// A pick of two by the fewest session keys is its draw's before the
+/// records are written, as it is behind them, under the plain picker and
+/// under the one that compares the requests in flight first. The record a
+/// draw writes of a worker carries the worker's count of session keys,
+/// read off the worker's object. So over workers whose counts differ the
+/// draw hands out the whole write's targets for every seed. Of 512 ready
+/// workers a decision writes two records under either picker, whatever
+/// the list holds of the workers' reports, and counts no other worker's
+/// keys. Of the two workers drawn the one that holds fewer keys leads.
+#[test]
+fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
+    let by_sessions = |pick: &'static str| {
+        let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            profile.score = vec!["fewest-sessions".into()];
+            profile.pick = PickSpec::from(pick);
+        }
+        document
+    };
+    // A worker holds as many keys as its place leaves over five.
+    let keyed = |workers: &[Arc<dyn Worker>]| {
+        for (at, worker) in workers.iter().enumerate() {
+            for key in 0..at % 5 {
+                worker.increment_routing_key_load(&format!("talk-{at}-{key}"));
+            }
+        }
+    };
+    let (workers, loads) = mixed_fleet(64);
+    keyed(&workers);
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let document = by_sessions(pick);
+        for converted in [false, true] {
+            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            assert_eq!(draws, 400, "{pick}: every decision is its draw's");
+        }
+    }
+
+    // Of 512 workers that are all ready, each decision writes the two
+    // records of its draw and no other, under either picker: with no
+    // report, with reports the list holds no rows of, and with reports
+    // whose rows it holds before the draws. No worker holds a request in
+    // flight, so the counts of the picker that compares them first are
+    // equal, and the scores decide there too: the fewer keys lead.
+    let workers = fleet(512);
+    keyed(&workers);
+    let queued: Vec<i32> = (0..512).map(|at| (at * 37 + 11) % 97 * 40).collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(5));
+    let cx = Constraints::default();
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let (spec, clock) = (applied_of(by_sessions(pick)), DecisionClock::new());
+        assert!(spec.engine().needs().active_sessions);
+        for (reported, converted) in [(false, false), (true, false), (true, true)] {
+            let state = format!("{pick}, reported {reported}, rows held {converted}");
+            let loads = reported.then_some(&loads);
+            let pool = PoolRecords::new(&workers, &spec, &clock);
+            if converted {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let _ = pool.write(&workers, &live, &mut Vec::new());
+            }
+            assert_eq!(held(&pool).is_some(), converted, "{state}");
+            let mut apart = 0;
+            for seed in 0..64u64 {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let mut facts = RequestFacts {
+                    seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+                let records = RECORDS_WRITTEN.with(Cell::get);
+                assert_eq!(records, 2, "{state}, seed {seed}: of 512 workers");
+                assert!(decision.trace().drew_first(), "{state}, seed {seed}");
+                let keys: Vec<usize> = targets(&decision)
+                    .iter()
+                    .map(|&(at, _)| workers[at as usize].routing_key_load())
+                    .collect();
+                assert_eq!(keys.len(), 2, "{state}, seed {seed}: two targets");
+                assert!(
+                    keys[0] <= keys[1],
+                    "{state}, seed {seed}: the fewer of {keys:?} lead"
+                );
+                apart += u32::from(keys[0] != keys[1]);
+            }
+            assert!(apart > 0, "{state}: no two workers drawn held other counts");
+        }
+    }
+}
