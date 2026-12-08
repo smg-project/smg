@@ -339,6 +339,9 @@ The others are a realtime call, socket or set-up, a `/v1/responses` request with
 A stream whose first event does not wait for its worker, such as a `/v1/messages` stream, is not put out behind that event.
 A streamed prefill-decode request to HTTP workers is put out no more once both workers have answered.
 
+Under a controller such a request can still be chosen to be put out: the controller does not hear which requests its gateway waits for.
+Nobody is put out then, and the request that chose it waits on.
+
 Two rules bind the word, and the validator checks the first.
 Another queue's bands lie under the queue: a scheduler's lowest queue that says `true` is refused.
 The scheduler's `mode` is `enforce`: under `count-only` every request is placed, and nobody is put out.
@@ -585,7 +588,7 @@ Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.
 A refusal ends its stored response as `failed`, and it keeps its place after its client leaves.
 
-The first three answers draw their `Retry-After` from the scheduler's `retry_after_s`, so refused requests do not all retry at once.
+The two 429s and the shutdown's 503 draw their `Retry-After` from the scheduler's `retry_after_s`, so refused requests do not all retry at once.
 One refusal under a controller has a fixed `Retry-After` of 1 second: see [With the gateway's own waits](#with-the-gateways-own-waits).
 The gateway does not retry these answers on another worker.
 

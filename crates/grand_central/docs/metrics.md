@@ -494,6 +494,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - A gateway may refuse a request just as its worker's answer ends.
   That request was put out, and its lease counts as a lost try.
 
+- A controller may name a request that its gateway never puts out: the hold's guide lists [the kinds](hold-low-priority-requests.md#which-requests-it-holds).
+  The gateway does nothing then: the arrival waits on, and the lease counts as a lost try.
+
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
 
