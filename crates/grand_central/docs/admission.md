@@ -2325,7 +2325,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
    Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
    Proposed and not built: `smallest-first`, a piece of its own in that engine.
-   The gateway's cases read the word for a `single` request: `fifo`, `first-fit`, `best-fit` and `tenant-fair` with no controller, and `first-fit` and `tenant-fair` under a controller over gRPC.
+   The gateway's cases read the word for a `single` request: `fifo`, `first-fit`, `best-fit` and `tenant-fair` with no controller, and `first-fit`, `best-fit` and `tenant-fair` under a controller over gRPC.
    None reads it for a pair or for an encode request.
 
 10. **The flags' road**, row by row as each is decided.
