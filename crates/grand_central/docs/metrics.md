@@ -642,6 +642,12 @@ The engine writes it with the admissions' families, under any spec.
   Grand Central may decide more than once within one call: a refusal that the call does not answer counts nothing.
   A refusal that the call answers under another name counts under that name.
 
+- A pair that the gateway asks once more, behind a refusal for want of a worker, counts as one request.
+  The first refusal's count is taken back ahead of the second ask, so the family counts the answer of the gateway's call, once.
+
+- A scrape reads no count lower than it read before.
+  One that lands between the two asks of such a pair reads the first refusal, and the row holds that number until the refusals that follow reach it.
+
 - A request that waits in a hold counts nothing while it waits.
   One that finds its hold full, or its band at its entry's cap, counts under `admission`, and one over a rate limit counts under `admission-limit`.
   A new request behind a hold's close counts under `admission-closed`, as `policy-declined`.

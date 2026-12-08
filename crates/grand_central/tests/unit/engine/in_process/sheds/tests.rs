@@ -127,6 +127,86 @@ fn threads_that_count_a_new_name_at_once_share_its_row() {
     );
 }
 
+/// A shed taken back counts one less under its reason and its name, and the
+/// name is read by its text. A take-back at zero stays at zero: under
+/// another reason of the name, and under a name the table never counted,
+/// which takes no place among the names.
+#[test]
+fn a_shed_taken_back_counts_one_less() {
+    let sheds = Sheds::new();
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    sheds.take_back(ShedReason::NoEndpoints, named("healthy".to_owned()));
+    sheds.take_back(ShedReason::Saturated, "healthy");
+    sheds.take_back(ShedReason::NoEndpoints, "has-capacity");
+    assert_eq!(told(&sheds), [(ShedReason::NoEndpoints, "healthy", 1)]);
+
+    // The name that was taken back at zero took no place: a name counted
+    // behind it is told ahead of it.
+    sheds.count(ShedReason::Deadline, "later");
+    sheds.count(ShedReason::NoEndpoints, "has-capacity");
+    assert_eq!(
+        told(&sheds),
+        [
+            (ShedReason::NoEndpoints, "healthy", 1),
+            (ShedReason::Deadline, "later", 1),
+            (ShedReason::NoEndpoints, "has-capacity", 1),
+        ]
+    );
+}
+
+/// A take-back at zero stays at zero, and leaves nothing owed: the name's
+/// next shed counts one. A table whose every shed was taken back tells no
+/// row.
+#[test]
+fn a_take_back_at_zero_stays_at_zero() {
+    let sheds = Sheds::new();
+    sheds.count(ShedReason::Deadline, "healthy");
+    sheds.take_back(ShedReason::Deadline, "healthy");
+    sheds.take_back(ShedReason::Deadline, "healthy");
+    assert!(told(&sheds).is_empty(), "no count of zero is told");
+    sheds.count(ShedReason::Deadline, "healthy");
+    assert_eq!(told(&sheds), [(ShedReason::Deadline, "healthy", 1)]);
+}
+
+/// A shed under a name behind the sixty-fourth counted as `other`, and is
+/// taken back there. So is one of a stage that bears that very name.
+#[test]
+fn a_shed_counted_as_other_is_taken_back_there() {
+    let sheds = Sheds::new();
+    let names: Vec<_> = (0..NAMES + 2)
+        .map(|at| named(format!("stage-{at}")))
+        .collect();
+    for name in &names {
+        sheds.count(ShedReason::Saturated, name);
+    }
+    sheds.count(ShedReason::Saturated, named("other".to_owned()));
+    sheds.take_back(ShedReason::Saturated, names[NAMES + 1]);
+    sheds.take_back(ShedReason::Saturated, named("other".to_owned()));
+    let rows = told(&sheds);
+    assert_eq!(rows.len(), NAMES + 1, "a row a name, and the last");
+    assert_eq!(rows[NAMES], (ShedReason::Saturated, OTHER, 1));
+}
+
+/// A scrape is told no lower count than a scrape was told before. One that
+/// reads between a shed's count and its take-back is told the shed, and the
+/// scrape behind it is told the same number. The name's next shed is that
+/// number too, and the one behind it counts on.
+#[test]
+fn a_scrape_behind_a_take_back_is_told_no_lower_count() {
+    let sheds = Sheds::new();
+    let healthy = |count: u64| [(ShedReason::NoEndpoints, "healthy", count)];
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    assert_eq!(told(&sheds), healthy(2), "the scrape between");
+    sheds.take_back(ShedReason::NoEndpoints, "healthy");
+    assert_eq!(told(&sheds), healthy(2), "the scrape behind it");
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    assert_eq!(told(&sheds), healthy(2), "the next shed is that number");
+    sheds.count(ShedReason::NoEndpoints, "healthy");
+    assert_eq!(told(&sheds), healthy(3));
+}
+
 /// The engine of the stock round-robin document, as its host holds it.
 fn engine() -> &'static InProcess {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -213,6 +293,31 @@ fn a_placing_call_counts_the_shed_it_answers_and_no_placement() {
     }
     assert_eq!(page(engine), counted(4), "once a call");
     drop(placed);
+}
+
+/// A host takes back the shed of a placing call that is not its request's
+/// answer, at either door: the host asks once more, and its own call counts
+/// the answer of that ask alone. Any other miss takes nothing back.
+#[test]
+fn a_host_takes_back_a_shed_that_is_not_its_answer() {
+    let engine = engine();
+    let none = PlaceRequest::of(MODEL, WorkerLists::None);
+    let first = engine.place(&none).map(|_| ()).expect_err("no worker");
+    engine.take_back(&first);
+    assert_eq!(page(engine), "", "the first ask's shed is taken back");
+    let second = engine.place(&none).map(|_| ()).expect_err("no worker");
+    assert!(matches!(second, Unplaced::Shed { .. }), "{second:?}");
+    let once = format!("{HEAD}{}", row("no-endpoints", "none", 1));
+    assert_eq!(page(engine), once, "the call's answer, once");
+
+    let named = engine.place_overriding(&none, b"no-such-profile");
+    let named = named.map(|_| ()).expect_err("no worker");
+    assert!(matches!(named, Unplaced::Shed { .. }), "{named:?}");
+    engine.take_back(&named);
+    for miss in [Unplaced::PrefillsFull, Unplaced::NoWorkers] {
+        engine.take_back(&miss);
+    }
+    assert_eq!(page(engine), once, "the named shed, and no other miss");
 }
 
 /// A single request stated ahead, over the lists its host hands for it.
