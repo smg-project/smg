@@ -1386,38 +1386,31 @@
         },
         "enabled": {
           "description": "The word left the layout: an admission is on where a binding names\nit, and off where none does. An admission that still writes it is\nrefused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "mode": {
           "description": "The word left the layout: it is written `scheduler.mode`. An\nadmission that still writes it is refused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "priority": {
           "description": "The word left the layout: each queue states its own range,\n`scheduler.queues[N].priority`. An admission that still writes it\nis refused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "queue_size": {
           "description": "The word left the layout: a queue states its `size` under\n`scheduler.queues`, and the cap over all queues is\n`scheduler.size`. An admission that still writes it is refused by\nthis path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "queue_timeout_ms": {
           "description": "The word left the layout: a queue states its `timeout_ms` under\n`scheduler.queues`. An admission that still writes it is refused by\nthis path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "retry_after_s": {
           "description": "The word left the layout: it is written `scheduler.retry_after_s`.\nAn admission that still writes it is refused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         },
         "bands": {
           "description": "The list left the layout: it is written `scheduler.queues`. An\nadmission that still writes it is refused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         }
       },
       "additionalProperties": false
@@ -1555,8 +1548,7 @@
         },
         "capacity": {
           "description": "The word left the layout: it is written `capacity_per_worker`. A\nload limit that still writes it is refused by this path.",
-          "type": "null",
-          "writeOnly": true
+          "type": "null"
         }
       },
       "additionalProperties": false,
