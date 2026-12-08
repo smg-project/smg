@@ -111,7 +111,7 @@ pub enum Unplaced {
         /// The seconds after which a retry may find room: a caller's
         /// retry hint. Under the name `admission-limit` the engine
         /// counts it from the limit's budget, and zero says that no
-        /// retry helps: the request asks more than a whole budget
+        /// retry helps: the request asks more than its limit states
         /// ([`Shed::retry_after_secs`](crate::engine::decision::Shed::retry_after_secs)).
         retry_after_secs: u16,
         /// The side of a pair this refusal is for, by the one definition

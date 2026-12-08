@@ -1,13 +1,24 @@
 use super::*;
 
 /// What a request that asks `asked` lacks of a budget of `budget` a minute
-/// of which `spent` is spent, where the bucket holds the whole budget.
+/// of which `spent` is spent, where the bucket holds the whole budget and
+/// the host holds the whole share: the limit states the budget itself.
 fn lack(asked: f64, spent: f64, budget: f64) -> Lack {
     Lack {
         asked,
         spent,
         budget,
         bucket: budget,
+        bound: budget,
+    }
+}
+
+/// [`lack`] in a host that holds `share` of a limit that states `stated` a
+/// minute: its budget is that part, and a request may ask up to `stated`.
+fn lack_of_share(asked: f64, spent: f64, stated: f64, share: f64) -> Lack {
+    Lack {
+        bound: stated,
+        ..lack(asked, spent, stated * share)
     }
 }
 
@@ -184,4 +195,46 @@ fn room_is_said_exactly_where_no_wait_is() {
         }
     }
     assert!(rooms > 100, "{rooms} rows of the table have room");
+}
+
+/// A host that holds a share of a limit keeps that share of the amount as
+/// its budget. A request that asks more than that budget, and no more than
+/// the amount as the limit states it, has room where the counter stands
+/// full: it counts at the whole bucket, as a request over a short bucket
+/// does. One that asks more than the stated amount is never taken. Eight
+/// hosts share sixty thousand tokens a minute here: 7,500 each.
+#[test]
+fn a_request_over_a_shares_budget_needs_a_full_counter_up_to_the_stated_amount() {
+    let of = |asked: f64, spent: f64| lack_of_share(asked, spent, 60_000.0, 0.125);
+    // What fits the budget is judged as before.
+    assert!(of(7_500.0, 0.0).room());
+    assert_eq!(of(7_500.0, 1.0).wait(), Wait::Secs(1));
+    // Over the budget and within the stated amount: a full counter alone.
+    for asked in [7_501.0, 8_000.0, 60_000.0] {
+        assert!(of(asked, 0.0).room(), "{asked}");
+        assert_eq!(of(asked, 0.0).wait(), Wait::None, "{asked}");
+        assert!(!of(asked, 1.0).room(), "{asked}, one token spent");
+        assert_eq!(of(asked, 1.0).wait(), Wait::Secs(1), "{asked}");
+    }
+    // Over the stated amount: never, whatever is spent.
+    assert!(!of(60_001.0, 0.0).room());
+    assert_eq!(of(60_001.0, 0.0).wait(), Wait::Never);
+    // Behind a request of 8,000 the counter owes 500 over its bucket. A
+    // request of 500 fits in 8 seconds, and a second one of 8,000 needs
+    // the counter full, 64 seconds on.
+    assert_eq!(of(500.0, 8_000.0).wait(), Wait::Secs(8));
+    assert_eq!(of(8_000.0, 8_000.0).wait(), Wait::Secs(64));
+    // At the whole share the stated amount is the budget itself: nothing
+    // over it has room.
+    assert!(!lack(60_001.0, 0.0, 60_000.0).room());
+    assert_eq!(lack(60_001.0, 0.0, 60_000.0).wait(), Wait::Never);
+    // Room and no wait are one answer under a share too.
+    for share in [0.125, 0.25, 0.5] {
+        for spent in [0.0, 1.0, 7_500.0, 8_000.0, 60_000.0] {
+            for asked in [0.0, 500.0, 7_500.0, 7_501.0, 30_000.0, 60_000.0, 60_001.0] {
+                let lack = lack_of_share(asked, spent, 60_000.0, share);
+                assert_eq!(lack.room(), lack.wait() == Wait::None, "{lack:?}");
+            }
+        }
+    }
 }

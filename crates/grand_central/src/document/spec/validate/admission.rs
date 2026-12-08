@@ -71,8 +71,10 @@ const UNCACHED_ELSEWHERE: &str =
 const LIMIT_ON: &str = "a rate limit of an admission that a binding names";
 
 /// What no build runs: a limit in `enforce` with an amount that the
-/// admission's `share` brings under 1. Its budget in this host has no room
-/// for one request, or for one token, so it would refuse every request.
+/// admission's `share` brings under 1. Its budget in this host holds less
+/// than one request, or than one token: a request has room there on a
+/// full counter alone, and each one behind it waits more than a minute of
+/// refill.
 const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `share` is under 1";
 
 /// What this build lacks under a host that states no request's tenant: a
@@ -307,7 +309,9 @@ pub(super) fn check_admissions(
         }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
-        // token, would refuse them all: an outage written in a spec.
+        // token, has room for a request on a full counter alone, and keeps
+        // each one behind it out for more than a minute of refill: the
+        // spec stays refused.
         let under_one = |amount: Option<u32>| {
             amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
         };

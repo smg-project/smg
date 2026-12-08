@@ -286,7 +286,9 @@ So set `share` to one over the number of gateways.
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by default, so one minute can spend up to twice its amount.
-So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+So with no `burst_s` written one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+Requests over one gateway's part can raise it: each gateway passes one of up to the limit's amount.
+
 A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.

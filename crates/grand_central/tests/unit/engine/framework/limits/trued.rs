@@ -194,6 +194,32 @@ fn a_long_answer_leaves_a_debt_that_the_refill_pays() {
     );
 }
 
+/// A request over its host's share is charged whole from a full counter,
+/// and the counter owes what crosses the bucket. A good end that states
+/// less than the charge gives the rest back, so the request behind the
+/// debt waits the shorter time.
+#[test]
+fn a_good_end_under_the_charge_shortens_the_wait_behind_a_shares_debt() {
+    // An eighth of sixty thousand tokens a minute: 7,500 for this host.
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.125);
+    let limits = [limit.enforcing(true)];
+    let word = charged(&limits, NOBODY, 8_000, MINUTE);
+    assert_eq!(limits[0].spent(NOBODY), Some(8_000.0), "charged whole");
+    // Five hundred behind it lack a thousand: eight seconds of refill.
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 500, MINUTE, |_| ()),
+        Err(out_of_tokens(8))
+    );
+    // The prompt held 7,000 tokens and the answer 400: 600 under the charge.
+    true_up(&limits, word, 7_000, 400, || MINUTE);
+    assert_eq!(limits[0].spent(NOBODY), Some(7_400.0));
+    // The same request lacks four hundred now: 3.2 seconds of refill.
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 500, MINUTE, |_| ()),
+        Err(out_of_tokens(4))
+    );
+}
+
 /// An end that states no count of its prompt takes the output, and the
 /// prompt's charge stands. One that states neither count moves nothing. A
 /// request that stated no size at its decision is charged its prompt's

@@ -565,7 +565,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
   A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or an end left it in debt.
+  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or it is in debt.
+
+- An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
 - `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
   `kind` is `uncached`, `cached` or `output`.

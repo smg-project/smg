@@ -264,7 +264,7 @@ Where a controller refused the request, the message names the amount too.
 A controller built before its answer could carry the amount sends none, and the message then names no amount.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
-Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
+Where no retry can help, because the request asks more than the limit's amount, the gateway sends no `Retry-After`.
 The gateway does not retry this 429.
 
 Under a limit that counts tokens, the gateway asks the worker of every HTTP chat or completions stream for the usage frame at its end.
@@ -315,6 +315,12 @@ With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out, and its default is 1.
 Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
+A request can ask more than one gateway's part of a budget.
+Where it asks no more than the limit's amount, it passes on a full counter.
+That gateway then refuses its tenant, or under `by: admission` every request of the admission, until the refill has paid.
+A request of the whole amount takes up to one over `share` minutes to pay: four at a `share` of 0.25.
+One that asks more than the limit's amount is refused, and no retry helps.
+
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
 It counts those requests itself, by `share`, so set `share` there too.
@@ -323,6 +329,9 @@ The last table of this page says what a change of the controller's leader does.
 
 At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
 With no `burst_s` that is four budgets, and a change of leader adds a fifth.
+Requests that ask more than one gateway's part raise that minute: each gateway can pass one of up to the limit's amount.
+It can then reach three budgets and one more for each gateway: seven with four gateways.
+The rate does not rise: each such gateway then refuses until the refill has paid.
 
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
@@ -357,7 +366,7 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 
@@ -370,4 +379,4 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that makes five budgets. |
+| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that is one budget more. |

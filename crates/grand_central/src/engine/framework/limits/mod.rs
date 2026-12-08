@@ -12,8 +12,10 @@
 //! amount ([`Limit::bursting`]): the whole budget at sixty, where a limit
 //! states none. A request needs room in the bucket for what it asks, or
 //! the whole bucket where it asks more than the bucket holds, and it takes
-//! its whole ask: the refill pays what crosses the bucket. One that asks
-//! more than the whole budget is never taken ([`Lack::room`]).
+//! its whole ask: the refill pays what crosses the bucket. So does a
+//! request that asks more than its host's share of the amount, up to the
+//! amount as the limit states it. One that asks more than the stated
+//! amount is never taken ([`Lack::room`]).
 //!
 //! **Count-only.** A limit judges a request and counts its answer
 //! ([`Answer`]). A request the limit has room for is charged. One it has
@@ -32,12 +34,13 @@
 //! new tenant passes uncounted, until a counter is dropped. The upkeep's
 //! pass drops a counter that has filled again ([`Limit::sweep`]): a tenant
 //! with no counter has its whole budget, so the table holds the tenants
-//! whose budget is not full again and no others, each a minute behind its
-//! last charge at the most, and longer only where a lease's end left it
-//! in debt ([`true_up`]). A request that states no tenant passes such a
-//! limit uncounted too. The log says each of the two causes once a
-//! document, from the upkeep's pass and never from a request
-//! ([`Limit::say`]).
+//! whose budget is not full again and no others. Where the host holds the
+//! whole share, that is a minute behind a tenant's last charge at the
+//! most. It is longer where a charge over the host's share left the
+//! counter in debt, or a lease's end did ([`true_up`]). A request that
+//! states no tenant passes such a limit uncounted too. The log says each
+//! of the two causes once a document, from the upkeep's pass and never
+//! from a request ([`Limit::say`]).
 //!
 //! **Across a pushed document.** A limit's counters and its counts are
 //! one value, which the limit at the same place of the next document
@@ -246,6 +249,11 @@ struct Amount {
     /// fill ([`Budget::bursting`]).
     bucket: f64,
     a_micro: f64,
+    /// The amount as the limit states it, at a share of one: the most a
+    /// request may ask of it ([`Lack::bound`]). It is `whole` itself where
+    /// the host holds the whole share. The number is kept as stated: the
+    /// host's part over its share reads other bits for some amounts.
+    stated: f64,
 }
 
 impl Amount {
@@ -259,6 +267,7 @@ impl Amount {
             spent,
             budget: self.whole,
             bucket: self.bucket,
+            bound: self.stated,
         }
     }
 }
@@ -279,6 +288,7 @@ impl Budget {
                 whole,
                 bucket: whole,
                 a_micro: whole / MINUTE_MICROS,
+                stated: stated.map_or(f64::INFINITY, f64::from),
             }
         }))
     }
