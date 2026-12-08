@@ -130,14 +130,14 @@ fn a_turn_states_the_budget_of_a_limit_built_at_that_share() {
         let share = 1.0 / f64::from(hosts);
         limit.turn(share, 0);
         assert_eq!(
-            bits(&limit.budget::<EVERY>()),
+            bits(&limit.standing::<EVERY>()),
             bits(&built(share).budget),
             "{hosts} hosts"
         );
     }
     // A counter of two amounts reads the first two as turned.
     limit.turn(0.25, 0);
-    let (plain, every) = (limit.budget::<PLAIN>(), limit.budget::<EVERY>());
+    let (plain, every) = (limit.standing::<PLAIN>(), limit.standing::<EVERY>());
     assert_eq!(bits(&plain)[..PLAIN], bits(&every)[..PLAIN]);
 }
 
@@ -149,7 +149,7 @@ fn a_limit_under_a_written_share_never_turns() {
     assert!(!limit.follows());
     let built = bits(&limit.budget);
     limit.turn(0.125, MINUTE);
-    assert_eq!(bits(&limit.budget::<EVERY>()), built);
+    assert_eq!(bits(&limit.standing::<EVERY>()), built);
     assert_eq!(hint(&limit, 30_000, MINUTE), None, "a half of the amount");
 }
 
@@ -287,7 +287,7 @@ fn a_read_beside_a_turn_reads_one_budget() {
             let of = |share: f64| bits(&numbered(60_000, 6, share).budget)[1];
             let (whole, half) = (of(whole), of(half));
             while !stop.load(Relaxed) {
-                let read = bits(&limit.budget::<PLAIN>())[1];
+                let read = bits(&limit.standing::<PLAIN>())[1];
                 assert!(read == whole || read == half, "{read:?}");
             }
         });
