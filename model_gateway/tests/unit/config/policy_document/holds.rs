@@ -95,7 +95,9 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     let refusal = refused("b", "scheduler.size", unset, HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&reaches, None, Some(16)), refusal);
     assert_eq!(hosted(false, 16, &reaches), refusal);
-    let said = hosted(false, 16, &reaches).expect_err("a refusal").to_string();
+    let said = hosted(false, 16, &reaches)
+        .expect_err("a refusal")
+        .to_string();
     let begins = "admissions.b.scheduler.size = unset (its queues' sizes sum to 8) is not a cap";
     assert!(said.starts_with(begins), "{said}");
     let mut alone = holding(&[("a", "enforce", 16)]);
