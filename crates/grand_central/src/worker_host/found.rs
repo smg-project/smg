@@ -22,6 +22,8 @@ use super::{
     membership_writer::Over,
     object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
 };
+#[cfg(feature = "controller")]
+use crate::engine::view::Role;
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -92,7 +94,9 @@ const EC_CONNECTOR_LABEL: &str = "ec_connector";
 /// whether it processes media by reference (`references`), and the
 /// prepared-input capability it carries (`prepared`). No worker object is
 /// read, so a door reads a worker by this one rule wherever it holds the
-/// parts. The reading of a found worker does ([`facts`]).
+/// parts. The reading of a found worker does ([`facts`]), and so does a
+/// registration call's new row that states no end of its own, where a
+/// build holds that door.
 ///
 /// An end takes an item's references where the worker processes them and
 /// its form is a push or a prepared input: a worker that meets at a
@@ -128,6 +132,39 @@ pub(crate) fn encode_offer(
         contract,
     };
     offer.normalized()
+}
+
+/// The end of the encode handoff of a registration call's new row whose
+/// registration states no block of one: what a found worker's row states
+/// ([`encode_offer`]), read off the registration's own words. Those are
+/// the row's runtime as its registration names it (`engine_kind`), its
+/// role, the registration's `labels`, and whether the worker processes
+/// media by reference, as the row's demand facts say (`references`).
+///
+/// A row of another role than an encoder's or a prefill's states no end,
+/// as the reading of a found worker reads none of such a worker. A runtime
+/// is read as the worker crate reads a name: one that crate does not know
+/// is no runtime, and states no end.
+///
+/// A registration carries no prepared-input capability. So under a
+/// prepared input the row states the form and no contract, which is no
+/// end: a contract is a registration's block to state.
+#[cfg(feature = "controller")]
+pub(crate) fn unstated_end(
+    engine_kind: &str,
+    role: Role,
+    labels: &HashMap<String, String>,
+    references: bool,
+) -> EncodeOffer {
+    let kind = match role {
+        Role::Encode => WorkerType::Encode,
+        Role::Prefill => WorkerType::Prefill,
+        Role::Single | Role::Decode => return EncodeOffer::default(),
+    };
+    match engine_kind.parse::<RuntimeType>() {
+        Ok(runtime) => encode_offer(runtime, kind, labels, references, None),
+        Err(_) => EncodeOffer::default(),
+    }
 }
 
 /// The facts a provider states of a worker it found, from the object to the
