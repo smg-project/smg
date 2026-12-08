@@ -28,7 +28,7 @@ Where this page and the field reference differ, the field reference is right.
 - A load limit's *use* is its `used`, added up over the workers that it counts.
   Its *ceiling* is `(1 - headroom) × capacity_per_worker`, added up the same way.
 - A load limit is *crossed* once its use reaches its ceiling, and it clears once its use falls to `reopen` times the ceiling.
-  It has *room* for a request while it is not crossed and the request does not take its use past the ceiling.
+  Its *room* is its ceiling less its use.
 
 The [glossary](glossary.md) explains more of the words that these pages use.
 
@@ -255,6 +255,7 @@ admissions:                        # at most 16
         uncached_tokens_per_minute:  # input tokens that the worker computes
         cached_tokens_per_minute:  # input tokens that the worker takes from its cache
         output_tokens_per_minute:  # tokens of the answer
+        burst_s: 60                # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only           # count-only | enforce: only judge and count, or also refuse
 
     # ----- load limits: what the workers can hold -----
@@ -285,6 +286,14 @@ admissions:                        # at most 16
           order: fifo              # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false       # true: its request that would wait may put out one placed request of a lower band
 ```
+
+On a load limit a gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.
+It keeps its other requests inside that part, and one request more may pass it where the room holds that request.
+So gateways whose shares sum to 1 can still exceed the room, by one request each.
+A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
+
+A rate limit's full counter holds `burst_s` seconds of each amount, so one minute can take the amount and one full counter more.
+With a `share`, each gateway's counter holds `burst_s` seconds of its own part of the amount.
 
 The scheduler's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
 A rate limit refuses or counts and holds no request, so the scheduler serves load limits alone.
