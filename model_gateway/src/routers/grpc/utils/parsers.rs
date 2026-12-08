@@ -600,8 +600,10 @@ pub fn messages_reasoning_starts_in_prefill_for(
     continued_final_message: bool,
     tokenizer: &dyn Tokenizer,
 ) -> bool {
+    let kwargs =
+        super::message_utils::messages_thinking_kwargs(request.thinking_toggle(), tokenizer);
     reasoning_starts_in_prefill(
-        None,
+        kwargs.as_ref(),
         request.reasoning_effort(),
         request.thinking_toggle(),
         continued_final_message,
