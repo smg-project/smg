@@ -786,8 +786,8 @@ pub(crate) enum Judged {
     WouldHold,
     /// Under `enforce`: it took a ticket.
     Held,
-    /// Under `enforce`: the admission held the tickets of its scheduler's cap, and
-    /// the request was shed. A request of a host that holds none is
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed. A request of a host that holds none is
     /// counted here too, where it would have been held.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed.
@@ -2823,8 +2823,8 @@ pub enum AdmissionResult {
     WouldHold,
     /// Under `enforce`: the request took a ticket.
     Held,
-    /// Under `enforce`: the admission held the tickets of its scheduler's cap, and
-    /// the request was shed under `admission`.
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed under `admission`.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed
     /// under `admission-closed`.

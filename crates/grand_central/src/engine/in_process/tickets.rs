@@ -329,7 +329,8 @@ pub(crate) struct Terms {
     pub queue_timeout: Duration,
     /// The most tickets the admission holds in one host (the scheduler's cap).
     pub queue_size: u16,
-    /// The range a refusal's retry hint is drawn from (the scheduler's `retry_after_s`).
+    /// The range a refusal's retry hint is drawn from (the scheduler's
+    /// `retry_after_s`).
     pub retry_after: (u16, u16),
 }
 
@@ -474,7 +475,7 @@ pub(crate) enum Admitted {
         /// was filed.
         filed: bool,
     },
-    /// The admission holds the tickets of its cap, or the entry of the
+    /// The admission holds as many tickets as its cap, or the entry of the
     /// request's band holds its own. The request is refused alike under
     /// either cap.
     Full {
