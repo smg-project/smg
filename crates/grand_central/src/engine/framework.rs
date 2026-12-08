@@ -2668,6 +2668,18 @@ impl Scratch {
         self.decode.count_among(places);
     }
 
+    /// The list of the places a decode's number counts
+    /// ([`Self::count_among`]), where it stands: for a writer that makes or
+    /// cuts it in place and pays no copy. An encode request's door writes
+    /// it there, the places its host lent that meet the request's demand.
+    /// The encode pass then holds it to the decodes it admits, as it holds
+    /// the side's own places: the number counts no decode that the pass
+    /// turns away. Every writer leaves the places ascending, each once,
+    /// with every place of the side among them.
+    pub(crate) fn counted_places(&mut self) -> &mut Vec<u32> {
+        &mut self.decode.counted
+    }
+
     /// States whether nobody reads the best rows of a trace made with this
     /// scratch from here on: a single decision or a pair's first decision
     /// kept behind a placement, which hands out no trace, under a document

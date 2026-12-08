@@ -91,6 +91,39 @@ type Refusal = Option<(ShedReason, &'static str, Option<PairSide>)>;
 /// given: what it answers where it picks nothing, and the encoders it
 /// left placed.
 fn refused(host: &Host, hint: Option<u32>, number: Option<u32>) -> (Refusal, usize) {
+    let (decision, encoders) = decided(host, hint, number, false);
+    let refusal = match &decision {
+        Decision::Shed(shed) => Some((shed.reason, shed.emptied_by, shed.side)),
+        _ => None,
+    };
+    (refusal, encoders.len())
+}
+
+/// The places a request of one item that names its decode by `number`
+/// takes on each list of `host`: its prefill's, its decode's and its
+/// encoder's. `images` says that it asks images of its decode. Where it
+/// picks nothing, what it answers.
+fn named(host: &Host, number: u32, images: bool) -> Result<[usize; 3], Refusal> {
+    let (decision, encoders) = decided(host, None, Some(number), images);
+    let first = decision.pick().and_then(|pick| pick.targets.first());
+    let pair = first.and_then(|first| Some((first.position, first.pair?.decode_position)));
+    match (&decision, pair, encoders.as_slice()) {
+        (Decision::Shed(shed), ..) => Err(Some((shed.reason, shed.emptied_by, shed.side))),
+        (_, Some((prefill, decode)), &[encoder]) => {
+            Ok([prefill as usize, decode as usize, encoder])
+        }
+        _ => Err(None),
+    }
+}
+
+/// The decision [`refused`] and [`named`] read, with the places of the
+/// encoders it left placed.
+fn decided(
+    host: &Host,
+    hint: Option<u32>,
+    number: Option<u32>,
+    images: bool,
+) -> (Decision, Vec<usize>) {
     let [prefills, _, encoders] = [0, 1, 2].map(|list| host.lists[list].workers().len());
     let said = one_class(encoders, prefills);
     let lists = host.lists((said.0.as_slice(), said.1.as_slice()));
@@ -113,16 +146,15 @@ fn refused(host: &Host, hint: Option<u32>, number: Option<u32>) -> (Refusal, usi
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
+        decode_images: images,
         ..EncodeItems::default()
     };
     let mut placed = EncodePlaced::new();
     let (engine, now) = (&host.engine, Instant::now());
     let decision = lists.decide(engine, None, now, &mut request, items, &mut placed);
-    let refusal = match &decision {
-        Decision::Shed(shed) => Some((shed.reason, shed.emptied_by, shed.side)),
-        _ => None,
-    };
-    (refusal, placed.encoders().len())
+    let encoders = placed.encoders().iter();
+    let encoders = encoders.map(|target| target.position as usize).collect();
+    (decision, encoders)
 }
 
 /// The shed of a request a list of which the labels left nobody, naming
@@ -264,43 +296,128 @@ fn what_stands_ahead_of_an_encode_requests_labels_shed_reads_as_under_any_bindin
     );
 }
 
-/// A number beside places, under a binding that lists labels, misses its
-/// worker for the decode's side, whatever the number and whatever the
-/// decodes carry. The pass counts a number among the decodes it is lent,
-/// and the door takes no labels' road with one: its count under labels is
-/// not built. Under a binding that lists no label the same request is
-/// placed.
+/// The lists of the cases of a number under labels: the second prefill, the
+/// second and the last decode and the second encoder carry the label. So a
+/// labelled request is placed behind prefill 1 and with encoder 1.
+const SOME_CARRY: [&[bool]; 3] = [&[false, true], &[false, true, false, true], &[false, true]];
+
+/// What a number that reaches no decode the request may take is answered:
+/// the request misses its worker, for the decode's side.
+fn missed() -> Result<[usize; 3], Refusal> {
+    let side = Some(PairSide::Decode);
+    Err(Some((ShedReason::NoEndpoints, "target-worker", side)))
+}
+
+/// A number beside places counts the decodes its host lent, whatever their
+/// labels, as under a binding that lists none. One that reaches a decode
+/// that carries the labels is placed there, behind a prefill and with an
+/// encoder that carry them. One that reaches a decode the labels leave
+/// out, or goes past the count, misses its worker for the decode's side.
+/// Under a binding that lists no label each number is placed on the decode
+/// it reaches, and one past the count misses the same way.
 ///
-/// Beside no places the number is declined by the pass under either
-/// binding, with a demand as with none. Where the demand leaves a decode
-/// out, its cut states places that the decodes' host never lent, and the
-/// number counts none of them.
+/// Where the host lends a part of its decodes, the count starts at the
+/// first of them.
 #[test]
-fn a_labelled_encode_requests_number_misses_beside_places_and_is_declined_beside_none() {
+fn a_labelled_encode_requests_number_counts_the_decodes_its_labels_leave_out() {
+    let mut held = carrying(gold(MODEL), SOME_CARRY);
+    let mut plain = carrying(gold("model-b"), SOME_CARRY);
+    for host in [&mut held, &mut plain] {
+        host.places = [None, Some(vec![0, 1, 2, 3])];
+    }
+    assert_eq!(named(&held, 0, false), missed());
+    assert_eq!(named(&held, 1, false), Ok([1, 1, 1]));
+    assert_eq!(named(&held, 2, false), missed());
+    assert_eq!(named(&held, 3, false), Ok([1, 3, 1]));
+    assert_eq!(named(&held, 4, false), missed());
+    for number in 0..4 {
+        let decode = named(&plain, number, false).map(|[_, decode, _]| decode);
+        assert_eq!(decode, Ok(number as usize), "no label: {number}");
+    }
+    assert_eq!(named(&plain, 4, false), missed());
+
+    held.places = [None, Some(vec![1, 2, 3])];
+    assert_eq!(named(&held, 0, false), Ok([1, 1, 1]));
+    assert_eq!(named(&held, 1, false), missed());
+    assert_eq!(named(&held, 2, false), Ok([1, 3, 1]));
+    assert_eq!(named(&held, 3, false), missed());
+}
+
+/// The request's demand cuts the places a number counts as it cuts the
+/// side's own: the number passes over a lent decode that the demand
+/// refuses, under labels as under none. The first decode is on another
+/// runtime than the request stays on, so the count starts at the second.
+#[test]
+fn a_labelled_encode_requests_number_passes_over_a_decode_its_demand_refuses() {
+    let hosts = [MODEL, "model-b"].map(|model| {
+        let mut host = carrying(gold(model), SOME_CARRY);
+        for list in [0, 2] {
+            host.says(list, |_| on(7));
+        }
+        host.says(1, |place| on(if place == 0 { 8 } else { 7 }));
+        host.demands = Demands {
+            runtime: 7,
+            ..Demands::default()
+        };
+        host.places = [None, Some(vec![0, 1, 2, 3])];
+        host
+    });
+    let [held, plain] = &hosts;
+    assert_eq!(named(held, 0, false), Ok([1, 1, 1]));
+    assert_eq!(named(held, 1, false), missed());
+    assert_eq!(named(held, 2, false), Ok([1, 3, 1]));
+    assert_eq!(named(held, 3, false), missed());
+    for number in 0..3 {
+        let decode = named(plain, number, false).map(|[_, decode, _]| decode);
+        assert_eq!(decode, Ok(number as usize + 1), "no label: {number}");
+    }
+    assert_eq!(named(plain, 3, false), missed());
+}
+
+/// A request that asks images of its decode counts the lent decodes that
+/// take them, under labels as under none: the pass holds the places of
+/// the count to those decodes, as it holds the side's own. The first
+/// decode takes no images, so the count starts at the second.
+#[test]
+fn a_labelled_encode_requests_number_counts_no_decode_that_takes_no_images() {
+    let hosts = [MODEL, "model-b"].map(|model| {
+        let mut host = carrying(gold(model), SOME_CARRY);
+        host.says(1, |place| FixedFacts {
+            vision: place != 0,
+            ..FixedFacts::default()
+        });
+        host.places = [None, Some(vec![0, 1, 2, 3])];
+        host
+    });
+    let [held, plain] = &hosts;
+    assert_eq!(named(held, 0, true), Ok([1, 1, 1]));
+    assert_eq!(named(held, 1, true), missed());
+    assert_eq!(named(held, 2, true), Ok([1, 3, 1]));
+    assert_eq!(named(held, 3, true), missed());
+    for number in 0..3 {
+        let decode = named(plain, number, true).map(|[_, decode, _]| decode);
+        assert_eq!(decode, Ok(number as usize + 1), "no label: {number}");
+    }
+    assert_eq!(named(plain, 3, true), missed());
+}
+
+/// Beside no places a number is declined by the pass under the number's
+/// name, under a binding that lists labels as under one that lists none,
+/// with a demand as with none. Where the demand leaves a decode out, its
+/// cut states places that the decodes' host never lent, and the number
+/// counts none of them.
+#[test]
+fn a_labelled_encode_requests_number_beside_no_places_is_declined() {
     let all: &[bool] = &[true, true];
-    let missed = (
-        ShedReason::NoEndpoints,
-        "target-worker",
-        Some(PairSide::Decode),
-    );
     let declined = Some((ShedReason::PolicyDeclined, "target-worker"));
     let on_seven = Demands {
         runtime: 7,
         ..Demands::default()
     };
-    for (model, labelled) in [(MODEL, true), ("model-b", false)] {
+    for model in [MODEL, "model-b"] {
         let mut host = carrying(gold(model), [all; 3]);
         for list in 0..3 {
             host.says(list, |_| on(7));
-        }
-        host.places = [None, Some(vec![0, 1])];
-        for number in [0, 1] {
-            let answer = refused(&host, None, Some(number));
-            if labelled {
-                assert_eq!(answer, (Some(missed), 0), "{model}: {number}");
-            } else {
-                assert_eq!(answer.0, None, "{model}: {number} is placed");
-            }
         }
         host.places = [None, None];
         for demands in [Demands::default(), on_seven] {

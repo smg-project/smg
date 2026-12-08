@@ -63,7 +63,7 @@ use super::{
 #[cfg(any(doc, test))]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
-    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, TARGET_WORKER},
+    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS},
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
@@ -73,7 +73,7 @@ use crate::engine::{
     },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
-    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
     TokenKey,
 };
 
@@ -91,6 +91,19 @@ mod tests;
 /// the decode of such a request is not asked again.
 pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
     !items.keys.is_empty() && demands != demands.beside_encoders()
+}
+
+/// The part of a request's hard demand that its pair's two sides are held
+/// to. A request with items (`items`) leaves its media's demands to its
+/// encoders ([`Demands::beside_encoders`]), and one with none holds its
+/// pair to all of them. The sides' cut and the places a decode's number
+/// counts read the one part ([`EncodeLists::meeting`]).
+fn pair_demands(stated: Demands, items: bool) -> Demands {
+    if items {
+        stated.beside_encoders()
+    } else {
+        stated
+    }
 }
 
 /// An encode request's three lists as their host lends them for one
@@ -461,10 +474,9 @@ impl EncodeLists<'_> {
             held: self.encoders_held,
             ..spent
         };
-        let mut sides = stated;
+        let sides = pair_demands(stated, items);
         if items {
             encode_cx.demands = stated.beside_pair();
-            sides = stated.beside_encoders();
         }
         let [prefill_kept, decode_kept] = kept;
         let kept = [prefill_kept, decode_kept];
@@ -698,6 +710,10 @@ impl EncodeLists<'_> {
             // document.
             let held;
             let lending;
+            // The decode side's part of the request's demand, where the
+            // request names its decode by a number on the labels' road:
+            // the number then counts the places its host lent that meet it.
+            let mut counting = None;
             let lent = if engine.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
                 // reads a named signal, or names an admission that is on.
@@ -723,19 +739,6 @@ impl EncodeLists<'_> {
                     let mut stated = None;
                     mask = spec.engine().pair_labels_lent(facts, &mut stated);
                     lending = stated;
-                    // A number beside places takes no labels' road: the
-                    // pass counts a number among the decodes it is lent,
-                    // and would count those the labels leave out. Under a
-                    // binding that lists a label the request misses its
-                    // worker, for the decode's side, as every such request
-                    // did before its number was counted.
-                    if mask != 0 && cx.target_worker.is_some() {
-                        placed.clear();
-                        let (seed, generation) = (facts.seed, pool.generation);
-                        *into = shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation)
-                            .of_side(PairSide::Decode);
-                        return;
-                    }
                 } else {
                     mask = 0;
                     lending = None;
@@ -750,7 +753,7 @@ impl EncodeLists<'_> {
                         Ok(None) => None,
                         Ok(Some(cut)) => {
                             let lists = (prefill_records, decode_records);
-                            let judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
+                            let mut judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
                             // A request with no item reads no encoder: a
                             // side its demand leaves nobody sheds it, as
                             // below. Neither list of the pair is empty on
@@ -762,6 +765,20 @@ impl EncodeLists<'_> {
                                 *into = shed(ShedReason::NoEndpoints, stage, seed, generation)
                                     .of_side(side);
                                 return;
+                            }
+                            // A number goes on counting the decodes its
+                            // host lent, whatever their labels, as a
+                            // labelled pair's does. The decode's side says
+                            // so ([`Constraints::counted`]), and the
+                            // places are stated to the decision's scratch
+                            // below, held to that side's part of the
+                            // request's demand. So a number that reaches a
+                            // decode the labels leave out, or goes past
+                            // the count, misses its worker.
+                            if cx.target_worker.is_some() {
+                                judged.0[1].counted = true;
+                                let sides = pair_demands(cx.demands, carries);
+                                counting = Some(sides.held_by(Role::Decode));
                             }
                             Some(judged)
                         }
@@ -884,6 +901,20 @@ impl EncodeLists<'_> {
                     limit: Some(&limit),
                     ..EncodePool::default()
                 };
+                // The places a number counts on the labels' road: the
+                // decodes its host lent that meet the decode side's part of
+                // the demand, whatever their labels, written where the
+                // decision reads them ([`Scratch::counted_places`]). The
+                // pass holds them to the decodes it admits.
+                if let Some(demands) = counting {
+                    let places = pair.decode_places.unwrap_or_default();
+                    if demands.is_none() {
+                        scratch.count_among(places);
+                    } else {
+                        let list = scratch.counted_places();
+                        let _ = decode_records.meeting(demands, Some(places), list);
+                    }
+                }
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
                 engine.decide_encode_pair_into(
