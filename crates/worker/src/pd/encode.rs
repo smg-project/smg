@@ -69,27 +69,19 @@ impl RuntimeType {
     /// Whether a decode worker of this runtime is held to its
     /// `supports_vision` label by a request that forwards an image to its
     /// decode. One runtime's decode is: the one whose encoders push their
-    /// output. A decode of every other runtime takes such a request,
-    /// whatever its label says.
+    /// output ([`EncodeHandoff::Push`]). A decode of every other runtime
+    /// takes such a request, whatever its label says.
     ///
-    /// The match names every runtime, so a new runtime does not build until
-    /// its row is decided here. What a host says of a decode that states no
-    /// runtime is the host's own word: this rule holds such a decode to no
-    /// label.
+    /// The answer is read from [`encode_handoff`], so the rule is stated
+    /// once. That match names every runtime: a new runtime does not build
+    /// until its row is decided there, and this rule follows the row. What
+    /// a host says of a decode that states no runtime is the host's own
+    /// word: this rule holds such a decode to no label.
     ///
     /// A method of the runtime: a host asks it of the runtime it holds, and
     /// names no path of this module.
     pub const fn decode_held_to_vision(self) -> bool {
-        match self {
-            Self::Vllm => true,
-            Self::Sglang
-            | Self::TokenSpeed
-            | Self::Trtllm
-            | Self::Mlx
-            | Self::Generic
-            | Self::External
-            | Self::Unspecified => false,
-        }
+        matches!(encode_handoff(self), Some(EncodeHandoff::Push))
     }
 }
 
@@ -177,7 +169,10 @@ mod tests {
 
     /// One runtime's decode is held to its vision label, and the seven
     /// others hold theirs to none. The one is the runtime whose encoders
-    /// push their output: a host's pages name it so.
+    /// push their output: a host's pages name it so. The method reads its
+    /// answer from that runtime's form of the encode handoff, so each
+    /// runtime's answer is pinned here by name: a row of that table that
+    /// turned would turn this rule with it, and this case says so.
     #[test]
     fn one_runtimes_decode_is_held_to_its_vision_label() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -193,8 +188,6 @@ mod tests {
         ];
         for (runtime, held) in rows {
             assert_eq!(runtime.decode_held_to_vision(), held, "{runtime:?}");
-            let pushes = encode_handoff(runtime) == Some(EncodeHandoff::Push);
-            assert_eq!(held, pushes, "{runtime:?}");
         }
     }
 
