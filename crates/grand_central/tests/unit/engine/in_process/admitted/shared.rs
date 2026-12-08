@@ -113,18 +113,19 @@ fn passing<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Vec<Pl
     std::iter::from_fn(|| held(engine, &asks, &[Side::Single])).collect()
 }
 
-/// A quarter of a room of 24 is six requests: six pass, and the seventh
-/// is held. The upkeep's pass restates the six sends into their workers'
-/// parts, where they are this host's own still: no held request passes
-/// behind that pass, nor behind the next two.
+/// A quarter of a room of 24 is six requests: those six pass and one
+/// request more, and the eighth is held. The upkeep's pass restates the
+/// seven sends into their workers' parts, where they are this host's own
+/// still: no held request passes behind that pass, nor behind the next
+/// two.
 #[test]
 fn a_hosts_share_is_not_handed_out_again_at_the_upkeeps_pass() {
     let (engine, _list, members) = run(0.25);
     let flying = passing(engine, &members);
-    assert_eq!(flying.len(), 6, "a quarter of 24");
+    assert_eq!(flying.len(), 7, "a quarter of 24, and one more");
     for pass in 0..3 {
         swept(engine);
-        assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)], "at pass {pass}");
+        assert_eq!(load_limits_of(engine), [(7.0, 24.0, 2)], "at pass {pass}");
         let more = passing(engine, &members);
         assert_eq!(more.len(), 0, "behind pass {pass}: the share is used up");
     }
@@ -132,19 +133,20 @@ fn a_hosts_share_is_not_handed_out_again_at_the_upkeeps_pass() {
 }
 
 /// The band that is not held uses the share up. Its sends are this
-/// host's too: past the share, with the load limit far under its ceiling,
-/// a held request does not pass, ahead of the upkeep's pass or behind it.
+/// host's too: with the share's six of them out, one held request passes,
+/// the one part more, and no second, though the load limit stands far
+/// under its ceiling. Behind the upkeep's pass none passes.
 #[test]
 fn the_sends_of_a_band_not_held_use_the_share_up() {
     let (engine, _list, members) = run(0.25);
     let flying: Vec<_> = (0..6).map(|_| sent(engine, &members, 0)).collect();
     let ahead = passing(engine, &members);
-    assert_eq!(ahead.len(), 0, "the share's six are out");
+    assert_eq!(ahead.len(), 1, "the share's six are out: one part more");
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)], "6 of 24");
+    assert_eq!(load_limits_of(engine), [(7.0, 24.0, 2)], "7 of 24");
     let behind = passing(engine, &members);
     assert_eq!(behind.len(), 0, "the upkeep's pass hands out nothing");
-    drop(flying);
+    drop((flying, ahead));
 }
 
 /// With a ticket waiting, the upkeep's wake hands out no turn past the
@@ -155,7 +157,7 @@ fn the_sends_of_a_band_not_held_use_the_share_up() {
 async fn the_upkeeps_wake_hands_no_turn_out_past_the_share() {
     let (engine, list, members) = run(0.25);
     let flying = passing(engine, &members);
-    assert_eq!(flying.len(), 6, "a quarter of 24");
+    assert_eq!(flying.len(), 7, "a quarter of 24, and one more");
     // A request is made for each call, between two awaits.
     let place = |ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -177,35 +179,36 @@ async fn the_upkeeps_wake_hands_no_turn_out_past_the_share() {
         engine.sweep(Instant::now());
         assert_eq!(waiting(engine), 1, "no turn at pass {pass}");
     }
-    // Each worker's report states three requests: the six that were sent.
-    // Their ends take nothing behind it.
-    reported(engine, &list, 3);
+    // Each worker's report states four requests, the seven that were sent
+    // among them. Their ends take nothing behind it.
+    reported(engine, &list, 4);
     drop(flying);
-    assert_eq!(engine.turn(ticket).await, Turn::Now, "a quarter of 18");
+    assert_eq!(engine.turn(ticket).await, Turn::Now, "a quarter of 16");
     drop(place(Some(ticket)).expect("its turn came"));
 }
 
 /// A report gives the share back, and the upkeep's pass behind it hands
-/// out no more. The report states the six sends, so the host's side
-/// falls to nothing: a quarter of the room that is left is four requests.
-/// The pass restates those four as the host's own.
+/// out no more. The reports state eight requests, the host's seven sends
+/// among them, so the host's side falls to nothing: a quarter of the room
+/// that is left is four requests, and one more passes beside them. The
+/// pass restates those five as the host's own.
 #[test]
 fn a_report_that_states_the_sends_gives_the_share_back_once() {
     let (engine, list, members) = run(0.25);
     let first = passing(engine, &members);
-    assert_eq!(first.len(), 6, "a quarter of 24");
-    reported(engine, &list, 3);
+    assert_eq!(first.len(), 7, "a quarter of 24, and one more");
+    reported(engine, &list, 4);
     assert_eq!(
         load_limits_of(engine),
-        [(6.0, 24.0, 2)],
-        "the reports hold six"
+        [(8.0, 24.0, 2)],
+        "the reports hold eight"
     );
     let second = passing(engine, &members);
-    assert_eq!(second.len(), 4, "a quarter of 18, and no fifth");
+    assert_eq!(second.len(), 5, "a quarter of 16 and one more, no sixth");
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(10.0, 24.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(13.0, 24.0, 2)]);
     let third = passing(engine, &members);
-    assert_eq!(third.len(), 0, "the four are this host's own");
+    assert_eq!(third.len(), 0, "the five are this host's own");
     drop((first, second));
 }
 
@@ -224,29 +227,32 @@ fn the_whole_share_passes_the_whole_room_across_the_upkeeps_pass() {
 }
 
 /// A send that ended leaves the host's side at its worker's next restate,
-/// and the share opens by it. Three of the six sends end: three are out,
-/// and three more pass behind the upkeep's pass.
+/// and the share opens by it. Four of the seven sends end: three are out.
+/// Behind the upkeep's pass three more pass inside the share, and one
+/// beside them.
 #[test]
 fn an_ended_send_gives_its_share_back_at_the_next_pass() {
     let (engine, _list, members) = run(0.25);
     let mut flying = passing(engine, &members);
-    assert_eq!(flying.len(), 6, "a quarter of 24");
+    assert_eq!(flying.len(), 7, "a quarter of 24, and one more");
     flying.truncate(3);
     let ahead = passing(engine, &members);
     assert_eq!(ahead.len(), 0, "an end moves no load limit by itself");
     swept(engine);
     assert_eq!(load_limits_of(engine), [(3.0, 24.0, 2)], "three are out");
-    // A quarter of 21, less three quarters of the three that are out.
+    // A quarter of 21, less three quarters of the three that are out, is
+    // three: three requests stand inside it, and one more passes.
     let more = passing(engine, &members);
-    assert_eq!(more.len(), 3, "the three that ended, and no fourth");
+    assert_eq!(more.len(), 4, "three inside the share, one more, no fifth");
     drop((flying, more));
 }
 
 /// A pair keeps to its share of each side's load limit, by that side's
-/// own sends. Half of the prefills' room of 8 is four pairs, and they use
-/// that share up while half of the decodes' 16 stands open. Behind the
-/// upkeep's pass no pair passes. The prefills of two pairs end: two more
-/// pairs pass, by the prefills' load limit alone.
+/// own sends. Half of the prefills' room of 8 is four pairs: those four
+/// pass and one pair more, and they use that share up while half of the
+/// decodes' 16 stands open. Behind the upkeep's pass no pair passes. The
+/// prefills of two pairs end: two more pairs pass, by the prefills' load
+/// limit alone.
 #[test]
 fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
     let load_limits = json!([
@@ -266,46 +272,51 @@ fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
     let both = [Side::Prefill, Side::Decode];
     let passing = || -> Vec<_> { std::iter::from_fn(|| held(engine, &asks, &both)).collect() };
     let mut flying = passing();
-    assert_eq!(flying.len(), 4, "half of the prefills' 8");
+    assert_eq!(flying.len(), 5, "half of the prefills' 8, and one more");
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(4.0, 8.0, 1), (4.0, 16.0, 1)]);
-    assert_eq!(passing().len(), 0, "the four are this host's own");
+    assert_eq!(load_limits_of(engine), [(5.0, 8.0, 1), (5.0, 16.0, 1)]);
+    assert_eq!(passing().len(), 0, "the five are this host's own");
     let ended = Outcome::reported(200, TransportClass::Ok);
     for pair in &mut flying[..2] {
         pair.ended(Side::Prefill, ended);
     }
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(2.0, 8.0, 1), (4.0, 16.0, 1)]);
-    // The prefills: half of 6, less half of the two that are out. The
-    // decodes: half of 12, less half of the four that are out.
+    assert_eq!(load_limits_of(engine), [(3.0, 8.0, 1), (5.0, 16.0, 1)]);
+    // The prefills: half of 5, less half of the three that are out, is
+    // one pair, and one more passes beside it. The decodes: half of 11,
+    // less half of the five that are out, is three.
     let more = passing();
     assert_eq!(more.len(), 2, "by the prefills' load limit");
     drop((flying, more));
 }
 
 /// Under `count-only` at a `share` under 1 the count reads what `enforce`
-/// would hold, by the same rule. Six requests pass a quarter of a room of
-/// 24, and the next two are counted `would-hold`: one ahead of the
-/// upkeep's pass and one behind it, where the six sends stand in their
-/// workers' parts as this host's own.
+/// would hold, by the same rule. Seven requests pass a quarter of a room
+/// of 24, its six and one more, and the next two are counted
+/// `would-hold`: one ahead of the upkeep's pass and one behind it, where
+/// the seven sends stand in their workers' parts as this host's own.
 #[test]
 fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
     let mut document = stock("round_robin");
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&at_a_share(document, 0.25, queued_and_sent()));
     let (_list, members) = staffed(engine);
-    let mut flying: Vec<_> = (0..7).map(|_| sent(engine, &members, -100)).collect();
-    assert_eq!(counted(engine, Some(-100)), (6, 1), "a quarter of 24");
-    // The seventh was placed all the same: its request ends here, so six
+    let mut flying: Vec<_> = (0..8).map(|_| sent(engine, &members, -100)).collect();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (7, 1),
+        "a quarter of 24, and one more"
+    );
+    // The eighth was placed all the same: its request ends here, so seven
     // sends are out at the pass.
     drop(flying.pop());
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(7.0, 24.0, 2)]);
     flying.push(sent(engine, &members, -100));
     assert_eq!(
         counted(engine, Some(-100)),
-        (6, 2),
-        "the six are this host's own behind the pass"
+        (7, 2),
+        "the seven are this host's own behind the pass"
     );
     drop(flying);
 }
@@ -313,9 +324,9 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
 /// The share's rule keeps a load limit's own term on the host's side
 /// too: the tokens of this host's sends that are left to prefill. No
 /// worker holds a block of these prompts, so a send counts its 300
-/// tokens whole. A quarter of a room of 2,400 is two such prompts: two
-/// requests pass, and the next two are counted `would-hold`, one ahead
-/// of the upkeep's pass and one behind it.
+/// tokens whole. A quarter of a room of 2,400 is two such prompts: those
+/// two pass and one more, and the next two are counted `would-hold`, one
+/// ahead of the upkeep's pass and one behind it.
 #[test]
 fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
     let load_limits =
@@ -338,18 +349,22 @@ fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
         placement.sent(Side::Single);
         placement
     };
-    let mut flying: Vec<_> = (0..3).map(|_| sent()).collect();
-    assert_eq!(counted(engine, Some(-100)), (2, 1), "a quarter of 2,400");
-    // The third was placed all the same: its request ends here, so two
+    let mut flying: Vec<_> = (0..4).map(|_| sent()).collect();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (3, 1),
+        "a quarter of 2,400, and one more"
+    );
+    // The fourth was placed all the same: its request ends here, so three
     // prompts are out at the pass.
     drop(flying.pop());
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(600.0, 2400.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(900.0, 2400.0, 2)]);
     flying.push(sent());
     assert_eq!(
         counted(engine, Some(-100)),
-        (2, 2),
-        "the two prompts are this host's own behind the pass"
+        (3, 2),
+        "the three prompts are this host's own behind the pass"
     );
     drop(flying);
 }
