@@ -28,7 +28,7 @@ url = "2.5"
 
 # Database backends
 deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
-deadpool-postgres = "0.14.1"
+deadpool-postgres = "0.15.0"
 deadpool-redis = "0.23.0"
 oracle = { version = "0.6.3", features = ["chrono"] }
 redis = { version = "1.2.4", features = ["tokio-comp", "json", "connection-manager"] }
