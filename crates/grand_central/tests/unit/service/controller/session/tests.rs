@@ -76,6 +76,7 @@ use crate::{
 
 mod floors;
 mod generations;
+mod named;
 mod pages;
 mod turns;
 mod vetoes;

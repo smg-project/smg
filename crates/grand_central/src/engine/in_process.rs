@@ -82,6 +82,12 @@ pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;
+// The word of a host's wait that a controller's deciding thread says in its
+// place, and the request that waits with that thread for its lease's filing.
+// The test of an end with no byte sent is lent to the teller of a pair's
+// words.
+#[cfg(feature = "controller")]
+pub(crate) use put_out::{consenting, sent_no_byte, take_offered, Consenting};
 pub(super) mod request;
 pub(super) mod request_hold;
 mod sample;
@@ -3987,6 +3993,10 @@ impl DecisionEngine for InProcess {
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);
+        // A controller's engine says what it counted of the leases it
+        // named to be put out, in its log alone.
+        #[cfg(feature = "controller")]
+        self.say_tries(now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {

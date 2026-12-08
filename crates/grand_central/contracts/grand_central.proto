@@ -658,7 +658,18 @@ message NotLeader {
   string successor_id = 2;
 }
 
-// Reserved: abort the named lease (off unless admission.eviction).
+// The controller names a lease whose request an arrival may put out: an
+// admission of its spec gives the arrival's band that right. The gateway
+// that holds the lease decides. Where the request has sent no byte of its
+// answer, the gateway gives it up as it gives up any request: a side that
+// was sent ends as cancelled, with no time to a first token, and a side
+// that was not sent is released as abandoned. Where a byte went, the
+// request runs on. No frame answers this one. One frame names one lease,
+// once, and its reason is empty.
+//
+// Told only for a lease whose send the controller heard, on a session
+// whose Welcome chose protocol 3 or later. A gateway that reads no such
+// frame drops it, as it drops every frame it does not know.
 message Preempt {
   fixed64 lease_id = 1;
   string reason = 2;

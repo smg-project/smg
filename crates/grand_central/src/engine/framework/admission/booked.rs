@@ -51,6 +51,8 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
+#[cfg(feature = "controller")]
+use super::put_out::OfLease;
 use super::{
     crossed_for,
     limits::{self, Charged},
@@ -1302,6 +1304,12 @@ struct Standing {
     /// chosen ones ([`Admitted::decode_given_up`]). Every other word of
     /// the pair ends that wait.
     asked: FxHashMap<Key, Charged>,
+    /// What a controller keeps of the leases whose requests an arrival may
+    /// put out, by each lease's number ([`Admitted::keep_out`]). A map of
+    /// its own, as the others are: a document whose admissions state no
+    /// such right keeps none.
+    #[cfg(feature = "controller")]
+    outs: FxHashMap<u64, OfLease>,
 }
 
 impl Standing {
@@ -1385,6 +1393,29 @@ impl Admitted {
     /// ([`BandEntries::puts_out`]).
     pub(crate) fn puts_out(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.entries.puts_out())
+    }
+
+    /// Keeps `kept` under the number of the lease `lease`: what a
+    /// controller keeps of a request that an arrival may put out
+    /// ([`OfLease`]), until a word of that lease takes it
+    /// ([`Self::take_out`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn keep_out(&self, lease: u64, kept: OfLease) {
+        let mut standing = self.bookings.of(Key::Lease(lease)).lock();
+        standing.outs.insert(lease, kept);
+    }
+
+    /// Takes what [`Self::keep_out`] kept under the number of the lease
+    /// `lease`. `None` where nothing stands under it: the lease's request
+    /// was offered to no list, or the lease is an earlier document's. A
+    /// map that keeps none is asked for no entry.
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
+        let mut standing = self.bookings.of(Key::Lease(lease)).lock();
+        if standing.outs.is_empty() {
+            return None;
+        }
+        standing.outs.remove(&lease)
     }
 
     /// The bands that the document's admissions which keep a booking hold

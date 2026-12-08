@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     engine::{
+        framework::admission::put_out::Mark,
         in_process::Waiter,
         view::{Phase, WorkerId},
     },
@@ -601,6 +602,24 @@ impl Link {
     /// nowhere.
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
         self.shared.tell(frame);
+    }
+
+    /// The wait of the request that the lease of number `lease` was
+    /// issued for, for a host that takes it: the mark that its
+    /// controller's `Preempt` takes where the frame names the lease. The
+    /// link keeps the mark beside the lease, until the report of the
+    /// lease's end leaves it, and ends the mark there: a frame read beside
+    /// that end takes nothing. A pair and an encode request are one request
+    /// under one lease of two sides: both sides bear the one mark, and the
+    /// frame finds it while either stands.
+    ///
+    /// `None` for a lease the link holds no more, and for one a hello
+    /// lists nothing of: a lease whose own side is an encoder's, which no
+    /// controller of this crate issues. The wait is handed out whatever
+    /// version the link's session speaks: under a controller of a build
+    /// that sends no such frame it never ends.
+    pub(crate) fn waits_put_out(&self, lease: u64) -> Option<Arc<Mark>> {
+        self.shared.waits_put_out(lease)
     }
 
     /// Says the host's veto of `kind` on `worker` for `standing` from this
@@ -1256,11 +1275,20 @@ impl State {
     /// states all the link holds it says so, and its controller frees
     /// each dispatched side it still holds of the gateway, the omitted
     /// one among them.
+    ///
+    /// An end that joins the line leaves its side listed, and ends the
+    /// wait that its lease's host took all the same ([`Self::waits`]): a
+    /// frame read behind that end takes no mark. The end of one side of a
+    /// pair ends the pair's wait here too: the pair runs on, and a later
+    /// session names it in vain.
     fn wait(&mut self, frame: gateway_frame::Frame) {
         if self.line.len() == LINE {
             let dropped = self.line.pop_front();
             self.left(dropped.as_ref().and_then(|(_, frame)| ended(frame)));
             self.dropped += 1;
+        }
+        if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
+            wait.ended();
         }
         self.line.push_back((Instant::now(), frame));
     }
@@ -1283,6 +1311,38 @@ impl State {
         }
     }
 
+    /// The host of the request under `lease` takes the wait for that
+    /// request being put out ([`Link::waits_put_out`]): the mark of that
+    /// wait, which each side of the lease keeps until it leaves the link.
+    /// A single's lease is one side. A pair's is two under one id, and
+    /// both bear the one mark: the prefill may leave first, and the
+    /// controller names the lease while either side stands. The link ends
+    /// the mark with the last side that bears it ([`Self::left`]), and at
+    /// an end that waits in the line ([`Self::wait`]). `None` for a lease
+    /// the link holds no side of.
+    fn waits(&mut self, lease: u64) -> Option<Arc<Mark>> {
+        let own = self.leases.get_mut(&lease).map(Held::waits);
+        // A link that holds no pair reads no decode's table.
+        if self.decodes.is_empty() {
+            return own;
+        }
+        match self.decodes.get_mut(&lease) {
+            Some(decode) => Some(decode.side.waits_as(own)),
+            None => own,
+        }
+    }
+
+    /// The mark of the wait that the host of the request under `lease`
+    /// took, where it took one ([`Self::waits`]): off whichever side of the
+    /// lease still stands.
+    fn wait_of(&self, lease: u64) -> Option<Arc<Mark>> {
+        let own = self.leases.get(&lease).and_then(Held::wait);
+        own.or_else(|| {
+            let decode = self.decodes.get(&lease)?;
+            decode.side.wait()
+        })
+    }
+
     /// The report of a side's end left the link: a session's queue took
     /// it, or the line dropped it. The side is listed no more: a single's
     /// lease, one side of a pair, or both where the report names no side.
@@ -1295,29 +1355,50 @@ impl State {
     /// pair go at that end: no later hello is waited for. A decode no
     /// dispatch was reported of counts its own span from its prefill's
     /// leaving: its controller held it while that prefill ran.
+    ///
+    /// The wait that the lease's host took ends with the last side that
+    /// bore its mark ([`Self::waits`]): the request's placement ended. A
+    /// frame's reader takes a mark outside the link's lock, so it can read
+    /// the mark ahead of that end and swap behind it. That swap takes
+    /// nothing: a host that asks for its first byte behind the end of its
+    /// placement reads that the byte may go. A pair's mark stands while
+    /// either side does.
     fn left(&mut self, ended: Option<(u64, Side)>) {
         let Some((lease, side)) = ended else {
             return;
         };
+        // The mark that a side which leaves here bore.
+        let mut wait = None;
         match side {
             Side::Single | Side::Prefill | Side::Unspecified => {
-                self.leases.remove(&lease);
+                wait = self.leases.remove(&lease).as_ref().and_then(Held::wait);
             }
             Side::Decode | Side::Encode => {
                 if let Entry::Occupied(own) = self.leases.entry(lease) {
                     if own.get().single() {
-                        own.remove();
+                        wait = own.remove().wait();
                     }
                 }
             }
         }
         // A link that holds no pair reads no decode's table at an end.
-        if self.decodes.is_empty() {
-            return;
+        if !self.decodes.is_empty() {
+            wait = self.decode_left(lease, side).or(wait);
         }
+        // No side of the lease bears the mark from here: no frame finds it.
+        if let Some(wait) = wait.filter(|_| self.wait_of(lease).is_none()) {
+            wait.ended();
+        }
+    }
+
+    /// The decode's part of [`Self::left`], on a link that holds a pair:
+    /// the mark that the decode bore, where its own end took it out. A
+    /// decode that leaves with its prefill bore that prefill's mark.
+    fn decode_left(&mut self, lease: u64, side: Side) -> Option<Arc<Mark>> {
         match side {
             Side::Decode | Side::Unspecified => {
-                self.decodes.remove(&lease);
+                let decode = self.decodes.remove(&lease)?;
+                decode.side.wait()
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {
@@ -1325,8 +1406,9 @@ impl State {
                         decode.remove();
                     }
                 }
+                None
             }
-            Side::Single | Side::Encode => {}
+            Side::Single | Side::Encode => None,
         }
     }
 

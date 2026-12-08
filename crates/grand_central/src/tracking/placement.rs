@@ -90,7 +90,7 @@ use crate::{
 };
 #[cfg(feature = "follower")]
 use crate::{
-    engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
+    engine::{decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp},
     service::client::{wire, Link},
     worker_host::Objects,
 };
@@ -1417,6 +1417,15 @@ impl Placement<'_> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
         Some((held.decision().trace().seed, leased.lease.id.0))
+    }
+
+    /// The wait of a request that its controller's answer placed, for a
+    /// host that takes it: the mark that the controller's `Preempt` takes
+    /// ([`DecisionGuard::waits_put_out`]). `None` for a placement of the
+    /// host's own engine, and for one that holds no lease.
+    #[cfg(feature = "follower")]
+    pub(crate) fn waits_put_out(&self) -> Option<Arc<Mark>> {
+        self.held.guard()?.waits_put_out()
     }
 
     /// Whether the pair's decode stands chosen, as the lease's guard says

@@ -59,10 +59,16 @@ pub(crate) fn chosen(admitted: &Admitted) -> usize {
 /// What the words of the charges cost an engine that keeps none: three
 /// maps beside the bookings' one under each of the engine's locks, 32
 /// bytes an empty map. So 1,536 bytes an engine, once.
+///
+/// A controller's build keeps one map more under each lock, of the leases
+/// whose requests an arrival may put out ([`Admitted::keep_out`]): 512
+/// bytes more an engine, once.
 #[test]
 fn an_engine_that_keeps_no_charge_holds_1536_bytes_for_the_words() {
     let map = size_of::<FxHashMap<u64, u64>>();
     assert_eq!(map, 32);
-    assert_eq!(size_of::<Standing>(), 4 * map);
+    let kept_out = usize::from(cfg!(feature = "controller"));
+    assert_eq!(size_of::<Standing>(), (4 + kept_out) * map);
     assert_eq!(3 * map * SHARDS, 1_536);
+    assert_eq!(kept_out * map * SHARDS, 512 * kept_out);
 }

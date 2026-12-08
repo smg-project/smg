@@ -574,6 +574,14 @@ impl Shared {
             .with_snapshot(|world| world.front().turned_of(gateway))
     }
 
+    /// Counts `frames` frames that a session wrote, each naming one lease
+    /// to be put out, in the engine of this state's store: a count of its
+    /// log alone.
+    pub(crate) fn named_sent(&self, frames: usize) {
+        self.store
+            .with_snapshot(|world| world.front().named_sent(frames));
+    }
+
     /// A stream's hand at the leases' files of this state's store, opened
     /// for `gateway`'s frames: the one place a [`LeaseHand`] is made.
     pub(crate) fn hand(&self, gateway: GatewayId) -> LeaseHand {
