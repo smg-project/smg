@@ -306,9 +306,9 @@ fn is_probe_path(path: &str) -> bool {
 /// The maker holds the fields its gateway's access log selects. One field
 /// is declared only where it is selected, `would_refuse`: a placement
 /// records it on the span that is current, with no selection at hand
-/// ([`would_refuse`]), and a span that does not declare a field takes no
+/// (`would_refuse`), and a span that does not declare a field takes no
 /// record of it. The first span that declares it says so to every
-/// placement ([`WOULD_REFUSE_ON`]): no request lends the amount's
+/// placement (`WOULD_REFUSE_ON`): no request lends the amount's
 /// cell ahead of it.
 #[derive(Clone, Debug)]
 pub struct RequestSpan(pub AccessLogFields);

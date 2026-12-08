@@ -742,8 +742,8 @@ The table stays for the decisions that cite it, and the rows under it are the de
   `LimitAmount::name` says that name.
 
 - **The field stands on the request's span.**
-  Under such a selection every line the gateway writes under that span behind the placement carries it, the record among them.
-  A gateway that does not select the field writes it nowhere, and none writes a line of its own for the request.
+  Where the field is selected, every line the gateway writes under that span behind the placement carries it, the record among them.
+  No other gateway writes it, and none writes a line of its own for the request.
 
 - **A gateway that selects the field lends the cell on each request that Grand Central places**, in its own process and under a controller.
   A gateway that does not select it lends none: its request pays one test.
