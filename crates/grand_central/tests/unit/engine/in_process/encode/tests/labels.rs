@@ -407,7 +407,9 @@ fn a_labelled_encode_requests_number_counts_no_decode_that_takes_no_images() {
 /// under the labels' name, for that list's side. A demand that leaves a
 /// side nobody sheds it under the demand's stage, for that side, under
 /// labels as under none: the door states the decode's side no number
-/// then, so the pass declines none for the places the demand took.
+/// then, so the pass declines none for the places the demand took. Its
+/// encoders' own answers stand ahead of that shed, and ahead of the
+/// number's decline over a list of the pair that holds no worker.
 /// Before the number was counted, a labelled request missed its worker
 /// ahead of both.
 #[test]
@@ -427,36 +429,50 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
         assert_eq!(numbered([some, some, none], number), encoders, "{number}");
     }
 
-    // Every prefill is on another runtime than the request stays on, so
-    // the demand leaves that side nobody under either binding.
-    for model in [MODEL, "model-b"] {
+    // Every worker of one side is on another runtime than the request
+    // stays on, so the demand leaves that side nobody under either
+    // binding: the prefills, then the decodes, which are every place the
+    // number could name.
+    let theirs = (ShedReason::NoEndpoints, "encoders", None);
+    for (model, lacking) in [(MODEL, 0), ("model-b", 0), (MODEL, 1), ("model-b", 1)] {
+        let side = [PairSide::Prefill, PairSide::Decode][lacking];
         let mut host = carrying(gold(model), [&[true, true, false]; 3]);
-        host.says(0, |_| on(8));
-        for list in 1..3 {
-            host.says(list, |_| on(7));
+        for list in 0..3 {
+            let runtime = if list == lacking { 8 } else { 7 };
+            host.says(list, |_| on(runtime));
         }
         host.places = [None, Some(vec![0, 1, 2])];
         host.demands = Demands {
             runtime: 7,
             ..Demands::default()
         };
-        let wires = (ShedReason::NoEndpoints, "wires", Some(PairSide::Prefill));
+        let wires = (ShedReason::NoEndpoints, "wires", Some(side));
         for number in [None, Some(0), Some(1), Some(3)] {
             let answer = refused(&host, None, number);
-            assert_eq!(answer, (Some(wires), 0), "{model}: {number:?}");
+            assert_eq!(answer, (Some(wires), 0), "{model}, {side:?}: {number:?}");
         }
+        // Its encoders' own answers stand ahead of that shed: with no
+        // encoder on the request's runtime the gap is theirs, with a
+        // number as with none.
+        host.says(2, |_| on(8));
+        for number in [None, Some(0)] {
+            let answer = refused(&host, None, number);
+            assert_eq!(answer, (Some(theirs), 0), "{model}, {side:?}: {number:?}");
+        }
+        host.says(2, |_| on(7));
         // Beside no places its host lent, the number is declined first, as
         // a pair's is: the pass is handed the decode side as its host
         // stated it, with its number.
         host.places = [None, None];
         let declined = (ShedReason::PolicyDeclined, "target-worker", None);
         let answer = refused(&host, None, Some(0));
-        assert_eq!(answer, (Some(declined), 0), "{model}: no places");
+        assert_eq!(answer, (Some(declined), 0), "{model}, {side:?}: no places");
     }
 
     // A list of the pair that holds no worker is no pair, whatever the
     // demand left of the other: the request is answered as its pair alone
-    // is, over no candidate. A number is declined there, as a pair's is.
+    // is, over no candidate. A number is declined there, as a pair's is,
+    // behind its encoders' own answers.
     for model in [MODEL, "model-b"] {
         let mut host = carrying(gold(model), [&[], &[true, true], &[true]]);
         host.says(1, |_| on(8));
@@ -471,6 +487,11 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
         let declined = (ShedReason::PolicyDeclined, "target-worker", None);
         let answer = refused(&host, None, Some(0));
         assert_eq!(answer, (Some(declined), 0), "{model}: a number");
+        host.says(2, |_| on(8));
+        for number in [None, Some(0)] {
+            let answer = refused(&host, None, number);
+            assert_eq!(answer, (Some(theirs), 0), "{model}: no encoder, {number:?}");
+        }
     }
 }
 

@@ -502,7 +502,9 @@ impl RequestMaker for Made<'_, '_> {
     // that read for the write of where the prompt went: ready, on one read
     // of its state. The route's rule is asked of no encoder. The answer is
     // kept ([`Answered`]) and the call takes it, so an encoder is read once
-    // a decision, however many the request's items are placed on.
+    // a decision, however many the request's items are placed on. The
+    // first answer of a decision takes the room its thread keeps for them
+    // ([`encode::room`]), and the ask of an encode request puts it back.
     fn sends_to_encoder(&self, position: u32) -> bool {
         let WorkerLists::Encode(lists) = &self.request.lists else {
             return true;
@@ -511,7 +513,11 @@ impl RequestMaker for Made<'_, '_> {
         kept.unwrap_or_else(|| {
             let worker = lists.encoders.workers.get(position as usize);
             let sendable = worker.is_some_and(|worker| ready(worker.as_ref()));
-            self.encoders.borrow_mut().0.push((position, sendable));
+            let mut answered = self.encoders.borrow_mut();
+            if answered.0.capacity() == 0 {
+                answered.0 = encode::room();
+            }
+            answered.0.push((position, sendable));
             sendable
         })
     }
