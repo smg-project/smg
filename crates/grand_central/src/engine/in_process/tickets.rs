@@ -7,7 +7,7 @@
 //! first takes a turn, where its part fits every load limit. The turn books
 //! that part in the same step ([`Room::book`]), so the room a load report
 //! opens is handed out once. One ticket goes ahead of that order: the first
-//! of an entry of `bands` that waited the age the entry states, a starved
+//! of an entry that waited the age the entry states, a starved
 //! one ([`File::starved`]). And where the order's first ticket does not
 //! fit, an entry whose order is `first-fit` lets the earliest ticket of its
 //! band that fits go ([`File::chosen`]).
@@ -134,7 +134,7 @@ pub(crate) trait Room {
     fn waits(&self, any: bool);
     /// The admission's longest wait, its cap and its retry range.
     fn terms(&self) -> Terms;
-    /// What the entries of the admission's `bands` say of their bands'
+    /// What the entries of the admission's hold say of their bands'
     /// tickets: a band's own longest wait, its own cap, and the age at
     /// which its first ticket is starved. None where the document lists
     /// no entry.
@@ -325,11 +325,11 @@ pub(crate) trait Rooms {
 /// What an admission says of its tickets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Terms {
-    /// The longest a ticket waits (`queue_timeout_ms`).
+    /// The longest a ticket waits (a queue's `timeout_ms`).
     pub queue_timeout: Duration,
-    /// The most tickets the admission holds in one host (`queue_size`).
+    /// The most tickets the admission holds in one host (the scheduler's cap).
     pub queue_size: u16,
-    /// The range a refusal's retry hint is drawn from (`retry_after_s`).
+    /// The range a refusal's retry hint is drawn from (the scheduler's `retry_after_s`).
     pub retry_after: (u16, u16),
 }
 
@@ -474,7 +474,7 @@ pub(crate) enum Admitted {
         /// was filed.
         filed: bool,
     },
-    /// The admission holds its `queue_size` tickets, or the entry of the
+    /// The admission holds the tickets of its cap, or the entry of the
     /// request's band holds its own. The request is refused alike under
     /// either cap.
     Full {
@@ -802,7 +802,7 @@ struct Held {
     orders: FxHashMap<Arc<str>, Order>,
 }
 
-/// What the entries of an admission's `bands` say of the next ticket of
+/// What the entries of an admission's hold say of the next ticket of
 /// one band ([`Held::of_entry`]).
 #[derive(Clone, Copy, Debug)]
 enum OfEntry {
@@ -895,7 +895,7 @@ impl File {
     /// others wait. So it is on load limits no request asked yet, where a
     /// ticket waits across a pushed document ([`Tickets::applied`]).
     ///
-    /// Under a document whose entries of `bands` age, the starved tickets
+    /// Under a document whose queues age, the starved tickets
     /// are tried ahead of the order ([`Self::starved`]), where a turn
     /// books its part: a turn with nothing booked is no starved ticket's.
     /// `ages` is that word of the room's entries ([`BandEntries::ages`]).
@@ -961,7 +961,7 @@ impl File {
     }
 
     /// Gives the starved tickets of an order their turns, ahead of the
-    /// order: what the entries of `bands` that age say of it
+    /// order: what the entries that age say of it
     /// ([`BandEntries::ageing`]). `waiting` is the order, and the count of
     /// its admission's waiting tickets.
     ///
@@ -1506,7 +1506,7 @@ impl Tickets {
     /// ([`Asked::holds`]) is refused where it would take a ticket, as at
     /// the cap.
     ///
-    /// A band that an entry of the admission's `bands` names reads the
+    /// A band that an entry of the admission's hold names reads the
     /// entry's own two words ([`Held::of_entry`]). Its ticket waits the
     /// entry's longest wait. And it takes a ticket up to the entry's cap,
     /// counted over the entry's bands alone, beside the admission's cap
@@ -1633,7 +1633,7 @@ impl Tickets {
             .and_then(|held| held.orders.get(asked.model))
             .and_then(Order::first)
             .copied();
-        // A band's own words, where the admission's `bands` lists an
+        // A band's own words, where the admission's hold keeps an
         // entry: its ticket's longest wait, and its entry's cap, which
         // refuses as the admission's does. The answer says where the
         // entry's cap refused alone, with room left in the admission's.

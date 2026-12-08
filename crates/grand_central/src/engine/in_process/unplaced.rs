@@ -227,7 +227,7 @@ pub enum Refusal {
         /// as a hint of zero under this name.
         retry_after: Option<NonZeroU16>,
     },
-    /// An admission of the spec in force holds its `queue_size` tickets,
+    /// An admission of the spec in force holds the tickets of its cap,
     /// and the request would have taken one: the engine shed it under
     /// [`ADMISSION`]. A caller answers that the hold is full.
     Full {

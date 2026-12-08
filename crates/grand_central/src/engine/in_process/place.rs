@@ -1767,7 +1767,7 @@ impl InProcess {
     /// this call: one dropped before its first poll gives the ticket up
     /// too. A ticket whose turn is never asked ends five seconds behind
     /// its turn or, with no turn, behind its longest wait. Until then a
-    /// waiting ticket counts toward `queue_size`, and a turned one keeps
+    /// waiting ticket counts toward the hold's cap, and a turned one keeps
     /// the part its turn booked: [`Self::give_up`] is the host's word for
     /// it.
     ///
