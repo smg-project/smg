@@ -485,7 +485,7 @@ Under `best-fit` the ticket that fills the tightest load limit best goes, at eve
 Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
-A request of its bands that would wait then puts one placed request of a lower band out, before that request's first byte.
+A request of its bands that would wait then puts one placed request of a lower band out, before that request's first data frame.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -500,7 +500,8 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.

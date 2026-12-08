@@ -472,7 +472,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
-- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first byte.
+- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first data frame.
   `band` is the band of the request put out, and `by_band` the band of the arrival.
 
 - An admission writes it under a queue that says `can_preempt`, at zero too, for each pair of the four named bands that the queue allows.
