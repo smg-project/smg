@@ -562,6 +562,11 @@ Too short a time lets a burst through an open gate, and too long a time wastes r
 The tally counts a send until a report sampled at or after it states the work.
 `sent_ttl_ms` stays a far bound.
 
+**A load limit of `sent.` terms alone bounds what is sent between two reports, not the work in flight.**
+A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
+So a request that runs on past its worker's report is counted no more.
+To bound the work in flight, a load limit reads a `load.` term beside its `sent.` term.
+
 **Stale or missing reports close the gate, for the held bands alone.**
 A worker with no fresh value leaves both sums.
 A pool with no such worker has no room, so the held bands wait, up to their longest wait.

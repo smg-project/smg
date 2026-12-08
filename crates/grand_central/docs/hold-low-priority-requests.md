@@ -469,6 +469,9 @@ Some rules of a load limit:
 
 - Where an admission has load limits, at least one reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
+- A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
+  A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
+- To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
 - A load limit that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
   A report no older than that is *fresh*.
