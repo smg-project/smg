@@ -167,6 +167,7 @@ The policy spec has [the section's fields](docs/policy-spec.md#admissions).
 Each item opens with what is not built.
 The rows under it say what the build does instead, and often what runs beside it.
 An item that is not planned says so in its first row.
+Each refusal that prints "is not in this build" has an item here.
 
 - A media demand for one side of a pair.
   A request's image demand holds both sides: a host cannot state it for the prefill alone.
@@ -451,13 +452,15 @@ An item that is not planned says so in its first row.
   It presents none, so the controller takes the gateway's name as told (`--identity-as-told`).
 
 - A session id that the engine issues (`issue_session_id`), sent back under `x-request-id`, at an SMG gateway: the gateway writes its own id of each request under that header.
-  The refusal prints "issuing a session id under `x-request-id`" at `bindings[N].sessions.issue_session_id`, and its way out: name another header ahead of it.
+  The refusal prints "issuing a session id under `x-request-id`" at `bindings[N].sessions.issue_session_id`, and tells the way out: name another header ahead of that one.
 
 - A `shadow` by one profile on a binding whose `match.phase` list leaves `single` out, at an SMG gateway: the gateway would load that shadow and never run it.
   The refusal prints "a shadow outside the single phase" at `bindings[N].shadow`.
 
-- A field that needs a word of the host's stage catalog, under a host that does not say the word.
-  Each refusal names the field's path, and [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
+- A field that needs an ability which the host program has not declared on its stage catalog.
+  A Rust program that links the crate declares each ability by a call on its catalog, and the validator refuses a field whose call is missing, by the field's path.
+  [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
+  Three matchers have items of their own above, and print "the tenant matcher", "the priority matcher" and "the uncached-tokens matcher".
   The `tenants` section prints "a tenant's highest band": it needs `StageRegistry::stating_tenants`, `StageRegistry::stating_priorities` and a build with the `in-process` Cargo feature.
   A binding's `match.labels` prints "the label matcher": it needs `StageRegistry::holding_labels`.
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
@@ -465,6 +468,7 @@ An item that is not planned says so in its first row.
   An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
   That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
   A rate limit `by: tenant` prints "a rate limit by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
+  A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
 
 - A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.
   The refusal prints "a plugin at two places of one profile" at the second place's path.
@@ -472,9 +476,10 @@ An item that is not planned says so in its first row.
 - A rate limit in `enforce` whose amount times its admission's `share` is under 1, in an admission that a binding names: it would refuse every request.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
 
-- An admission with a load limit that the bindings of one model's requests do not state alike.
-  The bindings of one plan name one such admission or none, and the bindings of one admission state the same `match.labels` and the same `sent_ttl_ms` and `sent_report_delay_ms` on each side.
-  The refusal prints "a second admission among a model's bindings of one plan", "an admission whose bindings of one model state other `match.labels`" or "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`", at the later binding's `admission`.
+- An admission with a load limit that its bindings do not state alike.
+  Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `match.labels`.
+  All bindings of one such admission keep one tally of sends on each side: the same `sent_ttl_ms` and `sent_report_delay_ms`.
+  The refusal prints "a second admission among a model's bindings of one plan" or "an admission whose bindings of one model state other `match.labels`", or it ends "profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`", each at the later binding's `admission`.
 
 - An admission that a binding names, in a build of the crate without its `in-process` Cargo feature: no engine there keeps a load limit or counts a rate limit.
   The refusal prints "a rate limit of an admission that a binding names" at `admissions.NAME.rate_limits`, or "an admission that a binding names" at `admissions.NAME`.

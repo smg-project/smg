@@ -99,7 +99,8 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A band's queue order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: the spec lists `smallest-first`, and the validator refuses it by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
-- Cache events from an engine that asks for an API key: neither the gateway nor the controller sends a key on a gRPC channel.
+- Cache events from an engine that asks for an API key, without an engine connection of your own.
+  Neither the gateway nor the controller sends a key on a gRPC channel.
 - An `overload` block chosen by the request.
   This one is not planned.
 
@@ -128,4 +129,5 @@ This list adds the limits that no table row holds.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
 
-[The whole list](../REFERENCE.md#what-is-not-built-yet) describes each case in full, with what refuses it and where it runs.
+[The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.
+Each refusal that says "not in this build" has an item there.

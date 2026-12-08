@@ -338,4 +338,4 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 
-[The reference](../REFERENCE.md#what-is-not-built-yet) holds the whole list, with what refuses each case.
+[The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.
