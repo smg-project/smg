@@ -591,7 +591,7 @@ A queue states what the scheduler keeps for a range of bands:
 - A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` side takes the name too in a host's own process, where `pd-pair` bindings alone name its admission.
+- A load limit of the `prefill` or `decode` side takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
   On the `decode` side it reads whole tokens: a decode worker prefills nothing.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 

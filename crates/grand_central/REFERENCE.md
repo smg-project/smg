@@ -272,7 +272,7 @@ The rows under it say where that is refused, and often what runs beside it.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
   A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
-  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` bindings alone name its admission.
+  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` and `epd` bindings alone name its admission.
   Every other load limit refuses the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.

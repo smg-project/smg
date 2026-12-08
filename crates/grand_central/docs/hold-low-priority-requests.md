@@ -350,7 +350,7 @@ One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 
 A load limit of the `single` pool takes it, in a gateway's own process or at a controller.
-So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plan `pd-pair` alone name its admission.
+So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 On the `decode` pool it counts whole tokens: a decode worker prefills nothing.
 No test of the gateway runs it under a controller or on a pair's pools yet: [What works where](what-works-where.md) lists where each feature runs.
 
@@ -581,7 +581,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 ## Not built yet
 
 - A `sent.` value in a load limit of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses one is refused.
-- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool, unless bindings of the plan `pd-pair` alone name its admission: a spec that uses it there is refused.
+- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
   A controller refuses it on those two pools, whatever names the admission.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 

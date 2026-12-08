@@ -84,7 +84,7 @@ flowchart TD
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
-| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single` side and on a pair's sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term for an encode request and on a pair's sides at a controller; a gateway's case of it on a pair's sides, and under a controller. |
+| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single`, `prefill` and `decode` sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term on the `prefill` and `decode` sides at a controller; a gateway's case of it on those sides, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -124,8 +124,8 @@ A binding that takes one class by a header can name an admission that its neighb
 
 **One new term, by which a load limit sizes a request at the tokens that its worker must compute.**
 Built: the term on a load limit of the `single` side, in a host's own process and at a controller, as far as [Build order](#build-order) says.
-Built too: the term on a load limit of a `pd-pair` binding's two sides, in a host's own process.
-Proposed and not built: an encode request's part, and a pair's sides at a controller.
+Built too: the term on a load limit of the `prefill` or `decode` side, for a pair and for an encode request, in a host's own process.
+Proposed and not built: those two sides at a controller.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -152,9 +152,9 @@ There a send to a holder counts the prompt left to prefill, and that profile's s
 
 **A term of a load limit, `sent.uncached_tokens`.**
 A load limit of the `single` side reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
-A load limit of a `pd-pair` binding's `prefill` or `decode` side reads it in a host's own process, where bindings of the plan `pd-pair` alone name its admission.
-An admission that a binding of another plan names keeps the rule of the `single` side.
-An encode request's part and a pair's sides at a controller are still to come: every other load limit refuses the name.
+A load limit of the `prefill` or `decode` side reads it in a host's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+An admission that a `single` binding names too keeps the rule of the `single` side.
+Those two sides at a controller are still to come: every other load limit refuses the name, a load limit of the encoders among them.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -243,6 +243,10 @@ A held request is sized by the rows that its decision is named, on whichever roa
 
 - A pair is sized by its prefills' column, where its own profile reads holders at the prefill phase.
   The estimate reads the column's deepest entry among the prefills that the pair can go to.
+
+- An encode request of a held band is sized as its pair is, with an item or with none.
+  One of a band that its admission does not hold takes no step and states no holding.
+  Its send counts whole, where a pair's send counts what its prefill leaves.
 
 - Three roads fill that column: the index's rows, the record's rows, and the match of a tree that the host lends for the prefill phase.
 
@@ -956,9 +960,10 @@ Behind it the band's earliest tickets take their turns by arrival, each while it
 
 **The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
 Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
-Built too: a pair's two load limits' reading, in a host's own process.
+Built too: the reading of the two sides' load limits, for a pair and for an encode request, in a host's own process.
+
 A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
-Proposed and not built: every other load limit's reading, and a rate limit's for a pair, an encode request and a controller's ask.
+Proposed and not built: those two sides' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -990,6 +995,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
+| Neither, for an encode request under no admission | 11.5 to 18.0 instructions more a decision by the placing call, on top of the first row, and level by the engine's own entry. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
@@ -999,6 +1005,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new term on an encode request's two load limits | A held encode request: 1,034 to 2,262 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
@@ -1671,6 +1678,18 @@ Log lines come at an edge, and none at a request:
 
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
 
+- **An encode request's two load limits, as built.**
+  Under `enforce` a held encode request pays 1,034 to 2,262 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+
+- **That price by the encode request's profile.**
+  `encode_round_robin` and `encode_least_load` read 1,034 to 1,082, and `encode_cache_aware` 1,655 at 8 workers and 2,262 at 64.
+
+- **An encode request under no admission pays for the term on its two sides**: 11.5 to 18.0 instructions more a decision by the placing call.
+  `encode_round_robin` and `encode_least_load` read 17.7 to 18.0 more, and `encode_cache_aware` 17.3 at 8 workers and 11.5 at 64.
+
+- **The cause is the placing call's own function**: 16 moves and one jump more, with no new test and no new call.
+  By the engine's own entry the three cells read level.
+
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
   [One fact, three readers](#one-fact-three-readers) counts what that costs.
@@ -2115,10 +2134,10 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     A held band's request takes its step inside its binding's naming.
     `first-fit` then reads that size, where piece 9 has it.
 
-    Built so far: the term on a load limit of the `single` side and of a `pd-pair` binding's two sides, in a host's own process.
+    Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
-    The cases of a pair's sides are the crate's own: no case of the gateway runs the term on a pair's load limit yet.
-    Still to build: an encode request's part.
+    The two sides' cases are the crate's own: no case of the gateway runs the term there yet.
+    Still to build: the statement for an encode request of a band that its admission does not hold; until then its send counts whole.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 

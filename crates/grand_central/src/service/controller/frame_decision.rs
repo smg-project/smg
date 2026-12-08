@@ -1850,7 +1850,8 @@ pub(crate) fn names_decode(
 /// The record keeps what the pick states of its first target
 /// ([`Pick::overlap`]) where a count of sends of the decision's document
 /// credits a send's remainder: the dispatch the file tells later is lent
-/// it, and the count takes that send less what the worker holds, as under
+/// it, and a single's end behind that dispatch. The count takes that send
+/// less what the worker holds, and its end gives the same back, as under
 /// a host that holds its decisions. Under any other document it keeps
 /// none, and a dispatch is lent the pick it always was. A lease issued
 /// under a document that credits nothing is told whole, also behind a

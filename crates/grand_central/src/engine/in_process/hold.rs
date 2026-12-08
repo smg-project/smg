@@ -717,8 +717,9 @@ impl<'m> Unfiled<'m> {
 /// covers is asked of such load limits ahead of its decline. A single request
 /// of such load limits takes the step with its estimate ([`single_sized`]),
 /// and so does a pair that is sized by its prefills' column
-/// ([`pair_step`]). A caller that read the load limits' word ahead of the
-/// step reads it once: the step is in line there.
+/// ([`pair_step`]), or an encode request that is ([`encode_step`]). A
+/// caller that read the load limits' word ahead of the step reads it once:
+/// the step is in line there.
 ///
 /// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 #[inline(always)]
@@ -1736,11 +1737,16 @@ pub(super) fn pair<'m>(
 /// no holding, and its send counts whole. It takes its step ahead of its
 /// decision at its whole prompt, as under load limits of any other term
 /// ([`pair`]).
+///
+/// An encode request is asked the same of the lists of its own road: its
+/// pair's two, and its encoders' behind them where it states an item and
+/// its load limits may read their pool ([`super::encode`]). Its prefills'
+/// list is the first of them, as a pair's is.
 #[inline]
-pub(super) fn pair_inside<'m>(
+pub(super) fn pair_inside<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; 2],
+    sides: [&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1760,10 +1766,10 @@ pub(super) fn pair_inside<'m>(
 /// document runs neither.
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m>(
+fn pair_reads_holders<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; 2],
+    sides: [&'m PoolMembers; N],
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1817,6 +1823,35 @@ pub(super) fn pair_step<'m>(
         load_limits,
         facts,
         FIRST | DECODES,
+        late,
+        None,
+        now,
+        keeps,
+        Some(left),
+    )
+}
+
+/// [`pair_step`] for an encode request that is sized by its prefills'
+/// column ([`pair_inside`]), over `road`, the pools of its own road: its
+/// pair's two, and the encoders' too where it states an item and its load
+/// limits may read their pool. Its part is its pair's: the estimate on the
+/// prefills and the whole prompt on the decodes. No part books on a load
+/// limit of the encoders, which only gates.
+pub(super) fn encode_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    road: u8,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+    left: u32,
+) -> Step<'m> {
+    let keeps = load_limits.hold().keeps();
+    step_as(
+        own,
+        load_limits,
+        facts,
+        road,
         late,
         None,
         now,

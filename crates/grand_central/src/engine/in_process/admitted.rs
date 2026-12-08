@@ -363,6 +363,21 @@ impl PoolMembers {
         self.encoders_load_limit.load(Relaxed) != NOT_LOAD_LIMITED
     }
 
+    /// Whether load limits that read the tokens left to prefill may hold a
+    /// request over this list in the pool `pool`: the list was not asked
+    /// there yet, or the load limits its first ask found read them
+    /// ([`LoadLimits::sized`]). It reads the word that ask kept
+    /// ([`Self::load_limits`]) and asks nothing: no worker is entered. A
+    /// request of another model reads no load limits off the list, so a no
+    /// of the first model's is a no for it too.
+    pub(super) fn may_size(&self, pool: usize) -> bool {
+        let Some((_, word)) = self.load_limits.get(pool).and_then(|kept| kept.get()) else {
+            return true;
+        };
+        word.as_ref()
+            .is_some_and(|(load_limits, _)| load_limits.sized())
+    }
+
     /// Keeps, for [`Self::may_gate_encoders`], whether the load limits `found`
     /// at a first ask of the list read the encoders' pool. A yes stands
     /// for good, since one list may stand in two pools and be asked first
@@ -445,10 +460,12 @@ pub(super) fn judge<'m, const N: usize>(
     // hold's road judges it there, under an admission that keeps no booking
     // too. A pair that is sized by its prefills' column is judged there
     // as well, under either kind of admission: its ask does not come here
-    // ([`pair`], [`pair_keeping`], [`PairLists::decide_over`]). Any other
-    // request of more lists has no estimate. A binding of the `single`
+    // ([`pair`], [`pair_keeping`], [`PairLists::decide_over`]). Neither does
+    // that of an encode request that is sized so ([`super::encode`]). Any
+    // other request of more lists has no estimate. A binding of another
     // plan that covers its phase asks it of such load limits all the same,
-    // ahead of its decline, and the step counts it at its whole prompt.
+    // ahead of its decline, and the step counts it at its whole prompt. So
+    // does an entry that a deciding thread asks.
     if load_limits.hold().keeps() || (N == 1 && load_limits.sized()) {
         return Some(load_limits);
     }

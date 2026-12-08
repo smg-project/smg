@@ -1852,6 +1852,16 @@ impl Admitted {
         limited.is_some_and(|limited| limited.trues)
     }
 
+    /// Whether a load limit of the admission that the binding at `at` names
+    /// reads the tokens left to prefill: [`Self::sized`] of that one
+    /// admission. The load limits of any other binding size no request by
+    /// its estimate ([`LoadLimits::sized`]).
+    pub(crate) fn sized_at(&self, at: u32) -> bool {
+        let named = self.of_binding(at);
+        let of = named.and_then(|admission| self.admissions.get(admission));
+        of.is_some_and(|of| of.rules.iter().any(|rule| rule.left.is_some()))
+    }
+
     /// Whether the binding at `at` names an admission that is on: one that
     /// states a load limit, or one that states a rate limit.
     pub(crate) fn named_at(&self, at: u32) -> bool {
