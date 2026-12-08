@@ -7539,6 +7539,15 @@ pub struct Engine {
     /// picks by itself ([`Self::a_rule_overrides`]): said once at the build.
     #[cfg(feature = "in-process")]
     rule_overrides: bool,
+    /// Whether every binding that can be a model's first binding of the
+    /// prefill phase reads who holds a prompt by its own profile
+    /// ([`Self::states_prefill`]): said once at the build, over the bindings
+    /// up to the first that names every model. It is a word of a model's
+    /// lookup and of no request: under a document that states a request
+    /// field, a binding behind that one can decide a request, and the word
+    /// says nothing of it.
+    #[cfg(feature = "in-process")]
+    prefills_read_holders: bool,
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
@@ -9302,12 +9311,29 @@ impl Engine {
         // model's pair phases before its catch-all for the regular ones).
         let mut phase_needs = [Needs::default(); PHASES.len()];
         let mut keyed = [false; PHASES.len()];
+        // Whether this walk meets a binding of the prefill phase, and
+        // whether each one it meets reads who holds a prompt by its own
+        // profile ([`Self::states_prefill`]). The walk ends at the first
+        // binding that names every model, so a model's first binding of
+        // the phase is one of them, whatever fact of a request a binding
+        // asks beside its model. Under a document that states a request
+        // field a binding behind that one can decide a request: the word
+        // says nothing of it. It stands for the model's lookup alone,
+        // which under it answers by the model's first binding.
+        #[cfg(feature = "in-process")]
+        let (mut a_prefill, mut prefills_read) = (false, true);
         for phase in PHASES {
             for binding in bindings
                 .iter()
                 .filter(|b| b.phases.is_empty() || b.phases.contains(&phase))
             {
                 let index = profile_index(binding, phase).map(usize::from);
+                #[cfg(feature = "in-process")]
+                if phase == Phase::Prefill {
+                    let own = index.and_then(|i| profile_needs.get(i));
+                    a_prefill = true;
+                    prefills_read &= own.is_some_and(|needs| needs.affinity);
+                }
                 if let Some(&own) = index.and_then(|i| profile_needs.get(i)) {
                     let shadow = shadow_index(binding, phase)
                         .and_then(|i| profile_needs.get(usize::from(i)))
@@ -9334,6 +9360,8 @@ impl Engine {
                 }
             }
         }
+        #[cfg(feature = "in-process")]
+        let prefills_read_holders = a_prefill && prefills_read;
         // A pair's decode side, and an `epd` pair's encode side, are decided
         // by the binding the prefill lookup resolves to
         // ([`Self::decide_pair`], [`Self::decide_encode_pair`]), not by the
@@ -9786,6 +9814,8 @@ impl Engine {
             marks,
             #[cfg(feature = "in-process")]
             rule_overrides,
+            #[cfg(feature = "in-process")]
+            prefills_read_holders,
             head_places,
             #[cfg(feature = "in-process")]
             shadow_rings,
@@ -12391,6 +12421,41 @@ impl Engine {
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
         self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
+    /// Whether the pass of a pair of `model`, or of an encode request of
+    /// it, states what its prefill holds: [`Self::profile_reads_affinity`]
+    /// at the prefill phase, behind the document's own word of it. Under a
+    /// document whose every binding that can be a model's first binding of
+    /// the prefill phase reads who holds a prompt by its own profile (the
+    /// bindings up to the first that names every model), the word is said
+    /// with no lookup: the lookup answers by the model's first binding,
+    /// and a model that no binding names has no pick to state of. Under
+    /// any other document the model's binding is asked. Like the lookup,
+    /// it is the model's answer and no request's own: under a document
+    /// that states a request field, a request that a later binding
+    /// decides is stated by it all the same.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn states_prefill(&self, model: &str) -> bool {
+        self.prefills_read_holders || self.profile_reads_affinity(model, Phase::Prefill)
+    }
+
+    /// [`Self::states_prefill`] out of line, for the encode pass. That pass
+    /// is one large function: with the lookup's body inlined in it, its
+    /// placing call ran two more instructions a worker in a loop over its
+    /// rows, by the count. A call leaves the pass no larger than it stood.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    pub(crate) fn encode_states_prefill(&self, model: &str) -> bool {
+        self.states_prefill(model)
+    }
+
+    /// The document's word that [`Self::states_prefill`] stands on, for the
+    /// cases that pin where the build says it.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn prefills_read_holders(&self) -> bool {
+        self.prefills_read_holders
     }
 
     /// Whether a count of sends of this engine credits a send's remainder
