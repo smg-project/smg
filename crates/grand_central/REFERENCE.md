@@ -193,7 +193,7 @@ Each refusal that prints "is not in this build" has an item here.
   They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
-- A match by a request's estimated uncached tokens (`match.uncached_tokens`) on a `pd-pair` or an `epd` binding under the standalone service, and beside the things below.
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, on a `pd-pair` or an `epd` binding under the standalone service, and beside the things below.
   The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
   The standalone service takes the field on a `single` binding alone: no frame carries an estimate, so the service takes one where it decides the frame, by its own index of cache events.
   It refuses the field on a `pd-pair` and on an `epd` binding: no frame of theirs is estimated.
@@ -456,6 +456,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A `shadow` by one profile on a binding whose `match.phase` list leaves `single` out, at an SMG gateway: the gateway would load that shadow and never run it.
   The refusal prints "a shadow outside the single phase" at `bindings[N].shadow`.
+  A Rust program that links the crate meets the same refusal where its catalog calls `StageRegistry::asking_singles_at_the_single_phase`.
 
 - A field that needs an ability which the host program has not declared on its stage catalog.
   A Rust program that links the crate declares each ability by a call on its catalog, and the validator refuses a field whose call is missing, by the field's path.
