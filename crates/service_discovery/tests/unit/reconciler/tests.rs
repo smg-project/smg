@@ -50,6 +50,7 @@ fn owned_rank(url: &str, discovery_id: &str, worker_id: &str, revision: u64) -> 
         endpoint: Endpoint::parse_with_rank(url).expect(url).0,
         revision,
         drain: Drain::None,
+        model_id_unknown: false,
     }
 }
 
@@ -799,4 +800,88 @@ fn a_pass_counts_what_the_queue_took() {
         &[kubernetes],
         "1",
     );
+}
+
+#[test]
+fn unknown_model_id_owned_worker_removes_first_then_re_adds() {
+    let desired = desired_state_of(&[published("10.0.0.1:30000", "uid-1:30000")]);
+    let mut stale = owned("10.0.0.1:30000", "uid-1:30000");
+    stale.model_id_unknown = true;
+
+    // Pass 1: schedule guarded removal only; do not submit removal and add concurrently
+    // so a plain-to-DP shape change succeeds cleanly once removal completes.
+    let actions = compute_actions(&desired, &[stale]);
+    assert!(
+        actions.add.is_empty(),
+        "unknown model_id worker must be removed before re-registering"
+    );
+    assert_eq!(actions.remove.len(), 1);
+    assert_eq!(actions.remove[0].endpoint.key().as_str(), "10.0.0.1:30000");
+    assert_eq!(
+        actions.remove[0].guards,
+        vec![(WorkerId::from_string("10.0.0.1:30000".to_string()), 1)]
+    );
+
+    // Pass 2: once removal completes, the next pass adds the worker freshly.
+    let next = compute_actions(&desired, &[]);
+    assert!(next.remove.is_empty());
+    assert_eq!(next.add.len(), 1);
+    assert_eq!(next.add[0].discovery_id, "uid-1:30000");
+}
+
+#[tokio::test]
+async fn unknown_model_id_reclaimable_drain_worker_waits_for_removal_without_re_add() {
+    let (host, jobs) = TestHost::recording();
+    let desired = desired_state_of(&[published("10.0.0.1:30000", "uid-1:30000")]);
+
+    let mut draining = owned("10.0.0.1:30000", "uid-1:30000");
+    draining.model_id_unknown = true;
+    draining.drain = Drain::Reclaimable;
+
+    let actions = compute_actions(&desired, &[draining]);
+    assert!(
+        actions.add.is_empty(),
+        "an unknown-model worker draining for removal must not be reclaimed by an add"
+    );
+    assert_eq!(actions.remove.len(), 1);
+
+    // End-to-end reconcile pass while removal is in flight: neither duplicate removal
+    // nor concurrent add is submitted.
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{identity::basic::Worker as _, test_support::BasicWorkerBuilder};
+    let labels = HashMap::from([
+        (DISCOVERY_PROVIDER_LABEL.to_string(), "file".to_string()),
+        (DISCOVERY_ID_LABEL.to_string(), "uid-1:30000".to_string()),
+    ]);
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.1:30000")
+            .model(ModelCard::new(UNKNOWN_MODEL_ID))
+            .labels(labels)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Draining);
+    host.registry.register(worker).unwrap();
+    jobs.hold_for_another_job("10.0.0.1:30000");
+
+    reconcile(&desired, DiscoveryKind::File, &*host, time::Instant::now()).await;
+    assert!(
+        jobs.queued().is_empty(),
+        "expected no queued jobs while unknown-model removal is in flight, got {:?}",
+        jobs.queued()
+    );
+}
+
+#[test]
+fn unknown_model_id_final_drain_worker_is_not_re_added() {
+    let desired = desired_state_of(&[published("10.0.0.1:30000", "uid-1:30000")]);
+    let mut draining = owned("10.0.0.1:30000", "uid-1:30000");
+    draining.model_id_unknown = true;
+    draining.drain = Drain::Final;
+
+    let actions = compute_actions(&desired, &[draining]);
+    assert!(
+        actions.add.is_empty(),
+        "a Drain::Final unknown-model worker must stay leaving and not be re-added"
+    );
+    assert!(actions.remove.is_empty());
 }

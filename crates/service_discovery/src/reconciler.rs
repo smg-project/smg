@@ -27,6 +27,7 @@ use smg_worker::{
     },
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     registry::{WorkerId, WorkerOrigin},
+    UNKNOWN_MODEL_ID,
 };
 use tokio::time;
 use tracing::{error, info, warn};
@@ -103,6 +104,12 @@ pub(super) struct OwnedWorker {
     /// Whether a removal drains it, and whether an addition would bring it
     /// back.
     pub(super) drain: Drain,
+    /// True when the worker was somehow registered under [`UNKNOWN_MODEL_ID`].
+    /// Such an entry is never routable to a real model pool, so the reconciler
+    /// removes it with guards first and defers re-registration until removal
+    /// completes (avoiding concurrent removal/addition and plain-to-DP shape
+    /// conflicts).
+    pub(super) model_id_unknown: bool,
 }
 
 /// What a removal in flight means for an owned worker.
@@ -196,6 +203,7 @@ fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWork
                 endpoint,
                 revision: worker.revision(),
                 drain,
+                model_id_unknown: worker.model_id() == UNKNOWN_MODEL_ID,
             })
         })
         .collect()
@@ -255,6 +263,7 @@ pub(super) fn compute_actions(
     let mut has_current: HashSet<EndpointKey> = HashSet::new();
     let mut draining: HashSet<EndpointKey> = HashSet::new();
     let mut leaving: HashSet<EndpointKey> = HashSet::new();
+    let mut defer_add: HashSet<EndpointKey> = HashSet::new();
     let mut not_current: Vec<(EndpointKey, &OwnedWorker, bool)> = Vec::new();
     for worker in registered {
         let key = worker.endpoint.key();
@@ -262,7 +271,19 @@ pub(super) fn compute_actions(
             Some(published)
                 if worker.discovery_id.as_deref() == Some(published.discovery_id.as_str()) =>
             {
-                if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str) {
+                if worker.model_id_unknown {
+                    if worker.drain == Drain::Final {
+                        leaving.insert(key);
+                    } else {
+                        // An unknown-model worker carries no real model traffic and
+                        // may hold a stale shape (e.g. plain vs. DP-ranked) that an
+                        // in-place Upsert cannot replace. Schedule a guarded removal
+                        // first and defer the replacement add until removal finishes.
+                        defer_add.insert(key.clone());
+                        not_current.push((key, worker, false));
+                    }
+                } else if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str)
+                {
                     match worker.drain {
                         Drain::None => has_current.insert(key),
                         Drain::Reclaimable => draining.insert(key),
@@ -314,7 +335,7 @@ pub(super) fn compute_actions(
     }
 
     for (key, worker) in &desired.workers {
-        if !has_current.contains(key) {
+        if !has_current.contains(key) && !defer_add.contains(key) {
             actions.add.push(worker.clone());
         }
     }
@@ -452,8 +473,8 @@ pub(super) async fn reconcile(
     for target in removals {
         info!(
             "Removing worker {} ({} registration(s), {}): no longer published, a \
-             different instance now holds the address, or it is a stale registration \
-             beside the current one",
+             different instance now holds the address, it is a stale registration \
+             beside the current one, or it has an unknown model_id",
             target.endpoint.redacted(),
             target.guards.len(),
             target.discovery_id.as_deref().unwrap_or("no discovery id")

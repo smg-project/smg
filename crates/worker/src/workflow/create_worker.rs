@@ -25,7 +25,7 @@ use crate::{
         endpoint::Endpoint,
     },
     jobs::WorkerRegistrationMode,
-    labels::{has_control_character, SUPPORTS_VISION_LABEL},
+    labels::{has_control_character, DISCOVERY_PROVIDER_LABEL, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
@@ -85,6 +85,24 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                         Endpoint::redacted_str(&config.url)
                     ),
                 })?
+        } else if model_id == UNKNOWN_MODEL_ID && labels.contains_key(DISCOVERY_PROVIDER_LABEL) {
+            // Service-discovered workers (e.g. Kubernetes, File, Slurm, Consul)
+            // rely on `discover_metadata` for their served model identity and
+            // capacity labels. If metadata discovery timed out under load,
+            // activating the worker under UNKNOWN_MODEL_ID would register a
+            // permanently unroutable ghost worker that the level-triggered
+            // reconciler considers converged. Fail registration so the
+            // reconciler retries on the next pass.
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new("create_worker"),
+                message: format!(
+                    "Service-discovered worker {} has no model identity (resolved to '{}'): \
+                     metadata discovery did not return a model_id; failing registration so \
+                     service discovery reconciler can retry",
+                    Endpoint::redacted_str(&config.url),
+                    UNKNOWN_MODEL_ID
+                ),
+            });
         } else {
             model_id
         };
