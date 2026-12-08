@@ -16,7 +16,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | `load_limits[].headroom` and `load_limits[].reopen` | `headroom_percent` and `reopen_at_percent`. |
 | A scheduler that a load limit requires | Load limits may stand with no scheduler: the filter `has-capacity` then reads them alone. |
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
-| `share: auto` in a gateway's own spec: the gateway states no count of gateways, and `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| `share: auto` in a gateway's own spec: one part in as many as there are router pods under `--router-selector`, and the whole in any other gateway | A gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps and their `mode` are main's. |
 

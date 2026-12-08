@@ -1191,7 +1191,8 @@ struct DiscoveryArgs {
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
-    /// Label selector for router pod discovery in HA mesh mode (format: key=value)
+    /// Label selector for router pod discovery in HA mesh mode, and for the count of gateways
+    /// that divides an admission of `share: auto` (format: key=value)
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     router_selector: Vec<String>,
 

@@ -16,7 +16,7 @@ What the table still lists is not built.
 | [A scheduler by band](#a-scheduler-by-band) | A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
-| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec alone. |
+| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with Kubernetes discovery and `--router-selector`. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 429 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
@@ -1464,7 +1464,8 @@ A fleet of several gateways that each run the spec pays four things:
   A low band can take its turn at one gateway while a higher band waits at another.
 
 - No gateway sees another's sends before the workers' next reports.
-  Set `share` to one over the number of gateways, or together they can pass that many times the room.
+  Where each states its count, a `share` of `auto` divides the room among them.
+  Anywhere else, set `share` to one over the number of gateways, or together they can pass that many times the room.
 
 - Gateways whose shares sum to 1 can still exceed the room, by one request each.
   A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
@@ -1497,7 +1498,14 @@ A number keeps its meaning.
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
-- **Beneath a controller the count is the controller's.**
+- **An SMG gateway states its count under a router selector.**
+  Its Kubernetes discovery names one by `--router-selector`.
+  Its watch of router pods then counts every pod under the selector that has not ended, its own among them.
+  The watch runs with a mesh or with none.
+  Where an admission that a binding names follows the count, the gateway's `/readiness` answers 503 until a first count is in force.
+  Any other gateway states no count of its own, so it is one host alone under its own spec: one with no router selector, and one under a controller's address.
+
+- **Beneath a controller the count is the controller's**, for a spec that the controller pushes.
   Each frame of a session states how many gateways are present at the leader, the reader among them.
   The reader of the controller's pushes states that count to the gateway's engine, and says the catalog word for its host.
 
@@ -1531,7 +1539,6 @@ A number keeps its meaning.
   A spec with no `auto`, and each later push of the spec in force, is no change.
 
 - **Built: the engine's side, and the controller's count.**
-  An SMG gateway states no count of its own in this build, so it is one host alone under its own spec.
   Beneath a controller a pushed spec's `auto` follows the controller's count; no gateway case proves that path yet.
 
 ## The SMG gateway

@@ -472,9 +472,11 @@ Each refusal that prints "is not in this build" has an item here.
 - A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
 
-- A count of hosts on an SMG gateway: the gateway states none in this build.
-  An admission's `share: auto`, written or left out, reads the whole there: the gateway is one host alone, and says so in one line at a document's start.
-  Beneath a controller, a spec that the controller pushes follows the controller's count.
+- A count of hosts for an SMG gateway's own spec under a controller's address (`--grand-central-address`): that spec follows none there.
+  An admission's `share: auto` in it, written or left out, reads the whole for the requests such a gateway decides alone.
+  The gateway is one host alone under it, and says so in one line at a document's start.
+  A spec that the controller pushes follows the controller's count.
+  With no such address, a gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`).
 
 - An admission with a load limit that its bindings do not state alike.
   Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `labels`.

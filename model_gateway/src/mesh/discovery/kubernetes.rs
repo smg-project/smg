@@ -2,11 +2,17 @@
 //!
 //! Router peers are applied straight to the mesh `ClusterState`: the mesh
 //! SWIM/CRDT layer owns convergence, so this is edge-triggered off the watch
-//! stream and keeps no store of its own.
+//! stream and keeps no store of its own for the mesh.
+//!
+//! The same events count the gateways that decide beside this one, where
+//! the gateway states that count to its engine: for that alone the watch
+//! keeps which pods have not ended. A gateway with no mesh runs the watch
+//! for the count alone, and writes no cluster state.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
 };
 
 use futures::StreamExt;
@@ -130,6 +136,53 @@ impl RouterPodInfo {
 
     fn is_healthy(&self) -> bool {
         self.is_ready && self.phase == "Running"
+    }
+}
+
+/// The router pods that have not ended, by UID, as the watch's events state
+/// them, and the count last answered.
+#[derive(Default)]
+struct RouterPods {
+    held: HashSet<String>,
+    stated: Option<NonZeroU32>,
+}
+
+impl RouterPods {
+    /// Reads `event`, and answers the count of gateways where it is the
+    /// first or differs from the one last answered. Never under 1.
+    ///
+    /// Every pod under the router selector counts from its start, ready or
+    /// not, so this gateway's own pod is among them and a fleet that starts
+    /// together counts itself whole. An ending pod counts until its delete,
+    /// since it may still decide. One whose phase reads `Succeeded` or
+    /// `Failed` counts no more, and one that states no UID is passed over.
+    ///
+    /// A list states every pod again, and no delete of one that went while
+    /// the watch was away: the pods held go at its start, and no count is
+    /// answered before its end.
+    fn heard(&mut self, event: &Event<Pod>, config: &MeshDiscoveryConfig) -> Option<NonZeroU32> {
+        match event {
+            Event::Init => self.held.clear(),
+            Event::InitDone => {}
+            Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => {
+                let uid = pod.metadata.uid.clone()?;
+                let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+                let counts = !matches!(event, Event::Delete(_))
+                    && !matches!(phase, Some("Succeeded" | "Failed"))
+                    && matches_selector(pod, &config.router_selector);
+                if counts {
+                    self.held.insert(uid);
+                } else {
+                    self.held.remove(&uid);
+                }
+            }
+        }
+        if matches!(event, Event::Init | Event::InitApply(_)) {
+            return None;
+        }
+        let count = u32::try_from(self.held.len()).unwrap_or(u32::MAX);
+        let count = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+        (self.stated.replace(count) != Some(count)).then_some(count)
     }
 }
 
@@ -257,10 +310,16 @@ fn was(held: Option<&(NodeStatus, String)>, address: &str) -> String {
 /// LIST/WATCH every Pod in scope — cluster-wide when no namespace is set — and
 /// then discard all of them, so refusing is safer than starting a watch that
 /// can never produce a router.
+///
+/// `hosts` is handed the count of gateways that the watch reads, this
+/// gateway among them, where the gateway states one: at the first whole
+/// list's end, and at each change. `cluster_state` is the mesh's, where
+/// the gateway runs one: with none the watch counts and writes no member.
 pub async fn start_mesh_discovery(
     config: MeshDiscoveryConfig,
-    cluster_state: ClusterState,
+    cluster_state: Option<ClusterState>,
     default_mesh_port: u16,
+    hosts: Option<Box<dyn Fn(NonZeroU32) + Send>>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
     if !config.is_enabled() {
         return Err(kube::Error::Api(
@@ -276,7 +335,7 @@ pub async fn start_mesh_discovery(
     let inferred = kube::Config::infer()
         .await
         .map_err(kube::Error::InferConfig)?;
-    start_mesh_discovery_on(inferred, config, cluster_state, default_mesh_port)
+    start_mesh_discovery_on(inferred, config, cluster_state, default_mesh_port, hosts)
 }
 
 /// Run router discovery on the client configuration `inferred`, for a config
@@ -288,8 +347,9 @@ pub async fn start_mesh_discovery(
 pub fn start_mesh_discovery_on(
     inferred: kube::Config,
     config: MeshDiscoveryConfig,
-    cluster_state: ClusterState,
+    cluster_state: Option<ClusterState>,
     default_mesh_port: u16,
+    hosts: Option<Box<dyn Fn(NonZeroU32) + Send>>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
     debug_assert!(
         config.is_enabled(),
@@ -318,9 +378,19 @@ pub fn start_mesh_discovery_on(
         let watcher_config = build_watcher_config("router", &config.label_selector());
         let mut stream = watcher(pods, watcher_config).default_backoff().boxed();
 
+        let mut routers = RouterPods::default();
         while let Some(item) = stream.next().await {
             match item {
-                Ok(event) => apply_router_event(&event, &config, &cluster_state, default_mesh_port),
+                Ok(event) => {
+                    if let Some(cluster_state) = &cluster_state {
+                        apply_router_event(&event, &config, cluster_state, default_mesh_port);
+                    }
+                    if let Some(state) = &hosts {
+                        if let Some(count) = routers.heard(&event, &config) {
+                            state(count);
+                        }
+                    }
+                }
                 Err(e) => error!("Router watcher error (auto-retrying with backoff): {e}"),
             }
         }

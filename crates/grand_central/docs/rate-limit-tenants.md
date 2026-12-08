@@ -286,8 +286,8 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
-In this build a gateway states no count of gateways, so `auto` reads the whole.
-Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+Under `auto` a gateway whose Kubernetes discovery names a router selector (`--router-selector`) hands out one part in as many as there are router pods.
+Any other gateway hands out the whole: set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 A request can ask more than one gateway's part of a budget.
 Where it asks no more than the limit's amount, it passes on a full counter.

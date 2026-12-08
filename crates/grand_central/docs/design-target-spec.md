@@ -1106,7 +1106,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
-| Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
+| Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with Kubernetes discovery and `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |

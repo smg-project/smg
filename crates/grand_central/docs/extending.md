@@ -97,7 +97,7 @@ A call that asks it hands no block of its answer.
 
 `stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.
-Neither the SMG gateway's own table nor the standalone service says `stating_hosts` in this build.
+The SMG gateway's own table says `stating_hosts` where its Kubernetes discovery names a router selector (`--router-selector`), and the standalone service does not say it.
 The reader of a controller's pushes says it for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
 
 `asking_by_placing_calls` is a sum.

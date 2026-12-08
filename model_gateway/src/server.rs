@@ -1,6 +1,7 @@
 use std::{
     convert::Infallible,
     future::Future,
+    num::NonZeroU32,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -2231,8 +2232,21 @@ pub(crate) async fn start_observability_guarded(
 /// (see [`supervise_discovery`]) and its abort handle sits in the returned
 /// [`DiscoveryTasks`] so shutdown cancels it. A discovery that fails to start
 /// is logged and the gateway goes on without it. The mesh-router discovery
-/// needs the mesh's cluster state and advertised port; configured without a
-/// mesh, it is skipped with a warning.
+/// writes the mesh's cluster state where the gateway runs a mesh, and
+/// states its count of gateways to this gateway's engine where the
+/// gateway's table promised that engine one (`InProcess::set_hosts`). With
+/// no mesh it runs for the count alone, under log lines and a task name of
+/// its own: the mesh's lines stand for a gateway that runs a mesh. With
+/// neither it is skipped with a warning. A gateway under a controller's
+/// address runs no discovery, and nothing states it a count.
+///
+/// The server's settings may hold no settings of the mesh-router
+/// discovery, as `ServerConfig::minimal` leaves them. Where the gateway's
+/// table then promised a standing engine a count, the router settings' own
+/// are read (`RouterConfig::router_watch`), as the command line reads
+/// them. The table reads its promise from the same settings, so no start
+/// promises a count that no watch states. With no engine nothing is read
+/// there, and such a start runs no mesh-router discovery.
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
@@ -2258,14 +2272,23 @@ async fn start_discovery(
         }
     }
 
+    // The engine that is promised a count and the watch that the router
+    // settings name for it: both, or neither. With no engine nothing is
+    // read of them.
+    let told = |engine| Some((engine, app_context.router_config.router_watch()?));
+    let (engine, watch) = app_context.policy_registry.engine().and_then(told).unzip();
+    let mesh_discovery_config = mesh_discovery_config.or(watch);
     if let Some(mesh_discovery_config) = mesh_discovery_config {
+        let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
+            Box::new(move |hosts| engine.set_hosts(hosts))
+        });
         match (
             mesh_discovery_config.is_enabled(),
             mesh_cluster_state,
             mesh_port,
         ) {
-            (true, Some(cluster_state), Some(port)) => {
-                match start_mesh_discovery(mesh_discovery_config, cluster_state, port).await {
+            (true, state @ Some(_), Some(port)) => {
+                match start_mesh_discovery(mesh_discovery_config, state, port, hosts).await {
                     Ok(handle) => {
                         info!("Mesh router discovery started");
                         discovery_tasks
@@ -2275,6 +2298,19 @@ async fn start_discovery(
                     Err(e) => {
                         error!("Failed to start mesh router discovery: {e}");
                         warn!("Continuing without mesh router discovery");
+                    }
+                }
+            }
+            (true, _, _) if hosts.is_some() => {
+                match start_mesh_discovery(mesh_discovery_config, None, 0, hosts).await {
+                    Ok(handle) => {
+                        info!("Router discovery for the count of gateways started");
+                        let name = "Router discovery for the count of gateways";
+                        discovery_tasks.0.push(supervise_discovery(name, handle));
+                    }
+                    Err(e) => {
+                        error!("Failed to start router discovery for the count of gateways: {e}");
+                        warn!("Continuing without router discovery for the count of gateways");
                     }
                 }
             }

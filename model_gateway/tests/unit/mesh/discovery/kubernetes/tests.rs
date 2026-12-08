@@ -234,7 +234,7 @@ fn test_apply_router_event_ignores_non_router_pods() {
 async fn test_start_mesh_discovery_refuses_an_empty_selector() {
     // An empty selector must not open an unfiltered, cluster-wide Pod
     // watch: refuse before a client is even built.
-    let err = start_mesh_discovery(MeshDiscoveryConfig::default(), Arc::default(), 7000)
+    let err = start_mesh_discovery(MeshDiscoveryConfig::default(), None, 7000, None)
         .await
         .expect_err("disabled mesh discovery must not start a watch");
     assert!(
@@ -284,4 +284,94 @@ fn test_build_watcher_config_logs_router_kind_with_empty_selector() {
     let _ = build_watcher_config("router", "");
     assert!(logs_contain("Starting K8s router watcher"));
     assert!(logs_contain("selector: ''"));
+}
+
+/// A router pod named `name`, running and ready.
+fn router_pod(name: &str) -> Pod {
+    make_labeled_pod(name, "10.1.0.9", &[("role", "router")])
+}
+
+/// `pod` in `phase`.
+fn in_phase(mut pod: Pod, phase: &str) -> Pod {
+    if let Some(status) = pod.status.as_mut() {
+        status.phase = Some(phase.to_string());
+    }
+    pod
+}
+
+/// The watch counts the gateways by its events. No count while its first
+/// list has not ended. Then every router pod that has not ended, from its
+/// start and ready or not: one still pending counts, so a fleet that starts
+/// together counts itself whole, and its turn to running changes nothing.
+/// A count is answered at each change and no second time: a peer that
+/// comes, one whose run is over, one deleted. An ending pod counts until
+/// its delete. A pod under no router selector counts for nothing, and the
+/// count never falls under 1.
+#[test]
+fn the_watch_counts_every_router_pod_that_has_not_ended() {
+    let (config, r1) = router_config_and_pod();
+    let (r2, r3) = (router_pod("r2"), router_pod("r3"));
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(r1.clone())), None);
+    let pending = in_phase(r2.clone(), "Pending");
+    assert_eq!(heard(Event::InitApply(pending)), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(2));
+    assert_eq!(heard(Event::Apply(r2.clone())), None);
+    assert_eq!(heard(Event::Apply(r3.clone())), NonZeroU32::new(3));
+    assert_eq!(heard(Event::Apply(r3.clone())), None);
+    let failed = in_phase(r3.clone(), "Failed");
+    assert_eq!(heard(Event::Apply(failed)), NonZeroU32::new(2));
+    assert_eq!(heard(Event::Apply(in_phase(r3, "Succeeded"))), None);
+    let mut ending = r2;
+    ending.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+    assert_eq!(heard(Event::Apply(ending.clone())), None);
+    assert_eq!(heard(Event::Delete(ending)), NonZeroU32::new(1));
+    let worker = make_labeled_pod("w1", "10.2.0.1", &[("role", "worker")]);
+    assert_eq!(heard(Event::Apply(worker)), None);
+    assert_eq!(heard(Event::Delete(r1)), None);
+}
+
+/// A pod is one gateway by its UID: two pods of one name, in two
+/// namespaces, are two gateways. A pod that states no UID is passed over,
+/// as the mesh's members pass it over, and counts for nothing.
+#[test]
+fn the_watch_tells_router_pods_apart_by_uid() {
+    let (config, r1) = router_config_and_pod();
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(r1.clone())), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+    let mut namesake = r1.clone();
+    namesake.metadata.namespace = Some("other".to_string());
+    namesake.metadata.uid = Some("uid-r1-other".to_string());
+    assert_eq!(heard(Event::Apply(namesake)), NonZeroU32::new(2));
+    let mut unnamed = r1;
+    unnamed.metadata.uid = None;
+    assert_eq!(heard(Event::Apply(unnamed.clone())), None);
+    assert_eq!(heard(Event::Delete(unnamed)), None);
+}
+
+/// A list the watch reads again states every pod anew, and no delete of a
+/// pod that went while the watch was away: its pods take the place of the
+/// ones held, and no count is answered while it has not ended. A list of
+/// no pod answers 1: this gateway alone.
+#[test]
+fn a_list_read_again_drops_the_router_pods_that_went() {
+    let (config, r1) = router_config_and_pod();
+    let r2 = router_pod("r2");
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+    assert_eq!(heard(Event::Apply(r1)), None);
+    assert_eq!(heard(Event::Apply(r2.clone())), NonZeroU32::new(2));
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(r2)), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
 }

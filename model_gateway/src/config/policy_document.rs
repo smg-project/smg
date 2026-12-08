@@ -42,6 +42,7 @@ use super::{
 };
 use crate::{
     app_context::effective_max_concurrent_requests,
+    mesh::discovery::MeshDiscoveryConfig,
     middleware::scheduler::Class,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
     tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
@@ -445,6 +446,12 @@ impl RouterConfig {
     /// print reads. The routing settings are asked over the same table, so
     /// the planner and the check read the same words. The test harness
     /// makes the table a test lends here too, under the default settings.
+    ///
+    /// The table says that this gateway's engine is told its count of
+    /// hosts ([`StageRegistry::stating_hosts`]) where the router settings
+    /// name the gateway's watch of router pods (`router_watch`), which
+    /// counts them. Over any other table the engine reads its host as one
+    /// host alone, which takes the whole of a share.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -457,6 +464,11 @@ impl RouterConfig {
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
         let stages = stages.stating_priorities();
+        let stages = if self.router_watch().is_some() {
+            stages.stating_hosts()
+        } else {
+            stages
+        };
         let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {
@@ -469,6 +481,22 @@ impl RouterConfig {
             Self::holds_fit(document, scheduler, in_flight)?;
             Self::issued_ids_return(document)
         })
+    }
+
+    /// The settings of this gateway's watch of router pods, as the router
+    /// settings name them: Kubernetes discovery with a router selector.
+    /// The watch counts the gateways that decide beside this one, with the
+    /// mesh and without it, so the gateway's table promises its engine a
+    /// count where these settings stand, and nowhere else. The command
+    /// line starts the watch with them. So does a start whose server
+    /// settings hold none, for an engine that is promised a count.
+    ///
+    /// Under a controller's address the gateway runs no discovery, and
+    /// nothing states its engine a count: a table that promised one there
+    /// would keep the gateway from ever reading ready.
+    pub(crate) fn router_watch(&self) -> Option<MeshDiscoveryConfig> {
+        let named = self.discovery.as_ref();
+        named.and_then(MeshDiscoveryConfig::from_discovery)
     }
 
     /// Validates the document over `stages`, with the gateway's own
