@@ -107,7 +107,6 @@ pub(super) fn admitted_of(
         };
         let at = At::new(format!("admissions.{name}"));
         let load_limited = !admission.load_limits.is_empty();
-        let enforce = admission.holds();
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             // A load limit reads one count of sends a side: the first
@@ -229,60 +228,11 @@ pub(super) fn admitted_of(
             );
         }
         // The shape's check refused an admission with a load limit that
-        // states no scheduler, and a scheduler that leaves a word with no
-        // default out: each such word is read with one that holds nothing.
-        // An admission with no load limit states no scheduler, and builds
-        // no hold.
+        // states no scheduler. An admission with no load limit states no
+        // scheduler, and builds no hold.
         if let (true, Some(scheduler)) = (load_limited, &admission.scheduler) {
-            let queues = &scheduler.queues;
-            // The held range runs from the lowest queue's least band to the
-            // highest queue's last one: the queues' ranges make one range.
-            let ends = queues.iter().map(bands_of);
-            let bands = ends.fold((i32::MAX, i32::MIN), |(least, most), (min, max)| {
-                (least.min(min), most.max(max))
-            });
-            let retry = scheduler.retry_after_s.as_ref();
-            let least = retry.and_then(|retry| retry.min).unwrap_or(1);
-            let most = retry.and_then(|retry| retry.max).unwrap_or(least);
-            // The cap over all queues: the scheduler's own, or the sum of
-            // the queues' sizes, which the shape's check holds to the cap's
-            // kind of number.
-            let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
-            // The hold keeps one size and one wait of its own, which a
-            // held band reads where no entry names it. A queue that says
-            // nothing more than those two gives no entry: it reserves
-            // nothing, does not age, is `fifo`, its size is the cap and
-            // its wait is the hold's own, the longest among such queues.
-            // So a scheduler of one such queue is kept in the forms of a
-            // hold with no entry, and a ticket of its bands reads none.
-            // Every other queue gives one entry, with its own words.
-            let plain = |queue: &&AdmissionQueue| {
-                queue.reserved_share == 0.0
-                    && queue.starvation_threshold_ms.is_none()
-                    && queue.order.unwrap_or_default() == QueueOrder::Fifo
-                    && queue.size == Some(queue_size)
-            };
-            let waits = |queue: &AdmissionQueue| queue.timeout_ms;
-            let own = queues.iter().filter(plain).filter_map(waits).max();
-            let longest = queues.iter().filter_map(waits).max();
-            let queue_timeout_ms = own.or(longest).unwrap_or(0);
-            let entry = |queue: &AdmissionQueue| BandTerms {
-                bands: bands_of(queue),
-                queue_timeout_ms: queue.timeout_ms.unwrap_or(0),
-                starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
-                queue_size: queue.size.unwrap_or(0),
-                queue_order: queue.order.unwrap_or_default(),
-                reserved_share: queue.reserved_share,
-            };
-            let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
-            let hold = Hold {
-                enforce,
-                share: if reads_share { admission.share } else { 1.0 },
-                queue_timeout_ms,
-                queue_size,
-                retry_after_s: (least, most.max(least)),
-                entries: BandEntries::of(queues.iter().filter(gives_entry).map(entry)),
-            };
+            let share = if reads_share { admission.share } else { 1.0 };
+            let (bands, hold) = hold_of(scheduler, share);
             admitted.admit(name, bands, rules, hold, places());
         }
         any = true;
@@ -294,6 +244,67 @@ pub(super) fn admitted_of(
     }
     Ok(any.then_some(admitted))
 }
+
+/// What the engine keeps of the scheduler of an admission's hold: the
+/// range of bands the admission holds, and the hold's words at `share`.
+///
+/// The held range runs from the lowest queue's least band to the highest
+/// queue's last one: the queues' ranges make one range. The cap over all
+/// queues is the scheduler's own, or the sum of the queues' sizes, which
+/// the shape's check holds to the cap's kind of number.
+///
+/// The hold keeps one size and one wait of its own, which a held band
+/// reads where no entry names it. A queue that says nothing more than
+/// those two gives no entry: it reserves nothing, does not age, is `fifo`,
+/// its size is the cap and its wait is the hold's own, the longest among
+/// such queues. So a scheduler of one such queue is kept in the forms of a
+/// hold with no entry, and a ticket of its bands reads none. Every other
+/// queue gives one entry, with its own words.
+///
+/// The shape's check refused a scheduler that leaves a word with no
+/// default out: each such word is read here with one that holds nothing.
+fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
+    let queues = &scheduler.queues;
+    let ends = queues.iter().map(bands_of);
+    let bands = ends.fold((i32::MAX, i32::MIN), |(least, most), (min, max)| {
+        (least.min(min), most.max(max))
+    });
+    let retry = scheduler.retry_after_s.as_ref();
+    let least = retry.and_then(|retry| retry.min).unwrap_or(1);
+    let most = retry.and_then(|retry| retry.max).unwrap_or(least);
+    let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
+    let plain = |queue: &&AdmissionQueue| {
+        queue.reserved_share == 0.0
+            && queue.starvation_threshold_ms.is_none()
+            && queue.order.unwrap_or_default() == QueueOrder::Fifo
+            && queue.size == Some(queue_size)
+    };
+    let waits = |queue: &AdmissionQueue| queue.timeout_ms;
+    let own = queues.iter().filter(plain).filter_map(waits).max();
+    let longest = queues.iter().filter_map(waits).max();
+    let entry = |queue: &AdmissionQueue| BandTerms {
+        bands: bands_of(queue),
+        queue_timeout_ms: queue.timeout_ms.unwrap_or(0),
+        starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
+        queue_size: queue.size.unwrap_or(0),
+        queue_order: queue.order.unwrap_or_default(),
+        reserved_share: queue.reserved_share,
+    };
+    let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
+    let hold = Hold {
+        enforce: scheduler.mode == AdmissionMode::Enforce,
+        share,
+        queue_timeout_ms: own.or(longest).unwrap_or(0),
+        queue_size,
+        retry_after_s: (least, most.max(least)),
+        entries: BandEntries::of(queues.iter().filter(gives_entry).map(entry)),
+    };
+    (bands, hold)
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/document/spec/validate/load_limits/queues.rs"]
+mod queues;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/document/spec/validate/load_limits/tests.rs"]
