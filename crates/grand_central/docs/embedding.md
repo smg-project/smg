@@ -249,6 +249,15 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   The engine's task reads the registry whole once more at its next upkeep.
 
 - A stage that keeps load reports is told the reports at hand at the engine task's next upkeep.
+  A decision ahead of that upkeep reads the load snapshot that the engine's task kept last.
+
+- Where the task kept none, the call hands the new spec the last snapshot its host published.
+  The task keeps none under a spec that reads no load report and has no stage that keeps them, from its first step behind that spec on.
+
+- A call that lands while the task takes a snapshot of its own hands none, and the spec reads the task's snapshot from then on.
+
+- An engine whose task was never spawned is handed no snapshot there, and reads no report.
+  So is one whose host handed the load channel since the task's last upkeep: it reads what its task kept last, or no report, until the next upkeep.
 
 **Reading the spec in force.**
 

@@ -14,7 +14,11 @@
 //! during a telling reads the snapshot before it, beside what the stages
 //! have kept of the new one so far. A request that gives a snapshot of its
 //! own ([`RequestMaker::loads`](crate::engine::RequestMaker::loads)) is
-//! outside that order: its decision reads what it was given.
+//! outside that order: its decision reads what it was given. So is a
+//! document that reads load reports and comes in force where the task
+//! keeps no snapshot ([`InProcess::apply`]): its call puts the channel's
+//! newest at hand untold, and its stages hear that report at the task's
+//! next upkeep. No decision of the document that stood reads it.
 //!
 //! **Which workers.** Those the task told the stages as joined, by its
 //! follow of the registry the host handed ([`InProcess::set_registry`]),
@@ -179,6 +183,29 @@ impl InProcess {
                 self.held(|| tell(&report));
             });
         }
+    }
+
+    /// Tells `newest` once more, behind a document that came in force
+    /// inside the task's step on that snapshot ([`InProcess::run`]).
+    /// `standing` says whether `newest` is still the newest of the task's
+    /// channel. Where it is, the load limits of the document in force read
+    /// `newest` for every worker, under the task's catch, and their
+    /// tickets are woken ([`Self::admitted_loads_again`]). Where a later
+    /// snapshot stands there, this call tells nothing and answers `false`:
+    /// the telling stays owed, and the task's next step makes it of the
+    /// snapshot that it keeps. A panic in the telling is held and counted
+    /// ([`Self::upkeep_faults`]), and the telling counts as made. No stage
+    /// is told: the stages that the document built new hear their workers'
+    /// reports at the task's next upkeep, behind its whole read of the
+    /// registry.
+    pub(super) fn tell_loads_again(
+        &self,
+        newest: &LoadSnapshot,
+        standing: &dyn Fn() -> bool,
+    ) -> bool {
+        let now = tokio::time::Instant::now().into_std();
+        let told = self.held(|| self.admitted_loads_again(newest, standing, now));
+        told.unwrap_or(true)
     }
 
     /// The report of `newest` for `worker`, which the stages know as `id`,

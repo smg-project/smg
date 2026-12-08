@@ -1460,6 +1460,26 @@ impl Held {
         true
     }
 
+    /// Takes the worker's report of `loads` whatever the instant of its
+    /// sample: [`Self::read`] with the instant that the entry holds
+    /// forgotten. The load monitor can state a worker's later report under
+    /// an earlier one's instant, so that instant does not say that the
+    /// entry holds the report `loads` states. An entry of which `loads`
+    /// states no report keeps what it holds.
+    fn read_anew(
+        &mut self,
+        loads: &LoadSnapshot,
+        clock: &DecisionClock,
+        columns: &[SignalColumn],
+    ) -> bool {
+        let held = self.sampled_at.take();
+        let read = self.read(loads, clock, columns);
+        if !read {
+            self.sampled_at = held;
+        }
+        read
+    }
+
     /// Restates the worker's part in every load limit that counts it: a worker
     /// a decision would not take ahead of its overload veto is in no sum.
     fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
@@ -2253,6 +2273,43 @@ impl Admitted {
     /// nothing the second time.
     pub(crate) fn reported(&self, loads: &LoadSnapshot, clock: &DecisionClock, now: Instant) {
         self.restated(&mut self.kept.lock(), Some(loads), clock, now, false);
+    }
+
+    /// A snapshot told once more, where it is still the newest of its
+    /// channel: `standing` says so, asked under the restates' lock. Every
+    /// worker then takes its report of `loads` and is restated, whatever
+    /// report it holds and whatever that report's instant, and the call
+    /// answers `true`. The engine's task tells its snapshot so behind a
+    /// document that came in force inside its step: a request of that
+    /// document named its workers from the snapshot at hand meanwhile,
+    /// from one of its own, or from none. Each of those reads takes this
+    /// lock, and a snapshot of the channel that a request gives was its
+    /// newest no later than that read. So while `loads` is the newest, no
+    /// worker holds a report that was published behind it, and from here
+    /// on every worker states `loads`, as one snapshot. Where a later
+    /// snapshot stands on the channel nothing is told and the call answers
+    /// `false`: a request may have given that one already, and the task
+    /// tells that one so in its turn.
+    pub(crate) fn reported_again(
+        &self,
+        loads: &LoadSnapshot,
+        standing: impl FnOnce() -> bool,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let now_micros = clock.micros(now);
+        let mut kept = self.kept.lock();
+        if !standing() {
+            return false;
+        }
+        let Kept { known, workers } = &mut *kept;
+        for (key, held) in workers.iter_mut() {
+            if held.read_anew(loads, clock, &self.columns) {
+                held.restate(*key, now_micros, self.max_age_micros);
+            }
+        }
+        self.latched(known);
+        true
     }
 
     /// The upkeep's pass, once a second: every worker is restated, so a
