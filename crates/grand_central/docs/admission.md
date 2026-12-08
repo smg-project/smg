@@ -1169,7 +1169,8 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
-| Neither, for an encode request under no admission | 11.5 to 18.0 instructions more a decision by the placing call, on top of the first row, and level by the engine's own entry. |
+| Neither, for an encode request under no admission | 2 instructions more a decision, on top of the first row, by the placing call and by the engine's own entry. |
+| Neither, for an encode request that no admission holds, beside a binding that names one | 12 instructions more a decision by the placing call, and 7 by the engine's own entry. [Cost](#cost) has the classes. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
@@ -1179,7 +1180,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
-| The load limit's new term on an encode request's two load limits | A held encode request: 1,034 to 2,262 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new term on an encode request's two load limits | A held encode request: 875 to 2,352 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
@@ -1884,16 +1885,21 @@ Log lines come at an edge, and none at a request:
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
 
 - **An encode request's two load limits, as built.**
-  Under `enforce` a held encode request pays 1,034 to 2,262 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+  Under `enforce` a held encode request pays 875 to 2,352 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
 
 - **That price by the encode request's profile.**
-  `encode_round_robin` and `encode_least_load` read 1,034 to 1,082, and `encode_cache_aware` 1,655 at 8 workers and 2,262 at 64.
+  `encode_round_robin` and `encode_least_load` read 875 to 923, and `encode_cache_aware` 1,743 at 8 workers and 2,352 at 64.
 
-- **An encode request under no admission pays for the term on its two sides**: 11.5 to 18.0 instructions more a decision by the placing call.
-  `encode_round_robin` and `encode_least_load` read 17.7 to 18.0 more, and `encode_cache_aware` 17.3 at 8 workers and 11.5 at 64.
+- **An encode request under no admission pays 2 instructions more a decision for the term on its two sides**, in every cell.
+  The placing call pays them in its own function, and the engine's own entry in its caller.
 
-- **The cause is the placing call's own function**: 16 moves and one jump more, with no new test and no new call.
-  By the engine's own entry the three cells read level.
+- **An encode request that no admission holds pays more beside a binding that names one**: 12 instructions a decision by the placing call, 7 by the engine's own entry.
+  That is 0.02 to 0.08 percent of its cell.
+
+- **The placing call pays those 12 in two places**: 3 in its ask, and 9 moves in its own function.
+  Beside an `epd` binding whose admission reads the term and whose prefill profile reads holders, the ask pays 15 more.
+
+- **Under its own binding's admission, in a spec without the term, an encode request pays more too**: 4 instructions by the placing call, 9 by the engine's own entry.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
