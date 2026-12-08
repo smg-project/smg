@@ -609,6 +609,13 @@ pub trait Tokenizer: Encoder + Decoder {
         RendererCapabilities::default()
     }
 
+    /// Whether Messages must project its explicit thinking toggle into the
+    /// renderer's boolean kwarg to give it precedence over native effort.
+    /// This does not change Chat or the renderer's own precedence rules.
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        false
+    }
+
     /// Whether the renderer reads the template kwarg `name`. The gateway hands
     /// a request's controls to the template as kwargs (`tool_choice`,
     /// `response_format`) and leaves out one the renderer never reads: it

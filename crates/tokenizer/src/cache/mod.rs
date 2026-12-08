@@ -629,6 +629,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.renderer_capabilities()
     }
 
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        self.inner.messages_thinking_overrides_effort()
+    }
+
     fn native_thinking_mode(
         &self,
         template_kwargs: Option<&std::collections::HashMap<String, serde_json::Value>>,
