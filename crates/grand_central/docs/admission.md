@@ -1707,6 +1707,11 @@ Log lines come at an edge, and none at a request:
   Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
   At the whole `share` it reads none.
 
+- **Such a booking tests its request twice**, against its host's part and against the room: about four instructions more a load limit.
+  Under `count-only` a single request pays 3.7 to 4.6 more, and a pair, which books twice, 8.5 to 9.9.
+  One pair cell reads 7.4 to 11.2: its runs stand 2.2 apart.
+  At the whole `share` a booking pays none of it.
+
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
   The upkeep takes stale workers out, once a second.
