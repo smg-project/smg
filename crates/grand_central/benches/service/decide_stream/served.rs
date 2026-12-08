@@ -347,8 +347,7 @@ fn limited(document: &PolicySpec) -> PolicySpec {
         "tokens_per_minute": BUDGET,
         "mode": "enforce",
     });
-    written["admissions"] =
-        serde_json::json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     serde_json::from_value(written).expect("a well-formed document")
 }
