@@ -1474,6 +1474,8 @@ A number keeps its meaning.
   It states the amounts of the document that it runs anew, in place: nothing is applied twice, and the generation stands.
   Each load limit's part turns in that pass, and nothing placed is taken back.
 
+- A count that moves and moves back while one pass settles its limits can stand stale until the next upkeep: a second at the most.
+
 - **Until a first count, a host's part is nothing.**
   A load limit then passes one request where the room holds it, and the rest wait in the hold.
   `InProcess::awaits_hosts` tells a host that it waits, for its readiness.

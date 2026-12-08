@@ -2317,6 +2317,11 @@ impl Admitted {
     /// The count is read again under the turns' lock: of two turns that
     /// meet, the upkeep's and a new document's, the later one reads the
     /// count stated last, so no earlier count is put in force behind it.
+    /// One order stays, since the count is tested ahead of the lock too: a
+    /// count that moves to a second value and back while one turn settles
+    /// its limits. The other turn then finds the first value standing
+    /// and returns, and the first puts the second in force: it stands
+    /// until the next upkeep, a second at the most.
     pub(crate) fn turn(&self, stated: impl Fn() -> u32, clock: &DecisionClock, now: Instant) {
         let stands = |hosts: u32| hosts == 0 || self.hosts.load(Relaxed) == hosts;
         if !self.follows || stands(stated()) {
