@@ -295,8 +295,13 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 A queue may say `can_preempt: true` only where another queue's band lies under it.
 A request of its bands that would wait may then put out one placed request of a lower band, before that request's first byte.
-The word acts where the scheduler's `mode` is `enforce`, and only on a request that its host placed as one that may be put out.
-An SMG gateway and the standalone service take the word and put no request out.
+The request put out is refused with a retry hint of one second, and its room goes to the first waiting request.
+That room can come late or not at all: [The policy spec](policy-spec.md#admissions) lists the cases.
+
+The word acts where the scheduler's `mode` is `enforce`, and only on a request whose host waits for that word.
+A Rust program that links the library runs the word through `InProcess::preemptible`: in its own process, and for a request that a controller's answer placed.
+The standalone service, as a controller, chooses the request and tells the gateway that holds it.
+An SMG gateway takes the word and puts no request out: alone, or at its controller's word.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
 Seven of the words stood directly under an admission's name: `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s` and `bands`.
