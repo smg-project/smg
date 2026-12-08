@@ -1,0 +1,89 @@
+# Deletes old entries of the compiler cache on the shared CI cache. kache never deletes from
+# the directory it shares; this is the cleanup. See README "Shared CI cache on the CPU set".
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ci-cache-prune
+  namespace: actions-runner-system
+spec:
+  schedule: "41 3 * * *"
+  timeZone: Etc/UTC
+  suspend: false
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 10800
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            # The runner user: the owner of every file the jobs wrote.
+            runAsUser: 1001
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+            - name: ci-cache
+              persistentVolumeClaim:
+                claimName: model-cache
+          containers:
+            - name: prune
+              # The runner image: every node that runs a runner already has it.
+              image: fra.ocir.io/idqj093njucb/action-runner:2.337.0
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+              volumeMounts:
+                - name: ci-cache
+                  mountPath: /mnt/ci-cache
+                  subPath: ci-cache
+              env:
+                # Days an entry stays after it was written. An entry still in use goes too, and
+                # the next job that misses it compiles and writes it again.
+                - name: MAIN_DAYS
+                  value: "7"
+                - name: PULL_REQUEST_DAYS
+                  value: "2"
+              command: [bash, -euo, pipefail, -c]
+              args:
+                - |
+                  root=/mnt/ci-cache/kache
+                  [ -d "$root" ] || { echo "$root does not exist yet"; exit 0; }
+
+                  prune() {  # prefix, days
+                    local dir="$root/$1" days="$2" stores=() store deleted
+                    for store in "$dir/v3" "$dir/_manifests"; do
+                      if [ -d "$store" ]; then stores+=("$store"); fi
+                    done
+                    if [ "${#stores[@]}" -eq 0 ]; then
+                      echo "$1: nothing written yet"
+                      return 0
+                    fi
+                    # An entry is a manifest and a pack, written together and never rewritten:
+                    # one age for both, so neither outlives the other.
+                    deleted=$(find "${stores[@]}" -type f -mtime "+$days" -print -delete | wc -l)
+                    find "$dir" -mindepth 1 -type d -empty -delete
+                    echo "$1: deleted $deleted files older than $days days, $(du -sh "$dir" | cut -f1) left"
+                  }
+
+                  prune main "$MAIN_DAYS"
+                  prune pull-requests "$PULL_REQUEST_DAYS"
+
+                  # kache writes a file here and renames it into place. What is still here a day
+                  # later belongs to a job that was cancelled in the middle of a write.
+                  if [ -d "$root/.kache-tmp" ]; then
+                    deleted=$(find "$root/.kache-tmp" -type f -mtime +1 -print -delete | wc -l)
+                    echo ".kache-tmp: deleted $deleted files left over from cancelled jobs"
+                  fi

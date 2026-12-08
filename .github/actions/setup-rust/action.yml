@@ -30,10 +30,12 @@ runs:
       shell: bash
       run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
 
-    # No compiler cache in front of rustc: the units one would serve are the
-    # dependency units the Rust cache restores, a hosted runner's local disk
-    # cache never outlives its job, and the Actions-cache backend was taken out
-    # for its request volume. The Rust cache is the whole of the caching.
+    # The Rust cache restores the dependency units and leaves the workspace's
+    # own crates out, so every job compiles those again. Where a directory
+    # outlives the runner, the compiler cache below serves them; everywhere
+    # else the Rust cache is the whole of the caching (a hosted runner's local
+    # disk never outlives its job, and a compiler cache on the Actions-cache
+    # backend was taken out for its request volume).
     - name: Rust cache
       if: ${{ inputs.cache != 'false' }}
       uses: Swatinem/rust-cache@v2
@@ -59,6 +61,54 @@ runs:
         # seldom complete between merges.
         cache-on-failure: false
         save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    # kache in front of rustc, on a runner that mounts the shared CI cache
+    # (k8s-runner-cpu; scripts/k8s-runner-resources/README.md, "Shared CI cache
+    # on the CPU set"). It keeps what each crate compiled to in that directory,
+    # and a later job that compiles the same sources with the same flags takes
+    # the result from there. Who writes where is kache's own rule for GitHub
+    # Actions: a push to main writes `main`, a pull request's job reads `main`
+    # and writes only `pull-requests`, and `github_writes` adds the scheduled
+    # Rust Cache Warmer to the writers of `main`. The config lives outside the
+    # checkout, so a pull request cannot bring its own. Any other runner has no
+    # such directory and is left as it was.
+    #
+    # Both steps come after the Rust cache on purpose: that step hashes every
+    # RUST*/CARGO* variable into its key, and kache sets RUSTC_WRAPPER. Post
+    # steps run in reverse, so kache hands in its last writes before the Rust
+    # cache saves.
+    - name: Shared compiler cache
+      id: compiler-cache
+      shell: bash
+      run: |
+        root="${SMG_CI_CACHE_DIR:-/mnt/ci-cache}"
+        if [ ! -d "$root" ] || [ ! -w "$root" ]; then
+          echo "No writable shared CI cache at $root: this job builds without kache."
+          exit 0
+        fi
+        mkdir -p "$root/kache"
+        config="$RUNNER_TEMP/kache.toml"
+        printf '%s\n' \
+          '[cache]' \
+          'github_writes = ["schedule"]' \
+          '' \
+          '[cache.remote]' \
+          'type = "filesystem"' \
+          "path = \"$root/kache\"" \
+          'prefix = "main"' \
+          'pull_request_prefix = "pull-requests"' > "$config"
+        echo "KACHE_CONFIG=$config" >> "$GITHUB_ENV"
+        echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+    - name: kache
+      if: ${{ steps.compiler-cache.outputs.enabled == 'true' }}
+      uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      with:
+        version: v2.5.1
+        # The shared directory is the store that outlives the job.
+        github-cache: false
+        # The job summary carries the hit rate; one comment per job is noise.
+        pr-comment: false
 
     # The Rust cache step also turns incremental compilation off for the
     # rest of its job, where .cargo/config.toml turns it on. A job that

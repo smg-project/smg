@@ -48,6 +48,13 @@ template:
         name: work
       - mountPath: /var/run
         name: dind-sock
+      # The shared CI cache: one directory of the cluster's file storage, kept across pods, so a
+      # cache one runner writes is there for the next. Only the runner container mounts it, and
+      # `subPath` keeps the rest of that filesystem out of the pod. The directory has to exist
+      # before a pod starts; see README "Shared CI cache on the CPU set".
+      - mountPath: /mnt/ci-cache
+        name: ci-cache
+        subPath: ci-cache
     dnsConfig:
       options:
       - name: ndots
@@ -359,3 +366,8 @@ template:
       secret:
         secretName: codex-github-app
         defaultMode: 0444
+    # The claim predates its use here: it is the `moirai-data-store` file storage the accelerator
+    # sets kept their model cache on before `/raid/models`.
+    - name: ci-cache
+      persistentVolumeClaim:
+        claimName: model-cache

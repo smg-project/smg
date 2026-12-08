@@ -77,6 +77,24 @@ def test_the_cpu_set_the_reviews_run_on_has_an_empty_runner_and_a_localhost_key_
     )
 
 
+def test_the_cpu_set_mounts_the_shared_ci_cache_in_the_runner_container_only():
+    # A directory that outlives the pod, for a compiler cache: the `ci-cache` directory of the
+    # file storage behind the `model-cache` claim. `subPath` keeps the rest of that filesystem
+    # (the old model cache) out of the pod. dind is privileged and the key proxy holds the API
+    # keys; neither mounts it. See README "Shared CI cache on the CPU set".
+    values = yaml.safe_load(CPU.read_text())
+    volumes = values["template"]["spec"]["volumes"]
+    assert {"name": "ci-cache", "persistentVolumeClaim": {"claimName": "model-cache"}} in volumes
+    mounts = {
+        c["name"]: [m for m in c.get("volumeMounts", []) if m["name"] == "ci-cache"]
+        for c in containers(values)
+    }
+    assert mounts.pop("runner") == [
+        {"name": "ci-cache", "mountPath": "/mnt/ci-cache", "subPath": "ci-cache"}
+    ]
+    assert not any(mounts.values()), mounts
+
+
 def test_the_codex_app_key_lives_in_the_key_proxy_and_is_only_exchanged_for_an_hour_token():
     values = yaml.safe_load(CPU.read_text())
     spec = values["template"]["spec"]

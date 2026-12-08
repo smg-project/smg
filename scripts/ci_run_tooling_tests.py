@@ -34,6 +34,10 @@ COMPONENTS = (
     ),
     ("scripts/ci_setup_jit_cache.sh", "scripts/tests/test_ci_jit_cache.py"),
     (
+        ".github/actions/setup-rust/action.yml",
+        "scripts/tests/test_setup_rust_compiler_cache.py",
+    ),
+    (
         "scripts/ci_prune_gpu_runner_images.sh",
         "scripts/tests/test_ci_prune_gpu_runner_images.py",
     ),

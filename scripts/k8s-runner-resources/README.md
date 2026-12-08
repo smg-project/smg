@@ -202,6 +202,53 @@ helm upgrade --install 4-gpu-h100 \
   oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
 ```
 
+### Shared CI cache on the CPU set
+
+The runner container of `k8s-runner-cpu` mounts one directory of the cluster's file storage at
+`/mnt/ci-cache`, read-write. Files written there outlive the pod, so a cache one runner fills (a
+compiler cache, for one) is there for the next. The volume is the claim `model-cache` in
+`actions-runner-system`, on the `moirai-data-store` storage class. The accelerator sets kept
+their model cache on that filesystem before they moved to `/raid/models`, and those files are
+still at its root, so the mount's `subPath` gives the pod the `ci-cache` directory and nothing
+else.
+
+Create that directory once, before the first `helm upgrade` that carries the mount. The kubelet
+creates a missing `subPath` directory owned by root: the pods still start, and the runner
+(uid 1001) is refused every write.
+
+```bash
+kubectl run ci-cache-init --namespace actions-runner-system --restart=Never --rm -i \
+  --image fra.ocir.io/idqj093njucb/action-runner:2.337.0 \
+  --overrides '{"spec":{"containers":[{"name":"ci-cache-init","image":"fra.ocir.io/idqj093njucb/action-runner:2.337.0","command":["sh","-c","mkdir -p /fss/ci-cache && ls -ldn /fss/ci-cache"],"volumeMounts":[{"name":"fss","mountPath":"/fss"}]}],"volumes":[{"name":"fss","persistentVolumeClaim":{"claimName":"model-cache"}}]}}'
+```
+
+The listing it prints should show owner `1001`. Before putting a cache there:
+
+- Every job on the set can write to it, a fork's pull request included, and a job that reads a
+  cache trusts whoever wrote it. Keep credentials and release inputs out. The `release-*` and
+  nightly artifact workflows run on GitHub-hosted runners and never see the mount.
+- It is a network filesystem: 3 to 5 ms for each file created, listed or deleted, and a few
+  hundred MB/s for large files (measured 2026-12-08). Keep build directories on the pod's own
+  disk and put only the cache's shared store here.
+- The mount is `hard`. While the storage is unreachable a new runner pod waits in
+  `ContainerCreating` and a running job blocks on its next read or write.
+- Nothing deletes from it. A cache that goes there brings its own cleanup.
+
+The compiler cache is the first one there. On a runner with the mount, the `setup-rust` action
+puts [kache](https://github.com/kunobi-ninja/kache) in front of rustc with
+`/mnt/ci-cache/kache` as its shared store: `main/` holds what a push to main or the scheduled
+Rust Cache Warmer compiled, and `pull-requests/` what pull request jobs compiled. A pull
+request's job reads both and writes only the second. That rule is kache's own and nothing on the
+filesystem enforces it, so the first caveat above applies in full: a job that goes around kache
+can write under `main/`.
+
+`ci-cache-prune.yaml` is its cleanup, a CronJob that once a day deletes entries older than
+`MAIN_DAYS` and `PULL_REQUEST_DAYS`, counted from the day they were written:
+
+```bash
+kubectl apply -f scripts/k8s-runner-resources/ci-cache-prune.yaml
+```
+
 `k8s-runner-review` runs the automated code reviews, apart from the test jobs: on the shared CPU
 set a review job waited 52 minutes for a runner and then worked for three, and the next push
 cancelled the reviews that never got one (2026-11-12). The review workflows select the set through
