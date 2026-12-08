@@ -553,6 +553,7 @@ struct Router {
     cb_timeout_duration_secs: u64,
     cb_window_duration_secs: u64,
     chat_template: Option<String>,
+    check_policy_spec: bool,
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     control_plane_api_keys_file: Option<String>,
@@ -690,6 +691,7 @@ struct Router {
     prefix_hash_balance_abs_threshold: usize,
     prefix_hash_load_factor: f64,
     prefix_token_count: usize,
+    print_policy_spec: bool,
     priority_scheduler_config: Option<String>,
     priority_scheduler_default_max_class: String,
     priority_scheduler_enabled: bool,
@@ -1126,6 +1128,14 @@ impl Router {
 
     /// Convert Python settings through the shared validating configuration builder.
     pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
+        self.router_config_builder()?.build()
+    }
+
+    /// The builder of these settings, with nothing of it built yet: no file
+    /// of the build is read, and no rule of the validator has run. A start
+    /// builds it whole ([`Self::to_router_config`]). The print of
+    /// `print_policy_spec` builds its routing part alone.
+    fn router_config_builder(&self) -> config::ConfigResult<config::RouterConfigBuilder> {
         use config::{
             DiscoveryConfig, KubernetesDiscoveryConfig, MetricsConfig,
             PolicyConfig as ConfigPolicyConfig, RoutingMode,
@@ -1431,7 +1441,7 @@ impl Router {
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
         let grand_central = self.parse_grand_central()?;
 
-        config::RouterConfig::builder()
+        Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
             .cache_boundaries(self.cache_boundaries.clone())
@@ -1643,8 +1653,7 @@ impl Router {
                     .map(str::parse)
                     .transpose()?,
             )
-            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
-            .build()
+            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
     }
 }
 
@@ -1685,6 +1694,7 @@ impl Router {
         cb_timeout_duration_secs = 60,
         cb_window_duration_secs = 120,
         chat_template = None,
+        check_policy_spec = false,
         client_cert_path = None,
         client_key_path = None,
         control_plane_api_keys_file = None,
@@ -1816,6 +1826,7 @@ impl Router {
         prefix_hash_balance_abs_threshold = 10,
         prefix_hash_load_factor = 1.25,
         prefix_token_count = 256,
+        print_policy_spec = false,
         priority_scheduler_config = None,
         priority_scheduler_default_max_class = String::from("default"),
         priority_scheduler_enabled = false,
@@ -1935,6 +1946,7 @@ impl Router {
         cb_timeout_duration_secs: u64,
         cb_window_duration_secs: u64,
         chat_template: Option<String>,
+        check_policy_spec: bool,
         client_cert_path: Option<String>,
         client_key_path: Option<String>,
         control_plane_api_keys_file: Option<String>,
@@ -2066,6 +2078,7 @@ impl Router {
         prefix_hash_balance_abs_threshold: usize,
         prefix_hash_load_factor: f64,
         prefix_token_count: usize,
+        print_policy_spec: bool,
         priority_scheduler_config: Option<String>,
         priority_scheduler_default_max_class: String,
         priority_scheduler_enabled: bool,
@@ -2241,6 +2254,7 @@ impl Router {
             cb_timeout_duration_secs,
             cb_window_duration_secs,
             chat_template,
+            check_policy_spec,
             client_cert_path,
             client_key_path,
             control_plane_api_keys_file,
@@ -2372,6 +2386,7 @@ impl Router {
             prefix_hash_balance_abs_threshold,
             prefix_hash_load_factor,
             prefix_token_count,
+            print_policy_spec,
             priority_scheduler_config,
             priority_scheduler_default_max_class,
             priority_scheduler_enabled,
@@ -2461,8 +2476,38 @@ impl Router {
     }
 
     /// Run the gateway with the configured propagation window and shared shutdown deadline.
+    ///
+    /// Under `print_policy_spec` or `check_policy_spec` it answers as the
+    /// binary's switch of that name answers, and starts nothing.
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         use observability::metrics::PrometheusConfig;
+
+        // The print comes ahead of every other check and reads the routing
+        // part of these settings alone. It prints the document that the
+        // routing settings mean, so a supplied one is refused beside it. The
+        // answer is the binary's: the document on stdout, a refusal on
+        // stderr with the failing exit.
+        if self.print_policy_spec {
+            if self.policy_spec.is_some() || self.check_policy_spec {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Configuration error: print_policy_spec prints the document that the \
+                     routing settings mean: remove policy_spec and check_policy_spec",
+                ));
+            }
+            let routing = self
+                .router_config_builder()
+                .and_then(config::RouterConfigBuilder::build_routing);
+            return if print_policy_spec(routing) {
+                Ok(())
+            } else {
+                Err(pyo3::exceptions::PySystemExit::new_err(1))
+            };
+        }
+        if self.check_policy_spec && self.policy_spec.is_none() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Configuration error: check_policy_spec needs policy_spec",
+            ));
+        }
 
         // Refused before the runtime exists, as the CLI refuses it at parse time.
         if let Some(buckets) = &self.prometheus_duration_buckets {
@@ -2610,7 +2655,7 @@ impl Router {
                 self.tenant_api_keys_file.as_deref(),
                 self.control_plane_api_keys_file.as_deref(),
             );
-            Box::pin(server::startup(server::ServerConfig {
+            let server_config = server::ServerConfig {
                 router_config,
                 log_dir: self.log_dir.clone(),
                 log_level: self.log_level.clone(),
@@ -2697,9 +2742,17 @@ impl Router {
                 ),
                 secret_files,
                 secrets_auto_reload: self.secrets_auto_reload,
-            }))
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            // The check stands where a start's configuration is whole, so
+            // every refusal ahead of it is a start's own. The spec is
+            // checked as the binary's switch checks it, and nothing starts.
+            if self.check_policy_spec {
+                return check_policy_spec(&server_config, server::Extensions::default())
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err);
+            }
+            Box::pin(server::startup(server_config))
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
             })
         })
     }

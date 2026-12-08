@@ -1,0 +1,210 @@
+"""The launcher's two policy spec switches answer as the Rust CLI's do.
+
+``--print-policy-spec`` prints the policy document that the routing options mean.
+``--check-policy-spec`` says whether a start of the command line would take the
+file of ``--policy-spec``. Neither starts anything. The answers are the gateway
+library's own, the ones the binary gives: the same bytes on stdout, the same
+``error:`` and ``WARNING:`` rows on stderr, and the exit codes 0, 1 and 2. A
+refusal that a start would give keeps the launcher's own frame: a traceback that
+ends in the start's sentence. Each line runs in a process of its own, as a user
+runs it.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+
+import pytest
+import yaml
+from smg.smg_rs import Router as _Router
+
+WORKER = ["--worker-urls", "http://worker-a:8000"]
+# A start line that runs the spec file named behind it.
+START = [*WORKER, "--grand-central", "on", "--policy-spec"]
+
+# A spec with a hold: an admission under ``enforce``. A gateway takes it.
+HOLDING = """apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    load_limits:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { max: -1 }
+          size: 500
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+"""
+
+# A spec that a start refuses: Grand Central's refusal names the kind it wrote.
+REFUSED = """apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  round_robin:
+    filter: [healthy, not-overloaded, not-tried]
+    pick: round-robin
+bindings:
+  - match: {model: '*'}
+    profile: round_robin
+kind: PolicySpec
+"""
+
+
+def launcher(
+    *line: str, env: dict[str, str] | None = None, cwd=None
+) -> subprocess.CompletedProcess:
+    """The launcher's whole answer to ``line``, by the image's entry point."""
+    return subprocess.run(
+        [sys.executable, "-m", "smg.launch_router", *line],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def passes(path) -> str:
+    return f"Grand Central: the policy spec {path} passes this gateway's checks\n"
+
+
+@pytest.fixture(scope="module")
+def printed() -> str:
+    """The document of a round-robin line, as the launcher prints it."""
+    answer = launcher(*WORKER, "--policy", "round_robin", "--print-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert "Traceback" not in answer.stderr and "error:" not in answer.stderr, answer.stderr
+    return answer.stdout
+
+
+@pytest.fixture
+def spec(tmp_path):
+    def write(words: str):
+        path = tmp_path / "policy.yaml"
+        path.write_text(words)
+        return path
+
+    return write
+
+
+def test_the_print_is_the_document_alone(printed):
+    # No banner and no log row stand on stdout: the whole of it reads as a spec.
+    document = yaml.safe_load(printed)
+    assert document["apiVersion"] == "smg.policy/v1"
+    assert document["profiles"] and document["bindings"]
+
+
+def test_the_printed_document_passes_the_check_of_a_start_line(printed, spec):
+    path = spec(printed)
+    answer = launcher(*START, str(path), "--check-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout == passes(path)
+
+
+def test_the_passing_line_names_the_file_as_the_line_wrote_it(printed, tmp_path):
+    # A relative path stays relative in the answer, as on the binary's line.
+    (tmp_path / "policy.yaml").write_text(printed)
+    answer = launcher(*START, "policy.yaml", "--check-policy-spec", cwd=tmp_path)
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout == passes("policy.yaml")
+
+
+def test_a_check_starts_nothing(spec):
+    # The port is held: a start of this line could not bind it.
+    path = spec(HOLDING)
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        port = str(held.getsockname()[1])
+        bound = ["--host", "127.0.0.1", "--port", port]
+        answer = launcher(*START, str(path), *bound, "--check-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout == passes(path)
+
+
+def test_a_warning_of_a_start_is_a_warning_row_on_stderr(printed, spec):
+    # A gateway of many routers serves pairs and encode requests too, and the
+    # printed document binds single requests alone.
+    path = spec(printed)
+    answer = launcher(*START, str(path), "--enable-igw", "--check-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout == passes(path)
+    rows = [row for row in answer.stderr.splitlines() if row.startswith("WARNING: ")]
+    assert len(rows) == 1, answer.stderr
+    assert rows[0].startswith(
+        "WARNING: Grand Central: the policy spec in force binds no plan for the requests"
+    )
+
+
+def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):
+    path = spec(REFUSED)
+    answer = launcher(*START, str(path), "--check-policy-spec")
+    assert answer.returncode == 1, answer.stderr
+    assert answer.stdout == ""
+    # The launcher's own frame: a traceback that ends in the start's sentence,
+    # which names what the document wrote.
+    refusals = [row for row in answer.stderr.splitlines() if row.startswith("RuntimeError: ")]
+    assert len(refusals) == 1, answer.stderr
+    assert refusals[0].startswith("RuntimeError: Grand Central: "), answer.stderr
+    assert '"PolicySpec"' in refusals[0], answer.stderr
+
+
+def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
+    # The document has no rank policy, so the minimum-tokens scheduler has none.
+    answer = launcher("--dp-minimum-tokens-scheduler", "--print-policy-spec")
+    assert answer.returncode == 1, answer.stderr
+    assert answer.stdout == ""
+    assert answer.stderr.startswith("error: dp_minimum_tokens_scheduler = true: "), answer.stderr
+    assert "Traceback" not in answer.stderr
+
+
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_the_print_reads_no_secret(source):
+    # A start refuses this line at the key file it cannot read.
+    missing = "/nonexistent/smg-api-key"
+    line = ["--api-key-file", missing] if source == "flag" else []
+    env = {**os.environ, "SMG_API_KEY_FILE": missing} if source == "environment" else None
+    answer = launcher(*line, "--print-policy-spec", env=env)
+    assert answer.returncode == 0, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        ["--check-policy-spec"],
+        ["--print-policy-spec", "--check-policy-spec"],
+        ["--print-policy-spec", "--policy-spec", "policy.yaml"],
+    ],
+)
+def test_a_line_the_parser_refuses_is_exit_two(line):
+    answer = launcher(*line)
+    assert answer.returncode == 2
+    assert answer.stdout == ""
+    assert "policy-spec" in answer.stderr
+
+
+def test_a_host_that_builds_the_router_itself_meets_the_same_rules(tmp_path):
+    file = str(tmp_path / "policy.yaml")
+    with pytest.raises(ValueError, match="print_policy_spec prints the document"):
+        _Router(worker_urls=[], print_policy_spec=True, policy_spec=file).start()
+    with pytest.raises(ValueError, match="print_policy_spec prints the document"):
+        _Router(worker_urls=[], print_policy_spec=True, check_policy_spec=True).start()
+    with pytest.raises(ValueError, match="check_policy_spec needs policy_spec"):
+        _Router(worker_urls=["http://w:8000"], check_policy_spec=True).start()

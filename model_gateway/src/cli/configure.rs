@@ -1648,7 +1648,17 @@ impl CliArgs {
         prefill_urls: Vec<(String, Option<u16>)>,
         encode_urls: Vec<(String, Option<u16>)>,
     ) -> PolicySpecPrint {
-        let config = match self.routing_config(prefill_urls, encode_urls) {
+        PolicySpecPrint::of(self.routing_config(prefill_urls, encode_urls))
+    }
+}
+
+impl PolicySpecPrint {
+    /// The answer for the routing part of a configuration, or for the
+    /// refusal of its assembly. A command line's own routing part is one
+    /// such ([`CliArgs::policy_spec_print`]). A host that reads a command
+    /// line of its own brings its own ([`crate::print_policy_spec`]).
+    pub(crate) fn of(routing: ConfigResult<RouterConfig>) -> Self {
+        let config = match routing {
             Ok(config) => config,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };

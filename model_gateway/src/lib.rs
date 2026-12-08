@@ -133,6 +133,33 @@ pub fn main_with(
     cli::main_from_args(extensions)
 }
 
+/// Answers `--print-policy-spec` for a host that reads a command line of
+/// its own, as [`main_from_args`] answers it.
+///
+/// `routing` is the routing part of the host's configuration, built with no
+/// file read ([`config::RouterConfigBuilder::build_routing`]), or the
+/// refusal of its assembly. The document goes to stdout, and a refusal to
+/// stderr as one `error:` line. Returns whether the answer is a success,
+/// the binary's zero exit. Nothing is started.
+pub fn print_policy_spec(routing: config::ConfigResult<config::RouterConfig>) -> bool {
+    cli::print_policy_spec(&cli::configure::PolicySpecPrint::of(routing))
+}
+
+/// Answers `--check-policy-spec` for a host that builds its own
+/// configuration, as [`main_from_args`] answers it.
+///
+/// `config` is what a start of the host hands to [`server::startup_with`].
+/// A spec that a start would take is one line on stdout. A warning that a
+/// start logs while it checks the spec is a `WARNING:` row on stderr. A spec
+/// that a start would refuse is the error, in the start's own words.
+/// Nothing is built or started.
+pub fn check_policy_spec(
+    config: &server::ServerConfig,
+    extensions: server::Extensions,
+) -> Result<(), String> {
+    cli::check_policy_spec(config, extensions)
+}
+
 /// The lib's tests run under the allocator the executable runs under
 /// (`main.rs`), so a test can read what a path allocates on its own thread
 /// through the allocator's counters (`routers::grpc::testing`).

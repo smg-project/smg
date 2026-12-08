@@ -646,5 +646,9 @@ class Router:
         """Start the router server.
 
         This method blocks until the server is shut down.
+
+        Under ``print_policy_spec`` or ``check_policy_spec`` nothing is started:
+        the call says the answer of the Rust CLI's switch of that name and
+        returns. A print that is refused ends in ``SystemExit(1)``.
         """
         self._router.start()
