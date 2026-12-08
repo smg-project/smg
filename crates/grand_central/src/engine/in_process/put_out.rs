@@ -699,6 +699,7 @@ impl InProcess {
     /// counted with Callgrind. A host that asks [`Self::can_preempt`] first,
     /// and makes the plain call where it reads `false`, pays the one load
     /// alone.
+    #[inline]
     pub fn preemptible<'a>(
         &'static self,
         placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
@@ -706,8 +707,25 @@ impl InProcess {
         if !self.can_preempt() {
             return (placing(), None);
         }
+        // The placing call stands in line between the word and the listing:
+        // the listing reads its answer in the place the call wrote it to.
         let consent = Consent::given();
         let placed = placing();
+        let wait = self.listed(consent, &placed);
+        (placed, wait)
+    }
+
+    /// The listing behind the placing call of [`Self::preemptible`], under
+    /// a spec that states the right: ends the word `consent` of that call,
+    /// and lists the request that the call placed, as `placed` says it.
+    /// Out of line, and written once for every host's call: the entry in
+    /// its caller is the one load, the word, the call and this.
+    #[inline(never)]
+    fn listed(
+        &'static self,
+        consent: Consent,
+        placed: &Result<Placement<'_>, Unplaced>,
+    ) -> Option<Preemptible> {
         // The call's own request by its seed, and the lease it holds. A
         // request that the call did not place, or placed under no lease, is
         // listed nowhere: a listing ends at its lease's last word.
@@ -740,7 +758,7 @@ impl InProcess {
             let held = Held::Named(named);
             Some(Preemptible { held })
         });
-        (placed, wait)
+        wait
     }
 
     /// One word of the lease that `held` holds was told, under a document
