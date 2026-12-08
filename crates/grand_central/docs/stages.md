@@ -69,13 +69,13 @@ profiles:
       - healthy
       - has-room:
           used: { load.resident_tokens: 1, sent.tokens: 1, request.prompt_tokens: 1 }
-          capacity: 200000
+          capacity_per_worker: 200000
           headroom: 0.05
     score: [least-load]
     pick: best
 ```
 
-- A worker has room where `used <= (1 - headroom) * capacity`.
+- A worker has room where `used <= (1 - headroom) * capacity_per_worker`.
 
 - `used` adds each named value times its coefficient, in the document's units.
 
@@ -97,7 +97,7 @@ profiles:
 
 - A `sent.` name reads the profile's count of sends, so the profile may set `sent_ttl_ms`.
 
-- `capacity` is a number above zero, or a declared signal written `signal.<name>`.
+- `capacity_per_worker` is a number above zero, or a declared signal written `signal.<name>`.
 
 - A worker whose capacity reads zero or less has no room, and so has one whose capacity has no fresh value.
 
@@ -105,7 +105,7 @@ profiles:
 
 - An empty map is refused by the part it lacks.
 
-- A null under the name is refused with both forms named: a rule with `used` and `capacity`, or the bare name, which reads the host's bit.
+- A null under the name is refused with both forms named: a rule with `used` and `capacity_per_worker`, or the bare name, which reads the host's bit.
   That holds whichever reader takes the document.
 
 - A profile that names the rule is asked a filter at a time.

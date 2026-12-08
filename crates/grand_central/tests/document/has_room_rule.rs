@@ -20,7 +20,8 @@ use smg_grand_central::{
 const NOW: u64 = 1_000_000;
 /// The rule most cases read: a row holds its resident tokens, and can hold
 /// a thousand.
-const RESIDENT: &str = r#"{"has-room":{"used":{"load.resident_tokens":1},"capacity":1000}}"#;
+const RESIDENT: &str =
+    r#"{"has-room":{"used":{"load.resident_tokens":1},"capacity_per_worker":1000}}"#;
 
 /// A document whose one profile holds `filters` and draws at random.
 fn document(filters: &str) -> PolicySpec {
@@ -129,7 +130,7 @@ fn a_pass_keeps_the_rows_that_fit_in_the_lists_order() {
 #[test]
 fn a_headroom_keeps_its_share_of_the_capacity_free() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1},"capacity":200000,"headroom":0.05}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1},"capacity_per_worker":200000,"headroom":0.05}}"#,
     );
     let rows = [row(0, 189_999), row(1, 190_000), row(2, 190_001)];
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0, 1]);
@@ -138,7 +139,7 @@ fn a_headroom_keeps_its_share_of_the_capacity_free() {
 #[test]
 fn the_requests_size_counts_where_the_rule_names_it() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.prompt_tokens":1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.prompt_tokens":1},"capacity_per_worker":1000}}"#,
     );
     let rows = [row(0, 700), row(1, 900)];
     assert_eq!(kept(&policy, 0, &request(100), &rows), [0, 1]);
@@ -165,7 +166,7 @@ fn the_requests_size_counts_where_the_rule_names_it() {
 #[test]
 fn the_requests_output_limit_reserves_room_where_the_rule_names_it() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":0.5,"request.prompt_tokens":1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":0.5,"request.prompt_tokens":1},"capacity_per_worker":1000}}"#,
     );
     let rows = [row(0, 700), row(1, 800)];
     // A prompt of 100 and half of an answer of 200 put the fuller row on
@@ -184,7 +185,7 @@ fn the_requests_output_limit_reserves_room_where_the_rule_names_it() {
 #[test]
 fn the_output_limits_coefficient_counts_with_its_sign() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":-1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":-1},"capacity_per_worker":1000}}"#,
     );
     let rows = [row(0, 1_100)];
     assert_eq!(kept(&policy, 0, &with_limit(0, 100), &rows), [0]);
@@ -197,7 +198,7 @@ fn the_output_limits_coefficient_counts_with_its_sign() {
 #[test]
 fn a_rule_that_names_no_output_limit_keeps_its_rows_under_any_limit() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.prompt_tokens":1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.prompt_tokens":1},"capacity_per_worker":1000}}"#,
     );
     // With a prompt of 100 the second row sits on the bound, and the third
     // a token over it.
@@ -216,7 +217,7 @@ fn a_rule_that_names_no_output_limit_keeps_its_rows_under_any_limit() {
 fn the_output_limit_reserves_room_under_the_views_report_age_limit() {
     const LIMIT_MS: u64 = 27;
     let mut spec = document(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":2},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":2},"capacity_per_worker":1000}}"#,
     );
     spec.view.max_report_age_ms = Some(LIMIT_MS);
     let limited = spec.validate().expect("a valid policy");
@@ -263,7 +264,8 @@ fn a_row_that_lacks_a_named_value_has_no_room() {
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0]);
     // A value the rule does not name is never missed: a rule of the running
     // count alone keeps the row whose resident tokens are not counted.
-    let running = self::policy(r#"{"has-room":{"used":{"load.running":1},"capacity":2}}"#);
+    let running =
+        self::policy(r#"{"has-room":{"used":{"load.running":1},"capacity_per_worker":2}}"#);
     assert_eq!(kept(&running, 0, &request(0), &rows), [0, 2]);
     // Where no row reports, the filter keeps nobody and steps aside.
     let mut candidate = unreported;
@@ -273,7 +275,8 @@ fn a_row_that_lacks_a_named_value_has_no_room() {
     assert_eq!(kept(&policy, 0, &request(0), &silent), [0u32; 0]);
     assert!(picked(&policy, &request(0), &silent).is_some());
     // A rule that reads no report keeps a row with none.
-    let counted = self::policy(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":2}}"#);
+    let counted =
+        self::policy(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":2}}"#);
     let busy = |in_flight| {
         let mut record = unreported;
         record.in_flight = in_flight;
@@ -308,7 +311,7 @@ fn the_rule_needs_reports_where_a_term_reads_them_or_the_sends() {
         ),
     ] {
         let policy = policy(&format!(
-            r#"{{"has-room":{{"used":{used},"capacity":10}}}}"#
+            r#"{{"has-room":{{"used":{used},"capacity_per_worker":10}}}}"#
         ));
         let filter = &policy.profiles()[0].filters[0];
         assert_eq!(filter.needs().loads, loads, "{used}");
@@ -340,7 +343,7 @@ fn a_report_past_the_views_limit_reads_as_no_report() {
 #[test]
 fn a_count_that_holds_no_send_leaves_the_other_terms_of_the_rule() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1},"capacity_per_worker":1000}}"#,
     );
     let rows = [row(0, 999), row(1, 1_001)];
     // No row holds an entry: the pass reads no count, and the report's
@@ -364,7 +367,7 @@ fn a_send_takes_room_until_a_report_or_the_profiles_limit_ends_it() {
     const TOKENS: u32 = 317;
     let document: PolicySpec = serde_json::from_str(&format!(
         r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"sent_ttl_ms":17,
-            "filter":[{{"has-room":{{"used":{{"sent.tokens":1}},"capacity":500}}}}],"pick":"random"}}}}}}"#
+            "filter":[{{"has-room":{{"used":{{"sent.tokens":1}},"capacity_per_worker":500}}}}],"pick":"random"}}}}}}"#
     ))
     .expect("a policy document");
     let policy = document
@@ -410,7 +413,7 @@ fn a_send_takes_room_past_a_report_sampled_sooner_than_the_profiles_delay() {
     const SENT_AT: u64 = 91_347;
     let document: PolicySpec = serde_json::from_str(&format!(
         r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"sent_report_delay_ms":5,
-            "filter":[{{"has-room":{{"used":{{"sent.tokens":1}},"capacity":300}}}}],"pick":"random"}}}}}}"#
+            "filter":[{{"has-room":{{"used":{{"sent.tokens":1}},"capacity_per_worker":300}}}}],"pick":"random"}}}}}}"#
     ))
     .expect("a policy document");
     let policy = document
@@ -437,8 +440,9 @@ fn a_send_takes_room_past_a_report_sampled_sooner_than_the_profiles_delay() {
 
 #[test]
 fn a_sends_request_and_its_tokens_each_take_room_by_their_own_coefficient() {
-    let policy =
-        policy(r#"{"has-room":{"used":{"sent.requests":100,"sent.tokens":1},"capacity":250}}"#);
+    let policy = policy(
+        r#"{"has-room":{"used":{"sent.requests":100,"sent.tokens":1},"capacity_per_worker":250}}"#,
+    );
     let rows = [row(0, 0), row(1, 0)];
     let send = || {
         let mut lease = Lease::default();
@@ -465,7 +469,7 @@ fn a_sends_request_and_its_tokens_each_take_room_by_their_own_coefficient() {
 fn a_send_of_text_alone_takes_room_by_its_bytes_over_four() {
     let policy = policy(
         r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1,
-            "request.prompt_tokens":1},"capacity":1000}}"#,
+            "request.prompt_tokens":1},"capacity_per_worker":1000}}"#,
     );
     let rows = [row(0, 800), row(1, 0)];
     // A request of text alone states no token count: its 404 bytes read
@@ -493,10 +497,11 @@ fn a_send_of_text_alone_takes_room_by_its_bytes_over_four() {
 #[test]
 fn a_rule_that_prices_the_sends_by_their_tokens_asks_for_each_requests_size() {
     let policy = policy(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1},"capacity":1000}}"#,
+        r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1},"capacity_per_worker":1000}}"#,
     );
     assert!(policy.needs().prompt_size, "the document asks for the size");
-    let counted = self::policy(r#"{"has-room":{"used":{"sent.requests":1},"capacity":10}}"#);
+    let counted =
+        self::policy(r#"{"has-room":{"used":{"sent.requests":1},"capacity_per_worker":10}}"#);
     assert!(
         !counted.needs().prompt_size,
         "a count of sends reads no size"
@@ -550,7 +555,7 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
         "at least one field or signal of the worker beside the request's own values";
     for (rule, field, written, why) in [
         (
-            r#"{"used":{},"capacity":10}"#,
+            r#"{"used":{},"capacity_per_worker":10}"#,
             "used",
             "{}",
             "at least one field with its coefficient",
@@ -558,7 +563,7 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
         // Under a capacity that is a number, the request's size alone
         // asks nothing of a worker.
         (
-            r#"{"used":{"request.prompt_tokens":1},"capacity":10}"#,
+            r#"{"used":{"request.prompt_tokens":1},"capacity_per_worker":10}"#,
             "used",
             "request.prompt_tokens",
             OF_A_WORKER,
@@ -566,7 +571,7 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
         // The limit's coefficient is a coefficient of the map: zero is
         // refused at its own path.
         (
-            r#"{"used":{"load.running":1,"request.max_output_tokens":0},"capacity":10}"#,
+            r#"{"used":{"load.running":1,"request.max_output_tokens":0},"capacity_per_worker":10}"#,
             "used.request.max_output_tokens",
             "0",
             COEFFICIENT,
@@ -576,13 +581,13 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
         // names the first of them in name order, whichever the document
         // writes first.
         (
-            r#"{"used":{"request.max_output_tokens":-1},"capacity":10}"#,
+            r#"{"used":{"request.max_output_tokens":-1},"capacity_per_worker":10}"#,
             "used",
             "request.max_output_tokens",
             OF_A_WORKER,
         ),
         (
-            r#"{"used":{"request.prompt_tokens":1,"request.max_output_tokens":1},"capacity":10}"#,
+            r#"{"used":{"request.prompt_tokens":1,"request.max_output_tokens":1},"capacity_per_worker":10}"#,
             "used",
             "request.max_output_tokens",
             OF_A_WORKER,
@@ -590,63 +595,63 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
         // The capacity is settled first: under a name that is no signal's
         // the refusal is the capacity's.
         (
-            r#"{"used":{"request.prompt_tokens":1},"capacity":"load.capacity"}"#,
-            "capacity",
+            r#"{"used":{"request.prompt_tokens":1},"capacity_per_worker":"load.capacity"}"#,
+            "capacity_per_worker",
             "load.capacity",
             "a declared signal, written signal.<name>",
         ),
         (
-            r#"{"used":{"load.nothing":1},"capacity":10}"#,
+            r#"{"used":{"load.nothing":1},"capacity_per_worker":10}"#,
             "used",
             "load.nothing",
             "a field this build reads",
         ),
         // An admission's load limit's own name: no stage's rule takes it.
         (
-            r#"{"used":{"sent.uncached_tokens":1},"capacity":10}"#,
+            r#"{"used":{"sent.uncached_tokens":1},"capacity_per_worker":10}"#,
             "used",
             "sent.uncached_tokens",
             "a field this build reads",
         ),
         (
-            r#"{"used":{"load.running":0},"capacity":10}"#,
+            r#"{"used":{"load.running":0},"capacity_per_worker":10}"#,
             "used.load.running",
             "0",
             COEFFICIENT,
         ),
         (
-            r#"{"used":{"load.running":1e16},"capacity":10}"#,
+            r#"{"used":{"load.running":1e16},"capacity_per_worker":10}"#,
             "used.load.running",
             "10000000000000000",
             COEFFICIENT,
         ),
         (
-            r#"{"used":{"load.running":1},"capacity":0}"#,
-            "capacity",
+            r#"{"used":{"load.running":1},"capacity_per_worker":0}"#,
+            "capacity_per_worker",
             "0",
             "a finite number above zero",
         ),
         (
-            r#"{"used":{"load.running":1},"capacity":-3}"#,
-            "capacity",
+            r#"{"used":{"load.running":1},"capacity_per_worker":-3}"#,
+            "capacity_per_worker",
             "-3",
             "a finite number above zero",
         ),
         // No field of this build holds a capacity: a name is a signal's.
         (
-            r#"{"used":{"load.running":1},"capacity":"load.capacity"}"#,
-            "capacity",
+            r#"{"used":{"load.running":1},"capacity_per_worker":"load.capacity"}"#,
+            "capacity_per_worker",
             "load.capacity",
             "a declared signal, written signal.<name>",
         ),
         (
-            r#"{"used":{"load.running":1},"capacity":10,"headroom":1}"#,
+            r#"{"used":{"load.running":1},"capacity_per_worker":10,"headroom":1}"#,
             "headroom",
             "1",
             "a number from 0 to under 1",
         ),
         (
-            r#"{"used":{"load.running":1},"capacity":10,"headroom":-0.1}"#,
+            r#"{"used":{"load.running":1},"capacity_per_worker":10,"headroom":-0.1}"#,
             "headroom",
             "-0.1",
             "a number from 0 to under 1",
@@ -665,10 +670,11 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
 /// An empty map is no rule: only the bare name is the host's bit. A null
 /// under the name is the slip of a bare name written with a colon, and its
 /// author is told both forms at the rule's path. YAML's own typed read
-/// would take that null for an empty map: the entry catches it first.
+/// would take that null for an empty map: the entry catches it first. A
+/// rule that leaves its capacity out is read: the validator refuses it.
 #[test]
 fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
-    let slip = "expected a rule with `used` and `capacity`, or the bare name `has-room`";
+    let slip = "expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`";
     let yaml = format!(
         "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room:\n    pick: random\n"
     );
@@ -682,18 +688,17 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
     for (rule, message) in [
         ("null", slip),
         ("{}", "missing field `used`"),
-        (r#"{"capacity":10}"#, "missing field `used`"),
-        (r#"{"used":{"load.running":1}}"#, "missing field `capacity`"),
+        (r#"{"capacity_per_worker":10}"#, "missing field `used`"),
         (
-            r#"{"used":{"load.running":1},"capacity":10,"room":2}"#,
+            r#"{"used":{"load.running":1},"capacity_per_worker":10,"room":2}"#,
             "unknown field `room`",
         ),
         (
-            r#"{"used":{"load.running":1,"load.running":2},"capacity":10}"#,
+            r#"{"used":{"load.running":1,"load.running":2},"capacity_per_worker":10}"#,
             "the key `load.running` is written twice",
         ),
         (
-            r#"{"used":{"load.running":1},"capacity":true}"#,
+            r#"{"used":{"load.running":1},"capacity_per_worker":true}"#,
             "a number, or a declared signal written signal.<name>",
         ),
     ] {
@@ -711,22 +716,52 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
 #[test]
 fn a_rule_written_as_a_list_reads_as_its_map() {
     let listed = document(r#"{"has-room":[{"load.running":1},10,0.25]}"#);
-    let mapped =
-        document(r#"{"has-room":{"used":{"load.running":1},"capacity":10,"headroom":0.25}}"#);
+    let mapped = document(
+        r#"{"has-room":{"used":{"load.running":1},"capacity_per_worker":10,"headroom":0.25}}"#,
+    );
     assert_eq!(listed, mapped);
     listed.validate().expect("the listed rule builds");
 }
 
+/// A list holds the rule's three parts and no more. The word that left the
+/// rule has no place in a list: a fourth entry is refused where the
+/// document is read, by each reader in its own words, a null among them.
+#[test]
+fn a_rule_written_as_a_list_takes_no_fourth_entry() {
+    for fourth in ["12", "null", r#""signal.slots""#] {
+        let json = format!(
+            r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"filter":[{{"has-room":[{{"load.running":1}},10,0.25,{fourth}]}}],"pick":"random"}}}}}}"#
+        );
+        let refused = serde_json::from_str::<PolicySpec>(&json)
+            .expect_err("a list of four entries")
+            .to_string();
+        assert!(
+            refused.contains("trailing characters"),
+            "{fourth}: {refused}"
+        );
+        let yaml = format!(
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room: [{{ load.running: 1 }}, 10, 0.25, {fourth}]\n    pick: random\n"
+        );
+        let refused = serde_yaml::from_str::<PolicySpec>(&yaml)
+            .expect_err("a list of four entries in a spec file")
+            .to_string();
+        assert!(
+            refused.contains("invalid length 4, expected sequence of 3 elements"),
+            "{fourth}: {refused}"
+        );
+    }
+}
+
 #[test]
 fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
-    let rule = r#"{"has-room":{"headroom":0.05,"capacity":200000,"used":{"sent.tokens":1,"load.resident_tokens":1,"request.prompt_tokens":1}}}"#;
+    let rule = r#"{"has-room":{"headroom":0.05,"capacity_per_worker":200000,"used":{"sent.tokens":1,"load.resident_tokens":1,"request.prompt_tokens":1}}}"#;
     let spec = document(&format!(r#""healthy",{rule}"#));
     // The rule as the document's read made it, its three fields by name: a
     // crate outside the library builds no such record by a literal, and
     // this one comes of the document's text.
     let FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used,
-        capacity,
+        capacity_per_worker,
         headroom,
         ..
     })) = &spec.profiles["p"].filter[1]
@@ -739,17 +774,17 @@ fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
         ("sent.tokens".to_string(), 1.0),
     ]);
     assert_eq!(
-        (used, capacity, headroom.to_bits()),
+        (used, capacity_per_worker, headroom.to_bits()),
         (
             &coefficients,
-            &Capacity::Fixed(200_000.0),
+            &Some(Capacity::Fixed(200_000.0)),
             0.05_f64.to_bits()
         )
     );
     let written = serde_json::to_string(&spec).expect("serializes");
     assert!(
         written.contains(
-            r#""filter":["healthy",{"has-room":{"used":{"load.resident_tokens":1.0,"request.prompt_tokens":1.0,"sent.tokens":1.0},"capacity":200000.0,"headroom":0.05}}]"#
+            r#""filter":["healthy",{"has-room":{"used":{"load.resident_tokens":1.0,"request.prompt_tokens":1.0,"sent.tokens":1.0},"capacity_per_worker":200000.0,"headroom":0.05}}]"#
         ),
         "{written}"
     );
@@ -760,7 +795,7 @@ fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
     assert_eq!(from_yaml, spec);
     // Another order of the same keys is the same document.
     let reordered = document(
-        r#""healthy",{"has-room":{"used":{"request.prompt_tokens":1,"load.resident_tokens":1,"sent.tokens":1},"capacity":200000,"headroom":0.05}}"#,
+        r#""healthy",{"has-room":{"used":{"request.prompt_tokens":1,"load.resident_tokens":1,"sent.tokens":1},"capacity_per_worker":200000,"headroom":0.05}}"#,
     );
     assert_eq!(
         reordered.digest().expect("a digest"),
@@ -772,4 +807,96 @@ fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
         .expect("serializes")
         .contains(r#""filter":["healthy","has-room"]"#));
     spec.validate().expect("the rule validates");
+}
+
+/// The rule states what one worker can hold under the word an admission's
+/// load limit states it by, and decides by it.
+#[test]
+fn the_rule_states_what_a_worker_can_hold_as_capacity_per_worker() {
+    let policy =
+        policy(r#"{"has-room":{"used":{"load.resident_tokens":1},"capacity_per_worker":1000}}"#);
+    let rows = [row(0, 999), row(1, 1_000), row(2, 1_001)];
+    assert_eq!(kept(&policy, 0, &request(0), &rows), [0, 1]);
+}
+
+/// The word `capacity` left the rule. It is still read, so that a document
+/// that writes it is told where the word went, at the old word's own path
+/// and ahead of every other check of the rule: beside the new word too, and
+/// under a sum that would be refused by itself. A copy that is printed and
+/// read again and a spec file written in YAML are told the same sentence.
+#[test]
+fn the_rules_old_word_is_refused_at_its_old_path_in_words_that_name_the_new_one() {
+    const LEFT: &str = "left out: the word is written `capacity_per_worker`";
+    for (rule, written) in [
+        (r#"{"used":{"load.running":1},"capacity":10}"#, "10"),
+        (
+            r#"{"used":{"load.running":1},"capacity":"signal.slots"}"#,
+            "signal.slots",
+        ),
+        (
+            r#"{"used":{"load.running":1},"capacity_per_worker":10,"capacity":12}"#,
+            "12",
+        ),
+        (r#"{"used":{},"capacity":10}"#, "10"),
+    ] {
+        let error = document(&format!(r#""healthy",{{"has-room":{rule}}}"#))
+            .validate()
+            .expect_err("a rule that writes the old word");
+        assert_eq!(
+            error.field_path(),
+            "profiles.p.filter[1].has-room.capacity",
+            "{rule}"
+        );
+        assert!(
+            matches!(&error, SpecError::BadField { value, reason, .. } if value == written && *reason == LEFT),
+            "{rule}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("profiles.p.filter[1].has-room.capacity = {written} is not {LEFT}"),
+            "{rule}"
+        );
+    }
+    // A document read with the old word writes it again, so the form it
+    // prints is refused as the form it read was: at the word's path, with
+    // the value the document wrote, in the same sentence.
+    let told = format!("profiles.p.filter[0].has-room.capacity = 10 is not {LEFT}");
+    let kept = document(r#"{"has-room":{"used":{"load.running":1},"capacity":10}}"#);
+    let printed = serde_json::to_string(&kept).expect("serializes");
+    assert!(printed.contains(r#""capacity":"10""#), "{printed}");
+    let read: PolicySpec = serde_json::from_str(&printed).expect("reads its own form");
+    let again = read
+        .validate()
+        .expect_err("the printed form writes the old word");
+    assert_eq!(again.field_path(), "profiles.p.filter[0].has-room.capacity");
+    assert_eq!(again.to_string(), told, "{printed}");
+    // A spec file is written in YAML: its reader hands the old word over as
+    // the JSON reader does, a number and a signal's name alike.
+    for written in ["10", "signal.slots"] {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room:\n          used: {{ load.running: 1 }}\n          capacity: {written}\n    pick: random\n"
+        );
+        let file: PolicySpec = serde_yaml::from_str(&yaml).expect("a well-formed spec file");
+        let error = file
+            .validate()
+            .expect_err("a spec file that writes the old word");
+        assert_eq!(
+            error.to_string(),
+            format!("profiles.p.filter[0].has-room.capacity = {written} is not {LEFT}"),
+            "{yaml}"
+        );
+    }
+}
+
+/// The word has no default: a rule that leaves it out is refused by the
+/// validator, at the word's path.
+#[test]
+fn a_rule_that_leaves_its_capacity_out_is_refused_at_the_words_path() {
+    let error = document(r#"{"has-room":{"used":{"load.running":1}}}"#)
+        .validate()
+        .expect_err("a rule with no capacity");
+    assert_eq!(
+        error.to_string(),
+        "profiles.p.filter[0].has-room.capacity_per_worker = unset is not a finite number above zero, or a declared signal written signal.<name>"
+    );
 }

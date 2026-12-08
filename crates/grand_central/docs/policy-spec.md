@@ -351,7 +351,7 @@ profiles:
       - healthy
       - has-room:
           used: { signal.kv_tokens_used: 1, sent.tokens: 1 }
-          capacity: signal.kv_tokens_capacity
+          capacity_per_worker: signal.kv_tokens_capacity
           headroom: 0.1
     score: [least-load]
     pick: best

@@ -139,7 +139,7 @@ const SEES: &str = r#"{"score":["sees-side"],"pick":"best"}"#;
 /// capacity.
 const ROOM: &str = r#"{"filter":[{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
-    "capacity":"signal.kv_tokens_capacity"}}],"score":["least-requests"],"pick":"best"}"#;
+    "capacity_per_worker":"signal.kv_tokens_capacity"}}],"score":["least-requests"],"pick":"best"}"#;
 /// A side's profile that reads no report.
 const PLAIN: &str = r#"{"score":["least-requests"],"pick":"best"}"#;
 

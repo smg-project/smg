@@ -131,11 +131,11 @@ const OLD_WORDS: [(&str, &str); 7] = [
 ];
 
 /// What a load limit that still writes the old word of its capacity is
-/// told.
-const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
+/// told, and a rule of `has-room` that does.
+pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
 
-/// What a load limit that leaves its capacity out is held to: the word has
-/// no default.
+/// What a load limit that leaves its capacity out is held to, and a rule of
+/// `has-room` that does: the word has no default.
 pub(super) const NO_CAPACITY: &str =
     "a finite number above zero, or a declared signal written signal.<name>";
 

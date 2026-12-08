@@ -744,8 +744,9 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-            capacity: Capacity::Fixed(1_000.0),
+            capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
             headroom: 0.0,
+            capacity: None,
         }));
         let ((spec, _), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
         let size = 4 * DRAW_FROM;
@@ -1214,8 +1215,9 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-        capacity: Capacity::Fixed(1_000.0),
+        capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
         headroom: 0.0,
+        capacity: None,
     }));
     let ((alone, mixed), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
     let decided = |spec: &AppliedSpec,

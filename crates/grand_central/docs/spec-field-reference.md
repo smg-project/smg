@@ -79,8 +79,11 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `used` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The worker's used amount: each named value times its coefficient, added up. |
-| `capacity` | number, or `signal.<name>` | A number above 0 | Required | What a worker can hold, in the units of `used`. |
+| `capacity_per_worker` | number, or `signal.<name>` | A number above 0 | Required | What a worker can hold, in the units of `used`. |
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
+
+A rule that writes the old word `capacity` is refused at that word, and the refusal names `capacity_per_worker`.
+The old word stays known for one release, as [an admission's old words](#the-eight-words-of-the-old-layout) do.
 
 The value names of `used` are these, or `signal.<name>`:
 

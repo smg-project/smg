@@ -416,7 +416,7 @@
       ]
     },
     "FilterStage": {
-      "description": "A built-in filter with its parameters, keyed by the filter's name:\n`{ has-room: { used, capacity } }`. One key per entry.",
+      "description": "A built-in filter with its parameters, keyed by the filter's name:\n`{ has-room: { used, capacity_per_worker } }`. One key per entry.",
       "oneOf": [
         {
           "type": "object",
@@ -433,7 +433,7 @@
       ]
     },
     "HasRoomParams": {
-      "description": "`has-room` by a rule: a worker has room where what it holds is at most\nits capacity less the headroom, `used <= (1 - headroom) * capacity`.\nThe filter stays soft: where no worker has room, every worker stands.\nWritten bare, `has-room` reads the bit its host sets. A null under the\nname, the slip of a bare name written with a colon, is refused with\nboth forms named, whichever reader takes the document.",
+      "description": "`has-room` by a rule: a worker has room where what it holds is at most\nits capacity less the headroom,\n`used <= (1 - headroom) * capacity_per_worker`.\nThe filter stays soft: where no worker has room, every worker stands.\nWritten bare, `has-room` reads the bit its host sets. A null under the\nname, the slip of a bare name written with a colon, is refused with\nboth forms named, whichever reader takes the document.",
       "type": "object",
       "properties": {
         "used": {
@@ -472,8 +472,8 @@
             ]
           }
         },
-        "capacity": {
-          "description": "What a worker can hold, in the units of `used`: a number, or a\nsignal the document declares. A worker whose capacity reads zero or\nless has no room.",
+        "capacity_per_worker": {
+          "description": "What one worker can hold, in the units of `used`: a number above\nzero, or a signal the document declares, written `signal.<name>`. A\nworker whose capacity reads zero or less has no room. A rule that\nleaves the word out is refused. An admission's load limit states\nits capacity by the same word.",
           "$ref": "#/$defs/Capacity"
         },
         "headroom": {
@@ -483,12 +483,16 @@
           "default": 0.0,
           "minimum": 0,
           "exclusiveMaximum": 1
+        },
+        "capacity": {
+          "description": "The word left the rule: it is written `capacity_per_worker`. A rule\nthat still writes it is refused by this path.",
+          "type": "null"
         }
       },
       "additionalProperties": false,
       "required": [
         "used",
-        "capacity"
+        "capacity_per_worker"
       ]
     },
     "Capacity": {

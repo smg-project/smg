@@ -257,7 +257,7 @@ fn a_least_cost_decision_after_the_first_allocates_nothing() {
 fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     for picker in ["round-robin", "random"] {
         let profile = serde_yaml::from_str(&format!(
-            "filter: [healthy, {{has-room: {{used: {{load.running: 1, load.queued: 1, request.prompt_tokens: 1, sent.tokens: 1}}, capacity: 2000, headroom: 0.05}}}}]\npick: {picker}",
+            "filter: [healthy, {{has-room: {{used: {{load.running: 1, load.queued: 1, request.prompt_tokens: 1, sent.tokens: 1}}, capacity_per_worker: 2000, headroom: 0.05}}}}]\npick: {picker}",
         ))
         .expect("a profile with the rule");
         let engine = PolicySpec::new([("p".to_string(), profile)].into())
