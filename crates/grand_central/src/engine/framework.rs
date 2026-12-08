@@ -1844,8 +1844,9 @@ struct Buffers {
     turnless: bool,
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
-    /// ([`Constraints::counted`]): the word a pair's door states to the
-    /// scratch ([`Scratch::count_among`]). No other decision reads them.
+    /// ([`Constraints::counted`]): the word the door of a pair or of an
+    /// encode request states to the scratch ([`Scratch::count_among`],
+    /// [`Scratch::counted_places`]). No other decision reads them.
     counted: Vec<u32>,
     /// The draw behind which a decision made with these buffers answered a
     /// host that it asks to be asked again ([`run_drawn_written`]): that
@@ -2660,9 +2661,12 @@ impl Scratch {
     /// take the list: every pass that names a decode by its number runs
     /// on them. Where a side its rule or its picker's assignment places
     /// is run over the single plan's buffers, the decode side's are
-    /// swapped in for the run, and the list goes with them. The door of a
-    /// pair whose binding lists labels states it, for a request that names
-    /// its decode by a number, and so pays one copy of the list there.
+    /// swapped in for the run, and the list goes with them. The doors of
+    /// a pair and of an encode request whose binding lists labels state
+    /// it, for a request that names its decode by a number, and so pay
+    /// one copy of the list there. An encode request whose demand cuts
+    /// its decodes writes the list in place instead
+    /// ([`Self::counted_places`]).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
         self.decode.count_among(places);

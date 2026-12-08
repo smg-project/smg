@@ -401,6 +401,52 @@ fn a_labelled_encode_requests_number_counts_no_decode_that_takes_no_images() {
     assert_eq!(named(plain, 3, true), missed());
 }
 
+/// A number beside places takes the labels' road as any labelled request
+/// does, so what that road answers ahead of the count stands for it too,
+/// whatever the number. A list the labels leave nobody sheds the request
+/// under the labels' name, for that list's side. A demand that leaves a
+/// side nobody hands the pass that side with no places, and the pass
+/// declines the number beside none under its own name, under labels as
+/// under none. Before the number was counted, a labelled request missed
+/// its worker ahead of both.
+#[test]
+fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_demands() {
+    let (some, none): (&[bool], &[bool]) = (&[true, false], &[false, false]);
+    let numbered = |carries: [&[bool]; 3], number| {
+        let mut host = carrying(gold(MODEL), carries);
+        host.places = [None, Some(vec![0, 1])];
+        refused(&host, None, Some(number))
+    };
+    for number in 0..3 {
+        let decodes = none_carries(Some(PairSide::Decode));
+        assert_eq!(numbered([some, none, some], number), decodes, "{number}");
+        let prefills = none_carries(Some(PairSide::Prefill));
+        assert_eq!(numbered([none; 3], number), prefills, "{number}");
+        let encoders = none_carries(None);
+        assert_eq!(numbered([some, some, none], number), encoders, "{number}");
+    }
+
+    // Every prefill is on another runtime than the request stays on, so
+    // the demand leaves that side nobody under either binding.
+    for model in [MODEL, "model-b"] {
+        let mut host = carrying(gold(model), [&[true, true, false]; 3]);
+        host.says(0, |_| on(8));
+        for list in 1..3 {
+            host.says(list, |_| on(7));
+        }
+        host.places = [None, Some(vec![0, 1, 2])];
+        host.demands = Demands {
+            runtime: 7,
+            ..Demands::default()
+        };
+        for number in 0..4 {
+            let declined = (ShedReason::PolicyDeclined, "target-worker", None);
+            let answer = refused(&host, None, Some(number));
+            assert_eq!(answer, (Some(declined), 0), "{model}: {number}");
+        }
+    }
+}
+
 /// Beside no places a number is declined by the pass under the number's
 /// name, under a binding that lists labels as under one that lists none,
 /// with a demand as with none. Where the demand leaves a decode out, its

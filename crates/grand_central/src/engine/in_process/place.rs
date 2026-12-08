@@ -1652,7 +1652,9 @@ impl InProcess {
     /// prefill its profile picks: its decision counts the number among
     /// the decodes its encode pass admits. A number that reaches none of
     /// them sheds the request under `target-worker` for the decode's
-    /// side, and so does every number under a binding that lists labels.
+    /// side. Under a binding that lists labels it goes on counting those
+    /// decodes, whatever their labels, and takes the one it reaches only
+    /// where that decode carries them.
     ///
     /// Declined by name ([`ShedReason::PolicyDeclined`]): a request that
     /// carries encode items over other lists than an encode request's

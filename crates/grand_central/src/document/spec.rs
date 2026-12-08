@@ -1463,8 +1463,9 @@ pub struct KeySourceSpec {
     /// one the request names, or the one the prefill's own profile picks.
     /// A request under the `epd` plan names the workers of its pair so,
     /// on each side that scores so, and no encoder. Where its decode's
-    /// side alone scores so, such a request is shed under `target-worker`
-    /// where it carries an item or needs a decode that takes images.
+    /// side alone scores so, a request that carries an item or needs a
+    /// decode that takes images goes to the decode at its number, behind
+    /// the prefill its profile picks.
     /// Default false.
     #[serde(skip_serializing_if = "is_default")]
     pub target: bool,
