@@ -416,6 +416,9 @@ A pair's host states its standing vetoes the same way, the places each list's ve
 Each side reads its own, under an encode request too, and a pair's or an encode request's own mask is refused under the name `places`.
 An encode request's host states the encoders' vetoes beside their list as well (`EncodeLists::encoders_stalled`, `encoders_held`), and the encode side reads them.
 
+A pair's host answers its admission a worker at a time (`PairAdmission::has_capacity`, `PairAdmission::has_room`), or a side at once where it keeps no gate on it (`PairAdmission::open_sides`).
+A decision that reads its lists whole asks no place of a side its host says is open, and each row of that side reads as its place would answer.
+
 ### 5.5 The decision **[built]**
 
 ```rust
