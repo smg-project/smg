@@ -24,13 +24,13 @@ A spec has twelve top-level keys, in four groups.
 | Group | Keys | What they state |
 |---|---|---|
 | Routing | `profiles`, `plans`, `bindings` | How a worker is picked, and which requests use which profile. |
-| Limits and queues | `admissions`, `tenants` | Rate limits, load limits and the queue of held requests. |
+| Limits and queues | `admissions`, `tenants` | Rate limits, load limits and the queues of held requests. |
 | What a stage may read | `view`, `index`, `signals`, `plugins` | Headers, labels, the prefix index, report values and plugins. |
 | Bookkeeping | `apiVersion`, `generation`, `explain` | The format's version, the spec's number and the sampling for explain. |
 
 A request takes the first binding that matches it.
 That binding names the profiles that pick the request's workers.
-It may also name one admission, which holds the rate limits, the load limits and the queue.
+It may also name one admission, which holds the rate limits, the load limits and the queues.
 
 The sections below follow the order of the file.
 
@@ -267,13 +267,14 @@ admissions:                        # at most 16
           timeout_ms:              # required; the longest that a request of the queue's bands waits
           reserved_share: 0        # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms: # the age at which a waiting request is tried first; unset = no ageing
-          order: fifo              # fifo | first-fit; first-fit needs starvation_threshold_ms
+          order: fifo              # fifo | first-fit | best-fit; each but fifo needs starvation_threshold_ms
 ```
 
 The scheduler's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
 A rate limit refuses or counts and holds no request, so the scheduler serves load limits alone.
 
 A request whose band no queue takes is never held.
+A queue that states no `priority` takes every band, so it is its scheduler's one queue.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
