@@ -774,7 +774,7 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 **An admission's `scheduler` keeps the words of the gateway's priority scheduler, by band.**
 Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Built too: preemption, a queue's `can_preempt`, in a host's own process, for a host that takes the wait.
-Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine places and for one that its controller's answer places.
+Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine or its controller's answer places.
 Built too: a controller's side: it names the request's lease to the gateway that holds it.
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
@@ -948,8 +948,10 @@ Decision 57 gave the block these three parts.
 
 - **The victim's host** ends its call to the worker and ends the request as one that it gives up: no new reason is told.
   Its refusal reads `preempted`, with a hint of one second.
-  An SMG gateway answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
-  It consents for a request's first placing call that places, under its handler's watch: a tool loop behind its first model call and a request that it places again are never put out.
+
+- **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+  It consents for a request's first placing call that places, under its handler's watch.
+  A tool loop behind its first model call, and a request that it places again, are never put out.
 
 - The refusal is shed under a name of its own, `admission-preempted`, which joins the engine's kept names.
   A spec that names a host's own stage so is refused from then on.
@@ -1464,7 +1466,7 @@ A flag passes three steps, each in a release of its own:
 
 | Decision | The gate and its flags | The spec's word | What the word cannot do yet | Recommended |
 |---|---|---|---|---|
-| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
+| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); on an `epd` binding no case proves it yet. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
