@@ -25,7 +25,7 @@ fn read(limits: &[Limit]) -> Vec<([u64; 5], usize)> {
 /// beside these (`amounts`).
 fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
     let enforces = limits.iter().any(Limit::enforces);
-    let refused = super::judge(limits, enforces, tenant, tokens, now);
+    let refused = super::judge(limits, enforces, tenant, tokens, now, |_| ());
     refused.map(|no_room| no_room.retry_after_secs)
 }
 

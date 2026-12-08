@@ -60,11 +60,12 @@ mod document;
 pub(super) mod encode;
 mod first_ask;
 mod hold;
-// The word of a charge that waits with a deciding thread, for a
-// controller's filing and its count of a fault.
-#[cfg(feature = "controller")]
-pub(crate) use hold::take_unfiled;
+// The words that wait with a deciding thread: that of a charge, for a
+// controller's filing and its count of a fault, and the amount that a
+// limit under `count-only` lacked, for a controller's answer.
 pub(crate) use hold::Asker;
+#[cfg(feature = "controller")]
+pub(crate) use hold::{take_unfiled, take_would_refuse};
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
 #[cfg(feature = "follower")]

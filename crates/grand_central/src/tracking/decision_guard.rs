@@ -82,6 +82,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "follower")]
+use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
 use crate::{
@@ -144,10 +146,18 @@ enum Arm<D> {
     Link(Box<Linked<D>>),
 }
 
-/// A handle's link, and what a decode call over it keeps.
+/// A handle's link, what its answer stated beside the decision, and what
+/// a decode call over it keeps.
 #[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, by the number that the
+    /// link's answer stated for it (`Decision.would_refuse`). It is kept
+    /// as told, and read where the handle's holder asks
+    /// ([`DecisionGuard::would_refuse`]): an answer that states none pays
+    /// no reading of it. Zero where the answer stated none.
+    would_refuse: i32,
     /// The engine of the host that placed the request by the link's answer
     /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
     /// call's decode call. None for a handle its host asked by itself,
@@ -1606,6 +1616,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Ok((decided, later)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
+                    would_refuse: told.would_refuse,
                     host: None,
                     out: false,
                 })),
@@ -1619,6 +1630,21 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, as the answer over the
+    /// handle's link stated it beside its decision
+    /// (`Decision.would_refuse`): the limit refused nothing, and the
+    /// request went on. None where the answer stated none or an amount
+    /// that this build does not know, and for a handle of the host's own
+    /// engine: that engine writes the word in the cell its request lends
+    /// ([`PlaceRequest::would_refuse_kept`](crate::engine::PlaceRequest::would_refuse_kept)).
+    pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
+        match &self.arm {
+            Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
         }
     }
 

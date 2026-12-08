@@ -104,6 +104,10 @@ A supplied spec's record carries none.
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 
+- A rate limit under `count-only` with no room for a request names its amount too ([count-only](rate-limit.md#count-only-and-what-an-operator-sees)), in a cell of its own: `PlaceRequest::would_refuse_kept`.
+  The request goes on, and the call clears no cell: lend one that holds none.
+  Under a controller the answer's amount is written in the same cell.
+
 - A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
   The shed's count is taken back, so the host's call counts its answer once.
   Any other miss takes nothing back.

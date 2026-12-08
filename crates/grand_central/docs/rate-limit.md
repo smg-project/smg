@@ -1,6 +1,6 @@
 # A rate limit in a policy spec: a design
 
-**Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
+**Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
 Proposed and not built: a pair's, an encode request's or a controller's estimate.**
@@ -64,6 +64,7 @@ No flag is new.
 | 27 | A changed request to a worker: where an admission that a binding names limits tokens, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#count-only-and-what-an-operator-sees). |
+| 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
 
 ## Room and budget
 
@@ -250,6 +251,7 @@ Its answers may hold 400,000 tokens.
 
 - **A count-only limit with no room.**
   A count-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
+  Where the request goes on, the limit tells its host the amount: [Count-only, and what an operator sees](#count-only-and-what-an-operator-sees) has the cell.
 
 - **A charge is kept.**
   A request that is shed later, or whose ticket ends, keeps its charge.
@@ -555,6 +557,9 @@ A debt that an end leaves comes on top: it is bounded by the requests in flight,
 
 - The wire's shed names the amount with no room, as `Shed.amount`: a reader takes a value that it does not know as none.
 
+- The wire's decision names the amount that a count-only limit lacked, as `Decision.would_refuse`.
+  A sender older than the field states none, and a reader takes a value that it does not know as none.
+
 - Proposed: an ask carries no estimate, and the controller takes one from the block hashes that the ask states.
 
 - A new leader starts each counter full, or as its own earlier lead left it, refilled.
@@ -666,6 +671,21 @@ The table stays for the decisions that cite it, and the rows under it are the de
 
 - No log line comes at a request.
   One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
+
+- **A host reads the amount that a count-only limit lacked**, where it lends a cell on its request: `PlaceRequest::would_refuse_kept`.
+  A placing call writes the amount there where no rate limit refuses the request, and clears no cell.
+  Several such limits leave the first amount in the refusal's order.
+
+- **Under a controller the answer states the amount**, as `Decision.would_refuse`, on a pick, a queue and a shed that no rate limit made.
+  The gateway's asking call writes it in the same cell.
+  A controller or a gateway older than the field states none and reads none.
+
+- **Nothing else carries the word.**
+  A request that a rate limit refuses writes no such cell: its refusal names its amount.
+  A load limit under `count-only` writes none, and neither a decision record nor a plugin's lifecycle decision states the amount.
+
+- **An SMG gateway lends no such cell yet.**
+  Its own logs still name no request that a count-only limit had no room for.
 
 ## What can go wrong
 
@@ -887,7 +907,7 @@ Under a spec that states a limit of tokens, at 8 workers, beside the same spec w
 
 ## Decisions for the maintainer
 
-Decisions 1 to 9 and 23 to 29 are the rows of [What is new](#what-is-new).
+Decisions 1 to 9, 23 to 29 and 38 are the rows of [What is new](#what-is-new).
 The others:
 
 10. Where a limit is written.
@@ -1071,6 +1091,10 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 15. **A cluster proof.**
     One tenant's flood beside other tenants, with the limit and without.
     Then several gateways, with a controller and without.
+
+16. **A count-only limit's amount, told to the request's host.**
+    Built: the cell on a request in a host's own process, and the wire's field under a controller.
+    Not built: an SMG gateway's own read of that cell.
 
 ## Out of scope
 

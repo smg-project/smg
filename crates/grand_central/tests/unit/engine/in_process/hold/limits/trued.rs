@@ -269,7 +269,7 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
         let limit = &admitted.expect("an admission is on").limits_of(0)[0];
         for other in 1..=u64::try_from(TENANTS).expect("a count that fits") {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            assert_eq!(limit.charge(other, 1, 0), Answer::Passed);
+            assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
         }
     }
     let waits = place(Some("late"), -100, None).map(|_| ());

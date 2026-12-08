@@ -261,6 +261,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
+        would_refuse: 0,
     })
 }
 
@@ -1562,6 +1563,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
+        would_refuse: 0,
     })
 }
 

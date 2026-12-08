@@ -47,7 +47,7 @@ fn limited(tokens: u32) -> Admitted {
 /// charges at its first decision, a minute on the clock.
 fn charged(admitted: &Admitted, tokens: u32) -> Charged {
     let limits = admitted.limits_of(0);
-    let passed = limits::judge_marking(limits, 0, tokens, MINUTE);
+    let passed = limits::judge_marking(limits, 0, tokens, MINUTE, |_| ());
     let passed = passed.expect("the limit refuses nothing");
     let place = admitted.limited_place_of(0).expect("a limit is on");
     Charged::first(limits, place, passed, 0, tokens)

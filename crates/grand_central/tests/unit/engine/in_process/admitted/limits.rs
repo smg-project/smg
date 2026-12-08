@@ -48,6 +48,7 @@ mod enforced;
 mod kinds;
 mod narrowed;
 mod trued;
+mod would_refuse;
 
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];

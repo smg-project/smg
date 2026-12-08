@@ -23,7 +23,7 @@ fn by_kind(by: RateLimitBy, plain: (Option<u32>, Option<u32>), kinds: [Option<u3
 /// The word of the request of `tenant` with `tokens` tokens that `limits`
 /// pass at `now`, its first decision: the request is charged there.
 fn charged(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Charged {
-    let passed = judge_marking(limits, tenant, tokens, now).expect("the limits have room");
+    let passed = judge_marking(limits, tenant, tokens, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, tenant, tokens)
 }
 
@@ -74,7 +74,7 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     // Forty uncached tokens are left: a second body of sixty lacks twenty,
     // which a fifth of a minute fills.
     assert_eq!(
-        judge_marking(&limits, NOBODY, 60, MINUTE),
+        judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()),
         Err(out_of(LimitAmount::UncachedTokens, 12))
     );
     assert_eq!(
@@ -88,7 +88,7 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     assert_eq!(counts.states, [false, false, true, true, true]);
     // A body over the whole uncached budget: no retry helps.
     assert_eq!(
-        judge_marking(&limits, NOBODY, 101, MINUTE),
+        judge_marking(&limits, NOBODY, 101, MINUTE, |_| ()),
         Err(out_of(LimitAmount::UncachedTokens, 0))
     );
 }
@@ -184,16 +184,16 @@ fn a_budget_in_debt_has_no_room_until_the_refill_has_paid() {
     // An answer of a budget and a half: half a minute of debt.
     ended(&limits, word, (0, 0, A_MICRO / 2 * 3), MINUTE);
     assert_eq!(
-        judge_marking(&limits, NOBODY, 0, MINUTE),
+        judge_marking(&limits, NOBODY, 0, MINUTE, |_| ()),
         Err(out_of(LimitAmount::OutputTokens, 30))
     );
     assert_eq!(
-        judge_marking(&limits, NOBODY, 0, MINUTE + 29 * SECOND),
+        judge_marking(&limits, NOBODY, 0, MINUTE + 29 * SECOND, |_| ()),
         Err(out_of(LimitAmount::OutputTokens, 1)),
         "a second of debt is left"
     );
     let paid = MINUTE + 30 * SECOND;
-    assert!(judge_marking(&limits, NOBODY, 0, paid).is_ok());
+    assert!(judge_marking(&limits, NOBODY, 0, paid, |_| ()).is_ok());
     let [_, _, output, _, _] = spent(&limits[0]);
     assert_eq!(output, f64::from(A_MICRO), "nothing is left, and no debt");
     assert_eq!(limits[0].read().refused, [0, 0, 2, 0, 0]);
@@ -211,10 +211,10 @@ fn a_cached_budget_in_debt_refuses_under_its_own_amount() {
     let word = charged(&limits, NOBODY, 10, MINUTE);
     ended(&limits, word, (A_MICRO * 2, A_MICRO * 2, 0), MINUTE);
     assert_eq!(
-        judge_marking(&limits, NOBODY, 10, MINUTE),
+        judge_marking(&limits, NOBODY, 10, MINUTE, |_| ()),
         Err(out_of(LimitAmount::CachedTokens, 60))
     );
-    assert!(judge_marking(&limits, NOBODY, 10, 2 * MINUTE).is_ok());
+    assert!(judge_marking(&limits, NOBODY, 10, 2 * MINUTE, |_| ()).is_ok());
 }
 
 /// A counter of five numbers names the first amount with no room in the
@@ -441,8 +441,11 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
 fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
     let limit = Limit::new(RateLimitBy::Admission, Some(9), None, 1.0);
     let limit = limit.with_kinds([None, Some(100), None], 1.0);
-    assert_eq!(limit.charge(NOBODY, 60, MINUTE), Answer::Passed);
-    assert_eq!(limit.charge(NOBODY, 60, MINUTE), Answer::WouldRefuse);
+    assert_eq!(limit.charge(NOBODY, 60, MINUTE, |_| ()), Answer::Passed);
+    assert_eq!(
+        limit.charge(NOBODY, 60, MINUTE, |_| ()),
+        Answer::WouldRefuse
+    );
     let counts = limit.read();
     assert_eq!(counts.would_refuse, [0, 0, 0, 1, 0]);
     let rows = counts.by_amount(Answer::WouldRefuse as usize);
