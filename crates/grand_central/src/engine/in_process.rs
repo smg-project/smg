@@ -420,6 +420,12 @@ const fn picks_alone(word: Option<AloneWord>) -> bool {
 /// ([`PoolMembers::alone_for_key`]).
 type AloneKept = (Box<str>, Option<AloneWord>, Option<u32>, ModelFingerprint);
 
+/// What a list keeps of its first asking under a document that asks a word
+/// ahead of a decision ([`PoolMembers::reads_signal`]): the model and the
+/// phase it was asked for, and the list's three words for a decision of
+/// that model at that phase.
+type AheadKept = (Box<str>, Phase, (bool, bool, bool));
+
 /// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
 /// profile, the place of the list's cut for its binding's mask, and the
 /// kind of its profile's picker, which says how one pick is made among
@@ -495,15 +501,18 @@ pub(crate) struct PoolMembers {
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
     /// The model and the phase the list was first asked for under a
-    /// document that asks a word ahead of a decision, and the list's two
+    /// document that asks a word ahead of a decision, and the list's three
     /// words for a decision of that model at that phase. The first says
     /// whether it reads a named signal ([`Self::reads_signal`]): such a
     /// decision reads the list's signal cells beside its records. The
     /// second says whether a made single request is asked a word ahead
-    /// ([`Self::asks_ahead`]). A single request's list is asked for the
-    /// single phase, a pair's prefills for the prefill phase and its
-    /// decodes for the decode phase.
-    ahead: OnceLock<(Box<str>, Phase, (bool, bool))>,
+    /// ([`Self::asks_ahead`]). The third says whether a binding the
+    /// model's requests can take names an admission that is on
+    /// ([`Self::admits_ahead`]): an encode request reads it off its
+    /// prefills' list. A single request's list is asked for the single
+    /// phase, a pair's prefills for the prefill phase and its decodes for
+    /// the decode phase.
+    ahead: OnceLock<AheadKept>,
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,

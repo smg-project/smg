@@ -47,8 +47,8 @@ use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
 use self::decision::{
-    asked_of_its_admission, asked_sizing, decide, decided_keeping, decided_unfiled,
-    left_to_its_pair, Entry, SizedRoad,
+    asked_of_its_admission, asked_sizing, asks_its_admission, decide, decided_keeping,
+    decided_unfiled, left_to_its_pair, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
@@ -307,12 +307,15 @@ impl EncodeLists<'_> {
     /// lists' wires ahead of this call. The decision itself leaves out an
     /// encoder dialed on none of them.
     ///
-    /// Under a document that turns an admission on, the request is asked
-    /// of its binding's admission ahead of the decision, as a pair is at
-    /// its lists' own decision ([`PairLists::decide`]). No call says here
-    /// that it decides again, so each call is charged and judged once. A
-    /// request that a limit in `enforce` refuses is answered with the
-    /// limits' shed, and `placed` is left empty.
+    /// Under a document that turns an admission on, a request of a model
+    /// a binding of which names one that is on is asked of its binding's
+    /// admission ahead of the decision, as a pair is at its lists' own
+    /// decision ([`PairLists::decide`]). A request of a model whose
+    /// bindings name none is asked nothing, by the word of its prefills'
+    /// list (`decision::asks_its_admission`). No call says here that it
+    /// decides again, so each call is charged and judged once. A request
+    /// that a limit in `enforce` refuses is answered with the limits'
+    /// shed, and `placed` is left empty.
     ///
     /// Under a document that states a tenant's highest band (`tenants`)
     /// the call cuts the band in the request's facts to it, ahead of that
@@ -333,10 +336,11 @@ impl EncodeLists<'_> {
             engine.cut_made(request, true);
         }
         // The decision below asks no admission, and declines no request
-        // ahead of its pass: the ask stands here. A request that is sized
+        // ahead of its pass: the ask stands here, for a request of a model
+        // a binding of which names an admission. A request that is sized
         // by its prefills' column is judged inside that decision, on a
         // road of its own, and the ask says which request is.
-        if engine.document.admits {
+        if asks_its_admission(engine, self, &request.facts) {
             let (asked, mut sized) = ((&items, Entry::Lists), None);
             let step = asked_sizing(engine, self, request, asked, loads, None, now, &mut sized);
             if let Some(sized) = sized {
@@ -1264,8 +1268,11 @@ impl Loaded<'_, '_> {
     /// that files a pick's lease itself, as [`Self::decide_without_lease`]
     /// is for a single request and for a pair, under the document this
     /// value holds. The wires' test stands in it. Under a document that
-    /// turns an admission on, the request is asked of its admission ahead
-    /// of the decision, at each call ([`asked_of_its_admission`]).
+    /// turns an admission on, a request is asked of its admission ahead
+    /// of the decision, at each call ([`asked_of_its_admission`]), where a
+    /// binding of its model names one that is on. A request of a model
+    /// whose bindings name none is asked nothing, by the word of its
+    /// prefills' list ([`asks_its_admission`]).
     ///
     /// It hands its maker's word of where a key's requests are counted, as
     /// the entry that issues a lease does. Under a document that reads the
@@ -1346,8 +1353,9 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             // The decision below asks no admission: a first decision is
-            // asked here, as a pair's is at this thread's entry.
-            if self.document.admits {
+            // asked here, as a pair's is at this thread's entry, for a
+            // request of a model a binding of which names an admission.
+            if asks_its_admission(self, lists, &request.facts) {
                 // Under a document that states a limit of tokens, a
                 // controller's request is charged by the step that keeps
                 // the word of its charge and is decided out of line, with

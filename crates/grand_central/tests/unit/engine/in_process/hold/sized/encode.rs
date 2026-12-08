@@ -641,10 +641,12 @@ fn the_documents_word_for_an_encode_request_is_of_its_epd_bindings() {
 
 /// What a list keeps of its first ask says whether load limits that read
 /// the tokens left to prefill may hold a request over it. Beside another
-/// model's `epd` binding that names such an admission, the lists of a model
-/// whose own binding names none say no from their first request on: each
-/// later request of it is asked as ever behind those reads. The lists of
-/// the model that the admission holds say yes.
+/// model's `epd` binding that names such an admission, a model whose own
+/// binding names no admission is asked nothing: its lists keep no word,
+/// and no request of it reads one. Where its own binding names an
+/// admission of whole sends, its lists say no from their first request on:
+/// each later request of it is asked as ever behind those reads. The lists
+/// of the model that the admission holds say yes.
 #[test]
 fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     let may = |engine: &InProcess, three: &Three| {
@@ -660,18 +662,44 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
         placed.map(|placed| placed.kept().overlap.of)
     };
 
-    // The admission is another model's: this model's own binding names none.
+    // The admission is another model's: this model's own binding names
+    // none, and no request of it is asked.
     let mut document = keyed_by_block(encode_presets());
     let mut other = document.bindings[0].clone();
     "other".clone_into(&mut other.matcher.model);
     document.bindings.insert(0, other);
-    let document = holding(document, 1, pair_load_limits(), 8);
+    let mut document = holding(document, 1, pair_load_limits(), 8);
     let engine = kept(InProcess::new(validated(&document)));
     assert!(engine.in_force().sizes_encode, "an `epd` binding names it");
     let three = Three::new();
     assert_eq!(may(engine, &three), (true, true), "not asked yet");
     // Its pick states what its prefill holds all the same: a miss of the
     // prompt's blocks.
+    let first = place(engine, &three);
+    assert!(matches!(first, Ok(1..)), "a miss is stated: {first:?}");
+    assert_eq!(
+        may(engine, &three),
+        (true, true),
+        "its lists are asked nothing"
+    );
+
+    // This model's own binding names an admission of whole sends.
+    let whole = json!({
+        "load_limits": [
+            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1000 },
+        ],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
+    });
+    let whole: Admission = serde_json::from_value(whole).expect("a well-formed admission");
+    document.admissions.insert("whole".to_owned(), whole);
+    document.bindings[1].admission = Some(BindingAdmission::Named("whole".to_owned()));
+    let engine = kept(InProcess::new(validated(&document)));
+    assert!(engine.in_force().sizes_encode, "the other model's names it");
+    let three = Three::new();
     let first = place(engine, &three);
     assert!(matches!(first, Ok(1..)), "a miss is stated: {first:?}");
     assert_eq!(may(engine, &three), (false, false), "none holds this model");

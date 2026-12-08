@@ -130,16 +130,29 @@ impl PoolMembers {
         self.ahead_of(spec, model, phase).1
     }
 
-    /// The list's two words for a decision of `phase` for `model`:
-    /// [`Self::reads_signal`], then [`Self::asks_ahead`]. The list's cell
-    /// keeps both for the model and the phase it was first asked for.
+    /// Whether a binding that a request of `model` can take at `phase`
+    /// names an admission that is on ([`Engine::admits_for`]): the model's
+    /// requests are charged and judged, and no other model's are. An encode
+    /// request is asked its admission at its entry where this says so
+    /// (`encode::decision::asks_its_admission`).
+    /// Found once a list beside the two words above, and read as they are.
+    ///
+    /// [`Engine::admits_for`]: crate::engine::Engine::admits_for
+    pub(super) fn admits_ahead(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
+        self.ahead_of(spec, model, phase).2
+    }
+
+    /// The list's three words for a decision of `phase` for `model`:
+    /// [`Self::reads_signal`], [`Self::asks_ahead`], then
+    /// [`Self::admits_ahead`]. The list's cell keeps them for the model and
+    /// the phase it was first asked for.
     ///
     /// The cell is read first, with nothing made for a first asking
     /// ([`Self::ahead_first`]). Made ahead of the read, the closures of
     /// that asking were written to the stack at every call: 7 to 14
     /// instructions a single request asked ahead, counted with Callgrind.
     #[inline]
-    fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+    fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
         match self.ahead.get() {
             Some((named, asked, words)) if **named == *model && *asked == phase => *words,
             Some(_) => ahead_found(spec, model, phase),
@@ -152,7 +165,7 @@ impl PoolMembers {
     /// here once, and a second caller that meets it at its first asking.
     #[cold]
     #[inline(never)]
-    fn ahead_first(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+    fn ahead_first(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
         let find = || ahead_found(spec, model, phase);
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
@@ -163,9 +176,10 @@ impl PoolMembers {
     }
 }
 
-/// The two words of a list ([`PoolMembers::ahead_of`]) as the document
+/// The three words of a list ([`PoolMembers::ahead_of`]) as the document
 /// says them for `model` at `phase`: whether a decision reads a named
-/// signal, and whether a made single request is asked a word ahead.
+/// signal, whether a made single request is asked a word ahead, and whether
+/// a binding the model's requests can take names an admission that is on.
 ///
 /// Out of line and cold: a list asks it once, and a request of another
 /// model or phase than the list's first asks it by itself. In line, the
@@ -173,11 +187,12 @@ impl PoolMembers {
 /// list's cell: three instructions a decision, counted with Callgrind.
 #[cold]
 #[inline(never)]
-fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
     let engine = spec.engine();
     let reads = engine.needs_for(model, phase).signal_cells;
-    let asked = engine.holds_labels_for(model, phase) || engine.admits_for(model, phase);
-    (reads, reads || asked)
+    let admits = engine.admits_for(model, phase);
+    let asked = admits || engine.holds_labels_for(model, phase);
+    (reads, reads || asked, admits)
 }
 
 /// A request's maker as the road of a request asked a word ahead takes it
@@ -695,7 +710,12 @@ fn side(
 ///
 /// Out of line: a document that reads no signal pays one test for it, in
 /// the three lists' decision ([`EncodeLists::decide`]), which hands the
-/// engine's values of its three lists as `members`.
+/// engine's values of its three lists as `members`. A document that asks
+/// ahead for its admission alone, with no label and no named signal,
+/// makes this call all the same: one test stands here for it, no list is
+/// asked a word, and no side is lent a cell. That test stands here and
+/// not at the call, where it costs the pass's two loops over the workers
+/// one stack read a worker each.
 ///
 /// [`EncodeLists::decide`]: super::encode::EncodeLists::decide
 /// [`EncodePool::signal_cells`]: crate::engine::framework::EncodePool::signal_cells
@@ -707,6 +727,9 @@ pub(super) fn three(
     live: &Live<'_>,
     model: &str,
 ) -> [Option<HeldCells>; 3] {
+    if !spec.needs().signal_cells {
+        return [None, None, None];
+    }
     let [prefills, decodes] = sides([prefill, decode], spec, clock, live, model, true);
     let encoders = side(encoders, spec, clock, live, model, Phase::Encode);
     [prefills, decodes, encoders]
