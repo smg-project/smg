@@ -2019,7 +2019,9 @@ A pair pays two instructions a told word there: the compiler lays two words of t
 The six single cells read level, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
 
 The piece that ends a pair's completion where no count and no stage takes one moved four pair cells with no admission on, by `decide_at`.
-`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most: each side's completion built a word that nobody took, and the decode's built its lent lease first.
+`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most.
+Each side's completion built a word that nobody took, and the decode's built its lent lease first.
+
 `power_of_two` and `least_load` read 1.0 to 1.2 fewer.
 The other single cells read level by both entries.
 `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later` read level by `decide_at`, the one entry that counted them.
