@@ -870,7 +870,9 @@ fn a_load_limit_and_a_scheduler_come_together() {
 /// A word that left the layout is refused first, by its old path, with the
 /// value as the document writes it, in a sentence that names the word's
 /// new place: at its old default too, and ahead of every word of the new
-/// layout. Among several the first of the layout's old order is told.
+/// layout. Among several the first of the layout's old order is told. A
+/// print of such a document keeps the word, so a copy that is printed and
+/// read again is refused as the document is.
 #[test]
 fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     let left = [
@@ -934,6 +936,11 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
             assert_eq!(refused_field(&document), bad(&path, value), "{written}");
             let words = refusal(&document).to_string();
             assert!(words.contains(place), "{words}");
+            // A print of the document keeps the word, as its text: a copy
+            // that is printed and read again is refused as the document is.
+            let printed = serde_json::to_string(&document).expect("JSON");
+            let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
+            assert_eq!(refused_field(&copy), bad(&path, value), "{printed}");
         }
     }
     // A load limit's old word, beside its new one and alone.
@@ -946,6 +953,9 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     assert_eq!(refused_field(&alone), bad(path, "4"));
     let words = refusal(&alone).to_string();
     assert!(words.contains("`capacity_per_worker`"), "{words}");
+    let printed = serde_json::to_string(&alone).expect("JSON");
+    let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
+    assert_eq!(refused_field(&copy), bad(path, "4"), "{printed}");
     // The first of several, in the order the old layout listed them.
     let several = admission(json!({ "bands": [], "queue_size": 8, "enabled": true }));
     let told = bad("admissions.held.enabled", "true");
