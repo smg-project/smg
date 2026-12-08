@@ -270,23 +270,25 @@ impl Engine {
     /// be handed live. It reads the affinity rows named for the binding's
     /// own profile, or no affinity column, as the binding's shadow would
     /// ([`ShadowRows`]). A pool keeps one ruling of its warming rows and
-    /// one record of sent prefixes, the binding's own profile's, and the
-    /// canary reads those. A canary profile that shows its rows to a
-    /// plugin is named no row. Where a stage of it reads the column, it
-    /// is handed the column whole: beside a profile that is named rows it
-    /// would read rows of its own. Over the column it rules its warming
-    /// rows by its own numbers, as it does as a binding's own profile.
-    /// The record of sent prefixes it reads there as the pool keeps it. One
-    /// that reads the record by another source than the binding's own
-    /// profile would read another column ([`ShadowRows::Apart`]).
+    /// one record of sent prefixes: the binding's own profile's, where
+    /// that profile reads who holds a prompt, and the canary reads those.
+    /// A canary profile that shows its rows to a plugin is named no row.
+    /// Where a stage of it reads the column, it is handed the column
+    /// whole: beside a profile that is named rows it would read rows of
+    /// its own. Over the column it rules its warming rows by its own
+    /// numbers, as it does as a binding's own profile. The record of sent
+    /// prefixes it reads there as the pool keeps it. One that reads the
+    /// record by another source than the binding's own profile would read
+    /// another column ([`ShadowRows::Apart`]).
     ///
     /// A canary profile that is named rows behind a binding's own profile
     /// that reads no affinity column reads rows of its own, and is taken
     /// too. The place's holders are then the canary profile's
-    /// ([`Canary::holds_alone`], [`Self::holders`]). No second table is
-    /// kept: the binding's own profile reads none, so the list's one table
-    /// is read by the canary profile's words, and a request the canary
-    /// leaves is named no holder. Such a canary is refused beside a shadow.
+    /// ([`Canary::holds_alone`], [`Self::holders`]), and so are the pool's
+    /// ruling and its record. No second table is kept: the binding's own
+    /// profile reads none, so the list's one table is read by the canary
+    /// profile's words, and a request the canary leaves is named no
+    /// holder. Such a canary is refused beside a shadow.
     /// On its own binding the shadow is asked beside a request the canary
     /// leaves, by a form that names every request its holders. And a model
     /// keeps one record of sent prefixes under one bound: where another
@@ -436,8 +438,8 @@ impl Engine {
         if !sent(second) {
             return false;
         }
-        let shadows = self.bindings.iter().zip(&self.shadow_rows[..]);
-        shadows.into_iter().any(|(entry, rows)| {
+        let mut shadows = self.bindings.iter().zip(&self.shadow_rows[..]);
+        shadows.any(|(entry, rows)| {
             let other = &entry.binding;
             let kept = other
                 .single_shadow()

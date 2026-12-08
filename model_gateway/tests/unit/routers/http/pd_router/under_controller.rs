@@ -16,6 +16,8 @@
 //! a chat stream is asked for its usage frame.
 //! A gateway that starts again under its name gives its controller's load
 //! limit back the pair that its process before left.
+//! A pair that its controller shed is asked once: that case stands in a
+//! file of its own ([`asked_once`]).
 //!
 //! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -59,6 +61,8 @@ use crate::{
     },
     tenant::TenantKey,
 };
+
+mod asked_once;
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
