@@ -58,16 +58,22 @@ fn filed<const N: usize>(
     let mut seed = 0;
     sizes.map(|tokens| {
         seed += 1;
-        let part = Part {
-            tokens,
-            uncached: 0,
-        };
-        let asked = Asked {
-            part,
-            ..asked(BAND, seed)
-        };
-        held(tickets.admit(&asked, spec.pool(), spec, now))
+        filed_at(tickets, spec, tokens, seed, now)
     })
+}
+
+/// The ticket of one new arrival of the cases' band under `spec`, whose
+/// part states `tokens`, filed at `at` under the seed `seed`.
+fn filed_at(tickets: &Tickets, spec: &Spec, tokens: u32, seed: u64, at: Instant) -> u64 {
+    let part = Part {
+        tokens,
+        uncached: 0,
+    };
+    let asked = Asked {
+        part,
+        ..asked(BAND, seed)
+    };
+    held(tickets.admit(&asked, spec.pool(), spec, at))
 }
 
 /// Room opens that every waiting ticket fits. The one whose part leaves
@@ -265,22 +271,11 @@ fn nobody_passes_a_starved_ticket() {
 fn the_reach_ends_at_a_starved_ticket_inside_it() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
-    let file = |tokens, seed, at| {
-        let part = Part {
-            tokens,
-            uncached: 0,
-        };
-        let asked = Asked {
-            part,
-            ..asked(BAND, seed)
-        };
-        held(tickets.admit(&asked, spec.pool(), &spec, at))
-    };
     // The first ticket was filed half a second behind the second one's
     // clock: an older leader's number stands so in a new leader's file.
-    let first = file(8, 1, now + AGE);
-    let starved = file(64, 2, now);
-    let third = file(32, 3, now + AGE);
+    let first = filed_at(&tickets, &spec, 8, 1, now + AGE);
+    let starved = filed_at(&tickets, &spec, 64, 2, now);
+    let third = filed_at(&tickets, &spec, 32, 3, now + AGE);
 
     spec.pool().looks.set(0);
     spec.pool().free.set(32);
@@ -290,6 +285,30 @@ fn the_reach_ends_at_a_starved_ticket_inside_it() {
     assert_eq!(stands(&tickets, first), Some(Wait::Now), "it stands ahead");
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
     assert_eq!(spec.pool().booked.get(), 8);
+}
+
+/// A ticket a millisecond under its entry's threshold ends no reach: the
+/// pass reads on behind it. Here the same three tickets wait, and the
+/// third fills the room: it takes the turn ahead of the two earlier ones.
+#[test]
+fn a_ticket_under_its_threshold_ends_no_reach() {
+    let spec = packing();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = filed_at(&tickets, &spec, 8, 1, now + AGE);
+    let older = filed_at(&tickets, &spec, 64, 2, now);
+    let third = filed_at(&tickets, &spec, 32, 3, now + AGE);
+
+    spec.pool().free.set(32);
+    let under = now + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "it fills the room"
+    );
+    assert_eq!(stands(&tickets, older), None, "it does not fit");
+    assert_eq!(stands(&tickets, first), None, "the room went");
+    assert_eq!(spec.pool().booked.get(), 32);
 }
 
 /// The booking judges again: a look whose room went to another request

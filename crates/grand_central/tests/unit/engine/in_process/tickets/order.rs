@@ -8,7 +8,7 @@
 //! looks of a turn sets the count to nothing behind its filings.
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Starved};
 
 /// The age the cases' entries state: half a second.
 const AGE: Duration = Duration::from_millis(500);
@@ -195,6 +195,29 @@ fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
     for id in [first, starved, small] {
         assert_eq!(stands(&tickets, id), None, "nobody passes ticket 2");
+    }
+}
+
+/// What says a ticket starved answers as the clock's own subtraction
+/// does: at the threshold and a step on both sides of it, with no
+/// threshold at all, with one that the clock holds no time for, and for a
+/// ticket issued behind the pass's instant.
+#[test]
+fn a_tickets_age_is_one_compare_of_two_times() {
+    let now = Instant::now() + Duration::from_secs(3600);
+    let step = Duration::from_nanos(1);
+    let ages = [Duration::ZERO, step, AGE - step, AGE, AGE + step];
+    for threshold in [Duration::ZERO, AGE, Duration::MAX] {
+        let starved = Starved::of((-100, now, threshold));
+        let issues = ages.map(|age| now - age).into_iter().chain([now + AGE]);
+        for issued in issues {
+            let waited = now.saturating_duration_since(issued);
+            assert_eq!(
+                starved.at(issued),
+                waited >= threshold,
+                "waited {waited:?}, the threshold {threshold:?}"
+            );
+        }
     }
 }
 
