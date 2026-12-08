@@ -29,10 +29,12 @@ use super::{
 use crate::{
     service::{
         controller::{
-            decision_slots::tests::holder,
             principal::Principal,
             replication::{election::LeasePlace, tests::journaled_from},
-            workers::membership::{MembershipCalls, ReplicaMembershipWriter},
+            workers::{
+                membership::{MembershipCalls, ReplicaMembershipWriter},
+                worker_objects::{FoundDial, WorkerObjects},
+            },
             Config,
         },
         elector::{ElectionSettings, Elector},
@@ -93,9 +95,23 @@ fn door(
     Arc<Objects<Members>>,
     Arc<dyn MembershipWriter>,
 ) {
+    door_of(leads, FoundDial::default())
+}
+
+/// [`door`] over a holder whose start gave `found` for the workers its
+/// discovery finds.
+fn door_of(
+    leads: bool,
+    found: FoundDial,
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<dyn MembershipWriter>,
+) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
-    let objects = holder(&store);
+    let overload = Config::DEFAULT_WORKER_OVERLOAD;
+    let objects = WorkerObjects::stating(Arc::clone(&store), overload, found).holder();
     let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let leading = move || {
         if leads {
@@ -1140,4 +1156,80 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
         "a first registration over a route that hangs: {first:?}; its row: {row:?}"
     );
     assert_eq!(store.epoch(), written, "nothing is written");
+}
+
+/// A registration asks the clients the replica's holder builds a found
+/// row's object with. Where the start gave no client identity and no CA,
+/// they are the holder's own: a registration's probe and a row's standing
+/// object hold one client. Where the start gave a CA, they are the
+/// holder's found clients, and clients of the jobs' own where the holder
+/// was handed none.
+#[tokio::test]
+async fn a_registration_asks_the_clients_its_rows_object_holds() {
+    use smg_worker::worker::HttpPoolConfig;
+
+    use super::{super::tests::Authority, clients};
+
+    const URL: &str = "http://row:8000";
+    fn jobs_over(
+        objects: &Arc<Objects<Members>>,
+        writer: Arc<dyn MembershipWriter>,
+        dial: &ClientTls,
+    ) -> Arc<Jobs> {
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let timing = StartTiming::default();
+        let owed = Arc::default();
+        let jobs = Jobs::swept(
+            objects,
+            writer,
+            overload,
+            timing,
+            dial,
+            owed,
+            ENDED_RUN_KEPT,
+        );
+        jobs.expect("the two definitions")
+    }
+
+    // No identity and no CA: the holder's own clients.
+    let (store, objects, writer) = door(true);
+    let jobs = jobs_over(&objects, writer, &ClientTls::default());
+    let own = objects.http_clients().expect("the replica's own clients");
+    assert!(Arc::ptr_eq(&jobs.clients, own));
+    let stated = WorkerFacts {
+        key: URL.to_string(),
+        engine: URL.to_string(),
+        incarnation: 1,
+        models: vec!["m".to_string()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let change = objects.upsert(&store, stated, Registrant::Control);
+    assert!(change.is_some(), "the store took the row");
+    let object = objects
+        .registry()
+        .get_by_url(URL)
+        .expect("the row's object");
+    let held = object.http_client_handle_if_initialized();
+    let held = held.expect("a client from the row's lay");
+    let asked = jobs.clients.get(&HttpPoolConfig::default(), false);
+    assert!(Arc::ptr_eq(&held, &asked.expect("a client")));
+
+    // A CA, and a holder that was handed the start's found clients.
+    let authority = Authority::mint("engines");
+    let dial = ClientTls::for_test(None, &[&authority.pem]);
+    let found = Arc::new(clients(&dial));
+    let handed = FoundDial {
+        clients: Some(Arc::clone(&found)),
+        ..FoundDial::default()
+    };
+    let (_store, objects, writer) = door_of(true, handed);
+    let jobs = jobs_over(&objects, writer, &dial);
+    assert!(Arc::ptr_eq(&jobs.clients, &found));
+
+    // The same CA, and a holder that was handed none: the jobs' own.
+    let (_store, objects, writer) = door(true);
+    let jobs = jobs_over(&objects, writer, &dial);
+    let own = objects.http_clients().expect("the replica's own clients");
+    assert!(!Arc::ptr_eq(&jobs.clients, own));
 }

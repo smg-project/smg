@@ -2063,5 +2063,14 @@ A worker object built from a membership row carries no credential, and no row, l
 - Where the host built those clients with a client certificate, every such worker is presented it.
   The SMG gateway builds them with none: it did not write the list it follows.
 
+- The stock controller hands its own too, built with no client certificate and no private CA.
+  A worker its discovery did not find takes its client there, and so does a found worker where the start gave no client identity and no CA.
+
+- So the controller's HTTP workers hold one client and one connection pool where the start gave no client identity and no CA.
+  Where it gave either, they hold two: the found one and its own.
+
+- The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
+  A worker object builds a client of its own only where the controller's clients build none, and one warning a process says so.
+
 - A host built with `worker-host` has no door that gives its worker objects a key.
   Its registration line, `worker_host::registration_into_store`, keeps none.

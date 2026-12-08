@@ -45,10 +45,7 @@ use std::{
 use async_trait::async_trait;
 use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
-    connection::{
-        engine::EngineConnector,
-        http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
-    },
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
     identity::{
         basic::RuntimeType,
@@ -76,6 +73,7 @@ use wfaas::{
 };
 
 use super::{
+    super::worker_objects::{http_clients, REQUEST_TIMEOUT_SECS},
     flags::{ClientTls, StartTiming},
     host::Owed,
 };
@@ -87,8 +85,6 @@ use crate::{
     },
 };
 
-/// The timeout of a request a registration sends its worker, in seconds.
-const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// What a job's wait adds to its run's own bound.
 const MARGIN: Duration = Duration::from_secs(30);
 /// How long the state of an ended run is kept where its job's wait ended
@@ -324,21 +320,21 @@ fn probed(mut spec: WorkerSpec) -> WorkerSpec {
 /// upstreams. A registration whose probe was answered over HTTP/2 keeps
 /// the prior-knowledge client, and its own reads of that worker go over
 /// it. The object that stands for the worker's row is dialed over
-/// HTTP/1.1.
+/// HTTP/1.1. Their settings are the replica's ([`http_clients`]).
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
-    WorkerHttpClientCache::new(WorkerHttpClientSettings {
-        client_identity: dial.identity().map(<[u8]>::to_vec),
-        ca_certificates: dial.ca_certificates().to_vec(),
-        upstream_http2: false,
-        request_timeout_secs: REQUEST_TIMEOUT_SECS,
-        pool_idle_timeout_secs: 0,
-    })
+    http_clients(
+        dial.identity().map(<[u8]>::to_vec),
+        dial.ca_certificates().to_vec(),
+    )
 }
 
 /// The host of a controller's job queue: what runs a discovery pass's jobs.
 pub(crate) struct Jobs {
     registry: Arc<WorkerRegistry<Members>>,
-    clients: WorkerHttpClientCache,
+    /// The clients the holder builds a found row's object with, where it
+    /// was handed them: a registration's probe and the row's standing
+    /// object then hold one client.
+    clients: Arc<WorkerHttpClientCache>,
     settings: RegistrationSettings,
     registration: WorkflowEngine<Registration>,
     removal: WorkflowEngine<Removal>,
@@ -408,9 +404,18 @@ impl Jobs {
         let removal = WorkflowEngine::new();
         removal.register_workflow(leave)?;
         removal.start_cleanup_task(Some(kept), Some(ENDED_RUN_SWEEP));
+        // The clients the holder builds a found row's object with: its
+        // found ones where the start gave an identity or a CA, else its
+        // own. A holder that was handed none leaves the jobs a cache of
+        // `dial`'s.
+        let held = if dial.is_empty() {
+            objects.http_clients()
+        } else {
+            objects.found_http_clients()
+        };
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: clients(dial),
+            clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
             settings,
             registration,
             removal,
