@@ -4,7 +4,7 @@
 //! Compiled only when the `gateway-api` Cargo feature is enabled and inactive
 //! unless `--gateway-api` (`enabled = true`) is set.
 
-use std::fmt;
+use std::{collections::HashSet, fmt, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
@@ -23,8 +23,117 @@ pub const DEFAULT_GATEWAY_CONTROLLER_NAME: &str = "smg.ai/gateway-controller";
 /// `--gateway-lease-name` is omitted.
 pub const DEFAULT_LEASE_NAME_PREFIX: &str = "smg-gateway-";
 
+/// Maximum number of `Gateway.status.addresses` entries permitted by the
+/// Gateway API v1 CRD schema (`maxItems: 16`).
+pub const MAX_GATEWAY_STATUS_ADDRESSES: usize = 16;
+
 const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_SUBDOMAIN_LEN: usize = 253;
+
+/// Gateway API v1 address type reported in `Gateway.status.addresses`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GatewayAddressType {
+    IpAddress,
+    Hostname,
+}
+
+impl GatewayAddressType {
+    /// Returns the Gateway API v1 wire value (`"IPAddress"` or `"Hostname"`).
+    pub const fn as_gateway_api_str(self) -> &'static str {
+        match self {
+            Self::IpAddress => "IPAddress",
+            Self::Hostname => "Hostname",
+        }
+    }
+}
+
+/// Validated address published in `Gateway.status.addresses`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GatewayAddress {
+    pub kind: GatewayAddressType,
+    pub value: String,
+}
+
+impl GatewayAddress {
+    /// Parse a Gateway status address from an IPv4/IPv6 literal, a lowercase
+    /// RFC 1123 DNS hostname, or an explicit `IPAddress:<ip>` /
+    /// `Hostname:<host>` value.
+    pub fn parse(raw: &str) -> ConfigResult<Self> {
+        if raw.is_empty() {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.gateway_addresses",
+                raw,
+                "must be a non-empty IP address or DNS hostname",
+            ));
+        }
+
+        if let Some(ip_str) = raw.strip_prefix("IPAddress:") {
+            let ip: IpAddr = ip_str.parse().map_err(|_| {
+                ConfigError::invalid_value(
+                    "gateway_api.gateway_addresses",
+                    raw,
+                    "IPAddress value must be a valid IPv4 or IPv6 address",
+                )
+            })?;
+            return Ok(Self {
+                kind: GatewayAddressType::IpAddress,
+                value: ip.to_string(),
+            });
+        }
+
+        if let Some(host) = raw.strip_prefix("Hostname:") {
+            if !is_valid_dns_hostname(host) {
+                return Err(ConfigError::invalid_value(
+                    "gateway_api.gateway_addresses",
+                    raw,
+                    format!(
+                        "Hostname value must be a lowercase RFC 1123 DNS hostname (1..={MAX_DNS_SUBDOMAIN_LEN} chars, labels 1..={MAX_DNS_LABEL_LEN} chars, non-IP)"
+                    ),
+                ));
+            }
+            return Ok(Self {
+                kind: GatewayAddressType::Hostname,
+                value: host.to_string(),
+            });
+        }
+
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            return Ok(Self {
+                kind: GatewayAddressType::IpAddress,
+                value: ip.to_string(),
+            });
+        }
+
+        if raw.contains(':') {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.gateway_addresses",
+                raw,
+                "must be an IPv4/IPv6 address, a lowercase RFC 1123 hostname, or prefixed with `IPAddress:` / `Hostname:` (without a port or scheme)",
+            ));
+        }
+
+        if !is_valid_dns_hostname(raw) {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.gateway_addresses",
+                raw,
+                format!(
+                    "must be a valid IPv4/IPv6 address or lowercase RFC 1123 DNS hostname (1..={MAX_DNS_SUBDOMAIN_LEN} chars, labels 1..={MAX_DNS_LABEL_LEN} chars)"
+                ),
+            ));
+        }
+
+        Ok(Self {
+            kind: GatewayAddressType::Hostname,
+            value: raw.to_string(),
+        })
+    }
+}
+
+impl fmt::Display for GatewayAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.kind.as_gateway_api_str(), self.value)
+    }
+}
 
 /// Validated `<namespace>/<name>` reference to the target Kubernetes `Gateway`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,6 +244,14 @@ pub struct GatewayApiArgs {
         help_heading = "Gateway API"
     )]
     pub gateway_lease_name: Option<String>,
+
+    /// External IP or DNS hostname to publish in `Gateway.status.addresses` (repeatable; optional `IPAddress:` or `Hostname:` prefix)
+    #[arg(
+        long = "gateway-address",
+        value_name = "ADDRESS",
+        help_heading = "Gateway API"
+    )]
+    pub gateway_addresses: Vec<String>,
 }
 
 impl GatewayApiArgs {
@@ -148,6 +265,7 @@ impl GatewayApiArgs {
             watch_secrets: self.gateway_watch_secrets,
             watch_backend_tls: self.gateway_watch_backend_tls,
             lease_name: self.gateway_lease_name.clone(),
+            gateway_addresses: self.gateway_addresses.clone(),
         }
     }
 }
@@ -165,6 +283,8 @@ pub struct GatewayApiConfig {
     pub watch_backend_tls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_addresses: Vec<String>,
 }
 
 impl Default for GatewayApiConfig {
@@ -177,6 +297,7 @@ impl Default for GatewayApiConfig {
             watch_secrets: false,
             watch_backend_tls: false,
             lease_name: None,
+            gateway_addresses: Vec::new(),
         }
     }
 }
@@ -188,6 +309,28 @@ impl GatewayApiConfig {
             .as_deref()
             .map(GatewayRef::parse)
             .transpose()
+    }
+
+    /// Parse, validate, and deduplicate `gateway_addresses` in declaration order.
+    pub fn parsed_gateway_addresses(&self) -> ConfigResult<Vec<GatewayAddress>> {
+        let mut seen = HashSet::with_capacity(self.gateway_addresses.len());
+        let mut out = Vec::with_capacity(self.gateway_addresses.len());
+        for raw in &self.gateway_addresses {
+            let parsed = GatewayAddress::parse(raw)?;
+            if seen.insert(parsed.clone()) {
+                out.push(parsed);
+            }
+        }
+        if out.len() > MAX_GATEWAY_STATUS_ADDRESSES {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.gateway_addresses",
+                out.len().to_string(),
+                format!(
+                    "at most {MAX_GATEWAY_STATUS_ADDRESSES} distinct Gateway status addresses are allowed"
+                ),
+            ));
+        }
+        Ok(out)
     }
 
     /// Resolve the `Lease` name used for leader-elected `.status` writes.
@@ -261,6 +404,8 @@ impl GatewayApiConfig {
         if let Some(lease_name) = &self.lease_name {
             validate_lease_name(lease_name)?;
         }
+
+        let _ = self.parsed_gateway_addresses()?;
 
         let Some(admin_port) = admin_port else {
             return Err(ConfigError::IncompatibleConfig {
@@ -416,6 +561,20 @@ fn is_rfc1123_subdomain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_DNS_SUBDOMAIN_LEN
         && value.split('.').all(is_rfc1123_segment)
+}
+
+/// Validates a lowercase RFC 1123 DNS hostname suitable for a Gateway API
+/// `Hostname` address (1..=253 chars total, each dot-separated label 1..=63
+/// chars, non-IP, and non-numeric final label).
+fn is_valid_dns_hostname(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DNS_SUBDOMAIN_LEN
+        && value.parse::<IpAddr>().is_err()
+        && value.split('.').all(is_rfc1123_label)
+        && value
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]

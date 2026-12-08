@@ -12,19 +12,21 @@
 # GATEWAY_NAMES (default: the four base Gateways of the v1.5.0 suite), each
 # running in Gateway API mode (--gateway-api) with --admin-port, the Gateway's
 # Secrets watched, and BackendTLSPolicy watched when SUPPORTED_FEATURES names
-# it. Only the first release creates the GatewayClass. Each controller writes
-# status for every Gateway of the class (only listener binding follows
-# --gateway-name), so the chart's gatewayName scoping is left unset. Each
-# runtime watches only its Gateway's namespace, so routes attached from other
+# it. Only the first release creates the GatewayClass. Each controller scopes
+# both listener binding and status writes to its target Gateway (--gateway-name),
+# matching the chart's router.gatewayApi.gatewayName RBAC scope. Each runtime
+# watches only its Gateway's namespace, so routes attached from other
 # namespaces are not served.
 #
-# Known gap: the suite's traffic tests need each Gateway to publish a
-# status.addresses entry the runner can reach. The runtime (#9978) does not
-# publish one yet, and nothing here exposes the Gateway ports outside kind
-# (that would take e.g. cloud-provider-kind and a LoadBalancer Service per
-# Gateway). Until both land, each traffic test waits 180s for an address and
-# CONFORMANCE_TIMEOUT can expire before the suite writes its report; setup and
-# GatewayClass/Gateway status checks still run.
+# Traffic tests require each Gateway to publish a reachable status.addresses
+# entry. Pass GATEWAY_ADDRESSES as space-separated `<gateway-name>=<address>`
+# tokens (repeatable per Gateway, e.g.
+# `same-namespace=172.18.0.10 all-namespaces=172.18.0.11`) to emit per-Gateway
+# `--gateway-address` flags when running against an environment that routes
+# external traffic to each Gateway's listener ports (e.g. cloud-provider-kind
+# or a LoadBalancer Service per Gateway). When GATEWAY_ADDRESSES is unset,
+# setup and GatewayClass/Gateway status checks still run, while traffic tests
+# wait for an address unless one is provisioned externally.
 #
 # Creates an ephemeral kind cluster (unless SKIP_CLUSTER_CREATE=1), installs
 # pinned upstream Gateway API and Gateway API Inference Extension (GAIE)
@@ -46,6 +48,7 @@ GAIE_VERSION="${GAIE_VERSION:-v1.5.0}"
 GATEWAY_CLASS_NAME="${GATEWAY_CLASS_NAME:-smg}"
 GATEWAY_NAMESPACE="${GATEWAY_NAMESPACE:-gateway-conformance-infra}"
 GATEWAY_NAMES="${GATEWAY_NAMES:-same-namespace same-namespace-with-https-listener all-namespaces backend-namespaces}"
+GATEWAY_ADDRESSES="${GATEWAY_ADDRESSES:-}"
 SMG_ADMIN_PORT="${SMG_ADMIN_PORT:-30001}"
 CONFORMANCE_PROFILES="${CONFORMANCE_PROFILES:-GATEWAY-HTTP}"
 # Use `-` (not `:-`) so callers can explicitly pass SUPPORTED_FEATURES="" for
@@ -106,6 +109,35 @@ if [ "${SKIP_IMAGE_BUILD}" != "1" ]; then
 fi
 if [ "${SKIP_DEPLOY}" != "1" ]; then
   require_cmd helm
+  read -r -a GATEWAY_NAME_LIST <<< "${GATEWAY_NAMES}"
+  if [ "${#GATEWAY_NAME_LIST[@]}" -eq 0 ]; then
+    echo "error: GATEWAY_NAMES is empty" >&2
+    exit 1
+  fi
+  read -r -a GATEWAY_ADDRESS_TOKENS <<< "${GATEWAY_ADDRESSES}"
+  for token in ${GATEWAY_ADDRESS_TOKENS[@]+"${GATEWAY_ADDRESS_TOKENS[@]}"}; do
+    if [[ "${token}" != *=* ]]; then
+      echo "error: invalid GATEWAY_ADDRESSES entry '${token}' (expected '<gateway-name>=<address>')" >&2
+      exit 1
+    fi
+    addr_gw="${token%%=*}"
+    addr_val="${token#*=}"
+    if [ -z "${addr_gw}" ] || [ -z "${addr_val}" ]; then
+      echo "error: invalid GATEWAY_ADDRESSES entry '${token}' (expected non-empty '<gateway-name>=<address>')" >&2
+      exit 1
+    fi
+    found_gw=0
+    for known_gw in "${GATEWAY_NAME_LIST[@]}"; do
+      if [ "${known_gw}" = "${addr_gw}" ]; then
+        found_gw=1
+        break
+      fi
+    done
+    if [ "${found_gw}" -ne 1 ]; then
+      echo "error: GATEWAY_ADDRESSES entry '${token}' references unknown Gateway '${addr_gw}' (not in GATEWAY_NAMES)" >&2
+      exit 1
+    fi
+  done
 fi
 
 if [ "${SKIP_CLUSTER_CREATE}" != "1" ]; then
@@ -174,9 +206,15 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
 
   CREATE_GATEWAY_CLASS=true
   GATEWAY_INDEX=0
-  for GATEWAY_NAME in ${GATEWAY_NAMES}; do
+  for GATEWAY_NAME in "${GATEWAY_NAME_LIST[@]}"; do
     RELEASE="${SMG_RELEASE_NAME}-gw${GATEWAY_INDEX}"
     GATEWAY_LEASE_NAME="${RELEASE}-lease"
+    ADDRESS_ARGS=()
+    for token in ${GATEWAY_ADDRESS_TOKENS[@]+"${GATEWAY_ADDRESS_TOKENS[@]}"}; do
+      if [ "${token%%=*}" = "${GATEWAY_NAME}" ]; then
+        ADDRESS_ARGS+=("--gateway-address" "${token#*=}")
+      fi
+    done
     # The chart renders router.extraArgs verbatim after its own arguments.
     VALUES_FILE="${WORKDIR}/${RELEASE}-values.yaml"
     {
@@ -186,7 +224,8 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
         "--gateway-name" "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}" \
         "--gateway-class-name" "${GATEWAY_CLASS_NAME}" \
         "--gateway-lease-name" "${GATEWAY_LEASE_NAME}" \
-        "${WATCH_ARGS[@]}"; do
+        "${WATCH_ARGS[@]}" \
+        ${ADDRESS_ARGS[@]+"${ADDRESS_ARGS[@]}"}; do
         printf '    - "%s"\n' "${arg}"
       done
     } > "${VALUES_FILE}"
@@ -208,6 +247,7 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
       --set "router.gatewayApi.enabled=true" \
       --set "router.gatewayApi.gatewayClassName=${GATEWAY_CLASS_NAME}" \
       --set "router.gatewayApi.createGatewayClass=${CREATE_GATEWAY_CLASS}" \
+      --set "router.gatewayApi.gatewayName=${GATEWAY_NAME}" \
       --set "router.gatewayApi.gatewayNamespace=${GATEWAY_NAMESPACE}" \
       --set "router.gatewayApi.leaseName=${GATEWAY_LEASE_NAME}" \
       --set "router.gatewayApi.allowAllSecrets=true" \
