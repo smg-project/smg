@@ -485,7 +485,10 @@ pub(crate) struct Hold {
     /// `count-only` it counts what it would hold.
     pub(crate) enforce: bool,
     /// The part of a load limit's room this host may use (`share`): the whole
-    /// of it for a host that reads no share.
+    /// of it for a host that reads no share. Under `share: auto` the
+    /// document writes no number, and the word here is zero
+    /// ([`Self::FOLLOWS`]): the part in force is the load limits' own
+    /// ([`LoadLimits::own_bound`]).
     pub(crate) share: f64,
     /// The longest a ticket waits, in milliseconds (a queue's `timeout_ms`):
     /// the word of every band that no entry names.
@@ -501,8 +504,26 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    /// The `share` of a hold whose part follows the count of hosts that
+    /// decide alone (`share: auto`): no number of its own, and the part
+    /// of its load limits until a host states a count. A document's
+    /// number is above zero, so no written share reads as this word.
+    ///
+    /// Such a hold keeps a booking from its start, as a hold under a
+    /// share below 1 does ([`Self::keeps`]): the count may move at any
+    /// time, and the host's own side is read off the booked parts. At a
+    /// count of one its judgment answers as the whole share's does.
+    pub(crate) const FOLLOWS: f64 = 0.0;
+
+    /// Whether the hold's part follows the count of hosts
+    /// ([`Self::FOLLOWS`]).
+    pub(crate) fn follows(&self) -> bool {
+        self.share == Self::FOLLOWS
+    }
+
     /// Whether a part that passes stays booked until its send: under
-    /// `enforce`, and under `count-only` at a `share` under 1. Such an
+    /// `enforce`, and under `count-only` at a `share` under 1, or at one
+    /// that follows the count of hosts ([`Self::FOLLOWS`]). Such an
     /// admission's document hears the words of its leases that end a
     /// booking, and a send of the document reads its pick's word of one.
     /// Under `count-only` at the whole share a part is judged with
@@ -511,7 +532,9 @@ impl Hold {
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }
+}
 
+impl LoadLimits {
     /// What this host's own parts may add to a load limit under a `share`
     /// below 1, beside what its workers hold: the one statement of the
     /// share's bound. `room` is the ceiling less what the workers hold,
@@ -522,17 +545,21 @@ impl Hold {
     /// stand on the right, so with none of them the bound is the share of
     /// the room.
     ///
+    /// The share is the part in force, read once for the bound: the
+    /// hold's own number, or where the hold follows the count of hosts
+    /// the part that the engine's upkeep stated last
+    /// ([`super::Admitted::turn`]). At a part of one the bound is the
+    /// room.
+    ///
     /// A booking holds the host's parts beside the one judged to it
     /// ([`LoadLimits::book`]). The look for a request to put out lacks by
     /// it too.
     #[inline(always)]
     pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
-        let share = self.share;
+        let share = f64::from_bits(self.share.load(Relaxed));
         share * room - (1.0 - share) * sent
     }
-}
 
-impl LoadLimits {
     /// What the admission's document says of the requests it holds.
     pub(crate) const fn hold(&self) -> &Hold {
         &self.hold
@@ -977,7 +1004,7 @@ impl LoadLimits {
                 let with = if among { others } else { others + asked };
                 if shared {
                     // Two tests. The host's parts beside the one judged
-                    // stand inside its share ([`Hold::own_bound`]), and
+                    // stand inside its share ([`Self::own_bound`]), and
                     // the room holds the part beside them. So a part
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
@@ -985,7 +1012,7 @@ impl LoadLimits {
                     // what the workers hold.
                     let mine = if among { others - asked } else { others };
                     let room = ceiling - held;
-                    mine <= self.hold.own_bound(room, sent) && with <= room
+                    mine <= self.own_bound(room, sent) && with <= room
                 } else {
                     // The whole share: the first test follows from the
                     // second, which stands here as it stood. No part is

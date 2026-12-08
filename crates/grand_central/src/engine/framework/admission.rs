@@ -966,6 +966,13 @@ pub(crate) struct LoadLimits {
     left: LeftSums,
     /// What the admission's document says of the requests it holds.
     hold: Hold,
+    /// The part of each load limit's room this host may use, in force, as
+    /// its bits: the hold's own `share` where the document writes a
+    /// number. Where the hold follows the count of hosts
+    /// ([`Hold::FOLLOWS`]) it is 1 over the count that the engine stated
+    /// last ([`Admitted::turn`]), and zero until it states one. A
+    /// judgment under a share reads it ([`Self::own_bound`]).
+    share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
     /// The number of these load limits, which no other load limits of the
@@ -1028,6 +1035,10 @@ impl LoadLimits {
                 .map_or(0, |count| count.floor()),
             left: LeftSums::default(),
             hold,
+            // A hold that follows the count of hosts starts at zero, the
+            // word its document's hold bears: its maker states the part in
+            // force behind the making ([`Admitted::load_limits`]).
+            share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
@@ -1594,6 +1605,11 @@ struct Admission {
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     hold: Hold,
+    /// The part in force of a hold that follows the count of hosts, as
+    /// its bits ([`Admitted::turn`]): what the load limits made later
+    /// start at. Zero until a count is stated, and unread under a hold
+    /// that states a number.
+    part: AtomicU64,
     counts: ArcSwap<Counts>,
 }
 
@@ -1683,6 +1699,15 @@ pub(crate) struct Admitted {
     /// ([`Self::hear_no_report`]). The load limits made behind the word
     /// bear it from their making ([`Self::load_limits`]).
     hears_no_report: AtomicBool,
+    /// Whether an admission's part follows the count of hosts that decide
+    /// alone (`share: auto`): a limit of it ([`Limit::follows`]), or its
+    /// hold ([`Hold::follows`]). Said once, where the admission is turned
+    /// on.
+    follows: bool,
+    /// The count of hosts that the amounts of those admissions stand at
+    /// ([`Self::turn`]): zero from the build on, while no count was
+    /// stated.
+    hosts: AtomicU32,
 }
 
 impl Admitted {
@@ -1706,6 +1731,8 @@ impl Admitted {
             listed_born: AtomicU64::new(0),
             keeps: false,
             hears_no_report: AtomicBool::new(false),
+            follows: false,
+            hosts: AtomicU32::new(0),
         }
     }
 
@@ -1772,6 +1799,7 @@ impl Admitted {
         }
         let trues = limits.iter().any(Limit::counts_tokens);
         self.trues |= trues;
+        self.follows |= limits.iter().any(Limit::follows);
         self.limited.push(Limited {
             name: name.into(),
             enforces: limits.iter().any(Limit::enforces),
@@ -2000,11 +2028,13 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.keeps |= hold.keeps();
+        self.follows |= hold.follows();
         self.admissions.push(Admission {
             name: name.into(),
             bands,
             rules: rules.into(),
             hold,
+            part: AtomicU64::new(Hold::FOLLOWS.to_bits()),
             counts: ArcSwap::default(),
         });
     }
@@ -2130,6 +2160,12 @@ impl Admitted {
         if self.hears_no_report.load(Relaxed) {
             load_limits.hear_no_report();
         }
+        // Under a hold that follows the count of hosts they start at the
+        // part in force: a turn holds the lock held here, so none is
+        // missed between the read and the entry below.
+        if of.hold.follows() {
+            load_limits.share.store(of.part.load(Relaxed), Relaxed);
+        }
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -2233,6 +2269,73 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
+    }
+
+    /// Whether an admission's part follows the count of hosts that decide
+    /// alone (`share: auto`) and its amounts stand at no count yet: each
+    /// reads a share of 0 until the engine's first turn ([`Self::turn`]).
+    /// `false` from that turn on, and for a document none of whose
+    /// admissions follows.
+    pub(crate) fn awaits_hosts(&self) -> bool {
+        self.follows && self.hosts.load(Relaxed) == 0
+    }
+
+    /// States the amounts of the admissions that follow the count of
+    /// hosts anew, for `hosts` hosts that decide alone, this one among
+    /// them: each such admission's part is 1 over that count. A count the
+    /// amounts stand at already changes nothing, and neither does a
+    /// document none of whose admissions follows. Zero says that no count
+    /// is stated, and changes nothing either: until a first count the
+    /// part is zero, as the admission was built. A rate limit then keeps
+    /// each request out for one second ([`Limit::following`]), and a
+    /// load limit passes one request where its room holds it and the
+    /// host's own side is empty, as at any part.
+    ///
+    /// A rate limit's budget turns as a pushed document's does: its
+    /// counters are settled at `now` by the amounts that stood, and keep
+    /// what was spent ([`Limit::turn`]). A hold's load limits read the new
+    /// part from their next judgment on, those of every model made so
+    /// far and those made later ([`Self::load_limits`]). Nothing placed is
+    /// taken back: a host that stands over a smaller part places nothing
+    /// more until its own side has fallen.
+    ///
+    /// The engine calls it where it puts a document in force, ahead of
+    /// the document's first request, and at its upkeep. No request does.
+    /// The restates' lock is held for the call, so one turn runs at a
+    /// time.
+    pub(crate) fn turn(&self, hosts: u32, clock: &DecisionClock, now: Instant) {
+        if !self.follows {
+            return;
+        }
+        let kept = self.kept.lock();
+        if hosts == 0 || self.hosts.load(Relaxed) == hosts {
+            return;
+        }
+        let part = 1.0 / f64::from(hosts);
+        let now_micros = clock.micros(now);
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.turn(part, now_micros);
+            }
+        }
+        for (at, of) in self.admissions.iter().enumerate() {
+            if !of.hold.follows() {
+                continue;
+            }
+            of.part.store(part.to_bits(), Relaxed);
+            let made = kept.known.iter().filter(|known| known.admission == at);
+            for known in made {
+                known.load_limits.share.store(part.to_bits(), Relaxed);
+            }
+        }
+        self.hosts.store(hosts, Relaxed);
+    }
+
+    /// The count of hosts that the amounts of the admissions that follow
+    /// one stand at ([`Self::turn`]): zero until a turn.
+    #[cfg(test)]
+    pub(crate) fn hosts(&self) -> u32 {
+        self.hosts.load(Relaxed)
     }
 
     /// Settles the counters of every limit at `now`, each by its limit's

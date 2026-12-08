@@ -113,6 +113,12 @@ impl Lack {
     /// holds. A request that asks more than the amount its limit states
     /// is never taken, whatever the bucket holds.
     ///
+    /// A bucket that is no number holds nothing and is never full: the
+    /// budget of a limit whose share follows a count that no host stated
+    /// yet. Every compare with it says no, so no request fits it and none
+    /// has room, and what it lacks is no number either: that reads as
+    /// one second, the least a wait says. A count ends it, and no refill.
+    ///
     /// Inline for the same reason as [`Self::room`].
     #[inline(always)]
     pub(crate) fn wait(self) -> Wait {
@@ -128,8 +134,14 @@ impl Lack {
             return Wait::None;
         }
         let secs = (missing * MINUTE_SECS / self.budget).ceil();
-        // The cast keeps a whole number inside the two ends the clamp names.
-        Wait::Secs(secs.clamp(1.0, MOST_SECS) as u16)
+        // No number reads as the lower end: `max` answers its other side.
+        #[expect(
+            clippy::manual_clamp,
+            reason = "a `clamp` answers no number for no number, and a wait is one second at least"
+        )]
+        let secs = secs.max(1.0).min(MOST_SECS);
+        // The cast keeps a whole number inside the two ends named above.
+        Wait::Secs(secs as u16)
     }
 }
 

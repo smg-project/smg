@@ -75,6 +75,7 @@ Over any other it refuses the field as not in this build.
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, the spec's section `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, the spec's section `tenants`. |
+| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` in an admission. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `routing_key`, and `sessions` rules of two keys on the bindings one request can be taken by, in a spec that matches on a fact of the request. |
@@ -84,12 +85,13 @@ Over any other it refuses the field as not in this build.
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
-The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and the two `stating` calls, and `holding_requests` where its priority scheduler is off.
-The standalone service says the two `stating` calls, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids`, `stating_tenants` and `stating_priorities`, and `holding_requests` where its priority scheduler is off.
+The standalone service says `stating_tenants`, `stating_priorities`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
-The two `stating` calls are said of every request the host places, under any plan.
+`stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.
+Neither the SMG gateway nor the standalone service says `stating_hosts` in this build.
 
 `asking_by_placing_calls` is a sum.
 It says each word the placing calls keep with nothing more asked of their host.

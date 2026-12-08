@@ -1,0 +1,295 @@
+//! The cases of a limit whose host's share follows the count of hosts that
+//! decide alone (`share: auto`). Until a first count its share reads as 0:
+//! it keeps each request out for one second, and takes nothing. A turn
+//! states its budget as a limit built at that share holds it, and settles
+//! its counters first by the amounts that stood. A counter keeps what was
+//! spent, so a count that moves refuses no request for good. A limit
+//! under a share that its document writes as a number never turns.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use super::{at_default::hint, *};
+
+/// A limit by admission in `enforce` of `tokens` tokens a minute under
+/// `seconds` of burst, as a document builds it at `share`.
+fn numbered(tokens: u32, seconds: u32, share: f64) -> Limit {
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), share);
+    limit.bursting(seconds).enforcing(true)
+}
+
+/// [`numbered`] following the count of hosts, which no host stated yet.
+fn awaiting(tokens: u32, seconds: u32) -> Limit {
+    numbered(tokens, seconds, 1.0).following()
+}
+
+/// [`awaiting`], told a count of one host: the whole share.
+fn following(tokens: u32, seconds: u32) -> Limit {
+    let limit = awaiting(tokens, seconds);
+    limit.turn(1.0, 0);
+    limit
+}
+
+/// The retry hint of the limit's refusal of one request of `tokens` tokens
+/// of `tenant` at `now`, and `None` where the request is charged.
+fn hint_of(limit: &Limit, tenant: u64, tokens: u32, now: u64) -> Option<u16> {
+    let limits = std::slice::from_ref(limit);
+    let refused = judge(limits, limit.enforces(), tenant, tokens, now, |_| ());
+    refused.map(|no_room| no_room.retry_after_secs)
+}
+
+/// What the one counter of a limit by admission has spent of its tokens,
+/// to the whole token: a refill's product may end a bit off.
+fn spent(limit: &Limit) -> f64 {
+    limit.spent(NOBODY).expect("a counter").round()
+}
+
+/// The numbers of a budget's amounts, as their bits.
+fn bits(budget: &Budget) -> Vec<[u64; 4]> {
+    let words = |amount: &Amount| {
+        [
+            amount.whole.to_bits(),
+            amount.bucket.to_bits(),
+            amount.a_micro.to_bits(),
+            amount.stated.to_bits(),
+        ]
+    };
+    budget.0.iter().map(words).collect()
+}
+
+/// Until a first count the share reads as 0. The limit has room for no
+/// request, of no token either, and keeps each out for one second. It
+/// takes nothing, and passes nothing from a full counter. A request that
+/// asks more than the amount as the limit states it is told that no retry
+/// helps, as under any budget. Each is counted as refused. A limit that
+/// counts alone says that it would refuse, under the first amount that it
+/// states, and a refusal names that amount too. The first count opens the
+/// limit with its counter full.
+#[test]
+fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
+    let limit = awaiting(6_000, 60);
+    for tokens in [0, 1, 100, 6_000] {
+        assert_eq!(hint(&limit, tokens, MINUTE), Some(1), "{tokens}");
+    }
+    assert_eq!(hint(&limit, 6_001, MINUTE), Some(0), "over the amount");
+    assert_eq!(limit.spent(NOBODY), Some(0.0), "nothing taken");
+    assert_eq!(limit.counted("refused"), 5);
+    assert_eq!(limit.counted("passed"), 0);
+    // An hour on nothing has filled: a count ends the wait, and no refill.
+    assert_eq!(hint(&limit, 1, 61 * MINUTE), Some(1));
+
+    let counting = Limit::new(RateLimitBy::Admission, Some(60), Some(6_000), 1.0);
+    let counting = counting.following();
+    let mut named = None;
+    let answer = counting.charge(NOBODY, 10, MINUTE, |amount| named = Some(amount));
+    assert_eq!(answer, Answer::WouldRefuse);
+    assert_eq!(named, Some(LimitAmount::Requests), "the first it states");
+    assert_eq!(counting.counted("would-refuse"), 1);
+
+    // A refusal names the first amount that its limit states, in the
+    // order a refusal names them: the requests ahead of the tokens, and
+    // the tokens where the limit states no requests.
+    let refusal = |limit: &Limit| {
+        let limits = std::slice::from_ref(limit);
+        judge(limits, limit.enforces(), NOBODY, 10, MINUTE, |_| ())
+    };
+    let one_second = |amount| {
+        Some(NoRoom {
+            retry_after_secs: 1,
+            amount: Some(amount),
+        })
+    };
+    let both = Limit::new(RateLimitBy::Admission, Some(60), Some(6_000), 1.0);
+    let both = both.enforcing(true).following();
+    assert_eq!(refusal(&both), one_second(LimitAmount::Requests));
+    assert_eq!(refusal(&limit), one_second(LimitAmount::Tokens));
+    // A limit that states a kind alone names that kind.
+    let kind = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+    let kind = kind.with_kinds([None, Some(100), None], 1.0);
+    let kind = kind.enforcing(true).following();
+    assert_eq!(refusal(&kind), one_second(LimitAmount::UncachedTokens));
+
+    limit.turn(0.5, 62 * MINUTE);
+    assert_eq!(hint(&limit, 3_000, 62 * MINUTE), None, "a full counter");
+    assert_eq!(hint(&limit, 1, 62 * MINUTE), Some(1));
+}
+
+/// A turn states the budget that a limit built at that share holds, to the
+/// bit: each amount, each bucket under the limit's seconds of burst, and a
+/// kind's budget too.
+#[test]
+fn a_turn_states_the_budget_of_a_limit_built_at_that_share() {
+    let built = |share: f64| {
+        let limit = Limit::new(RateLimitBy::Tenant, Some(90), Some(60_000), share);
+        limit
+            .with_kinds([Some(700), None, Some(11)], share)
+            .bursting(7)
+    };
+    let limit = built(1.0).following();
+    assert!(limit.follows());
+    for hosts in [2_u32, 3, 7, 1, 64, 5, 1] {
+        let share = 1.0 / f64::from(hosts);
+        limit.turn(share, 0);
+        assert_eq!(
+            bits(&limit.budget::<EVERY>()),
+            bits(&built(share).budget),
+            "{hosts} hosts"
+        );
+    }
+    // A counter of two amounts reads the first two as turned.
+    limit.turn(0.25, 0);
+    let (plain, every) = (limit.budget::<PLAIN>(), limit.budget::<EVERY>());
+    assert_eq!(bits(&plain)[..PLAIN], bits(&every)[..PLAIN]);
+}
+
+/// A limit under a share that its document writes as a number never
+/// follows: a turn leaves its budget as it was built.
+#[test]
+fn a_limit_under_a_written_share_never_turns() {
+    let limit = numbered(60_000, 60, 0.5);
+    assert!(!limit.follows());
+    let built = bits(&limit.budget);
+    limit.turn(0.125, MINUTE);
+    assert_eq!(bits(&limit.budget::<EVERY>()), built);
+    assert_eq!(hint(&limit, 30_000, MINUTE), None, "a half of the amount");
+}
+
+/// A turn settles each counter first, by the amounts that stood: the time
+/// a counter idled ahead of the turn is paid at the old rate, and the time
+/// behind it at the new one. One host of 6,000 tokens a minute fills 100 a
+/// second. With the whole spent, thirty seconds pay 3,000 back at the
+/// turn. Two hosts fill 50 a second each: thirty seconds more pay 1,500.
+#[test]
+fn a_turn_settles_each_counter_by_the_amounts_that_stood() {
+    let limit = following(6_000, 60);
+    assert_eq!(hint(&limit, 6_000, MINUTE), None);
+    assert_eq!(spent(&limit), 6_000.0);
+    limit.turn(0.5, MINUTE + 30 * SECOND);
+    assert_eq!(spent(&limit), 3_000.0, "paid at the old rate");
+    assert_eq!(hint(&limit, 0, 2 * MINUTE), None);
+    assert_eq!(spent(&limit), 1_500.0, "paid at the new rate");
+}
+
+/// A smaller part can leave a counter over its new bucket: it refuses
+/// until the refill has paid, and no longer. A larger part opens room at
+/// once. Here a host spent 3,000 of its 6,000. At four hosts its bucket
+/// holds 1,500, and a request of 100 waits for the 1,600 that stand over
+/// its room, at 25 a second: 64 seconds, and passes a second behind
+/// them. Back at one host the same request passes in that instant.
+#[test]
+fn a_smaller_part_refuses_until_the_refill_has_paid_and_a_larger_one_opens_at_once() {
+    let limit = following(6_000, 60);
+    assert_eq!(hint(&limit, 3_000, MINUTE), None);
+    limit.turn(0.25, MINUTE);
+    assert_eq!(hint(&limit, 100, MINUTE), Some(64));
+    let paid = MINUTE + 65 * SECOND;
+    let other = following(6_000, 60);
+    assert_eq!(hint(&other, 3_000, MINUTE), None);
+    other.turn(0.25, MINUTE);
+    assert_eq!(hint(&other, 100, paid), None, "the refill has paid");
+    limit.turn(1.0, MINUTE);
+    assert_eq!(hint(&limit, 100, MINUTE), None, "a larger part, at once");
+}
+
+/// A count that moves up and down under traffic refuses no request for
+/// good. A request of 2,000 tokens is no larger than the amount that the
+/// limit states, 6,000 a minute, and larger than a host's part from four
+/// hosts on. At each count it either passes or is told a wait above zero,
+/// never the hint that no retry helps, and it passes once that wait is
+/// over. Smaller requests go on between the turns.
+#[test]
+fn a_count_that_moves_under_traffic_refuses_no_request_for_good() {
+    let limit = following(6_000, 20);
+    let mut now = MINUTE;
+    for (round, hosts) in [1_u32, 2, 4, 8, 3, 16, 1, 5, 2, 64, 1]
+        .into_iter()
+        .cycle()
+        .take(44)
+        .enumerate()
+    {
+        limit.turn(1.0 / f64::from(hosts), now);
+        if let Some(wait) = hint(&limit, 2_000, now) {
+            assert_ne!(wait, 0, "round {round}, {hosts} hosts: no retry helps");
+            now += (u64::from(wait) + 1) * SECOND;
+            assert_eq!(
+                hint(&limit, 2_000, now),
+                None,
+                "round {round}, {hosts} hosts: behind its wait"
+            );
+        }
+        // The traffic between two turns: a request of 50 each second.
+        for _ in 0..7 {
+            now += SECOND;
+            let _ = hint(&limit, 50, now);
+        }
+    }
+    // The limit counted each request once: a refusal took nothing.
+    assert_eq!(limit.counted("no-tenant"), 0);
+    assert!(limit.counted("passed") >= 44, "each large request passed");
+}
+
+/// A table by tenant turns as the one counter does: a tenant's counter
+/// keeps what it spent across a turn, and a full one is dropped as the
+/// upkeep's pass drops it.
+#[test]
+fn a_table_by_tenant_keeps_what_each_tenant_spent_across_a_turn() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, Some(6_000), 1.0);
+    let limit = limit.enforcing(true).following();
+    limit.turn(1.0, 0);
+    let (busy, idle) = (tenant(1), tenant(2));
+    assert_eq!(hint_of(&limit, busy, 5_000, MINUTE), None);
+    assert_eq!(hint_of(&limit, idle, 10, MINUTE), None);
+    assert_eq!(limit.held(), 2);
+    // Thirty seconds on, the turn pays each counter 100 a second: the
+    // idle tenant's is full again, and the busy one's holds 2,000.
+    let turned = MINUTE + 30 * SECOND;
+    limit.turn(0.5, turned);
+    assert_eq!(limit.held(), 1, "the full counter is dropped");
+    // At two hosts the bucket holds 3,000: the busy tenant has room for
+    // 900 more, and for no 200 behind them.
+    assert_eq!(hint_of(&limit, busy, 900, turned), None);
+    assert!(hint_of(&limit, busy, 200, turned).is_some());
+}
+
+/// A table by tenant awaits a first count as the one counter does: each
+/// tenant's request is kept out for one second, and a refusal leaves no
+/// counter behind. The first count opens each tenant's part, full.
+#[test]
+fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, Some(6_000), 1.0);
+    let limit = limit.enforcing(true).following();
+    for of in [tenant(1), tenant(2), tenant(1)] {
+        assert_eq!(hint_of(&limit, of, 10, MINUTE), Some(1));
+    }
+    assert_eq!(limit.held(), 0, "a refusal leaves no counter");
+    limit.turn(0.5, MINUTE);
+    assert_eq!(hint_of(&limit, tenant(1), 3_000, MINUTE), None);
+    assert_eq!(hint_of(&limit, tenant(2), 3_000, MINUTE), None);
+    assert_eq!(limit.held(), 2);
+}
+
+/// One judgment reads one budget: while a writer turns the limit between
+/// two counts, every read finds the three numbers of an amount as one
+/// write left them.
+#[test]
+fn a_read_beside_a_turn_reads_one_budget() {
+    // Told a count ahead of the two threads: no read meets the wait.
+    let limit = following(60_000, 6);
+    let (whole, half) = (1.0, 0.5);
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..200_000_u32 {
+                limit.turn(if round % 2 == 0 { half } else { whole }, 0);
+            }
+            stop.store(true, Relaxed);
+        });
+        scope.spawn(|| {
+            let of = |share: f64| bits(&numbered(60_000, 6, share).budget)[1];
+            let (whole, half) = (of(whole), of(half));
+            while !stop.load(Relaxed) {
+                let read = bits(&limit.budget::<PLAIN>())[1];
+                assert!(read == whole || read == half, "{read:?}");
+            }
+        });
+    });
+}

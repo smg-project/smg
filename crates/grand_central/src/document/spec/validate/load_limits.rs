@@ -215,6 +215,12 @@ pub(super) fn admitted_of(
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
+        // A part that follows the count of hosts (`share: auto`), in a host
+        // that reads a share: the engine states the admission's amounts at
+        // the count its host states, and hands out nothing of them until
+        // the first. A limit is built at the whole, which the field reads
+        // under the word: it states the amounts that a count divides.
+        let follows = reads_share && admission.share_is_auto();
         if !admission.rate_limits.is_empty() {
             // A host that counts for every gateway at once reads no share:
             // each budget there is the limit's whole amount.
@@ -226,6 +232,7 @@ pub(super) fn admitted_of(
                 let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
                 let limit = limit.with_kinds(kinds, share).bursting(seconds);
+                let limit = if follows { limit.following() } else { limit };
                 limit.enforcing(enforces)
             };
             admitted.limit(
@@ -238,7 +245,11 @@ pub(super) fn admitted_of(
         // states no scheduler. An admission with no load limit states no
         // scheduler, and builds no hold.
         if let (true, Some(scheduler)) = (load_limited, &admission.scheduler) {
-            let share = if reads_share { admission.share } else { 1.0 };
+            let share = match (reads_share, follows) {
+                (false, _) => 1.0,
+                (true, false) => admission.share,
+                (true, true) => Hold::FOLLOWS,
+            };
             let (bands, hold) = hold_of(scheduler, share);
             admitted.admit(name, bands, rules, hold, places());
         }

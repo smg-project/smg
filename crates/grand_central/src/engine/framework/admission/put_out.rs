@@ -670,7 +670,7 @@ impl LoadLimits {
     /// and the part, less that ceiling, read as the booking's own rule
     /// reads them ([`Self::book`]). A host that keeps to a share lacks by
     /// the booking's two tests, and by the larger: what its other parts
-    /// stand over the share's bound ([`super::Hold::own_bound`]), and what
+    /// stand over the share's bound ([`Self::own_bound`]), and what
     /// the room lacks for the part beside them. A request that large lets
     /// both tests pass behind its end. At the whole share the second is
     /// the larger. A part over a load limit's whole ceiling lacks what
@@ -697,7 +697,7 @@ impl LoadLimits {
                 held + added - rule.reopen * ceiling
             } else {
                 let room = ceiling - held;
-                let over_share = added - self.hold.own_bound(room, sent);
+                let over_share = added - self.own_bound(room, sent);
                 over_share.max(added + asked - room)
             };
         }

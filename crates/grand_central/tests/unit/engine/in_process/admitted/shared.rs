@@ -3,7 +3,7 @@
 //! share across the upkeep's passes, until a report states it or its
 //! request ends.
 
-use std::{sync::Arc, time::Instant};
+use std::{num::NonZeroU32, sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{identity::basic::Worker, worker::WorkerType};
@@ -14,7 +14,7 @@ use super::{
     hosted, load_limits_of, paired, pool, request, side, stock,
 };
 use crate::{
-    document::spec::{AdmissionMode, AppliedSpec, PolicySpec},
+    document::spec::{AdmissionMode, AppliedSpec, PolicySpec, ShareWritten, AUTO_SHARE},
     engine::{
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
         DecisionEngine, PartnerClasses, PlaceRequest, Prompt, Ticket, Turn, Unplaced,
@@ -428,4 +428,197 @@ async fn a_request_over_a_hosts_share_is_placed_on_an_idle_pool() {
         [(250, None), (251, None), (1000, None), (1001, None)],
         "an idle pool takes each request with no wait"
     );
+}
+
+/// The catalog of a host of these cases that states the count of hosts
+/// that decide alone.
+fn stating_hosts() -> StageRegistry {
+    StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests()
+        .stating_hosts()
+}
+
+/// `document` under the generation `number`, with the load limit of
+/// [`queued_and_sent`] under `enforce`, whose admission writes
+/// `share: auto`, as a host that states the count of hosts applies it.
+fn following(mut document: PolicySpec, number: u64) -> AppliedSpec {
+    document.view.max_report_age_ms = Some(15_000);
+    let mut document = admitting(document, number, queued_and_sent());
+    for admission in document.admissions.values_mut() {
+        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
+        scheduler.mode = AdmissionMode::Enforce;
+    }
+    let applied = AppliedSpec::validate_in(&document, &stating_hosts(), &[]);
+    applied.expect("the document validates")
+}
+
+/// The engine of [`following`] over the stock rotation, for the life of
+/// the process.
+fn auto() -> &'static InProcess {
+    Box::leak(Box::new(InProcess::new(following(stock("round_robin"), 1))))
+}
+
+/// `hosts` as a host states it.
+fn count(hosts: u32) -> NonZeroU32 {
+    NonZeroU32::new(hosts).expect("a count above zero")
+}
+
+/// The row of the count of hosts on `engine`'s page.
+fn hosts_row(engine: &InProcess) -> String {
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let row = page.lines().find(|row| row.starts_with("smg_policy_hosts"));
+    row.expect("the row of the count").to_owned()
+}
+
+/// Under `share: auto` the part is zero until the host states a count:
+/// one request passes where the room holds it, and the next is held.
+/// The count is one store, and the upkeep's pass states the amounts
+/// anew, as the first pass does: at four hosts a quarter of a room of 24
+/// and one request more pass. A count that moves turns the part at the
+/// next pass, up and down, and nothing placed is taken back: thirteen
+/// stand at two hosts, none more at eight, and the whole room at one.
+#[test]
+fn a_count_of_hosts_turns_the_part_of_a_load_limit_at_the_upkeeps_pass() {
+    let waiting = auto();
+    let (_list, members) = staffed(waiting);
+    assert_eq!(hosts_row(waiting), "smg_policy_hosts 0");
+    let one = passing(waiting, &members);
+    assert_eq!(one.len(), 1, "a part of zero, and one request more");
+    swept(waiting);
+    assert_eq!(passing(waiting, &members).len(), 0, "no count, no turn");
+    drop(one);
+
+    let engine = auto();
+    let (_list, members) = staffed(engine);
+    engine.set_hosts(count(4));
+    assert_eq!(hosts_row(engine), "smg_policy_hosts 4");
+    swept(engine);
+    let mut flying = passing(engine, &members);
+    assert_eq!(flying.len(), 7, "a quarter of 24, and one more");
+    // The same count again turns nothing.
+    engine.set_hosts(count(4));
+    swept(engine);
+    assert_eq!(passing(engine, &members).len(), 0);
+    for (hosts, more, stand) in [(2, 6, 13), (8, 0, 13), (1, 11, 24), (3, 0, 24)] {
+        engine.set_hosts(count(hosts));
+        assert_eq!(passing(engine, &members).len(), 0, "ahead of the pass");
+        swept(engine);
+        flying.extend(passing(engine, &members));
+        assert_eq!(flying.len(), stand, "{more} more at {hosts} hosts");
+        assert_eq!(load_limits_of(engine), [(stand as f64, 24.0, 2)]);
+        assert_eq!(hosts_row(engine), format!("smg_policy_hosts {hosts}"));
+    }
+    drop(flying);
+}
+
+/// A turn of the count states the amounts anew in place: each load limit
+/// keeps its last report, and the request right behind the turn is judged
+/// on it, not held for the next one. Each worker's report says that three
+/// requests wait: six of 24. At two hosts the part is a half of the
+/// eighteen that the reports leave: nine requests pass, and one more.
+#[test]
+fn a_load_limit_keeps_its_last_report_across_a_turn_of_the_count() {
+    let engine = auto();
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    reported(engine, &list, 3);
+    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)]);
+    engine.set_hosts(count(2));
+    swept(engine);
+    assert_eq!(
+        load_limits_of(engine),
+        [(6.0, 24.0, 2)],
+        "the report stands behind the turn"
+    );
+    let flying = passing(engine, &members);
+    assert_eq!(flying.len(), 10, "a half of the 18 left, and one more");
+    drop(flying);
+}
+
+/// The count is the engine's, and no document's: a document put in force
+/// behind the host's word stands at the count from its first request on,
+/// with no pass of the upkeep between.
+#[test]
+fn a_document_put_in_force_stands_at_the_count_stated_before_it() {
+    let engine = auto();
+    engine.set_hosts(count(4));
+    let next = following(stock("round_robin"), 2);
+    engine.apply(next).expect("a later generation");
+    let (_list, members) = staffed(engine);
+    let flying = passing(engine, &members);
+    assert_eq!(flying.len(), 7, "a quarter of 24, and one more");
+    drop(flying);
+}
+
+/// The engine says whether it reads `auto` as a share of 0 for want of a
+/// count: under a document whose live admission writes the word, until
+/// the upkeep's pass behind the host's first count. The call alone ends
+/// no wait: the amounts stand at no count until that pass, and a host
+/// that turned ready at the call would send its requests into the wait.
+/// A document that writes no `auto` never waits, whatever was or was not
+/// stated: a number, no admission at all, and an `auto` that no binding
+/// names.
+#[test]
+fn an_engine_awaits_a_count_under_auto_alone() {
+    let engine = auto();
+    assert!(engine.awaits_hosts());
+    engine.set_hosts(count(1));
+    assert!(engine.awaits_hosts(), "the amounts stand at no count yet");
+    swept(engine);
+    assert!(!engine.awaits_hosts(), "from the pass behind the count on");
+    engine.set_hosts(count(5));
+    assert!(!engine.awaits_hosts());
+    swept(engine);
+    assert!(!engine.awaits_hosts());
+
+    let aged = || {
+        let mut document = stock("round_robin");
+        document.view.max_report_age_ms = Some(15_000);
+        document
+    };
+    let mut unnamed = admitting(aged(), 1, queued_and_sent());
+    for admission in unnamed.admissions.values_mut() {
+        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+    }
+    unnamed.bindings[0].admission = None;
+    let plain = stock("round_robin");
+    let numbered = at_a_share(aged(), 0.5, queued_and_sent());
+    for document in [&unnamed, &plain, &numbered] {
+        let applied = AppliedSpec::validate_in(document, &stating_hosts(), &[]);
+        let engine = InProcess::new(applied.expect("the document validates"));
+        assert!(!engine.awaits_hosts(), "no count stated");
+        engine.set_hosts(count(3));
+        assert!(!engine.awaits_hosts(), "a count stated");
+    }
+
+    // A document that writes the word, put in force on an engine that was
+    // told no count, waits; one that writes none behind it does not.
+    let engine = InProcess::new(applied_plain(1));
+    assert!(!engine.awaits_hosts());
+    engine
+        .apply(following(stock("round_robin"), 2))
+        .expect("a later generation");
+    assert!(engine.awaits_hosts());
+    engine.apply(applied_plain(3)).expect("a later generation");
+    assert!(!engine.awaits_hosts());
+
+    // On an engine that was told a count, a document that writes the word
+    // stands at it from its start: no pass of the upkeep between.
+    engine.set_hosts(count(2));
+    engine
+        .apply(following(stock("round_robin"), 4))
+        .expect("a later generation");
+    assert!(!engine.awaits_hosts(), "it stands at the count");
+}
+
+/// The stock rotation under the generation `number`, with no admission.
+fn applied_plain(number: u64) -> AppliedSpec {
+    let mut document = stock("round_robin");
+    document.generation = number;
+    let applied = AppliedSpec::validate_in(&document, &stating_hosts(), &[]);
+    applied.expect("the document validates")
 }

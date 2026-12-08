@@ -1181,10 +1181,11 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
-    // The spec's two heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 7, "{page}");
+    // The limit's two, then the count of hosts and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
+    // The count's head of two lines and its row, then the spec's two
+    // heads of two lines, its gauge's row and its two counts.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 3 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries

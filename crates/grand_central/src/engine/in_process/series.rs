@@ -5,7 +5,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::InProcess;
-use crate::engine::{framework::render_spec, Engine};
+use crate::engine::{
+    framework::{render_hosts, render_spec},
+    Engine,
+};
 
 /// The documents an engine was handed, by what became of each: the two
 /// counts of `smg_policy_spec_apply_total`. The engine's own, for its
@@ -223,6 +226,15 @@ impl InProcess {
     ///   the sheds of its own engine, where that engine decides the
     ///   request, and the refusal of a ticket of its own.
     ///
+    /// The hosts' one, under every document, behind the sheds:
+    ///
+    /// - `smg_policy_hosts`, a gauge with no label: how many hosts decide
+    ///   alone under one spec, as the engine's host stated it last
+    ///   ([`Self::set_hosts`]), and 0 while it stated none. It is the
+    ///   count that an admission's `share: auto` divides by in this
+    ///   program. The number is the engine's own, whatever document is
+    ///   in force: one that writes no `auto` reads none of it.
+    ///
     /// The spec's two, under every document, behind the others:
     ///
     /// - `smg_policy_spec_generation`, a gauge with no label: the
@@ -250,14 +262,15 @@ impl InProcess {
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a
     /// quote and a line feed. Under a document that asks for none of the
-    /// other families, the spec's two are all that `out` gains from an
-    /// engine that answered no shed.
+    /// other families, the hosts' one and the spec's two are all that
+    /// `out` gains from an engine that answered no shed.
     ///
     /// The call is a scrape's, and no request's path makes it. A read
     /// that holds a lock copies its rows out under it and writes their
     /// text behind it, so no decision waits on a page's text.
     pub fn render_series(&self, out: &mut String) {
         self.render_admissions(out);
+        self.render_hosts(out);
         let generation = self.in_force().spec.generation();
         let applies = &self.spec_applies;
         let applied = applies.applied.load(Ordering::Relaxed);
@@ -265,13 +278,14 @@ impl InProcess {
         render_spec(generation, applied, rejected, out);
     }
 
-    /// Appends every family of [`Self::render_series`] but the spec's two
-    /// to `out`: the admissions', the tenants' cut and the sheds. It is the
-    /// page of a host whose recorder writes the spec's two names itself, as
-    /// a controller's does of the spec its source keeps: a family is one
-    /// writer's on a page. Under a document that asks for none of these
-    /// families, an engine that answered no shed leaves `out` as it was,
-    /// to the byte.
+    /// Appends every family of [`Self::render_series`] but the hosts' one
+    /// and the spec's two to `out`: the admissions', the tenants' cut and
+    /// the sheds. With the hosts' one behind it ([`Self::render_hosts`])
+    /// it is the page of a host whose recorder writes the spec's two
+    /// names itself, as a controller's does of the spec its source keeps:
+    /// a family is one writer's on a page. Under a document that asks for
+    /// none of these families, an engine that answered no shed leaves
+    /// `out` as it was, to the byte.
     pub(crate) fn render_admissions(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
@@ -289,6 +303,15 @@ impl InProcess {
         let mut sheds = Vec::new();
         self.sheds_told(|reason, name, count| sheds.push((reason, name, count)));
         Engine::render_sheds(&sheds, out);
+    }
+
+    /// Appends the family of the count of hosts to `out`
+    /// (`smg_policy_hosts`): the count the engine's host stated last
+    /// ([`Self::set_hosts`]), and 0 while it stated none. It stands
+    /// behind the sheds on each page the engine writes, under any
+    /// document: the number is the engine's own, and no document's.
+    pub(crate) fn render_hosts(&self, out: &mut String) {
+        render_hosts(self.hosts_stated(), out);
     }
 }
 

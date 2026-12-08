@@ -482,8 +482,13 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         assert_eq!(field("Admission", word)["type"], "null", "{word}");
     }
     assert_eq!(field("AdmissionLoadLimit", "capacity")["type"], "null");
-    assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
-    assert_eq!(field("Admission", "share")["maximum"], 1);
+    // A share is a number above 0, at most 1, or the word `auto`.
+    let share = field("Admission", "share");
+    let share = share["anyOf"].as_array().expect("a share's two forms");
+    assert_eq!(share[0]["type"], "number");
+    assert_eq!(share[0]["exclusiveMinimum"], 0);
+    assert_eq!(share[0]["maximum"], 1);
+    assert_eq!(share[1]["const"], "auto");
     assert_eq!(field("AdmissionLoadLimit", "used")["minProperties"], 1);
     assert_eq!(field("AdmissionLoadLimit", "headroom")["minimum"], 0);
     assert_eq!(

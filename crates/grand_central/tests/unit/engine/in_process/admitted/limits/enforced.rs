@@ -2,11 +2,16 @@
 //! worker lists: a request over a budget is shed under the limits' name at
 //! its call's first decision, with a retry hint, and charges no limit.
 
+use std::num::NonZeroU32;
+
 use super::*;
-use crate::engine::{
-    decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
-    framework::limits::NoRoom,
-    in_process::{admitted::limited, unplaced::Unplaced},
+use crate::{
+    document::spec::{ShareWritten, AUTO_SHARE},
+    engine::{
+        decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
+        framework::limits::NoRoom,
+        in_process::{admitted::limited, unplaced::Unplaced},
+    },
 };
 
 /// The answer for a request that a limit refused with the hint
@@ -424,4 +429,68 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
         matches!(refused, Err(Unplaced::Shed { .. })),
         "a new pair is over the budget: {refused:?}"
     );
+}
+
+/// Under `share: auto` a limit's budget follows the count of hosts that
+/// the engine's host states, from the upkeep's next pass on. Until a
+/// first count the limit sheds each request under its own name, with a
+/// hint of one second. Four requests a minute are two a host at two
+/// hosts: two pass and the third is shed.
+/// Back at one host the part is the whole four: the counter keeps the two
+/// that were spent, two more pass, and the next is shed.
+#[test]
+fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
+    let mut document = limiting(stock("round_robin"), 1, limits);
+    for admission in document.admissions.values_mut() {
+        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+    }
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted_as(applied.expect("the document validates"));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).map(drop)
+    };
+    let shed = |answer: Result<(), Unplaced>| {
+        matches!(
+            answer,
+            Err(Unplaced::Shed {
+                emptied_by: "admission-limit",
+                ..
+            })
+        )
+    };
+    assert!(engine.awaits_hosts());
+    let Err(Unplaced::Shed {
+        emptied_by,
+        retry_after_secs,
+        ..
+    }) = place()
+    else {
+        panic!("a request under a limit that awaits a count is shed");
+    };
+    assert_eq!((emptied_by, retry_after_secs), ("admission-limit", 1));
+    engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+    assert!(engine.awaits_hosts(), "ahead of the upkeep's pass");
+    assert!(shed(place()), "and the limit still sheds");
+    engine.admitted_swept(Instant::now());
+    assert!(!engine.awaits_hosts());
+    assert_eq!(place(), Ok(()));
+    assert_eq!(place(), Ok(()));
+    assert!(shed(place()), "two a host at two hosts");
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    assert!(shed(place()), "ahead of the upkeep's pass");
+    engine.admitted_swept(Instant::now());
+    assert_eq!(place(), Ok(()));
+    assert_eq!(place(), Ok(()));
+    assert!(shed(place()), "the whole four, with two spent");
+    // Four passed. Five were refused: two that met no count in force, and
+    // three that met a budget spent.
+    assert_eq!(limits_of(engine), [([4, 5, 0, 0, 0], 1)]);
 }

@@ -1794,3 +1794,143 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         }
     }
 }
+
+/// An admission's `share` is a number above 0, at most 1, or the word
+/// `auto`. Under the word the field reads 1, and the admission says that
+/// its part follows the count of hosts. Any other word is refused at the
+/// admission's `share` under every host, as a number outside the range is,
+/// whether a binding names the admission or none does.
+#[test]
+fn a_share_is_a_number_or_the_word_auto() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
+    let auto = sharing(json!("auto"));
+    let held = &auto.admissions["held"];
+    assert!(held.share_is_auto());
+    assert_eq!(held.share.to_bits(), 1.0_f64.to_bits());
+    for (number, written) in [(json!(0.5), 0.5_f64), (json!(1), 1.0)] {
+        let numbered = sharing(number);
+        let held = &numbered.admissions["held"];
+        assert!(!held.share_is_auto(), "{written}");
+        assert_eq!(held.share.to_bits(), written.to_bits());
+    }
+    let hosts = || {
+        [
+            StageRegistry::builtin(),
+            StageRegistry::builtin().stating_hosts(),
+            StageRegistry::builtin().reading_no_share(),
+        ]
+    };
+    for (word, value) in [
+        (json!("half"), "half"),
+        (json!("Auto"), "Auto"),
+        (json!(""), ""),
+        (json!(0), "0"),
+        (json!(1.5), "1.5"),
+    ] {
+        let refusal = SpecError::BadField {
+            path: "admissions.held.share".to_owned(),
+            value: value.to_owned(),
+            reason: SHARE_FORM,
+        };
+        let on = sharing(word.clone());
+        let off = listing(json!({ "share": word, "rate_limits": limits }));
+        for host in hosts() {
+            for document in [&on, &off] {
+                let refused = document.validate_in(&host, &[]);
+                assert_eq!(refused.expect_err("a refused share"), refusal, "{value}");
+            }
+        }
+    }
+    // A value that is neither a number nor a word is no admission.
+    for other in [json!(true), json!(null), json!([0.5]), json!({ "auto": 1 })] {
+        let written = admission(json!({ "share": other }));
+        assert!(serde_json::from_value::<Admission>(written).is_err());
+    }
+}
+
+/// `share: auto` asks one word of its host: an admission that is on and
+/// writes it is taken over a catalog that states the count of hosts, and
+/// over one that reads no share, which judges at the whole. Over any
+/// other catalog it is refused at its `share` as not in this build: the
+/// word would read the whole there in silence. An admission that no
+/// binding names asks nothing of its host, and a `share` that is a number
+/// asks nothing of the word.
+#[test]
+fn a_share_of_auto_asks_a_host_that_states_the_count_of_hosts() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limited = holding(json!({ "share": "auto", "rate_limits": limits }));
+    let held = holding(admission(json!({ "share": "auto" })));
+    let lacks = SpecError::NotInBuild {
+        path: "admissions.held.share".to_owned(),
+        what: AUTO_WITH_NO_COUNT,
+    };
+    for document in [&limited, &held] {
+        let refused = document.validate_in(&banded_host(), &[]);
+        assert_eq!(refused.expect_err("a refused share"), lacks);
+        for host in [
+            banded_host().stating_hosts(),
+            banded_host().reading_no_share(),
+            banded_host().reading_no_share().stating_hosts(),
+        ] {
+            assert!(taken_where_built(document, &host));
+        }
+    }
+    let off = listing(admission(json!({ "share": "auto" })));
+    assert!(off.validate().is_ok());
+    let numbered = holding(admission(json!({ "share": 0.5 })));
+    assert!(taken_where_built(&numbered, &banded_host()));
+    assert!(taken_where_built(&numbered, &banded_host().stating_hosts()));
+}
+
+/// The check of a limit in `enforce` whose amount times `share` is under 1
+/// reads a number alone. Under `auto` no count is known where a document
+/// is checked: such a limit is taken, and passes one request on each full
+/// counter where the count brings its part under one.
+#[test]
+fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
+    let stating = StageRegistry::builtin().stating_hosts();
+    assert!(taken_where_built(&sharing(json!("auto")), &stating));
+    let told = SpecError::NotInBuild {
+        path: "admissions.held.rate_limits[0].mode".to_owned(),
+        what: ENFORCED_UNDER_ONE,
+    };
+    let refused = sharing(json!(0.25)).validate_in(&stating, &[]);
+    assert_eq!(refused.expect_err("under one request a host"), told);
+}
+
+/// A document writes its `share` back as it stands: the word, a number, or
+/// nothing at the whole share. The word survives a write and a read. A
+/// program that writes a number into the field states that number, and
+/// the word stands no more.
+#[test]
+fn a_share_is_written_back_as_it_stands() {
+    let read = |share: Value| {
+        let written = admission(json!({ "share": share }));
+        serde_json::from_value::<Admission>(written).expect("an admission")
+    };
+    let written = |admission: &Admission| {
+        let value = serde_json::to_value(admission).expect("a value");
+        value.get("share").cloned()
+    };
+    assert_eq!(written(&read(json!("auto"))), Some(json!("auto")));
+    assert_eq!(written(&read(json!(0.25))), Some(json!(0.25)));
+    assert_eq!(written(&read(json!(1))), None, "the default stays out");
+    assert_eq!(written(&read(json!(1.0))), None);
+    let auto = read(json!("auto"));
+    let again = serde_json::to_value(&auto).expect("a value");
+    let again: Admission = serde_json::from_value(again).expect("an admission");
+    assert_eq!(again, auto);
+    assert!(again.share_is_auto());
+    assert_ne!(auto, read(json!(1)), "the word is not the whole share");
+    let mut moved = auto;
+    moved.share = 0.5;
+    assert!(!moved.share_is_auto());
+    assert_eq!(written(&moved), Some(json!(0.5)));
+    let mut numbered = read(json!(0.25));
+    numbered.share = 1.0;
+    assert_eq!(written(&numbered), None);
+    assert_eq!(numbered, read(json!(1)));
+}

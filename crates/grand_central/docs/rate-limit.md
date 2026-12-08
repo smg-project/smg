@@ -81,6 +81,7 @@ No flag is new.
 | 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
+| 41 | `share: auto`: a host's budget is one part of the amount, of as many as the hosts that it counts. | Yes. Until a first count a limit in `enforce` refuses, with a hint of one second. |
 
 ## Room and budget
 
@@ -579,6 +580,12 @@ A request that the charge by its estimate refuses was tested in every amount too
 Gateways with no controller each count alone.
 Set `share` to one over their number, or together they hand out that many budgets.
 Set so, each can still pass one request of up to the limit's amount on a full counter.
+
+**Under `share: auto`** a host's budget is one part of the amount, of as many as the hosts it states.
+A changed count sets each budget anew at the engine's upkeep, and a counter keeps what it spent.
+A larger part gives room at once; a smaller one can leave a counter over its bucket, which refuses until the refill has paid.
+Until a first count, a limit in `enforce` refuses each request with a retry hint of one second, and names its first amount.
+A request that asks more than the limit states keeps the hint zero.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.

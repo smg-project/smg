@@ -1464,6 +1464,28 @@ A fleet of several gateways that each run the spec pays four things:
 - Under `share`, a gateway with nothing held leaves its part unused.
   And the scheduler's cap bounds each gateway, not the fleet.
 
+**A share of `auto`** is one part of as many as there are hosts that decide alone under the spec.
+A number keeps its meaning.
+
+- **The count is the host's to state**, through `InProcess::set_hosts`: ahead of its first request, and again as it moves.
+  Its catalog says `stating_hosts`, and under a catalog that does not the validator refuses `auto`.
+
+- **The engine follows at its next upkeep.**
+  It states the amounts of the document that it runs anew, in place: nothing is applied twice, and the generation stands.
+  Each load limit's part turns in that pass, and nothing placed is taken back.
+
+- **Until a first count, a host's part is nothing.**
+  A load limit then passes one request where the room holds it, and the rest wait in the hold.
+  `InProcess::awaits_hosts` tells a host that it waits, for its readiness.
+
+- **A count that is late errs by one part.**
+  Until every host has heard of a new one the parts sum to the whole and one new part, and behind one that left to one part less.
+
+- **A controller takes `auto` as it takes a number**: it judges at the whole, as ever.
+
+- **Built: the engine's side.**
+  An SMG gateway states no count in this build, so its validator refuses `auto`.
+
 ## The SMG gateway
 
 **What the gateway does with a ticket.**

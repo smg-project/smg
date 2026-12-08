@@ -466,6 +466,15 @@ So a request that asks more than one gateway's part still gets its turn.
 Gateways whose shares sum to 1 can still exceed the room, by one request each.
 A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
 
+`share: auto` gives a host one part of as many as there are hosts that decide alone under the spec.
+The host states that count to the engine, and again as it moves.
+Each limit's part follows at the engine's next upkeep, and a counter keeps what it spent.
+Until a first count is stated, a rate limit under `auto` refuses with a retry hint of one second, and a load limit passes one request at a time.
+
+A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
+An SMG gateway states no count in this build: its validator refuses `auto`, in its own spec and in one that a controller pushes.
+The standalone service takes the word and judges at the whole share, as it does under a number.
+
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
 The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
@@ -516,7 +525,7 @@ A value shown is the default or an example, and an empty value has no default:
 ```text
 admissions:                          # at most 16
   batch:                             # an example name
-    share: 1                         # the part of the room and of the budgets one host may use
+    share: 1                         # a host's part of the room and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
       - by: tenant                   # tenant | admission
         requests_per_minute:         # unset = no budget
@@ -556,7 +565,7 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | The load limits, at most 4. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
-| `share` | A host's part of a load limit's room and of a rate limit's budget: above 0, at most 1. Under 1, a `count-only` pass stays booked until its send. | `1` |
+| `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1 or `auto`, a `count-only` pass stays booked to its send. | `1` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` terms leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
@@ -819,6 +828,8 @@ An admission that is on is refused as not in this build in these cases:
 - A scheduler's `mode: enforce`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
+
+- A `share` of `auto`, under a host that states no count of hosts.
 
 - A load limit of the `encode` pool whose `used` names a `sent.` term.
   No count takes an encoder's send.
@@ -3008,6 +3019,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.share` | `auto` in an admission that is on, under a host that states no count of hosts. | A number above 0, at most 1. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. | A larger amount, or `count-only`. |
 | `tenants` | An entry, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
