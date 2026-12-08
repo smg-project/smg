@@ -520,6 +520,7 @@ admissions:                          # at most 16
         uncached_tokens_per_minute:
         cached_tokens_per_minute:
         output_tokens_per_minute:
+        burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
     load_limits:                     # at most 4; what the workers can hold
       - pool:                        # single | prefill | decode | encode; default the one side of single
@@ -575,6 +576,7 @@ A limit is a budget for a minute:
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 
 A scheduler holds requests for the admission's load limits:

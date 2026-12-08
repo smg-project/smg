@@ -139,6 +139,12 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 ## How a budget is counted
 
 - Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
+- A full bucket holds `burst_s` seconds of the amount: a minute's where the limit does not write the word.
+- For example, `requests_per_minute: 600` with `burst_s: 10` passes 100 requests at once from a full bucket, and then 10 a second.
+- With several gateways and a `share`, each gateway's bucket is `burst_s` seconds of its own part of the amount.
+- So one minute can take the amount and one full bucket more: twice the amount where the limit writes no `burst_s`.
+- A request that asks more than a full bucket, and no more than a minute's amount, passes where the bucket is full.
+  It is charged whole and keeps that charge where it fails, and the next requests are refused until the refill has paid.
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
 - An `x-smg-routing-tokens` header sets no charge: a limit of tokens reads the body's own size, never that header's ids.
 - A request with no token count is charged one request, and no token the first time a worker is sought for it.
@@ -281,6 +287,9 @@ It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
+At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
+With no `burst_s` that is four budgets, and a change of leader adds a fifth.
+
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
@@ -323,8 +332,8 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | What | What happens |
 |---|---|
 | A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; `Retry-After` rounds that wait up to a whole second. |
-| A tenant spends a minute's budget in one burst. | That is allowed; a load limit of the same admission still protects the pool. |
+| A tenant spends a minute's budget in one burst. | That is allowed where the limit writes no `burst_s`. Write one to bound it; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend five budgets in that minute: a full bucket and its refill at the controller and at the gateways by `share`, and the new leader's full one. |
+| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that makes five budgets. |
