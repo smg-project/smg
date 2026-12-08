@@ -662,7 +662,7 @@ A queue states what the scheduler keeps for a range of bands:
   So keep each band's ceiling over its largest request.
 
 - Under a controller a band's ceiling is one number for the fleet.
-  With no controller each gateway takes it inside its `share`.
+  With no controller each gateway takes it inside its `share`, but for one request.
 
 - A pushed spec that changes `queues` puts no ticket out, and each ticket keeps the wait it was told.
   The later queues count the tickets that wait, each by its band.
