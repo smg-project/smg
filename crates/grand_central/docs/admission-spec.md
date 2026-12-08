@@ -49,7 +49,7 @@ It also refuses these:
 | `admissions.NAME.scheduler` | A scheduler with no load limit, and a load limit with no scheduler. |
 | `admissions.NAME.scheduler.queues` | No queue, a fifth queue, and two queues whose ranges leave a band between them. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
-| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them. |
+| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them, and a ninth of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |

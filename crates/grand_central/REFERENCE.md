@@ -116,15 +116,18 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 ## What is not built yet
 
+Each item opens with what is not built.
+The rows under it say where that is refused, and often what runs beside it.
+
 - A media demand for one side of a pair.
   A request's image demand holds both sides: a host cannot state it for the prefill alone.
   No stage reads a demand: the door keeps the workers that meet it ahead of every stage.
   The service page has [the rule](docs/service.md#holding-a-decision).
 
-- A worker's number counted among the workers a binding's labels leave (`match.labels`).
+- A worker's number counted among only the workers that a binding's labels keep (`match.labels`).
   The engine takes the field under every plan, from a host whose stage catalog says that it holds labels: `StageRegistry::holding_labels`.
   The stock controller and the SMG gateway say so.
-  A request that names its worker by a number counts the workers the labels leave out too, and a number that reaches one of them is shed.
+  Today a request that names its worker by a number counts the workers that the labels leave out too, and a number that reaches one of them is shed.
   An empty list sets nothing.
 
 - A binding's labels at an SMG gateway's draw of a router family, in these cases.
@@ -145,7 +148,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
   It refuses two such bindings that name two keys, or whose profiles read a hash ring by two rules or one alone: a frame's key and its ring places are read where no estimate is taken.
-  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request: a longer prompt finds no binding where its frame is made, and that frame states neither.
+  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request.
+  Where a frame is made no estimate is taken: a prompt longer than `max` finds no binding there, so its frame states neither a key nor a ring's place.
   A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
   A frame's blocks are of the size its gateway cut them at: cut at another size than the workers', none matches the service's index, and the request counts whole.
   A frame that names its worker is matched by its whole prompt in the standalone service, and so is a frame over no list.
@@ -356,6 +360,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
+
+- A rate limit's counts kept across a change of leader.
+  A new leader does not have the old leader's counts.
+
+- A spec store with more than one controller.
+  A standby gets its documents from a file only.
+
+- A leader's worker list copied by a standby under TLS.
+  A standby copies it only where the controllers start without `--tls-cert`.
 
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.

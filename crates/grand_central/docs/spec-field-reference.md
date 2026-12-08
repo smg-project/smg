@@ -216,7 +216,12 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
 The words stay known for one release.
+A ninth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
+
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
+The old `enabled` was `false` by default: an admission that wrote `false`, or left the word out, is on now where a binding names it.
+A spec that left the word out meets no refusal for it.
+To keep such an admission off, take its name out of each binding.
 Two other fields named `enabled` stand as they were: the form `admission: { enabled: false }` on a binding, and a binding's `overload.enabled`.
 
 | Old word | Type | Bounds | Written now |

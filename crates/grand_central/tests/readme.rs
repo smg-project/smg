@@ -263,8 +263,8 @@ const TENANT_DOCUMENTS: usize = 2;
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 /// The documents the pages show under that mark: the three worked examples
-/// of the page of a hold, and its hold of two queues.
-const HOLD_DOCUMENTS: usize = 4;
+/// of the page of a hold, its hold of two queues and its hold of three.
+const HOLD_DOCUMENTS: usize = 5;
 
 /// The commands the README shows, counted as its documents are: the run of
 /// the example program.

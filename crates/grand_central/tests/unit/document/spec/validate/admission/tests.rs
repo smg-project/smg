@@ -1003,6 +1003,45 @@ fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
     assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
 }
 
+/// An admission of the old layout that wrote `enabled: false` was off, also
+/// where a binding named it. A binding's name now turns an admission on, so
+/// that admission is on once the word is out. Its refusal says so in that
+/// case alone, with what keeps the admission off: its name taken out of
+/// each binding. Every other writing of the word is told where an admission
+/// is on and off, and no more: one written `true` stays on under its
+/// binding's name, and one that no binding names stays off.
+#[test]
+fn an_old_switch_off_under_a_bindings_name_is_told_what_keeps_it_off() {
+    let off = admission(json!({ "enabled": false }));
+    // The sentence of where an admission is on: every writing of the word
+    // is told it.
+    let plain = "is not left out: an admission is on where a binding names it, and off where none \
+                 does";
+    // Under a binding's name `false` is told it with one clause more. The
+    // longer sentence is built over the plain one, so that the two keep
+    // one text.
+    let clause = "this one was off, and a binding names it: it turns on when the word goes, so \
+                  take its name out of each binding to keep it off";
+    let told = format!("admissions.held.enabled = false {plain}; {clause}");
+    assert_eq!(refusal(&holding(off.clone())).to_string(), told);
+    let on = admission(json!({ "enabled": true }));
+    for (document, value) in [
+        (listing(off), "false"),
+        (holding(on.clone()), "true"),
+        (listing(on), "true"),
+    ] {
+        let words = refusal(&document).to_string();
+        assert_eq!(words, format!("admissions.held.enabled = {value} {plain}"));
+    }
+    // With the word out and the name kept the admission is on: the stock
+    // catalog states no band, and a build without the engine over worker
+    // lists runs none, so it is refused as not in this build. With the name
+    // out too it is off, and the document is taken.
+    let kept = holding(least()).validate();
+    assert!(matches!(kept, Err(SpecError::NotInBuild { .. })));
+    assert!(listing(least()).validate().is_ok());
+}
+
 /// An admission of rate limits alone that a binding names is on, whatever
 /// it wrote before the layout turned, and is judged by every rule of one
 /// that is on: a limit by tenant under a host that states no tenant is told

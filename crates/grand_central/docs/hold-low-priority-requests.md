@@ -69,6 +69,7 @@ bindings:
 | a queue's `timeout_ms` | 60000 | The longest a request waits in the queue, from 1 to 3599999 milliseconds. |
 
 A scheduler must state `retry_after_s` and `queues`, and each queue its `size` and `timeout_ms`: every other word has a default.
+A queue whose `order` is not `fifo` must state `starvation_threshold_ms` too.
 The binding switches the admission on by naming it.
 An admission that no binding names is off: it checks and counts nothing.
 This spec writes only the words that it needs: [Load limits](#load-limits) lists a load limit's other words, and [Admissions](policy-spec.md#admissions) shows the block with every word.
@@ -76,6 +77,8 @@ This spec writes only the words that it needs: [Load limits](#load-limits) lists
 A spec from an earlier release may write words that left this block: it is refused at the first of them, one word at a time.
 [The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
 An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: { max: -1 }`, as the queue above does.
+An admission was on then only where it wrote `enabled: true`, and is on now wherever a binding names it.
+To keep one off, take its name out of each binding: a spec that left `enabled` out meets no refusal for it.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
@@ -209,6 +212,46 @@ A scheduler lists one to four queues, and each states its `size` and its `timeou
 No band stands in two queues, and the queues' ranges leave no band between them.
 Every whole number is a band, so a scheduler that holds band 100 and band -100 holds each band between them too, in one of its queues.
 A request of a queue at its `size` is refused as at a full hold, while the other queues' requests are still held.
+
+To give `interactive`, band 100, and `bulk`, band -100, a queue each, a third queue takes the bands between them:
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    load_limits:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { min: 100, max: 100 }
+          size: 100
+          timeout_ms: 10000
+        - priority: { min: -99, max: 99 }
+          size: 300
+          timeout_ms: 60000
+        - priority: { max: -100 }
+          size: 100
+          timeout_ms: 600000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+The middle queue holds band 0, so an unmarked request waits in it too.
+A request is of band 100 only where its tenant may state `interactive`.
+A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
 
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
