@@ -283,7 +283,7 @@ admissions:                        # at most 16
           timeout_ms:              # required; the longest that a request of the queue's bands waits
           reserved_share: 0        # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms: # the age at which a waiting request is tried first; unset = no ageing
-          order: fifo              # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
+          order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair; all but fifo need ageing
           can_preempt: false       # true: its request that would wait may put out one placed request of a lower band
 ```
 
@@ -301,9 +301,10 @@ A rate limit refuses or counts and holds no request, so the scheduler serves loa
 A request whose band no queue takes is never held.
 A queue that states no `priority` takes every band, so it is its scheduler's one queue.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+Every other order needs `starvation_threshold_ms`: the validator refuses one in a queue that does not age.
 
 A queue may say `can_preempt: true` only where another queue's band lies under it.
-A request of its bands that would wait may then put out one placed request of a lower band, before that request's first byte.
+A request of its bands that would wait may then put out one placed request of a lower band, before the first data frame of its answer.
 The request put out is refused with a retry hint of one second, and its room goes to the first waiting request.
 That room can come late or not at all: [The policy spec](policy-spec.md#admissions) lists the cases.
 
