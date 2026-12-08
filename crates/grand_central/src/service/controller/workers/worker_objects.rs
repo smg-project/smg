@@ -7,6 +7,10 @@ mod lead;
 mod load_monitor;
 mod prober;
 
+// The discovery's jobs build their clients under the replica's settings,
+// which stand in one place.
+#[cfg(feature = "discovery")]
+pub(crate) use holder::{http_clients, REQUEST_TIMEOUT_SECS};
 pub(crate) use holder::{FoundDial, WorkerObjects};
 pub(crate) use lead::ElectedLead;
 pub(crate) use load_monitor::LoadMonitor;

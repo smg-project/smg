@@ -309,7 +309,9 @@ A host whose `Watcher` opened on a link keeps none for a row that names another 
   A client certificate in them is presented to every such worker.
 
 - A gRPC worker's object and one of the host-local wire take no client from them.
-  The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
+
+- The stock controller hands its own, built with no client certificate and no private CA: a worker a `RegisterWorker` call registered takes its client from them.
+  Its discovery's workers take its found clients where its start gave a client identity or a CA, and its own else.
 
 - A host with breaker settings of its own hands the holder those settings with `Objects::with_circuit_breaker`.
   Each object is then built with them, and one laid in a standing object's place keeps that object's breaker.
