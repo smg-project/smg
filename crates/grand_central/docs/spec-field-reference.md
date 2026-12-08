@@ -221,9 +221,12 @@ The words stay known for one release.
 A ninth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
-The old `enabled` was `false` by default: an admission that wrote `false`, or left the word out, is on now where a binding names it.
-A spec that left the word out meets no refusal for it.
-To keep such an admission off, take its name out of each binding.
+The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
+
+The old `enabled` was `false` by default, and an admission is on now where a binding names it.
+So one that left the word out is on, and its spec meets no refusal for it.
+One that wrote `false` is refused first, and is on once the word is out.
+To keep such an admission off, take its name out of each binding: [a worked example](rate-limit-tenants.md#a-worked-example) shows the refusal that says so.
 Two other fields named `enabled` stand as they were: the form `admission: { enabled: false }` on a binding, and a binding's `overload.enabled`.
 
 | Old word | Type | Bounds | Written now |
@@ -231,8 +234,8 @@ Two other fields named `enabled` stand as they were: the form `admission: { enab
 | `admissions.<name>.enabled` | null | A value is refused | Left out: an admission is on where a binding names it, and off where none does. |
 | `admissions.<name>.mode` | null | A value is refused | `scheduler.mode` |
 | `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band. |
-| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`; the cap over all queues is `scheduler.size`. |
-| `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`. |
+| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: { max: -1 }` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
+| `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
 | `admissions.<name>.load_limits[].capacity` | null | A value is refused | `capacity_per_worker` |

@@ -629,6 +629,10 @@ A queue states what the scheduler keeps for a range of bands:
 - A spec that writes a word of the old layout is refused at that word, in a text that names its new place.
   [The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists the eight, and a ninth outside an admission: the `capacity` of a `has-room` rule.
 
+- An admission of the old layout was on only where it wrote `enabled: true`, and is on now wherever a binding names it.
+  One that was off then now counts, refuses and holds as its limits say.
+  To keep it off, take its name out of each binding.
+
 - A bound that a queue's `priority` leaves out is open, and a queue that states no `priority` takes every band.
   A request whose band no queue takes is never held.
 
@@ -841,6 +845,7 @@ bindings:
 
 Here the spec lists one admission, and no binding names it.
 The admission is off, so it changes no decision.
+Its scheduler leaves `mode` out, so once on it would only judge and count: `count-only` is the default.
 
 A binding that names the admission switches it on, and that needs a host that states each request's priority band.
 The stock stage catalog states none, so it says so:
@@ -877,6 +882,7 @@ admissions.batch: an admission that a binding names, under a host that states no
 ```
 
 An SMG gateway states each request's band, so it runs such a spec.
+With no `mode` written the scheduler is `count-only` there: it judges and counts each request, and holds none.
 Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
 The standalone service states bands too.
@@ -904,6 +910,8 @@ bindings:
   - match: { model: "*" }
     profile: default
 ```
+
+Each limit leaves `mode` out and reads its default, `count-only`, and the first leaves `by` out and reads `tenant`.
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.

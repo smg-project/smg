@@ -66,6 +66,38 @@ An admission may have rate limits alone, as here, or rate limits together with l
 A binding that names the admission switches both on.
 The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
 
+An older spec may write words that left this block: it is refused at the first of them, one word at a time.
+[The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
+An admission was on then only where it wrote `enabled: true`, and is on now wherever a binding names it.
+So an admission of rate limits that was off then counts now, and refuses where a limit's `mode` is `enforce`.
+To keep one off, take its name out of each binding: a spec that left `enabled` out meets no refusal for it.
+
+A spec that wrote `enabled: false` under a binding's name is refused in words that say so:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  shared:
+    enabled: false
+    rate_limits:
+      - by: admission
+        tokens_per_minute: 30000000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: shared
+```
+
+```text
+admissions.shared.enabled = false is not left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off
+```
+
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
