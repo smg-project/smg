@@ -335,28 +335,317 @@ impl<'a> Root<'a> {
     }
 }
 
-/// Whether xgrammar's regex converter compiles `pattern`, as far as its syntax tells: no
-/// lookaround, no group modifier other than `(?:`, no backreference, no Unicode property and no
-/// word boundary. xgrammar refuses those (lookahead and `\p` fail the whole structural tag on
-/// 0.2.3 and 0.2.8), so a pattern holding one is left out and the value it types is free text.
+/// Whether xgrammar's regex-to-EBNF converter and EBNF parser compile `pattern`.
+///
+/// Mirrors xgrammar's `RegexConverter` and EBNF character-class / repetition rules: rejects NUL
+/// bytes, unescaped newlines (`\n`/`\r`) inside `[...]`, lookaround, group modifier flags,
+/// non-ASCII-alphabetic named groups, backreferences, Unicode properties, word boundaries,
+/// unfinished or invalid escapes, empty/unclosed `[...]`, inverted character-class ranges (after
+/// shorthand expansion), unbalanced or over-deep parentheses, malformed/inverted or over-`1e15`
+/// `{m,n}` counts, dangling quantifiers (with `^`/`$` ignored), and stacked quantifiers.
 pub(super) fn compiles(pattern: &str) -> bool {
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('p' | 'P' | 'b' | 'B' | 'k' | '1'..='9') | None => return false,
-                Some(_) => {}
-            },
-            '(' if chars.peek() == Some(&'?') => {
-                chars.next();
-                if chars.next() != Some(':') {
+    if pattern.contains('\0') {
+        return false;
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut paren_depth: usize = 0;
+    let mut can_quantify = false;
+
+    while i < chars.len() {
+        match chars[i] {
+            // xgrammar's RegexConverter skips `^` and `$` without emitting an EBNF element.
+            '^' | '$' => i += 1,
+            '[' => {
+                let Some(next) = parse_char_class(&chars, i) else {
+                    return false;
+                };
+                i = next;
+                can_quantify = true;
+            }
+            '(' => {
+                paren_depth += 1;
+                if paren_depth > MAX_REGEX_NESTING {
                     return false;
                 }
+                i += 1;
+                if chars.get(i) == Some(&'?') {
+                    let Some(next) = parse_group_modifier(&chars, i + 1) else {
+                        return false;
+                    };
+                    i = next;
+                }
+                can_quantify = false;
             }
-            _ => {}
+            ')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                i += 1;
+                can_quantify = true;
+            }
+            '|' => {
+                i += 1;
+                can_quantify = false;
+            }
+            '*' | '+' | '?' | '{' => {
+                if !can_quantify {
+                    return false;
+                }
+                let next = if chars[i] == '{' {
+                    let Some(end) = parse_repetition(&chars, i) else {
+                        return false;
+                    };
+                    end
+                } else {
+                    i + 1
+                };
+                i = next + usize::from(chars.get(next) == Some(&'?'));
+                if matches!(chars.get(i), Some('*' | '+' | '?' | '{')) {
+                    return false;
+                }
+                can_quantify = false;
+            }
+            '\\' => {
+                match chars.get(i + 1) {
+                    None | Some('1'..='9' | 'k' | 'p' | 'P' | 'b' | 'B') => return false,
+                    Some('d' | 'D' | 'w' | 'W' | 's' | 'S') => i += 2,
+                    Some(_) => {
+                        let Some((_, consumed)) = parse_char_escape(&chars[i..]) else {
+                            return false;
+                        };
+                        i += consumed;
+                    }
+                }
+                can_quantify = true;
+            }
+            _ => {
+                i += 1;
+                can_quantify = true;
+            }
         }
     }
-    true
+    paren_depth == 0
+}
+
+/// Parses a `(?...)` group modifier starting right after `(?`: allows `(?:` and ASCII-alphabetic
+/// named groups `(?<name>`, rejecting lookaround, modifier flags, and invalid names.
+fn parse_group_modifier(chars: &[char], mut i: usize) -> Option<usize> {
+    match chars.get(i)? {
+        ':' => Some(i + 1),
+        '<' => {
+            i += 1;
+            if matches!(chars.get(i), Some('=' | '!')) {
+                return None;
+            }
+            while chars.get(i).is_some_and(char::is_ascii_alphabetic) {
+                i += 1;
+            }
+            (chars.get(i) == Some(&'>')).then_some(i + 1)
+        }
+        _ => None,
+    }
+}
+
+/// xgrammar's EBNF parser nesting limit (`max_nest_layer_` in `grammar_parser.cc`).
+const MAX_REGEX_NESTING: usize = 1000;
+
+/// xgrammar's EBNF integer literal limit (`kMaxIntegerInGrammar` in `grammar_parser.cc`).
+const MAX_EBNF_INTEGER: u64 = 1_000_000_000_000_000;
+
+/// A token inside an EBNF character class (`EBNFLexer::ParseCharClassToken`).
+#[derive(Clone, Copy)]
+enum ClassToken {
+    Char(u32),
+    Dash,
+}
+
+impl ClassToken {
+    fn codepoint(self) -> u32 {
+        match self {
+            Self::Char(cp) => cp,
+            Self::Dash => '-' as u32,
+        }
+    }
+}
+
+/// Parses an escape starting at `rem[0] == '\\'` as xgrammar's `HandleCharEscape` does, returning
+/// `(codepoint, chars_consumed)` or `None` when xgrammar rejects the escape.
+fn parse_char_escape(rem: &[char]) -> Option<(u32, usize)> {
+    if rem.len() < 2
+        || (rem[1] == 'u' && rem.len() < 5)
+        || (rem[1] == 'x' && rem.len() < 4)
+        || (rem[1] == 'c' && rem.len() < 3)
+    {
+        return None;
+    }
+    match rem[1] {
+        'a' => Some((0x07, 2)),
+        'b' => Some((0x08, 2)),
+        'f' => Some((0x0C, 2)),
+        'n' => Some((0x0A, 2)),
+        'r' => Some((0x0D, 2)),
+        't' => Some((0x09, 2)),
+        'v' => Some((0x0B, 2)),
+        '0' => Some((0x00, 2)),
+        'e' => Some((0x1B, 2)),
+        'x' => {
+            let (mut len, mut cp) = (0, 0u32);
+            while let Some(d) = rem.get(2 + len).and_then(|c| c.to_digit(16)) {
+                cp = cp.wrapping_mul(16).wrapping_add(d);
+                len += 1;
+            }
+            Some(if len > 0 {
+                (cp, 2 + len)
+            } else {
+                ('x' as u32, 2)
+            })
+        }
+        'u' => {
+            if let Some(hit) = parse_fixed_hex(rem, 4) {
+                Some(hit)
+            } else if rem[2] == '{' {
+                let (mut len, mut cp) = (0, 0u32);
+                while len <= 6 {
+                    let Some(d) = rem.get(3 + len).and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    cp = cp.wrapping_mul(16).wrapping_add(d);
+                    len += 1;
+                }
+                (len > 0 && len <= 6 && rem.get(3 + len) == Some(&'}')).then_some((cp, 4 + len))
+            } else {
+                Some(('u' as u32, 2))
+            }
+        }
+        'U' => Some(parse_fixed_hex(rem, 8).unwrap_or(('U' as u32, 2))),
+        'c' => rem[2]
+            .is_ascii_alphabetic()
+            .then_some(((rem[2] as u32) % 32, 3)),
+        other => Some((other as u32, 2)),
+    }
+}
+
+/// Parses `\uHHHH` (4 hex digits) or `\UHHHHHHHH` (8 hex digits) starting at `rem[0] == '\\'`.
+fn parse_fixed_hex(rem: &[char], digits: usize) -> Option<(u32, usize)> {
+    let slice = rem.get(2..2 + digits)?;
+    let mut cp: u32 = 0;
+    for &c in slice {
+        cp = cp.wrapping_mul(16).wrapping_add(c.to_digit(16)?);
+    }
+    Some((cp, 2 + digits))
+}
+
+/// Appends a `lo..=hi` range as `[Char(lo), Dash, Char(hi)]` for EBNF character-class validation.
+fn push_range(tokens: &mut Vec<ClassToken>, lo: u32, hi: u32) {
+    tokens.extend([ClassToken::Char(lo), ClassToken::Dash, ClassToken::Char(hi)]);
+}
+
+/// Parses a `[...]` character class starting at `chars[start] == '['`, expanding shorthands and
+/// validating ranges as xgrammar's `HandleCharacterClass` and `EBNFParser::ParseCharClass` do.
+fn parse_char_class(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if chars.get(i) == Some(&']') {
+        return None;
+    }
+    if chars.get(i) == Some(&'^') {
+        i += 1;
+    }
+    let mut tokens = Vec::new();
+    while i < chars.len() && chars[i] != ']' {
+        match chars[i] {
+            '\n' | '\r' => return None,
+            '-' => {
+                tokens.push(ClassToken::Dash);
+                i += 1;
+            }
+            '\\' => match chars.get(i + 1) {
+                None | Some('p' | 'P') => return None,
+                Some('d') => {
+                    push_range(&mut tokens, b'0'.into(), b'9'.into());
+                    i += 2;
+                }
+                Some('D' | 'W' | 'S') => {
+                    // Leading and trailing ranges of `\D`, `\W`, `\S` (all start at `0x00` and
+                    // end in a range through `0x10_FFFF`).
+                    push_range(&mut tokens, 0x00, 0x08);
+                    push_range(&mut tokens, 0xFF00, 0x10_FFFF);
+                    i += 2;
+                }
+                Some('w') => {
+                    push_range(&mut tokens, b'a'.into(), b'z'.into());
+                    tokens.push(ClassToken::Char(b'_'.into()));
+                    i += 2;
+                }
+                Some('s') => {
+                    // First and last tokens of xgrammar's `kWhitespaceClassBody` (`\f...\ufeff`).
+                    tokens.extend([ClassToken::Char(0x0C), ClassToken::Char(0xFEFF)]);
+                    i += 2;
+                }
+                Some(_) => {
+                    let (cp, consumed) = parse_char_escape(&chars[i..])?;
+                    tokens.push(ClassToken::Char(cp));
+                    i += consumed;
+                }
+            },
+            c => {
+                tokens.push(ClassToken::Char(c as u32));
+                i += 1;
+            }
+        }
+    }
+    if i >= chars.len() {
+        return None;
+    }
+
+    let mut t = 0;
+    while t < tokens.len() {
+        let lo = tokens[t].codepoint();
+        t += 1;
+        if t + 1 < tokens.len() && matches!(tokens[t], ClassToken::Dash) {
+            if lo > tokens[t + 1].codepoint() {
+                return None;
+            }
+            t += 2;
+        }
+    }
+    Some(i + 1)
+}
+
+/// Parses `{m}`, `{m,}`, or `{m,n}` starting at `chars[start] == '{'`, checking syntax, ordering,
+/// and xgrammar's EBNF integer limit.
+fn parse_repetition(chars: &[char], start: usize) -> Option<usize> {
+    let (lower, mut i) = parse_ebnf_uint(chars, start + 1)?;
+    match chars.get(i) {
+        Some('}') => Some(i + 1),
+        Some(',') => {
+            i += 1;
+            if chars.get(i) == Some(&'}') {
+                return Some(i + 1);
+            }
+            let (upper, end) = parse_ebnf_uint(chars, i)?;
+            if lower > upper || chars.get(end) != Some(&'}') {
+                return None;
+            }
+            Some(end + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Parses one or more ASCII digits capped at [`MAX_EBNF_INTEGER`].
+fn parse_ebnf_uint(chars: &[char], start: usize) -> Option<(u64, usize)> {
+    let mut i = start;
+    let mut value: u64 = 0;
+    while let Some(digit) = chars.get(i).and_then(|c| c.to_digit(10)) {
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+        if value > MAX_EBNF_INTEGER {
+            return None;
+        }
+        i += 1;
+    }
+    (i > start).then_some((value, i))
 }
 
 /// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every depth;
@@ -431,18 +720,89 @@ mod tests {
 
     #[test]
     fn patterns_xgrammar_refuses_are_told_apart() {
-        for pattern in [r"^[A-Z]{3}$", r"(?:ab)+\d"] {
-            assert!(compiles(pattern), "{pattern}");
+        for pattern in [
+            r"^[A-Z]{3}$",
+            r"(?:ab)+\d",
+            r"^(?<year>\d{4})-(?<month>\d{2})$",
+            r"^(?:yes|no|maybe)$?",
+            r"a*?b+?c??d{1,3}?",
+            r"[^]",
+            r"[^]]",
+            r"[\d-z]",
+            r"[\d-\w]",
+            r"[\S-z]",
+            r"[\cA-\cZ]",
+            r"[\b]",
+            r"\u{1F600}",
+            r"a{1000000000000000}",
+            r"[^\n]+",
+            r"(|a)(b|)",
+        ] {
+            assert!(compiles(pattern), "expected compiles: {pattern:?}");
         }
-        for pattern in [r"^(?!\s*$).+$", r"^\p{L}+$", r"(a)\1", r"\bword\b"] {
-            assert!(!compiles(pattern), "{pattern}");
+        for pattern in [
+            r"^(?!\s*$).+$",
+            r"(?<=a)b",
+            r"(?i)abc",
+            r"(?<n1>a)",
+            r"^\p{L}+$",
+            r"[\p{L}]+",
+            r"(a)\1",
+            r"\k<x>",
+            r"\bword\b",
+            "a\0b",
+            "[^\n]+",
+            "[\r]",
+            r"[]",
+            r"[unclosed",
+            r"[z-a]",
+            r"[a-\d]",
+            r"[\w-\d]",
+            r"[\s-z]",
+            r"[a-\a]",
+            r"[a-\e]",
+            r"[\U0001F600-z]",
+            r"[\cZ-\cA]",
+            r"\x4",
+            r"\u41",
+            r"\u{}",
+            r"\u{1234567}",
+            r"\c",
+            r"\c+",
+            r"(",
+            r"a)",
+            r"(?",
+            r"*a",
+            r"^$?",
+            r"a+$?",
+            r"a**",
+            r"a{2,}+",
+            r"a???",
+            r"a{,3}",
+            r"a{3,2}",
+            r"a{1000000000000001}",
+        ] {
+            assert!(!compiles(pattern), "expected rejected: {pattern:?}");
         }
+        assert!(compiles(&format!(
+            "{}a{}",
+            "(".repeat(1000),
+            ")".repeat(1000)
+        )));
+        assert!(!compiles(&format!(
+            "{}a{}",
+            "(".repeat(1001),
+            ")".repeat(1001)
+        )));
+
         let mut schema = json!({"type": "object", "properties": {
             "a": {"type": "string", "pattern": r"^(?!x)"},
-            "b": {"type": "string", "pattern": "^b$"}
+            "b": {"type": "string", "pattern": "^b$"},
+            "c": {"type": "string", "pattern": "[^\n]+"}
         }});
         assert!(drop_uncompiled_patterns(&mut schema));
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
+        assert!(schema["properties"]["c"].get("pattern").is_none());
     }
 }
