@@ -1662,6 +1662,9 @@ Log lines come at an edge, and none at a request:
 - **At 96 callers**, the bar is a rate: at least 1,000,000 decisions a second for requests with room, and at least 30,000 turns a second for tickets.
   The `in_process` bench times each by the clock: [Many callers in wall-clock time](benchmarks.md#many-callers-in-wall-clock-time).
 
+- **The floor for tickets** is read as `turned_per_s` where every request takes a ticket (`--admission enforced-queue`).
+  It is judged at 96 callers, with one room and with room for half of them (`--room 48`), by the middle of five repeats.
+
 - **Under a controller**, a decision it serves pays more with no admission on.
   Its frame's ticket is checked, its answer keeps the ticket it minted, and its lease keeps the word of a booked part.
 
