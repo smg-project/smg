@@ -909,7 +909,8 @@ Decision 57 gave the block these three parts.
   A worker that reports no more holds it until its report grows stale.
 
 - **Where a load limit counts sends under a profile's `sent_ttl_ms`**, an arrival that lacks room on it puts nobody out.
-  An end takes no send there, so no request put out would free room.
+  No send's end frees room there.
+  A listed request not yet sent is passed over too, though its booking would end.
 
 - A pair that was put out has both its workers restated at each end of a side.
   A room that the other side still holds is offered again at the pair's next word, and is owed to the upkeep's pass behind that.
@@ -927,8 +928,6 @@ Decision 57 gave the block these three parts.
 
 - **Under a load limit with no `sent.` term** a request put out frees nothing at once.
   Room comes at its worker's next report at the earliest, and none where the report in force did not yet state the request.
-
-- A `sent.` term beside the `load.` term lets the room of a request sent behind the last report come at once.
 
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or its report grew stale, or it left the list.

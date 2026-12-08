@@ -741,7 +741,7 @@ A queue states what the scheduler keeps for a range of bands:
   A request that gives up and asks again before the room went on can put a second request out.
 
 - An arrival that lacks room on a load limit whose sends count under a profile's `sent_ttl_ms` puts nobody out.
-  No end frees room there.
+  No send's end frees room there.
 
 - Under load limits of `sent.` terms alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
