@@ -152,9 +152,14 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--load-monitor-interval` | 10 | Whole seconds between load polls, 1 at the least. A worker's stream report younger than this many seconds replaces a poll. |
+| `--load-monitor-interval` | 10 | Whole seconds between load polls, 1 at the least. A worker's stream report younger than the interval in force replaces a poll. |
+| `--load-monitor-interval-ms` | none | Milliseconds between load polls, 100 at the least. When set it is the interval, and `--load-monitor-interval` is not read for it. |
 | `--worker-overload-waiting-requests` | 8 | A default overload threshold: a count of queued requests, from 1. |
 | `--worker-overload-token-usage` | 0.8 | A default overload threshold: a KV usage above 0 and at most 1. |
+
+- The two interval flags are the gateway's flags of the same names.
+  With both typed the milliseconds are the interval, and a zero of either is refused.
+  Under an interval shorter than a worker's stream reports, the worker is polled between its reports.
 
 - The two overload flags are the gateway's flags of the same names.
 
@@ -1422,7 +1427,7 @@ The spec slice includes retained generations with a store.
   `in_flight` is the controller's own count.
   `headroom` is 0 where no report states an admission window.
 
-- `interval_ms` of 0 is the load monitor's interval.
+- `interval_ms` of 0 is the load monitor's interval, one second at the least.
   A shorter interval is raised to it, and one above 60,000 is refused.
 
 - A named model that holds no worker gets one frame with no zone and the word `SATURATED`.
@@ -1432,7 +1437,7 @@ The spec slice includes retained generations with a store.
 
 - A new leader's first frames hold no load report: its load monitor starts when it takes the lead.
   Each reads 0 in `median_report_age_ms`, `queued` and `headroom`, as a full pool's fresh report may.
-  Reports return with the monitor's first poll: its polls are `--load-monitor-interval` apart, 10 seconds by default.
+  Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
 
 **`Replicate`.**
 Automatic following uses the advertised leader host and the same fixed replication port on each replica.

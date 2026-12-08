@@ -139,7 +139,7 @@ What else changes on the gateway:
 - The gateway's health check, load and overload settings apply to no worker of the list.
   The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
 - Give those settings to the controller.
-  The controller takes `--load-monitor-interval`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
+  The controller takes `--load-monitor-interval`, `--load-monitor-interval-ms`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
   A worker that a call registers states its health check settings in that call.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
@@ -331,7 +331,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
-| Poll a worker's load more often than once a second | The controller's `--load-monitor-interval` counts whole seconds, 1 at the least. A gateway alone polls as often as every 100 ms, with `--load-monitor-interval-ms`. |
 | Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

@@ -397,14 +397,21 @@ fn a_draining_worker_and_one_under_a_liveness_veto_are_left_out() {
     );
 }
 
-/// The interval's three answers. None asked is the load monitor's, cut to
-/// whole seconds and to one at the least; a shorter one is raised to it;
-/// one over a minute is refused by the field's name.
+/// The interval's three answers. None asked is the load monitor's, one
+/// second at the least: a monitor that polls every 250 milliseconds tells
+/// its streams every second, and one that polls every 2.9 seconds tells
+/// them every 2.9, no faster than its reports come. A shorter one is
+/// raised to it; one over a minute is refused by the field's name.
 #[test]
 fn the_interval_is_the_monitors_at_the_shortest_and_a_minute_at_the_longest() {
     assert_eq!(least(Duration::ZERO), Duration::from_secs(1));
-    assert_eq!(least(Duration::from_millis(300)), Duration::from_secs(1));
-    assert_eq!(least(Duration::from_millis(2_900)), Duration::from_secs(2));
+    assert_eq!(least(Duration::from_millis(100)), Duration::from_secs(1));
+    assert_eq!(least(Duration::from_millis(250)), Duration::from_secs(1));
+    assert_eq!(least(Duration::from_secs(2)), Duration::from_secs(2));
+    assert_eq!(
+        least(Duration::from_millis(2_900)),
+        Duration::from_millis(2_900)
+    );
     assert_eq!(INTERVAL_MAX, Duration::from_secs(60));
 
     let monitor = Duration::from_secs(2);

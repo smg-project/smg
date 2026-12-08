@@ -2124,10 +2124,11 @@ message RegimeRequest {
   // name.
   repeated string models = 1;
   // The interval a tick's frames leave at. 0 takes the load monitor's
-  // interval, and a shorter one is raised to it: the reports move no faster.
-  // 60,000 at most: INVALID_ARGUMENT, by this field's name, above it. The
-  // first frames leave at the open. A tick that falls due while the reader
-  // has not taken the last one's frames is skipped.
+  // interval, one second at the least, and a shorter one is raised to it:
+  // a stream is told no faster than once a second, and no faster than the
+  // reports move. 60,000 at most: INVALID_ARGUMENT, by this field's name,
+  // above it. The first frames leave at the open. A tick that falls due
+  // while the reader has not taken the last one's frames is skipped.
   uint32 interval_ms = 2;
 }
 

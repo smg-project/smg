@@ -338,6 +338,83 @@ fn the_load_poll_interval_is_the_gateways_default_and_refuses_zero() {
     assert_eq!(zero.validate(), Err(ConfigError::ZeroLoadPollInterval));
 }
 
+/// `--load-monitor-interval-ms` is the gateway's flag by name, floor and
+/// rule. Typed, it is the interval, from 100 up, and the seconds are not
+/// read for it: both typed, the milliseconds win. A zero of the seconds is
+/// refused beside them all the same, as the gateway refuses it, so the two
+/// programs take and refuse the same lines. A count of zero and one under
+/// 100 are refused where the command line is read, by the flag's name
+/// beside the value, typed after an equals sign or as the next word, and
+/// so is a negative number and one that is no number. A configuration a
+/// host states for itself is held to the same bound.
+#[test]
+fn the_load_poll_interval_in_milliseconds_is_the_interval_where_typed() {
+    let millis = "--load-monitor-interval-ms";
+    let least = config(&[millis, "100"]).expect("parsed");
+    assert_eq!(least.load_poll_interval, Duration::from_millis(100));
+    assert_eq!(least.validate(), Ok(()));
+    let quarter = config(&[millis, "250"]).expect("parsed");
+    assert_eq!(quarter.load_poll_interval, Duration::from_millis(250));
+    // Both typed, in either order: the milliseconds are the interval.
+    for both in [
+        ["--load-monitor-interval", "5", millis, "250"],
+        [millis, "250", "--load-monitor-interval", "5"],
+    ] {
+        let both = config(&both).expect("parsed");
+        assert_eq!(both.load_poll_interval, Duration::from_millis(250));
+        assert_eq!(both.validate(), Ok(()));
+    }
+    // A zero of the seconds beside the milliseconds: refused by the
+    // sentence that refuses it alone.
+    let zero_seconds = config(&["--load-monitor-interval", "0", millis, "250"]);
+    assert_eq!(zero_seconds, Err(ConfigError::ZeroLoadPollInterval));
+
+    // What the parser says of the flag typed with `value`, after an equals
+    // sign and as the next word.
+    let refusal = |value: &str| {
+        let joined = format!("{millis}={value}");
+        [vec![joined.as_str()], vec![millis, value]].map(|typed| {
+            let mut argv = vec!["smg-grand-central", "--controller-id", "c"];
+            argv.extend(SOURCE);
+            argv.extend(typed);
+            let refused = Cli::try_parse_from(argv).expect_err("a value out of bounds");
+            refused.to_string()
+        })
+    };
+    let named = |value: &str| format!("invalid value '{value}' for '{millis} <");
+    let zero = ConfigError::ZeroLoadPollInterval.to_string();
+    for said in refusal("0") {
+        assert!(said.contains(&named("0")) && said.contains(&zero), "{said}");
+    }
+    let under = ConfigError::LoadPollIntervalUnderLeast(Duration::from_millis(99)).to_string();
+    assert_eq!(
+        under,
+        "the load poll interval of 99ms is under 100ms, the least a worker is polled at"
+    );
+    for said in refusal("99") {
+        assert!(
+            said.contains(&named("99")) && said.contains(&under),
+            "{said}"
+        );
+    }
+    for said in refusal("soon") {
+        assert!(said.contains(&named("soon")), "{said}");
+    }
+    assert!(refuses(&[millis, "-1"]));
+    assert!(refuses(&["--load-monitor-interval-ms=-1"]));
+
+    // A configuration a host states for itself is held to the same bound:
+    // a part of a second from the least up, and whole seconds as before.
+    let mut stated = config(&[]).expect("parsed");
+    stated.load_poll_interval = Duration::from_millis(99);
+    let short = ConfigError::LoadPollIntervalUnderLeast(Duration::from_millis(99));
+    assert_eq!(stated.validate(), Err(short));
+    for taken in [100, 500, 2_500] {
+        stated.load_poll_interval = Duration::from_millis(taken);
+        assert_eq!(stated.validate(), Ok(()), "{taken} ms");
+    }
+}
+
 /// The two overload flags are the gateway's by name and default, and by
 /// bounds but for one: a count over the most a load report states is
 /// refused here, which the gateway's flag takes. A start that types

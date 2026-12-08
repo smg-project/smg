@@ -131,8 +131,6 @@ This list adds the limits that no table row holds.
 - A load report told to a stage that keeps reports.
   A controller tells none yet, so a spec that holds such a stage reads no load report under it.
   No stock stage keeps reports: such a stage is one of your own.
-- A load poll more often than once a second.
-  The controller's `--load-monitor-interval` counts whole seconds, where a gateway alone polls as often as every 100 ms.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
 
