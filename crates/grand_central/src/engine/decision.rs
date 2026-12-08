@@ -1145,8 +1145,8 @@ pub struct Shed {
     pub emptied_by: &'static str,
     /// The seconds after which a retry may find room: the host's retry
     /// hint, one at least. Under [`ADMISSION_LIMIT`] alone zero is said
-    /// too: no retry helps, because the request asks more than a whole
-    /// budget of a limit that refused it.
+    /// too: no retry helps, because the request asks more than a limit
+    /// that refused it states for a minute.
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,

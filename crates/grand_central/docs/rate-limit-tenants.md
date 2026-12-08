@@ -264,7 +264,7 @@ Where a controller refused the request, the message names the amount too.
 A controller built before its answer could carry the amount sends none, and the message then names no amount.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
-Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
+Where no retry can help, because the request asks more than the limit's amount, the gateway sends no `Retry-After`.
 The gateway does not retry this 429.
 
 Under a limit that counts tokens, the gateway asks the worker of every HTTP chat or completions stream for the usage frame at its end.
@@ -315,6 +315,10 @@ With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out, and its default is 1.
 Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
+A request can ask more than one gateway's part of a budget.
+Where it asks no more than the limit's amount, it passes on a full counter, and its tenant then waits at that gateway until the refill has paid.
+One that asks more than the limit's amount is refused, and no retry helps.
+
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
 It counts those requests itself, by `share`, so set `share` there too.
@@ -357,7 +361,7 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 

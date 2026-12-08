@@ -66,7 +66,8 @@ No flag is new.
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#count-only-and-what-an-operator-sees). |
 | 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
-| 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where it is left out. One word serves every amount and follows `share`, where a count would fit one amount. |
+| 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
+| 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
 
 ## Room and budget
 
@@ -182,7 +183,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, under a host that states no tenant, as `match.tenant` is refused there today. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1. |
 | `admissions.NAME.rate_limits[N].burst_s` | 0, or a number over 60. A fraction is refused at the same path, where the document is read. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit: it holds requests for one. |
@@ -244,12 +245,12 @@ Its answers may hold 400,000 tokens.
   Under a shorter burst the two keep one rate, and the spec's limit passes less at once.
 
 - **A request has room where its counter holds what it asks.**
-  One that asks more than the bucket, and no more than a minute's amount, has room where its counter is full.
+  One that asks more than the bucket, and no more than the limit states, has room where its counter is full.
   It takes its whole charge and owes the rest, and nothing passes until the refill has paid it.
 
-- **Only a `burst_s` under 60 has such a request.**
-  At 60 the bucket is a minute's amount.
-  A request over a minute's amount stays refused for good, whatever the burst.
+- **Such a request needs `burst_s` under 60 or `share` under 1.**
+  At 60 and the whole `share` the bucket is the amount that the limit states.
+  A request over that amount stays refused for good, whatever the burst and the share.
 
 - **A request that asks much can wait long.**
   While a key's smaller requests spend the refill as it comes, they pass and it does not.
@@ -258,7 +259,13 @@ Its answers may hold 400,000 tokens.
 - **One minute can take the amount and one bucket more.**
   A full counter holds its bucket, and that minute's refill brings the amount.
   At the default that is twice the amount.
-  A request that asks more than the bucket counts at its whole charge in the bucket's place.
+  With a request over the bucket, the minute can take the amount and that request's whole charge.
+
+- **Under a `share`, one request can take more than its gateway's part.**
+  Each gateway passes one request of up to the limit's amount on a full counter: together, as many amounts at once as there are gateways.
+
+- Each such gateway then refuses that key until the refill has paid what crossed its bucket.
+  So the rate across those minutes stays the limit's.
 
 - **An end can add to it**: [the true-up](#the-true-up-at-a-requests-end) can leave a debt, which the refill pays.
   Under a short burst the same debt stands against a smaller bucket, so an amount charged at the end closes its limit sooner.
@@ -509,7 +516,7 @@ Its answers may hold 400,000 tokens.
 - The hint is the seconds until every limit that refused has room for the request, from 1 up, and it stops at 65535.
   For a request that asks more than the bucket, that is a full counter.
 
-- Under this name alone, zero says that no retry helps: the request asks more than a whole budget, the amount times `share` where the host reads one.
+- Under this name alone, zero says that no retry helps: the request asks more than the amount that the limit states, whatever `share` the host reads.
 
 **The SMG gateway answers 429** with `Retry-After`, under a code of its own: `policy_rate_limit_exceeded`.
 A zero hint sends no `Retry-After`.
@@ -524,7 +531,7 @@ Every other shed is answered as before.
 It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.
 The gateway's message carries the word, under the same code.
 A budget in debt has room again once the refill has paid it, and the hint counts to then.
-The amount named and the hint can differ: with no request left and more tokens than a whole budget, the refusal names `requests` and its hint is zero.
+The amount named and the hint can differ: with no request left and more tokens than the limit states, the refusal names `requests` and its hint is zero.
 
 That is built in a host's own process and under a controller, for each amount that a limit states.
 The engine's shed carries the amount, as `Shed::amount`.
@@ -557,6 +564,7 @@ A request that the charge by its estimate refuses was tested in every amount too
 **In a host's own process** the engine keeps the counters.
 Gateways with no controller each count alone.
 Set `share` to one over their number, or together they hand out that many budgets.
+Set so, each can still pass one request of up to the limit's amount on a full counter.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
@@ -734,6 +742,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | One tenant fills an admission's hold. | A request is charged when it takes its ticket. An enforced budget bounds a tenant's tickets. |
 | A tenant spends a minute's budget in one burst. | At the default, as in the gateway's limiter. `burst_s` bounds it to that many seconds of each amount. A load limit of the same admission still guards the pool. |
 | A large request waits while smaller ones pass, on one busy key. | By design: it needs a counter that holds its ask, or a full one past the bucket's size. A limit by tenant keeps one tenant's stream from another tenant's prompt. |
+| One request asks more than its gateway's part of an amount. | It has room on a full counter where it asks no more than the limit states. Its key then waits at that gateway until the refill has paid. |
 | Gateways with no controller get uneven parts of a key's requests. | Each saves `burst_s` seconds of its `share` at the most. One can refuse while another's counter stands full. A controller keeps one count. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit `by: admission` bounds them together. |
 | More tenants than a limit counts. | Past 65,536 tenants a new one passes that limit uncounted, so no tenant pays for strangers. A limit `by: admission` still bounds them all. The bound's WARN says so. |

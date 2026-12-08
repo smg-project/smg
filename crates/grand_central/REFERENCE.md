@@ -484,7 +484,7 @@ Each refusal that prints "is not in this build" has an item here.
 - A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.
   The refusal prints "a plugin at two places of one profile" at the second place's path.
 
-- A rate limit in `enforce` whose amount times its admission's `share` is under 1, in an admission that a binding names: it would refuse every request.
+- A rate limit in `enforce` whose amount times its admission's `share` is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
 
 - An admission with a load limit that its bindings do not state alike.

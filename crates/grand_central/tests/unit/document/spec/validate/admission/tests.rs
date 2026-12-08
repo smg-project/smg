@@ -1128,10 +1128,10 @@ fn an_admission_of_rate_limits_alone_that_a_binding_names_is_on() {
 /// other does, alone and beside a load limit: the standalone controller is such
 /// a host. A limit in `enforce` is taken,
 /// but for one with an amount that the admission's `share` brings under 1:
-/// it would refuse every request, and is told so at its own `mode`, by a
-/// host that reads no `share` as by every other. A limit by tenant under a
-/// host that states no tenant is told so first, at its `by`. The band is
-/// the hold's word, so an admission with no load limit asks no host for one.
+/// it is told so at its own `mode`, by a host that reads no `share` as by
+/// every other. A limit by tenant under a host that states no tenant is
+/// told so first, at its `by`. The band is the hold's word, so an admission
+/// with no load limit asks no host for one.
 #[test]
 fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |limits: Value| holding(json!({ "rate_limits": limits }));
@@ -1195,10 +1195,9 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert_eq!(refused(&enforced(1.0), &served), uncounted());
     // At a share of a half, two requests are one and nine tokens are four
     // and a half: taken. At a share of a tenth nine tokens are under one:
-    // that limit would refuse every request, and is told so at its own
-    // `mode` under either host, the first of them where two are: a host
-    // that reads no `share` keeps that refusal. A limit in `count-only` of
-    // such an amount is counted.
+    // that limit is told so at its own `mode` under either host, the first
+    // of them where two are: a host that reads no `share` keeps that
+    // refusal. A limit in `count-only` of such an amount is counted.
     #[cfg(feature = "in-process")]
     assert!(enforced(0.5).validate_in(&stock, &[]).is_ok());
     let told = lacks("admissions.held.rate_limits[1].mode", ENFORCED_UNDER_ONE);
