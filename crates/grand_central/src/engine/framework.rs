@@ -7548,6 +7548,16 @@ pub struct Engine {
     /// says nothing of it.
     #[cfg(feature = "in-process")]
     prefills_read_holders: bool,
+    /// [`Self::prefills_read_holders`] where the walk that says it ends at
+    /// a binding that names every model. Every model then has a first
+    /// binding of the prefill phase, so the model's lookup answers yes for
+    /// every model, and this word answers as that lookup for every model
+    /// ([`Self::reads_holders_at_prefill`]). The looser word answers yes for
+    /// a model that no binding names: a pass that states a holding has no
+    /// pick for such a request, and a road that goes on to ask its lists
+    /// by the answer asks by this word.
+    #[cfg(feature = "in-process")]
+    every_prefill_reads_holders: bool,
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
@@ -9319,9 +9329,12 @@ impl Engine {
         // asks beside its model. Under a document that states a request
         // field a binding behind that one can decide a request: the word
         // says nothing of it. It stands for the model's lookup alone,
-        // which under it answers by the model's first binding.
+        // which under it answers by the model's first binding. Where the
+        // walk ends at a binding that names every model, every model has
+        // such a binding, and the word answers as the lookup for every
+        // model (`every_prefill_reads_holders`).
         #[cfg(feature = "in-process")]
-        let (mut a_prefill, mut prefills_read) = (false, true);
+        let (mut a_prefill, mut every_prefill, mut prefills_read) = (false, false, true);
         for phase in PHASES {
             for binding in bindings
                 .iter()
@@ -9332,6 +9345,9 @@ impl Engine {
                 if phase == Phase::Prefill {
                     let own = index.and_then(|i| profile_needs.get(i));
                     a_prefill = true;
+                    // Left true where the walk's last binding of the phase
+                    // names every model.
+                    every_prefill = binding.model == "*";
                     prefills_read &= own.is_some_and(|needs| needs.affinity);
                 }
                 if let Some(&own) = index.and_then(|i| profile_needs.get(i)) {
@@ -9362,6 +9378,8 @@ impl Engine {
         }
         #[cfg(feature = "in-process")]
         let prefills_read_holders = a_prefill && prefills_read;
+        #[cfg(feature = "in-process")]
+        let every_prefill_reads_holders = prefills_read_holders && every_prefill;
         // A pair's decode side, and an `epd` pair's encode side, are decided
         // by the binding the prefill lookup resolves to
         // ([`Self::decide_pair`], [`Self::decide_encode_pair`]), not by the
@@ -9816,6 +9834,8 @@ impl Engine {
             rule_overrides,
             #[cfg(feature = "in-process")]
             prefills_read_holders,
+            #[cfg(feature = "in-process")]
+            every_prefill_reads_holders,
             head_places,
             #[cfg(feature = "in-process")]
             shadow_rings,
@@ -12451,11 +12471,33 @@ impl Engine {
         self.states_prefill(model)
     }
 
+    /// Whether the profile of `model` reads who holds a prompt at the
+    /// prefill phase, for a road that goes on to ask its lists by the
+    /// answer: [`Self::profile_reads_affinity`], behind a word of the
+    /// document that answers as it for every model. That word is said
+    /// where every binding of the phase up to the first that names every
+    /// model reads by its own profile, and one does name every model: no
+    /// model is then left without a binding, and the lookup answers yes
+    /// for each. [`Self::states_prefill`] stands on the looser word, which
+    /// answers yes for a model that no binding names too.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn reads_holders_at_prefill(&self, model: &str) -> bool {
+        self.every_prefill_reads_holders || self.profile_reads_affinity(model, Phase::Prefill)
+    }
+
     /// The document's word that [`Self::states_prefill`] stands on, for the
     /// cases that pin where the build says it.
     #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn prefills_read_holders(&self) -> bool {
         self.prefills_read_holders
+    }
+
+    /// The document's word that [`Self::reads_holders_at_prefill`] stands
+    /// on, for the cases that pin where the build says it.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn every_prefill_reads_holders(&self) -> bool {
+        self.every_prefill_reads_holders
     }
 
     /// Whether a count of sends of this engine credits a send's remainder
