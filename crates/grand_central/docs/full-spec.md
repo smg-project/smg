@@ -109,7 +109,7 @@ profiles:                          # required; 1 to 65535 profiles
       - has-room:                  # the one filter that takes a rule
           used:                    # required; each value times its coefficient, added up
             load.running: 1
-          capacity: 8              # required; a number above 0, or signal.<name>
+          capacity_per_worker: 8   # required; a number above 0, or signal.<name>
           headroom: 0              # the share of the capacity kept free; 0 to under 1
     score:                         # the scorers; default []
       - least-load:                # a scorer with its weight and settings
@@ -277,7 +277,7 @@ A request whose band no queue takes is never held.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
-The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s`, `bands`, and a load limit's `capacity`.
+The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s`, `bands`, and the `capacity` of a load limit and of a `has-room` rule.
 
 The value name `sent.uncached_tokens` belongs to a load limit alone.
 A load limit of the `single` side takes it in a host's own process and in the standalone service.
