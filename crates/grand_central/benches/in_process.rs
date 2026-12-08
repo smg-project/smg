@@ -81,7 +81,7 @@
 //! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
 //! filing takes a look at its part, and an order that stops reads on
 //! through its first ticket's band. `--order W` names the order by its
-//! `queue_order` word, in an entry that ages: for one caller's ticket,
+//! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
 //! keep the admission's cap and wait. `--reserve 1` has an admission that
 //! holds the requests' band list a queue of its own over that band, which
