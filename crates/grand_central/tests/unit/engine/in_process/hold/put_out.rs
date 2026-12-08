@@ -10,7 +10,7 @@ use std::{
     num::NonZeroU16,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, OnceLock,
     },
     task::{Context, Poll, Waker},
@@ -1074,7 +1074,16 @@ fn sampled_now() -> Arc<LoadSnapshot> {
 /// Where `exact`, no report lets a send go. The arrival then always takes
 /// a ticket, and the load limit of two reads no more than two behind its
 /// placement. Elsewhere the round reads no sum.
-fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: bool, round: usize) {
+///
+/// The round says each of its steps to `stood`, and each answer that held
+/// a request of it. Each such word wakes the two loops for a turn.
+fn a_victim_ends(
+    engine: &'static InProcess,
+    members: &PublishedList,
+    exact: bool,
+    round: usize,
+    stood: &Stood,
+) {
     let place = |priority: i32, ticket: Option<Ticket>| {
         let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
         engine.preemptible(|| engine.place(&request))
@@ -1085,6 +1094,7 @@ fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: boo
         match place(priority, ticket.take()) {
             (Ok(placed), wait) => break (placed, wait),
             (Err(Unplaced::Held(again)), _) => {
+                stood.asks_again();
                 ticket = Some(again);
                 thread::yield_now();
             }
@@ -1094,12 +1104,19 @@ fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: boo
         }
     };
     // The round's own pass: what the round before ended leaves the sums.
+    stood.at(round, 0);
     engine.sweep(Instant::now());
+    stood.at(round, 1);
     let (mut first, first_wait) = enters(-100, None);
+    stood.at(round, 2);
     let (mut second, second_wait) = enters(-100, None);
+    stood.at(round, 3);
     first.sent(Side::Single);
     second.sent(Side::Single);
-    let arrival = match place(-5, None).0 {
+    stood.at(round, 4);
+    let looked = place(-5, None).0;
+    stood.at(round, 5);
+    let arrival = match looked {
         // A report let a send go ahead of the arrival: nobody is put out.
         Ok(placed) if !exact => {
             drop(second);
@@ -1110,10 +1127,12 @@ fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: boo
             // Its host ends the request placed last: the one the arrival
             // put out, where its look found one.
             drop(second);
+            stood.at(round, 6);
             enters(-5, Some(ticket)).0
         }
         Err(refused) => panic!("round {round}, exact {exact}: the arrival is refused: {refused:?}"),
     };
+    stood.at(round, 7);
     if exact {
         let used = held(engine).0;
         assert!(
@@ -1122,6 +1141,147 @@ fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: boo
         );
     }
     drop((first, first_wait, second_wait, arrival));
+}
+
+/// The steps of one round ([`a_victim_ends`]), as its thread says them.
+const STEPS: [&str; 8] = [
+    "the round's own pass of the upkeep",
+    "the first request's enter",
+    "the second request's enter",
+    "the two sends",
+    "the arrival's look",
+    "the end of the request placed last",
+    "the arrival's ask on its ticket",
+    "the round's last reads and drops",
+];
+
+/// Where the three threads stand: the round of the rounds' thread and the
+/// step of it, how many answers held a request of its rounds so far, and
+/// how many turns each loop made. Each thread writes its own word, and the
+/// case reads them where its wait runs out.
+///
+/// It is the loops' pace too. Each step of the rounds, and each answer
+/// that held a request of them, adds to one count and wakes the two loops.
+/// A loop takes one turn where that count moved since its last look, and
+/// parks where it stands ([`Self::stepped`]).
+#[derive(Default)]
+struct Stood {
+    /// The round, over the step's number in the low eight bits.
+    at: AtomicUsize,
+    held: AtomicUsize,
+    /// The reports' tellings and the upkeep's passes so far.
+    told: AtomicUsize,
+    swept: AtomicUsize,
+    /// How many steps the rounds made so far, an answer that held a request
+    /// counted as one.
+    steps: AtomicUsize,
+    /// The two loops' threads, which a step wakes.
+    loops: OnceLock<[thread::Thread; 2]>,
+}
+
+/// One read of [`Stood`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoodAt {
+    round: usize,
+    step: &'static str,
+    held: usize,
+    told: usize,
+    swept: usize,
+}
+
+impl Stood {
+    /// The rounds' thread enters `step` of `round`, and wakes the two loops.
+    fn at(&self, round: usize, step: usize) {
+        self.at.store(round << 8 | step, Ordering::Relaxed);
+        self.steps.fetch_add(1, Ordering::Relaxed);
+        self.wake_loops();
+    }
+
+    /// An answer held a request of the rounds, which asks again: the two
+    /// loops are woken for it too, since a held request's turn comes with
+    /// a report or a pass of the upkeep.
+    fn asks_again(&self) {
+        self.held.fetch_add(1, Ordering::Relaxed);
+        self.steps.fetch_add(1, Ordering::Relaxed);
+        self.wake_loops();
+    }
+
+    /// Wakes the two loops, once they are named.
+    fn wake_loops(&self) {
+        for woken in self.loops.get().into_iter().flatten() {
+            woken.unpark();
+        }
+    }
+
+    /// Whether the rounds made a step since the loop that asks last looked:
+    /// `seen` is that loop's own read of the count.
+    fn stepped(&self, seen: &mut usize) -> bool {
+        let steps = self.steps.load(Ordering::Relaxed);
+        let came = steps != *seen;
+        *seen = steps;
+        came
+    }
+
+    fn read(&self) -> StoodAt {
+        let at = self.at.load(Ordering::Relaxed);
+        StoodAt {
+            round: at >> 8,
+            step: STEPS.get(at & 0xff).copied().unwrap_or("no step"),
+            held: self.held.load(Ordering::Relaxed),
+            told: self.told.load(Ordering::Relaxed),
+            swept: self.swept.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl fmt::Display for StoodAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            round,
+            step,
+            held,
+            told,
+            swept,
+        } = self;
+        write!(
+            f,
+            "round {round} at {step}, behind {held} held answers, {told} tellings of the \
+             reports' loop and {swept} passes of the upkeep's"
+        )
+    }
+}
+
+/// What the engine holds, for the text of a wait that ran out: the load
+/// limit's sums, how many requests book a part, the rooms owed, and the
+/// file of tickets with each ticket's turn. It is read on a thread of its
+/// own: where a lock is held for ever the read never ends, and the text
+/// says that.
+fn engine_holds(engine: &'static InProcess) -> String {
+    let (tells, hears) = mpsc::channel();
+    thread::spawn(move || {
+        let (used, booked) = held(engine);
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        let room = admitted.and_then(|admitted| admitted.load_limits(0, MODEL));
+        // The list's own print states its count of rooms owed.
+        let list = room.map(|room| format!("{:?}", room.put_out_list()));
+        let owed = list.as_deref().and_then(|list| list.split("owed: ").nth(1));
+        let owed = owed
+            .and_then(|rest| rest.split(',').next())
+            .unwrap_or("unread");
+        let tickets = format!("{:?}", engine.tickets);
+        let _unheard = tells.send(format!(
+            "the load limit reads {used:?}, {booked} requests book a part, the rooms owed \
+             read {owed}, and the file of tickets reads {tickets:.4000}"
+        ));
+    });
+    match hears.recv_timeout(Duration::from_secs(10)) {
+        Ok(read) => read,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            "the engine was not read within ten seconds: a lock is held".to_owned()
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => "the engine's read panicked".to_owned(),
+    }
 }
 
 /// A report, the upkeep's pass and the end of a request put out may run at
@@ -1133,6 +1293,21 @@ fn a_victim_ends(engine: &'static InProcess, members: &PublishedList, exact: boo
 /// one over reports and one over the upkeep's pass, while a third runs
 /// rounds of a request put out and ended ([`a_victim_ends`]). The case
 /// fails by name where a thread does not end within a minute.
+///
+/// Each loop takes one turn for each step of the rounds, and parks where
+/// none came ([`Stood::stepped`]). A lock of the engine goes to the thread
+/// that takes it first, not to the one that waited longest. Two loops that
+/// ran back to back could so keep the rounds' thread off a lock for as
+/// long as they ran. Loops that follow the rounds leave both locks free
+/// behind each turn. A telling and a pass are still woken at every step,
+/// to run beside that step and the ones behind it.
+///
+/// A wait that runs out tells a slow run from a stuck one. It names the
+/// round and the step where the rounds' thread stood, how many answers
+/// held a request so far, and how many turns each loop made: read twice,
+/// two seconds apart ([`Stood`]). It then tells what the engine holds
+/// behind the loops' flag: the load limit's sums, the requests that book a
+/// part, the rooms owed and the file of tickets ([`engine_holds`]).
 ///
 /// It runs twice. The reports' thread first tells one snapshot again and
 /// again, sampled ahead of every send: each telling takes both locks and
@@ -1158,36 +1333,56 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
         let members = Arc::new(PublishedList::new(pool(2)));
         let stop = Arc::new(AtomicBool::new(false));
         let (says, ends) = mpsc::channel();
+        let stood = Arc::new(Stood::default());
         let reports_loop = {
             let (stop, its_end) = (Arc::clone(&stop), SaysItsEnd(says.clone(), "the reports"));
+            let stood = Arc::clone(&stood);
             // Sampled here, ahead of every send of the rounds.
             let standing = sampled_now();
             thread::spawn(move || {
                 let _its_end = its_end;
+                let mut seen = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    // One telling for each step: no step, no turn.
+                    if !stood.stepped(&mut seen) {
+                        thread::park();
+                        continue;
+                    }
                     if anew {
                         engine.reported(&sampled_now(), Instant::now());
                     } else {
                         engine.reported(&standing, Instant::now());
                     }
+                    stood.told.fetch_add(1, Ordering::Relaxed);
                 }
             })
         };
         let upkeep_loop = {
             let (stop, its_end) = (Arc::clone(&stop), SaysItsEnd(says.clone(), "the upkeep"));
+            let stood = Arc::clone(&stood);
             thread::spawn(move || {
                 let _its_end = its_end;
+                let mut seen = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    // One pass for each step, as the reports' loop tells.
+                    if !stood.stepped(&mut seen) {
+                        thread::park();
+                        continue;
+                    }
                     engine.sweep(Instant::now());
+                    stood.swept.fetch_add(1, Ordering::Relaxed);
                 }
             })
         };
+        let loops = [reports_loop.thread().clone(), upkeep_loop.thread().clone()];
+        assert!(stood.loops.set(loops).is_ok(), "the loops are named once");
         let rounds = {
             let (members, its_end) = (Arc::clone(&members), SaysItsEnd(says, "the rounds"));
+            let stood = Arc::clone(&stood);
             thread::spawn(move || {
                 let _its_end = its_end;
                 for round in 0..ROUNDS {
-                    a_victim_ends(engine, &members, !anew, round);
+                    a_victim_ends(engine, &members, !anew, round, &stood);
                 }
             })
         };
@@ -1195,13 +1390,37 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
         // first name that comes raises it, and so does a wait that runs out.
         let mut names = Vec::new();
         while names.len() < 3 {
-            let name = ends.recv_timeout(Duration::from_secs(60));
-            stop.store(true, Ordering::Relaxed);
-            match name {
-                Ok(name) => names.push(name),
-                Err(_) => panic!(
-                    "sampled anew {anew}: a thread did not end within a minute: these ended, {names:?}"
-                ),
+            match ends.recv_timeout(Duration::from_secs(60)) {
+                Ok(name) => {
+                    stop.store(true, Ordering::Relaxed);
+                    stood.wake_loops();
+                    names.push(name);
+                }
+                Err(_) => {
+                    // Two reads of the three threads, two seconds apart and
+                    // ahead of the flag: a slow run moves between them, and
+                    // a stuck one does not.
+                    let first = stood.read();
+                    thread::sleep(Duration::from_secs(2));
+                    let later = stood.read();
+                    stop.store(true, Ordering::Relaxed);
+                    stood.wake_loops();
+                    let moved = if names.contains(&"the rounds") {
+                        "the rounds had ended, and a loop stood still behind the flag"
+                    } else if (later.round, later.step) != (first.round, first.step) {
+                        "the rounds moved on"
+                    } else if later.held != first.held {
+                        "the same step, and its request asked on"
+                    } else {
+                        "the rounds' thread did not move"
+                    };
+                    panic!(
+                        "sampled anew {anew}: a thread did not end within a minute: these ended, \
+                         {names:?}. Of {ROUNDS} rounds the threads stood in {first}. Two seconds \
+                         later they stood in {later}: {moved}. Behind the flag, {}.",
+                        engine_holds(engine)
+                    );
+                }
             }
         }
         for ended in [reports_loop, upkeep_loop, rounds] {

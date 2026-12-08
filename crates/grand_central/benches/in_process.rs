@@ -1419,6 +1419,16 @@ const CELLS: &[Cell] = &[
         request: on_runtime,
         ..Cell::PLAIN
     },
+    // The `round_robin` cell with a request that sets up a realtime
+    // session, of a host that states of every other worker that it takes
+    // one: the demand a decision judges last, and half the list fails it.
+    Cell {
+        name: "round_robin_on_realtime",
+        document: || preset("round_robin"),
+        behind: states_realtime,
+        request: on_realtime,
+        ..Cell::PLAIN
+    },
     // The `round_robin` cell's request at its second attempt: no turn of
     // the cell is answered by one pick.
     Cell {
@@ -1983,6 +1993,16 @@ fn on_runtime(seed: u64) -> Request<'static> {
     request
 }
 
+/// A request that sets up a realtime session: only a worker that takes
+/// such a session takes it ([`published`]). It is the demand a decision
+/// judges last. Such a request is not plain: the engine makes it and
+/// decides it whole.
+fn on_realtime(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    request.constraints.demands.realtime = true;
+    request
+}
+
 /// A request that bounds its completion, as a host states a request's
 /// budget: only a worker whose window holds the bound takes it. No worker
 /// of a run states a window, so each of them meets it. Such a request is
@@ -2541,19 +2561,36 @@ fn states_runtimes(_: &InProcess) {
     let _ = RUNTIMES.compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Of which workers the run's host states that they take a realtime
+/// session: of each whose place this number divides, and of none where it
+/// is zero. A cell whose request sets such a session up sets it behind its
+/// engine ([`states_realtime`]), ahead of every list.
+static REALTIME: AtomicU32 = AtomicU32::new(0);
+
+/// What a cell whose request sets up a realtime session makes behind its
+/// engine: its host states of every other worker that it takes one.
+fn states_realtime(_: &InProcess) {
+    REALTIME.store(2, Ordering::Relaxed);
+}
+
 /// A list of worker objects as the run's host publishes it: the list, the
 /// cell beside it, and what the host states of each worker. Where the
 /// run's host states runtimes ([`RUNTIMES`]), it states the number of one
-/// of them of each worker, by the worker's place, from one up; where it
-/// states none, nothing.
+/// of them of each worker, by the worker's place, from one up. Where it
+/// states realtime sessions ([`REALTIME`]), it states of each worker
+/// whether it takes one. Where it states neither, nothing.
 fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
     let runtimes = RUNTIMES.load(Ordering::Relaxed);
-    if runtimes == 0 {
+    let sessions = REALTIME.load(Ordering::Relaxed);
+    if runtimes == 0 && sessions == 0 {
         return PublishedList::new(Arc::clone(workers));
     }
     let stated = |place: u32| {
         let mut facts = FixedFacts::default();
-        facts.demands.runtime = 1 + place % runtimes;
+        if runtimes != 0 {
+            facts.demands.runtime = 1 + place % runtimes;
+        }
+        facts.demands.realtime = sessions != 0 && place.is_multiple_of(sessions);
         facts
     };
     let facts = (0..workers.len() as u32).map(stated).collect();
@@ -2839,6 +2876,17 @@ fn main() {
             "a pair's cell alone takes place_alone"
         );
         assert!(run.lists == 1, "--lists 2 at the engine's own entry alone");
+        // A cell whose single request states a hard demand and is plain
+        // but for it: the call states the demand, in a turn of its own
+        // (the bench's `place` file).
+        if let Some(demands) = place::held(&host) {
+            let ring = place::lent(&host);
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one_held(&host, demands, ring)
+            });
+            return;
+        }
         // The callers of `enforced-mix` and `enforced-queue` keep requests
         // between their turns, so their turns are their own (the bench's
         // `threads` file): the list's first requests here each pass and end.

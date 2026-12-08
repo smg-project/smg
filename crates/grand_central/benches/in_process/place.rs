@@ -5,6 +5,9 @@
 //! It is asked for a cell whose request is plain and carries no key, and
 //! for a cell that hands lists of its own ([`asked_with_lists`]): a
 //! pair's, or an encode request's whose request states no hard demand.
+//! It is asked for a cell whose single request states a hard demand too,
+//! where the request is plain but for the demand: the caller states the
+//! demand as the cell's request does ([`held`], [`one_held`]).
 //! For a plain cell the caller states the model, its list and a prompt of
 //! the size the plain request states, and says the dispatch and the end
 //! of the placement it is answered. It lends no load snapshot: the engine
@@ -32,13 +35,17 @@ use std::{
 
 use smg_grand_central::{
     document::MANUAL_SESSION_HEADER,
-    engine::{Identity, PlaceRequest, PromptEntry, ShedReason, TokenKey, Unplaced, WorkerLists},
+    engine::{
+        Demands, Identity, PlaceRequest, PromptEntry, RequestMaker, ShedReason, TokenKey, Unplaced,
+        WorkerLists,
+    },
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
 };
 
 use super::{
-    by_answer, conversations, end_tokens, handed, pair, ruled, worded, Host, Run, MODEL, RING,
+    admitted, by_answer, conversations, end_tokens, handed, pair, ruled, waited, worded, Host, Run,
+    MODEL, RING,
 };
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
@@ -102,8 +109,28 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
         return false;
     }
     let keyed = (host.request)(0).facts.session_key != Identity::NONE;
+    // A cell whose request is plain but for a hard demand is asked by the
+    // entry `place` alone, with no rule: its turn states the demand
+    // ([`one_held`]), and no other turn does.
+    let held = held(host).is_some();
     assert!(
-        host.plain.is_some() && keyed == states_key,
+        !held || (run.entry == "place" && !ruled::stated(run)),
+        "a cell whose request states a hard demand takes the entry `place`, with no rule"
+    );
+    // Nor does its turn take a ticket, a wait or a tenant, and no limit
+    // refuses it: a run that asks for one of those turns is refused here,
+    // so no result line names a turn that was not run.
+    let other_turn = run.ticketed.by_many()
+        || admitted::turn_of(run).is_some()
+        || admitted::refuses(run)
+        || admitted::states_tenants(run)
+        || waited::stated(run).is_some();
+    assert!(
+        !(held && other_turn),
+        "a cell whose request states a hard demand takes no ticket, wait, tenant or refusing limit"
+    );
+    assert!(
+        (host.plain.is_some() || held) && keyed == states_key,
         "the place entry takes a plain cell whose request carries no key, and place_keyed one that carries one"
     );
     // The keys such a run states are its cell's sessions' own: a keyed
@@ -168,6 +195,44 @@ pub(super) fn one<const HANDED: bool, const BY: bool>(
         }
         return Some(0);
     }
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
+/// The hard demand `host`'s cell states, where its request is plain but
+/// for that demand: the one call states the demand for such a cell
+/// ([`one_held`]). `None` for a plain cell, and for a cell whose request
+/// is not plain for another reason.
+pub(super) fn held(host: &Host) -> Option<Demands> {
+    let mut stated = (host.request)(0);
+    let demands = stated.constraints.demands;
+    stated.constraints.demands = Demands::default();
+    (!demands.is_none() && stated.plain().is_some()).then_some(demands)
+}
+
+/// One request by the one call that states the hard demand of its cell
+/// ([`held`]): the model, the list, a prompt of the plain request's size
+/// and the demand, as a host states what its request is held to. It lends
+/// `ring` ([`lent`]). The dispatch and the end are said of a placement
+/// that owes them, as [`one`] says them. A turn of its own: no other
+/// cell's turn states a demand.
+pub(super) fn one_held(
+    host: &Host,
+    demands: Demands,
+    ring: Option<&'static dyn LentRing>,
+) -> Option<u32> {
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.demands = demands;
+        request.ring = ring;
+        request
+    };
+    let mut answer = host.engine.place(&request);
     let placement = answer.as_mut().ok()?;
     if placement.owes_events() {
         said(placement);

@@ -1863,7 +1863,11 @@ pub(super) fn pair_inside<'m, const N: usize>(
 /// limits reads the tokens left to prefill: whether the pair's own profile
 /// reads who holds the prompt at the prefill phase, and whether such load
 /// limits hold its band. Out of line and cold: a pair of any other
-/// document runs neither.
+/// document runs neither. The first word stands behind the document's own
+/// ([`Engine::reads_holders_at_prefill`]): the one that answers as the
+/// model's lookup for every model, since the road goes on to ask its lists.
+///
+/// [`Engine::reads_holders_at_prefill`]: crate::engine::framework::Engine::reads_holders_at_prefill
 #[cold]
 #[inline(never)]
 fn pair_reads_holders<'m, const N: usize>(
@@ -1875,7 +1879,7 @@ fn pair_reads_holders<'m, const N: usize>(
 ) -> Option<&'m Arc<LoadLimits>> {
     let engine = own.document.spec.engine();
     let reads = engine.needs_for_phase(Phase::Prefill).affinity
-        && engine.profile_reads_affinity(facts.model, Phase::Prefill);
+        && engine.reads_holders_at_prefill(facts.model);
     if !reads {
         return None;
     }
