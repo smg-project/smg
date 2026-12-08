@@ -1,7 +1,7 @@
 //! `first-fit`: where the first ticket of a band does not fit, the
 //! earliest of the band's first tickets that fits goes.
 
-use std::{array, cmp::Reverse, iter::Flatten};
+use std::{array, cmp::Reverse, iter::Take};
 
 use rustc_hash::FxHashMap;
 
@@ -13,7 +13,9 @@ use super::{
 /// One pass of `first-fit`: the band's first tickets in their order, 32
 /// at the most ([`REACH`]), as they stood ahead of the pass's turns.
 pub(super) struct FirstFit {
-    reach: Flatten<array::IntoIter<Option<Key>, REACH>>,
+    /// The tickets the pass took, and no place behind the last of them:
+    /// a pass over one ticket walks one place.
+    reach: Take<array::IntoIter<Key, REACH>>,
     /// Which tickets are starved at the pass's instant ([`Starved`]):
     /// taken at the pass's first look, the first to hear its asks.
     starved: Option<Starved>,
@@ -28,12 +30,15 @@ impl Chooses for FirstFit {
     #[inline(always)]
     fn start(order: &Order, band: i32) -> Self {
         let of_band = (Reverse(band), u64::MIN)..=(Reverse(band), u64::MAX);
-        let mut reach = [None; REACH];
+        // The places behind the tickets taken are never read.
+        let mut reach = [(Reverse(0), 0); REACH];
+        let mut taken = 0;
         for (kept, at) in reach.iter_mut().zip(order.range(of_band)) {
-            *kept = Some(*at);
+            *kept = *at;
+            taken += 1;
         }
         Self {
-            reach: reach.into_iter().flatten(),
+            reach: reach.into_iter().take(taken),
             starved: None,
         }
     }
