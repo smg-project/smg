@@ -293,6 +293,11 @@ The rows under it say where that is refused, and often what runs beside it.
   A host that states no request's tenant refuses `tenant-fair` as not in this build.
   The policy spec has [the built orders](docs/policy-spec.md#admissions).
 
+- A placed request put out before its first byte, at an SMG gateway or by the standalone service: a queue's `can_preempt`.
+  Each takes the word, and puts no request out.
+  A Rust program that links the crate runs it, through `InProcess::preemptible`.
+  The policy spec has [the word](docs/policy-spec.md#admissions).
+
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.

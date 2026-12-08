@@ -339,6 +339,7 @@ use crate::{
 
 pub(crate) mod booked;
 pub(crate) mod edges;
+pub(crate) mod put_out;
 
 pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
 
@@ -353,12 +354,13 @@ const CROSSED: u32 = 1;
 /// over the bits of the levels.
 const WAITS: u32 = 1 << BandEntries::LEVELS;
 /// The bit of a model's latch that says a queue of the admission's scheduler
-/// reserves room. It stands as long as the load limits do, over [`WAITS`]:
-/// the latch of such an admission is never zero, so its request reads its
-/// band's level behind the one word every request reads first
-/// ([`LoadLimits::open`]), and an admission that reserves nothing pays no
+/// reserves room, or may put a placed request out
+/// ([`BandEntries::banded`]). It stands as long as the load limits do, over
+/// [`WAITS`]: the latch of such an admission is never zero, so its request
+/// is judged by its band behind the one word every request reads first
+/// ([`LoadLimits::open`]), and an admission that states neither pays no
 /// test for it there.
-const RESERVES: u32 = WAITS << 1;
+const BANDED: u32 = WAITS << 1;
 
 /// The bit that says a load limit is crossed for the bands of `level`
 /// ([`BandEntries::level_of`]), in the load limit's own flag and in its
@@ -869,9 +871,18 @@ struct Counts {
     waits: [AtomicU64; WAIT_BOUNDS_MICROS.len() + 1],
     /// Those waits' sum, in microseconds.
     waited_micros: AtomicU64,
+    /// The requests that an arrival put out, by their own band and by the
+    /// band of that arrival.
+    put_out: [[AtomicU64; BANDS.len() + 1]; BANDS.len() + 1],
 }
 
 impl Counts {
+    /// One request of the band `priority` was put out by an arrival of the
+    /// band `by`.
+    fn put_out(&self, priority: i32, by: i32) {
+        self.put_out[Self::band(priority)][Self::band(by)].fetch_add(1, Relaxed);
+    }
+
     /// Where a count of the band `priority` is kept: the contract's four
     /// in their order, and every other band behind them.
     fn band(priority: i32) -> usize {
@@ -918,9 +929,10 @@ pub(crate) struct LoadLimits {
     /// Zero while every load limit is open: the one word a request of a held
     /// band reads first. A bit a level says that a load limit is crossed
     /// for it ([`crossed_for`]), and one over them that a ticket waits
-    /// ([`WAITS`]). Under entries that reserve room one more stands for
-    /// good ([`RESERVES`]): such an admission is never open by this word,
-    /// and its request reads the bits of its own band.
+    /// ([`WAITS`]). Under entries that reserve room, or that may put a
+    /// request out, one more stands for good ([`BANDED`]): such an
+    /// admission is never open by this word, and its request reads the
+    /// bits of its own band.
     latch: AtomicU32,
     /// The bands the admission holds, both inclusive.
     bands: (i32, i32),
@@ -966,6 +978,10 @@ pub(crate) struct LoadLimits {
     /// A load limit that reads a report counts nothing there
     /// ([`Self::counts_nothing`]).
     hears_no_report: AtomicBool,
+    /// The placed requests that an arrival may put out
+    /// ([`put_out::List`]): kept under entries that state the right
+    /// (`can_preempt`), and `None` under any other.
+    outs: Option<Box<put_out::List>>,
 }
 
 impl LoadLimits {
@@ -975,18 +991,21 @@ impl LoadLimits {
     /// The load limits of `rules` over pools that hold nobody yet: every
     /// load limit is crossed until a worker is counted. A load limit of the
     /// encoders is the one that is not, from the load limits' first pass on
-    /// ([`Self::encoders_absent`]).
+    /// ([`Self::encoders_absent`]). `of` is the model they are made for,
+    /// and the value that will hold them: the list of the requests an
+    /// arrival may put out keeps both, where the entries state that right.
     fn new(
         name: &str,
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         counts: &Arc<Counts>,
+        of: (&str, &Weak<Self>),
     ) -> Self {
         // Crossed for every level the entries make: one where none reserves.
         let every = hold.entries.every_level();
         // The latch's own word of the entries, which no pass takes down.
-        let reserves = if hold.entries.reserves() { RESERVES } else { 0 };
+        let banded = if hold.entries.banded() { BANDED } else { 0 };
         // Each word starts at zero: the bits of `0.0`.
         let sums = rules.iter().map(|_| LoadLimitSums {
             words: Default::default(),
@@ -995,7 +1014,7 @@ impl LoadLimits {
             crossed: AtomicU32::new(every),
         });
         Self {
-            latch: AtomicU32::new(every | reserves),
+            latch: AtomicU32::new(every | banded),
             bands,
             rules: Arc::clone(rules),
             sums: sums.collect(),
@@ -1013,6 +1032,7 @@ impl LoadLimits {
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
+            outs: put_out::List::of(&hold.entries, of.0, of.1),
         }
     }
 
@@ -2093,8 +2113,17 @@ impl Admitted {
             return Some(Arc::clone(&known.load_limits));
         }
         let counts = of.counts.load_full();
-        let load_limits = LoadLimits::new(&of.name, of.bands, &of.rules, of.hold, &counts);
-        let load_limits = Arc::new(load_limits);
+        let made = |own: &Weak<LoadLimits>| {
+            LoadLimits::new(
+                &of.name,
+                of.bands,
+                &of.rules,
+                of.hold,
+                &counts,
+                (model, own),
+            )
+        };
+        let load_limits = Arc::new_cyclic(made);
         // Under a host that hears no load report they bear the word from
         // their making: their first restate says no turn of a load limit
         // that reads one.
@@ -2185,8 +2214,18 @@ impl Admitted {
     /// The limits' pass follows, outside the restates' lock: each limit
     /// drops the counters that have filled again, and says once why it
     /// passed a request uncounted ([`Limit::sweep`], [`Limit::say`]).
+    ///
+    /// Each list of the requests that an arrival may put out drops its
+    /// ended entries behind the restates ([`put_out::List::sweep`]): a
+    /// list that no listing comes to holds none past this pass.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
-        self.restated(&mut self.kept.lock(), None, clock, now, true);
+        {
+            let mut kept = self.kept.lock();
+            self.restated(&mut kept, None, clock, now, true);
+            for known in &kept.known {
+                known.load_limits.sweep_put_out();
+            }
+        }
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -2313,15 +2352,65 @@ impl Admitted {
                 held.restate(*key, now_micros, self.max_age_micros);
             }
         }
-        for known in known.iter_mut() {
+        self.latched(known);
+    }
+
+    /// Where every restate ends: each load limits' latch is set by the
+    /// sums as they stand, and a load limit's turn is said. It is said
+    /// under the restates' lock, so its turns reach the log in order.
+    fn latched(&self, known: &mut [Known]) {
+        for known in known {
             known.load_limits.latched();
-            // A load limit's turn is said here, where every restate ends, and
-            // under the restates' lock: its turns reach the log in order.
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
                 load_limits.say(said, &admission.name, &known.model);
             }
         }
+    }
+
+    /// Restates the workers that `went` names and no other: the target of
+    /// a request that an arrival put out, at an end of its placement. A
+    /// single names one worker, and a pair its two.
+    ///
+    /// The end of a send moves no load limit's use: the send stands in its
+    /// worker's part until that worker is restated, by a report or by the
+    /// upkeep's pass. A request that was put out leaves its room to a
+    /// ticket in the call that ends it. So that call restates the
+    /// request's own workers first, and the ticket is judged by sums that
+    /// read the request no more.
+    ///
+    /// It takes the restates' lock and lets it go, as a report and the
+    /// upkeep's pass do, ahead of the lock of the file of tickets: none of
+    /// the three holds both. Out of line and cold: no other request runs
+    /// it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn restated_of(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+    ) {
+        let now_micros = clock.micros(now);
+        let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
+        let mut kept = self.kept.lock();
+        let Kept { known, workers } = &mut *kept;
+        for (id, rank) in [Some((went.id, went.dp_rank)), decode]
+            .into_iter()
+            .flatten()
+        {
+            // An object stands for its ranks from its first, and a send
+            // names one of them: the worker's keys up to that rank are
+            // read, and no other worker's entry is.
+            for first in 0..=rank {
+                let key = (id, first);
+                let covers = |held: &&mut Held| rank - first < held.ranks;
+                if let Some(held) = workers.get_mut(&key).filter(covers) {
+                    held.restate(key, now_micros, self.max_age_micros);
+                }
+            }
+        }
+        self.latched(known);
     }
 
     /// Counts one send to the rank `rank` of `worker`: its part is added
@@ -2657,6 +2746,42 @@ impl Admitted {
         }
     }
 
+    /// Tells `each` the requests of each admission that an arrival put out,
+    /// by the request's own band and by the band of that arrival. A pair
+    /// of bands is told, a count of zero too, where the admission's entries
+    /// let it stand: both are bands of the contract's four that the
+    /// admission holds, and the arrival's entry may put a request of the
+    /// other band out. Any other pair is told where it counted a request:
+    /// under an earlier document, or for a band outside the four. An
+    /// admission whose entries state no such right, and whose name counted
+    /// none, tells nothing.
+    pub(crate) fn put_outs(&self, mut each: impl FnMut(PutOutCount<'_>)) {
+        let bands = || BANDS.iter().map(|band| Some(*band)).chain([None]);
+        for admission in &self.admissions {
+            let counts = admission.counts.load();
+            let entries = &admission.hold.entries;
+            let holds = held_bands(admission.bands);
+            for ((band, cells), held) in bands().zip(&counts.put_out).zip(holds) {
+                for ((by, cell), by_held) in bands().zip(cells).zip(holds) {
+                    let count = cell.load(Relaxed);
+                    let under = |(band, by): (i32, i32)| {
+                        let floor = entries.right_of(by);
+                        floor.is_some_and(|floor| band < floor)
+                    };
+                    let stands = held && by_held && band.zip(by).is_some_and(under);
+                    if stands || count != 0 {
+                        each(PutOutCount {
+                            admission: &admission.name,
+                            band,
+                            by,
+                            count,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// Counts the end of a ticket of the admission `name` and of the band
     /// `priority`, behind a wait of `waited`: of a ticket the document
     /// holds no more, whose load limits may be gone. An admission that is on
@@ -2857,6 +2982,21 @@ pub(crate) struct TicketCounts<'a> {
     pub(crate) waits: [u64; WAIT_BOUNDS_MICROS.len() + 1],
     /// Those waits' sum, in microseconds.
     pub(crate) waited_micros: u64,
+}
+
+/// The requests of one admission that an arrival put out, for one pair of
+/// bands, as a scrape reads them ([`Admitted::put_outs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PutOutCount<'a> {
+    /// The admission's name in its document.
+    pub(crate) admission: &'a str,
+    /// The band of the requests put out: one of the contract's four, or
+    /// `None` for every other band.
+    pub(crate) band: Option<i32>,
+    /// The band of the arrivals that put them out, told the same way.
+    pub(crate) by: Option<i32>,
+    /// How many were put out.
+    pub(crate) count: u64,
 }
 
 /// How a request of a held band was judged, as a count names it

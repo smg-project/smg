@@ -25,7 +25,9 @@
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
-    admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
+    admission::{
+        self, AdmissionCount, AdmissionResult, PutOutCount, TicketCounts, WAIT_BOUNDS_MICROS,
+    },
     limits::{Counts, KINDS, RESULTS},
     Engine,
 };
@@ -43,6 +45,14 @@ const TICKETS: Family = Family {
     name: "smg_policy_admission_tickets_total",
     kind: "counter",
     help: "Tickets by their end.",
+};
+/// Placed requests that an arrival put out ahead of their first byte, by
+/// `admission`, by their own `band` and by the band of that arrival,
+/// `by_band`: under a queue that says `can_preempt`.
+const PREEMPTED: Family = Family {
+    name: "smg_policy_admission_preempted_total",
+    kind: "counter",
+    help: "Placed requests put out ahead of their first byte.",
 };
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.
@@ -241,6 +251,7 @@ impl Engine {
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
         });
+        admitted.put_outs(|put_out| text.put_out(&put_out));
         text.write(out);
     }
 }
@@ -272,7 +283,7 @@ fn ratio(used: f64, ceiling: f64) -> f64 {
     }
 }
 
-/// The rows of the admission's nine families as they are told, a family
+/// The rows of the admission's ten families as they are told, a family
 /// a text.
 #[derive(Default)]
 struct Text {
@@ -285,9 +296,23 @@ struct Text {
     limit_requests: String,
     limit_counters: String,
     limit_tokens: String,
+    preempted: String,
 }
 
 impl Text {
+    /// One pair of bands of the requests that an arrival put out: its row,
+    /// by the request's band and by the arrival's.
+    fn put_out(&mut self, put_out: &PutOutCount<'_>) {
+        let admission = escaped(put_out.admission);
+        let (band, by) = (band_label(put_out.band), band_label(put_out.by));
+        let name = PREEMPTED.name;
+        let _ = writeln!(
+            self.preempted,
+            "{name}{{admission=\"{admission}\",band=\"{band}\",by_band=\"{by}\"}} {}",
+            put_out.count
+        );
+    }
+
     /// One count: its row of the requests, by the answer's name.
     fn count(&mut self, count: &AdmissionCount<'_>) {
         let admission = escaped(count.admission);
@@ -433,6 +458,7 @@ impl Text {
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
             (LIMIT_TOKENS, self.limit_tokens),
+            (PREEMPTED, self.preempted),
         ] {
             if rows.is_empty() {
                 continue;

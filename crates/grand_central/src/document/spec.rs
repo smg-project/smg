@@ -1929,6 +1929,13 @@ pub struct AdmissionQueue {
     /// listed, and refused until a build has it. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
+    /// Whether a request of the queue's bands that would wait may put one
+    /// placed request of a lower band out, where that request has sent no
+    /// byte of its answer (default `false`). Written `true` only where
+    /// another queue's band lies under the queue: with none there, nobody
+    /// could be put out. It acts under `enforce` alone.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub can_preempt: bool,
 }
 
 /// The scheduler of an admission's hold: whether it holds, the range of a

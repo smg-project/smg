@@ -657,6 +657,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             2 => own.push((-1, reserving)),
             _ => {}
         }
+        // Under `--put-out` the queue of the requests' band says
+        // `can_preempt`: the bench's `waited` file writes it.
+        own.extend(super::waited::queue(run, waiting).map(|words| (0, words)));
         own.sort_by_key(|(band, _)| *band);
         // The scheduler's queues, from the lowest band: each band that has
         // a queue of its own, and one queue a stretch of the held bands

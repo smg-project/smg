@@ -381,17 +381,56 @@ fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     assert_eq!(refused.field_path(), "admissions.held.scheduler");
 }
 
-/// A queue takes no word but its six.
+/// A queue takes no word but its seven.
 #[test]
 fn a_queue_takes_no_unknown_word() {
-    let unknown = queue_with(json!({ "max": -1 }), json!({ "can_preempt": true }));
+    let unknown = queue_with(json!({ "max": -1 }), json!({ "reserved_per_slot": 1 }));
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
         "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
     });
     let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
-    assert!(refused.to_string().contains("can_preempt"), "{refused}");
+    assert!(
+        refused.to_string().contains("reserved_per_slot"),
+        "{refused}"
+    );
+}
+
+/// A queue may say that its bands put a placed request of a lower band
+/// out. The word is taken where another queue's band lies under the queue,
+/// as a reserve is: with none there, nobody could be put out. It asks no
+/// other word of the queue, and the document writes it back only where it
+/// is said.
+#[test]
+fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
+    let right = |said: bool| json!({ "can_preempt": said });
+    let path = "admissions.held.scheduler.queues[0].can_preempt";
+    // A scheduler's one queue holds its lowest band.
+    let alone = queue_with(json!({ "min": -50, "max": 100 }), right(true));
+    assert_eq!(refused_field(&queues(json!([alone]))), bad(path, "true"));
+    // The lower of two queues does too, with its least band left open.
+    let lower = queues(json!([
+        queue_with(json!({ "max": 0 }), right(true)),
+        queue(json!({ "min": 1, "max": 100 }))
+    ]));
+    assert_eq!(refused_field(&lower), bad(path, "true"));
+    // Over another queue's band the word is taken, and written back.
+    let over = queues(json!([
+        queue_with(json!({ "min": 1, "max": 100 }), right(true)),
+        queue(json!({ "min": -50, "max": 0 }))
+    ]));
+    assert!(over.validate().is_ok());
+    assert!(listed(&over)[0].can_preempt);
+    assert!(!listed(&over)[1].can_preempt);
+    assert_eq!(written(&over)[0]["can_preempt"], json!(true));
+    assert_eq!(written(&over)[1].get("can_preempt"), None);
+    // Said `false`: taken at the scheduler's lowest band, and not written
+    // back.
+    let unsaid = queue_with(json!({ "min": -50, "max": 100 }), right(false));
+    let document = queues(json!([unsaid]));
+    assert!(document.validate().is_ok());
+    assert_eq!(written(&document)[0].get("can_preempt"), None);
 }
 
 /// A queue's reserve runs from 0 to under 1. The document writes a

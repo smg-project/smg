@@ -57,7 +57,7 @@ impl InProcess {
     /// spec's two stay on the recorder of the crate's controller, whose
     /// page appends the other families alone.
     ///
-    /// The admission's six, under a document that turns an admission on:
+    /// The admission's seven, under a document that turns an admission on:
     ///
     /// - `smg_policy_admission_requests_total{admission,band,result}`, a
     ///   counter: what [`Self::admission_counts`] tells, a count of zero
@@ -101,6 +101,15 @@ impl InProcess {
     ///   its waiting ended. Its bounds are 0.01, 0.05, 0.1, 0.5, 1, 5,
     ///   10, 30, 60, 300, 900 and 3600 seconds, with `+Inf` behind them,
     ///   and its count is the sum of the tickets' rows.
+    /// - `smg_policy_admission_preempted_total{admission,band,by_band}`, a
+    ///   counter: the placed requests that an arrival put out ahead of
+    ///   their first byte, by their own band and by that arrival's
+    ///   (`can_preempt`, in a queue of a scheduler). A pair of the contract's
+    ///   four bands is told, a count of zero too, where the arrival's
+    ///   entry may put a request of the other band out. Any other pair is
+    ///   told where it counted a request. An arrival that looked and put
+    ///   nobody out counts nothing, and an admission whose entries state
+    ///   no such right writes no row.
     ///
     ///   No ticket is issued under `count-only`, so the three count nothing
     ///   more there. They read zero where the admission's name never held

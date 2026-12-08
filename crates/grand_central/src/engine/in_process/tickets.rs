@@ -58,6 +58,7 @@
 //! and as waited out otherwise.
 
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::BTreeSet,
     future::Future,
@@ -69,7 +70,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 use tracing::info;
@@ -80,7 +81,7 @@ use self::{
     order::{Asks, Chooses, Look, Order},
     tenant_fair::TenantFair,
 };
-use super::{document::InForce, unplaced::Turn, InProcess};
+use super::{document::InForce, put_out, unplaced::Turn, InProcess};
 #[cfg(feature = "follower")]
 use crate::tracking::lease::ReleaseReason;
 use crate::{
@@ -158,6 +159,28 @@ pub(crate) trait Room {
     /// Counts one ticket of `band` that ended so, behind a wait of
     /// `waited`.
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
+    /// Puts one placed request out for an arrival of `band` that takes a
+    /// ticket, whose part `part` books the pools `pools`: whether one was
+    /// put out. A room puts a request out only under an entry
+    /// that gives the arrival's band the right. Every room answers it
+    /// itself, as it answers a look ([`Self::candidate`]).
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// What an arrival of `band` has to do behind the filing of its ticket
+    /// ([`Tickets::sought`]), read with no lock: whether its own request may
+    /// be listed where it takes its turn up, and whether a request stands
+    /// listed that it may put out. Every room answers it itself.
+    fn sought(&self, band: i32) -> (bool, bool);
+    /// A request of `band` takes its ticket's turn up, with the part `part`
+    /// booked on the pools `pools` of this room: a room that lists the
+    /// placed requests is told so, under the seed `seed` of the ask that
+    /// takes the turn up, and lists this request where its host waits for
+    /// it.
+    fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64);
+    /// The load limits of this room, where the room of a request put out
+    /// is owed to the order: its placement ended, and no ticket took the
+    /// room in that call ([`Tickets::handed`]). Each call takes one room
+    /// that is owed. Every room answers it itself.
+    fn owing(&self) -> Option<&LoadLimits>;
 }
 
 /// A room read through what lends it.
@@ -208,6 +231,22 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
         (**self).ended(band, end, waited);
+    }
+
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        (**self).put_out(part, pools, band)
+    }
+
+    fn sought(&self, band: i32) -> (bool, bool) {
+        (**self).sought(band)
+    }
+
+    fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64) {
+        (**self).took_turn(part, pools, band, seed);
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        (**self).owing()
     }
 }
 
@@ -266,6 +305,139 @@ impl Room for LoadLimits {
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
         Self::ended(self, band, end, waited);
+    }
+
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        Self::put_out(self, part, pools, band).is_some()
+    }
+
+    fn sought(&self, band: i32) -> (bool, bool) {
+        Self::sought(self, band)
+    }
+
+    /// Load limits that price no send keep no booking past the answer
+    /// ([`LoadLimits::prices_sends`]): a request that takes its turn up
+    /// there holds no part, and is offered to no list, as one that fits at
+    /// the step is not.
+    fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64) {
+        if self.prices_sends() {
+            put_out::offer(self, part, pools, band, seed);
+        }
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        let list = self.put_out_list()?;
+        list.take_owed().then_some(self)
+    }
+}
+
+/// The room of a request that was put out, as the order of its admission
+/// and model takes it ([`Tickets::handed`]): the load limits, with one
+/// booking that passes over a crossed load limit
+/// ([`LoadLimits::book_handed`]). The first ticket that the order's own
+/// rule gives a turn takes that booking, and every ticket behind it is
+/// refused: one request left, and one enters.
+struct Handed<'r> {
+    room: &'r LoadLimits,
+    /// Whether the one booking is still to take.
+    left: Cell<bool>,
+}
+
+impl Handed<'_> {
+    /// Has `J` judge `part` with no word of the latch, as [`counted`] has
+    /// it judged with one: while the one booking is still to take.
+    fn judged<J: Judges>(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.left.get() && counted::<J>(self.room, part, pools, band)
+    }
+}
+
+impl Room for Handed<'_> {
+    fn holds(&self, band: i32) -> bool {
+        self.room.holds(band)
+    }
+
+    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+        let booked = self.judged::<BooksHanded>(part, pools, band);
+        if booked {
+            self.left.set(false);
+        }
+        booked
+    }
+
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.judged::<LooksHanded>(part, pools, band)
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        Room::measure(self.room, band)
+    }
+
+    fn unbook(&self, part: Part, pools: u8) {
+        self.room.unbook(part, pools);
+    }
+
+    fn unstaffed(&self) -> bool {
+        self.room.unstaffed()
+    }
+
+    fn unlisted(&self) -> bool {
+        self.room.unlisted()
+    }
+
+    fn number(&self) -> u64 {
+        self.room.number()
+    }
+
+    fn waits(&self, any: bool) {
+        self.room.waits(any);
+    }
+
+    fn terms(&self) -> Terms {
+        Room::terms(self.room)
+    }
+
+    fn entries(&self) -> &BandEntries {
+        &self.room.hold().entries
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        self.room.ended(band, end, waited);
+    }
+
+    /// No arrival asks this room: it stands for one pass of an order.
+    fn put_out(&self, _: Part, _: u8, _: i32) -> bool {
+        false
+    }
+
+    fn sought(&self, _: i32) -> (bool, bool) {
+        (false, false)
+    }
+
+    fn took_turn(&self, _: Part, _: u8, _: i32, _: u64) {}
+
+    /// What this room is handed for is not owed again by it.
+    fn owing(&self) -> Option<&LoadLimits> {
+        None
+    }
+}
+
+/// The booking of the room of a request put out
+/// ([`LoadLimits::book_handed`]).
+struct BooksHanded;
+
+impl Judges for BooksHanded {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.book_handed(part, pools)
+    }
+}
+
+/// The look at the room of a request put out
+/// ([`LoadLimits::candidate_handed`]).
+struct LooksHanded;
+
+impl Judges for LooksHanded {
+    fn judge(load_limits: &LoadLimits, part: impl Booked, pools: u8) -> bool {
+        load_limits.candidate_handed(part, pools)
     }
 }
 
@@ -725,6 +897,14 @@ enum Counts {
     /// or where a later document held it no more. No later end of it
     /// counts.
     Nothing,
+    /// Its end, as it comes, and its room is told where its request takes
+    /// its turn up with its part booked there ([`Room::took_turn`]): the
+    /// ticket of an arrival under entries that may put a request out,
+    /// written behind its filing ([`Tickets::sought`]), or where a later
+    /// document that keeps the ticket says so ([`Tickets::applied`]). A
+    /// turn that comes to it starved writes [`Self::Aged`] in this word's
+    /// place, and the room is told nothing of that request.
+    Listed,
 }
 
 #[derive(Debug)]
@@ -804,7 +984,8 @@ impl Ticket {
     /// [`Self::ended`] of a ticket that does not count its end as it
     /// comes. One whose end was counted while it stayed on file counts
     /// none again, and one whose turn came to it starved counts that turn
-    /// as aged ([`Self::counted_as`]).
+    /// as aged ([`Self::counted_as`]). One filed under entries that may put
+    /// a request out counts its end as it comes ([`Counts::Listed`]).
     ///
     /// Out of line: the end an ask counts for any other ticket stays one
     /// the compiler knows. Read off the ticket there, it cost the take-up
@@ -814,6 +995,37 @@ impl Ticket {
     fn ended_else(&self, room: &(impl Room + ?Sized), end: TicketEnd, until: Instant) {
         if self.counts == Counts::Aged {
             room.ended(self.band, self.counted_as(end), self.waited(until));
+        } else if self.counts == Counts::Listed {
+            room.ended(self.band, end, self.waited(until));
+        }
+    }
+
+    /// [`Self::ended`] of the turn that the ticket's own request takes up
+    /// with its part booked on `room`, behind the wait that ended at
+    /// `until`. `seed` is the seed of the ask that takes the turn up. Any
+    /// ticket but one that counts its end as it comes is counted out of
+    /// line ([`Self::taken_up_else`]).
+    fn taken_up(&self, room: &(impl Room + ?Sized), until: Instant, seed: u64) {
+        if self.counts == Counts::End {
+            room.ended(self.band, TicketEnd::Turn, self.waited(until));
+        } else {
+            self.taken_up_else(room, until, seed);
+        }
+    }
+
+    /// [`Self::taken_up`] of a ticket that does not count its end as it
+    /// comes ([`Self::ended_else`]). Behind the count, one filed under
+    /// entries that may put a request out tells its room of the take-up
+    /// ([`Counts::Listed`]). The room is told from here alone: a turn that
+    /// its request takes up with nothing booked on the room tells it
+    /// nothing, and no arrival would free room by putting that request
+    /// out.
+    #[cold]
+    #[inline(never)]
+    fn taken_up_else(&self, room: &(impl Room + ?Sized), until: Instant, seed: u64) {
+        self.ended_else(room, TicketEnd::Turn, until);
+        if self.counts == Counts::Listed {
+            room.took_turn(self.part, self.pools, self.band, seed);
         }
     }
 
@@ -1149,6 +1361,64 @@ impl File {
         )
     }
 
+    /// Whether the arrival whose ticket `id` the file just filed looks for
+    /// a request to put out ([`Tickets::sought`]), under `entries`: its
+    /// part, the pools it books and its band where it does. `listed` and
+    /// `looks` are its room's two words of it ([`Room::sought`]). Under
+    /// `listed` the ticket counts its end from here on as one that tells
+    /// its room of its turn's take-up ([`Counts::Listed`]).
+    ///
+    /// Under `looks` the arrival looks where its ticket still waits and
+    /// stands first in its order: no ticket of its band or of a higher one
+    /// waits ahead of it. And no starved ticket waits in that order: the
+    /// first ticket of an entry that ages waited that entry's
+    /// `starvation_threshold_ms` ([`Self::starved`]). Room that opens goes
+    /// to that ticket first, whatever the arrival's band, so an arrival
+    /// puts nobody out behind it.
+    ///
+    /// The file's two maps of orders are read here by the calls that a
+    /// turn's pass reads them by. The ask is the one caller of their shared
+    /// reads, and holds them in line: a second caller here would take them
+    /// out of it, for every ticket of every document.
+    ///
+    /// Out of line and cold: only an arrival that may put a request out
+    /// asks it.
+    #[cold]
+    #[inline(never)]
+    fn seeks(
+        &mut self,
+        id: u64,
+        (listed, looks): (bool, bool),
+        entries: &BandEntries,
+        now: Instant,
+    ) -> Option<(Part, u8, i32)> {
+        let ticket = self.tickets.get_mut(&id)?;
+        if listed && ticket.counts == Counts::End {
+            ticket.counts = Counts::Listed;
+        }
+        if !looks {
+            return None;
+        }
+        let ticket = self.tickets.get(&id)?;
+        if ticket.stands != Stands::Waiting {
+            return None;
+        }
+        let held = self.held.get_mut(&*ticket.admission)?;
+        let order = held.orders.get_mut(&*ticket.model)?;
+        if order.first() != Some(&(Reverse(ticket.band), id)) {
+            return None;
+        }
+        let starved = entries.ageing().any(|entry| {
+            let (lowest, highest) = entry.bands;
+            let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
+            let first = order.range(run).next();
+            let first = first.and_then(|(_, id)| self.tickets.get(id));
+            let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+            first.is_some_and(|first| now.saturating_duration_since(first.issued) >= threshold)
+        });
+        (!starved).then_some((ticket.part, ticket.pools, ticket.band))
+    }
+
     /// What goes ahead of an order's own turns under a document whose
     /// entries say an order other than `fifo`, each of which walks its
     /// band by arrival ([`BandEntries::walks`]): the starved tickets
@@ -1370,6 +1640,10 @@ impl File {
     /// entries, cost [`Tickets::admit`] seven instructions over two
     /// filings and a turn taken up, under a document whose entries all
     /// say `fifo`, counted with Callgrind.
+    ///
+    /// Under entries that may put a placed request out, the filing's rows
+    /// call it for every order but `fifo` ([`Tickets::sought_behind`]):
+    /// the test of the band's own entry stands here.
     #[cold]
     #[inline(never)]
     fn lines_up(&mut self, id: u64, asked: &Asked<'_>, room: &dyn Room, lent: u64, now: Instant) {
@@ -1537,6 +1811,43 @@ impl File {
             }
         }
     }
+
+    /// Hands on each room that a request put out left owed to its order
+    /// ([`Room::owing`]): the upkeep's part of [`Tickets::handed`]. No
+    /// ticket took such a room at the end of the request's placement: the
+    /// first one's part did not fit there. Here each order that holds a
+    /// ticket is woken once for each room owed to it, over the one booking
+    /// that passes a crossed load limit ([`Handed`]). A room that no ticket
+    /// takes is owed on to the next pass, and the pass leaves that order.
+    ///
+    /// Out of line: only the upkeep calls it, once a second.
+    #[cold]
+    #[inline(never)]
+    fn hand_owed(&mut self, rooms: &impl Rooms, now: Instant) {
+        let lent = rooms.number();
+        if lent != self.under {
+            return;
+        }
+        for (admission, model, pools) in self.orders() {
+            let Some(room) = rooms.room(&admission, &model, pools) else {
+                continue;
+            };
+            while let Some(owing) = room.owing() {
+                let handed = Handed {
+                    room: owing,
+                    left: Cell::new(true),
+                };
+                let ages = owing.hold().entries.ages();
+                self.wake(&admission, &model, &handed, ages, lent, now);
+                if handed.left.get() {
+                    if let Some(list) = owing.put_out_list() {
+                        list.owe();
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The engine's file of tickets.
@@ -1646,6 +1957,12 @@ impl Tickets {
     /// its tenant's line under that hold too, ahead of the pass
     /// ([`File::lines_up`]).
     ///
+    /// Under entries that may put a placed request out, an arrival that
+    /// states no ticket looks for one request to put out behind its
+    /// filing, with the lock let go ([`Self::sought_behind`]). One byte of
+    /// the entries says that a filing runs either row
+    /// ([`BandEntries::files_apart`]).
+    ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
     #[inline(never)]
@@ -1656,8 +1973,8 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
     ) -> Admitted {
-        let mut file = self.file.lock();
-        let file = &mut *file;
+        let mut locked = self.file.lock();
+        let file = &mut *locked;
         if rooms.number() < file.under {
             return Admitted::Passed { booked: None };
         }
@@ -1700,7 +2017,7 @@ impl Tickets {
                     let on = room.number();
                     let booked = matches!(ticket.stands, Stands::Turned(_, Some(of)) if of == on);
                     if own && booked {
-                        ticket.ended(room, TicketEnd::Turn, now);
+                        ticket.taken_up(room, now, asked.seed);
                         return Admitted::Passed {
                             booked: Some((ticket.part, ticket.pools)),
                         };
@@ -1837,11 +2154,18 @@ impl Tickets {
                 waiter,
             },
         );
-        // The filing's pass, under this hold and out of line: a document
-        // whose entries all say `fifo` runs none of it. Where an entry
-        // says `tenant-fair`, the ticket joins its tenant's line ahead of
-        // that pass, in a call of its own: the pass finds it there.
-        if entries.chooses() {
+        // The filing's rows beside the file's own, out of line: a document
+        // whose entries all say `fifo`, and none of which may put a placed
+        // request out, runs none of them. One byte says either: such a
+        // document's filing reads it where it read the order's word, and
+        // nothing more.
+        if entries.files_apart() {
+            if entries.puts_out() {
+                return self.sought_behind(locked, asked, room, rooms.number(), now, (id, wait));
+            }
+            // The filing's pass, under this hold. Where an entry says
+            // `tenant-fair`, the ticket joins its tenant's line ahead of
+            // that pass, in a call of its own: the pass finds it there.
             if entries.by_tenant() {
                 file.lines_up(id, asked, room, rooms.number(), now);
             } else {
@@ -1853,6 +2177,139 @@ impl Tickets {
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
             filed: true,
         }
+    }
+
+    /// The filing's rows under entries that may put a placed request out
+    /// (`can_preempt`), behind the filing of ticket `id` by [`Self::admit`],
+    /// whose hold of the file's lock it takes over as `locked`. The
+    /// filing's pass comes first, under that hold, where an entry says an
+    /// order other than `fifo`. Then the arrival looks for one request to
+    /// put out, with the lock let go ([`Self::sought`]). An arrival with
+    /// that right states no ticket: an ask that keeps a number an older
+    /// leader minted looks for nobody. The answer is the ticket, as the
+    /// ask's own is: `wait` is its longest wait.
+    ///
+    /// Out of line and cold: a document whose entries state no such right
+    /// runs none of it, and the ask keeps its own text beside one byte's
+    /// test. Read in the ask's own body, the request's ticket stayed in a
+    /// register through that body, and every filing paid seven
+    /// instructions for it, counted with Callgrind.
+    #[cold]
+    #[inline(never)]
+    fn sought_behind(
+        &self,
+        mut locked: MutexGuard<'_, File>,
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        lent: u64,
+        now: Instant,
+        (id, wait): (u64, Duration),
+    ) -> Admitted {
+        if room.entries().chooses() {
+            // The ticket's line first, where its band says `tenant-fair`.
+            locked.lines_up(id, asked, room, lent, now);
+        }
+        drop(locked);
+        if asked.ticket.is_none() {
+            self.sought(id, room, asked.band, now);
+        }
+        Admitted::Held {
+            id,
+            max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
+            filed: true,
+        }
+    }
+
+    /// Behind the filing of ticket `id` under entries that may put a placed
+    /// request out (`can_preempt`): what its arrival of `band` does beside
+    /// the file's own rule, on its room `room`.
+    ///
+    /// The room says first, with no lock, what there is to do
+    /// ([`Room::sought`]). An arrival whose request can never be listed,
+    /// and that finds nobody listed under its entry, stops there: it takes
+    /// the file's lock no second time.
+    ///
+    /// A ticket whose request may be listed tells the room from here on
+    /// where that request takes the turn up ([`Counts::Listed`]).
+    ///
+    /// Where a request stands listed that the arrival may put out, and its
+    /// ticket stands first in its order, the arrival looks for one request
+    /// to put out, once ([`Room::put_out`]). No ticket of its band or of a
+    /// higher one waits ahead of it there, and no entry's first ticket is
+    /// starved ([`File::seeks`]): behind either, the room of a request put
+    /// out would go to that ticket. The room is not kept for the arrival.
+    /// Its ticket waits as any held request's does, and the end of the
+    /// request put out hands the room to the order ([`Self::handed`]).
+    ///
+    /// The look runs with the file's lock let go: the list of the placed
+    /// requests has its own, and no caller holds both.
+    ///
+    /// Out of line and cold, behind the filing of [`Self::admit`], whose
+    /// hold of the file's lock is let go ahead of it
+    /// ([`Self::sought_behind`]): the lock is taken again here, and a
+    /// document whose entries state no such right runs none of this.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sought(&self, id: u64, room: &dyn Room, band: i32, now: Instant) {
+        let (listed, looks) = room.sought(band);
+        if !listed && !looks {
+            return;
+        }
+        let seeker = self
+            .file
+            .lock()
+            .seeks(id, (listed, looks), room.entries(), now);
+        if let Some((part, pools, band)) = seeker {
+            room.put_out(part, pools, band);
+        }
+    }
+
+    /// A request that an arrival put out ended: its room is handed to the
+    /// order of its admission and `model`, in this call. `room` is the
+    /// load limits the request stood listed on, whose requests book the
+    /// pools `pools`.
+    ///
+    /// The order is woken by its own rule ([`File::wake`]), over a room
+    /// that gives one booking with no word of the latch ([`Handed`]): the
+    /// first ticket that the rule gives a turn takes it where its part
+    /// fits under its band's ceiling, though a load limit stands crossed.
+    /// A starved ticket goes first there, bands stay strict, and under
+    /// `first-fit` the earliest ticket that fits goes. No second ticket
+    /// takes a turn by it: the crossing stays until its mark.
+    ///
+    /// Nothing is handed on where the document in force lends other load
+    /// limits for the two names: those sums are not the ones the request
+    /// left.
+    ///
+    /// It answers whether the room is settled: a ticket took it, or the
+    /// load limits are in force no more. `false` says that the room is
+    /// owed still: no ticket took it in this call. Its caller says so to
+    /// the list, and the upkeep's pass hands the room on
+    /// ([`File::hand_owed`]).
+    ///
+    /// This is the one call that takes the file's lock at a placed
+    /// request's end, and only a request that was put out makes it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn handed(
+        &self,
+        room: &LoadLimits,
+        (model, pools): (&str, u8),
+        rooms: &impl Rooms,
+        now: Instant,
+    ) -> bool {
+        let lent = rooms.room(room.name(), model, pools);
+        if !lent.is_some_and(|lent| lent.number() == room.number()) {
+            return true;
+        }
+        let handed = Handed {
+            room,
+            left: Cell::new(true),
+        };
+        let ages = room.hold().entries.ages();
+        let mut file = self.file.lock();
+        file.wake(room.name(), model, &handed, ages, rooms.number(), now);
+        !handed.left.get()
     }
 
     /// What the host of ticket `id` waits on: `None` where the ticket is
@@ -2214,6 +2671,12 @@ impl Tickets {
     /// of a ticket whose turn stood and whose band the later document
     /// holds no more: as aged, where that turn came to it starved
     /// ([`Ticket::counted_as`]).
+    ///
+    /// A ticket that keeps its place reads the later room's word of its
+    /// band ([`Room::sought`]): whether its request may be listed where it
+    /// takes the turn up ([`Counts::Listed`]). The document that filed the
+    /// ticket may have said otherwise. A ticket whose turn came to it
+    /// starved keeps its own word, and so does one that counts nothing.
     pub(crate) fn applied(&self, rooms: &impl Rooms, now: Instant) {
         let mut file = self.file.lock();
         let file = &mut *file;
@@ -2223,7 +2686,11 @@ impl Tickets {
                 continue;
             }
             let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
-            if room.is_some_and(|room| room.holds(ticket.band)) {
+            if let Some(room) = room.filter(|room| room.holds(ticket.band)) {
+                if matches!(ticket.counts, Counts::End | Counts::Listed) {
+                    let (listed, _) = room.sought(ticket.band);
+                    ticket.counts = if listed { Counts::Listed } else { Counts::End };
+                }
                 continue;
             }
             if ticket.counts != Counts::Nothing {
@@ -2290,6 +2757,9 @@ impl Tickets {
                 file.left(&ticket, (end, ticket.waiter.deadline), rooms, now);
             }
         }
+        // A room that a request put out left owed goes to its order first,
+        // over a load limit that still stands crossed.
+        file.hand_owed(rooms, now);
         file.wake_all(rooms, now);
     }
 

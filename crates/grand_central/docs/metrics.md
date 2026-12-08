@@ -239,6 +239,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
 | — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
@@ -429,7 +430,7 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 ### Admissions
 
-Nine families show what a spec's admissions count.
+Ten families show what a spec's admissions count.
 The engine writes them as text at each scrape (`InProcess::render_series`), and its host appends that text to its page.
 An SMG gateway does, and so does the standalone controller on its own metrics page.
 
@@ -473,6 +474,15 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It counts in the place of `turn`.
 
 - An admission that states no threshold writes that row only where its name counted one under an earlier spec.
+
+- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first byte.
+  `band` is the band of the request put out, and `by_band` the band of the arrival.
+
+- An admission writes it under a queue that says `can_preempt`, at zero too, for each pair of the four named bands that the queue allows.
+  A pair with a band outside the four is written where it counted a request.
+
+- An arrival that looked and put nobody out counts nothing.
+  The two counters above do not move for a request put out: its first answer was `passed` or `held`.
 
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.

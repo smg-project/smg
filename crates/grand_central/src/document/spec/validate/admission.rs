@@ -171,6 +171,11 @@ const OTHER_LABELS: &str = "an admission whose bindings of one model state other
 const OTHER_TALLY: &str =
     "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`";
 
+/// The word that gives a queue's bands the right to put a placed request
+/// of a lower band out, as a queue of a scheduler writes it
+/// ([`AdmissionQueue::can_preempt`](crate::document::spec::AdmissionQueue::can_preempt)).
+const CAN_PREEMPT: &str = "can_preempt";
+
 /// Which load limits of an admission take the load limit's own term
 /// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), by its host and by the plans
 /// of the bindings that name it.
@@ -521,7 +526,8 @@ pub(super) fn bands_of(queue: &AdmissionQueue) -> (i32, i32) {
 /// wait: neither has a default. A written cap bounds each queue's size,
 /// and where none is written the sizes sum to one that a host keeps. The
 /// queues' reserves sum under 1, and a queue reserves only where another
-/// queue's band lies under it.
+/// queue's band lies under it. It takes the right to put a request out
+/// there alone too ([`CAN_PREEMPT`]).
 fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError> {
     let listed = scheduler.queues.len();
     if listed == 0 || listed > MAX_ADMISSION_QUEUES {
@@ -569,6 +575,12 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
         if queue.reserved_share > 0.0 && least == lowest {
             let reason = "above 0 only where a held band lies under the queue";
             return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        }
+        // The right puts a request of the held bands under its queue out:
+        // where none lies under it, there is nobody to put out.
+        if queue.can_preempt && least == lowest {
+            let reason = "`true` only where a held band lies under the queue";
+            return Err(at.bad(CAN_PREEMPT, queue.can_preempt, reason));
         }
         // A ticket ends at its longest wait: a threshold at or over the
         // queue's wait is an age that no ticket reaches.
