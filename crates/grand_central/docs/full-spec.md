@@ -221,47 +221,16 @@ pick:
     sample: 16                     # required when the map is written; 1 to 64
 ```
 
-## 7. `admissions`: rate limits, load limits and the queue
+## 7. `admissions`: rate limits, load limits and the scheduler
 
 An admission is a named set of limits that a binding refers to.
-It can state rate limits, load limits with their queue, or both.
+It can state rate limits, load limits with their scheduler, or both.
+A binding that names an admission switches it on, and one that no binding names does nothing.
 
 ```text
 admissions:                        # at most 16
   batch:                           # example name
-    enabled: false                 # the switch
-    mode: count-only               # count-only | enforce: only judge and count, or also hold requests
-    priority:                      # the priority bands the admission may hold
-      max: -1                      # by default every band under 0; min is unset
     share: 1                       # the part of the room and of the budgets one host may use; above 0 to 1
-
-    # ----- the queue of held requests -----
-    queue_size:                    # the most requests held at one time; 1 to 65535; required with a load limit
-    queue_timeout_ms:              # the longest a held request waits; required with a load limit
-    retry_after_s:                 # the range of a refusal's retry hint, in seconds; required with a load limit
-      min:
-      max:
-
-    # ----- load limits: what the workers can hold -----
-    load_limits:                   # at most 4; default []
-      - pool:                      # the side whose pool the limit reads; default the one side of single
-        used:                      # required; summed as has-room sums it
-          load.queued: 1
-          sent.requests: 1
-        capacity: 4                # required; one worker's capacity, or signal.<name>
-        headroom: 0                # the share of the capacity kept free; 0 to under 1
-        reopen: 0.9                # the share of the ceiling at which a crossed limit clears
-
-    # ----- bands: what a range of the held bands states of its own -----
-    bands:                         # at most 4; only with a load limit; default []
-      - priority:                  # required; inside the admission's priority
-          min:
-          max:
-        queue_size:                # default: the admission's
-        queue_timeout_ms:          # default: the admission's
-        reserved_share: 0          # the share of every ceiling that the bands under the entry leave free
-        starvation_threshold_ms:   # the age at which a waiting request is tried first; unset = no ageing
-        queue_order: fifo          # fifo | first-fit; first-fit needs starvation_threshold_ms
 
     # ----- rate limits: each a budget for a minute -----
     rate_limits:                   # at most 4; default []
@@ -272,13 +241,43 @@ admissions:                        # at most 16
         cached_tokens_per_minute:  # input tokens that the worker takes from its cache
         output_tokens_per_minute:  # tokens of the answer
         mode: count-only           # count-only | enforce: only judge and count, or also refuse
+
+    # ----- load limits: what the workers can hold -----
+    load_limits:                   # at most 4; default []
+      - pool:                      # the side whose pool the limit reads; default the one side of single
+        used:                      # required; summed as has-room sums it
+          load.queued: 1
+          sent.requests: 1
+        capacity_per_worker: 4     # required; one worker's capacity, or signal.<name>
+        headroom: 0                # the share of the capacity kept free; 0 to under 1
+        reopen: 0.9                # the share of the ceiling at which a crossed limit clears
+
+    # ----- the scheduler: the queues that hold requests for the load limits -----
+    scheduler:                     # required with a load limit, and written only with one
+      mode: count-only             # count-only | enforce: only judge and count, or also hold requests
+      retry_after_s:               # required; the range of a refusal's retry hint, in seconds
+        min:
+        max:
+      size:                        # the most requests held over all queues; default the sum of the queues' sizes
+      queues:                      # required; 1 to 4
+        - priority:                # the queue's bands; default every band
+            min:
+            max:
+          size:                    # required; the most requests of the queue's bands held at one time
+          timeout_ms:              # required; the longest that a request of the queue's bands waits
+          reserved_share: 0        # the share of every ceiling that the bands under the queue leave free
+          starvation_threshold_ms: # the age at which a waiting request is tried first; unset = no ageing
+          order: fifo              # fifo | first-fit; first-fit needs starvation_threshold_ms
 ```
 
-The admission's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
-A rate limit refuses or counts and holds no request, so the queue serves load limits alone.
+The scheduler's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
+A rate limit refuses or counts and holds no request, so the scheduler serves load limits alone.
 
-A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`, and reserves nothing.
-It does not age, and its order is `fifo`.
+A request whose band no queue takes is never held.
+A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+
+For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
+The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s`, `bands`, and a load limit's `capacity`.
 
 The value name `sent.uncached_tokens` belongs to a load limit alone.
 A load limit of the `single` side takes it in a host's own process and in the standalone service.
@@ -392,10 +391,10 @@ This table lists them, so that a reader can hold the places side by side.
 | Idea | Where the spec writes it |
 |---|---|
 | A worker is too busy | `has-room` in a profile's filter, `load_limits` in an admission, and `overload` on a binding. |
-| The queue | Its size, its timeout and its retry hint on the admission; its order, its ageing and its reserved room on a `bands[]` entry. |
-| Priority | An admission's `priority`, a band entry's `priority`, `match.priority` on a binding, and a tenant's `max_priority`. |
-| Whether anything is refused | The admission's `enabled`, the admission's `mode`, and each rate limit's own `mode`; each is off by default. |
+| A queue's size | Each queue's own `size`, and the scheduler's `size` over all its queues. |
+| Priority | A queue's `priority`, `match.priority` on a binding, and a tenant's `max_priority`. |
+| Whether anything is refused | A binding that names the admission, the scheduler's `mode`, and each rate limit's own `mode`; each `mode` is `count-only` by default. |
 | A binding's profile | `profile` for the `single` plan, and `profiles` by side. |
 
-By default an admission may hold only the bands under 0, since its `priority` is `{ max: -1 }`.
+A queue that states no `priority` holds every band: `{ max: -1 }` holds the bands under 0 alone.
 A tenant's own rate budget is not written under `tenants`: it is an admission and a binding that matches the tenant.
