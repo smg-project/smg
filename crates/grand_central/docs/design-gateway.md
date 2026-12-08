@@ -165,9 +165,9 @@ request ──> route (HTTP or gRPC, any family)
   A client that leaves gives its ticket up, behind its turn too.
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
-  The start refuses an admission under `enforce` beside the priority scheduler, at its `mode`: a request waits for its class in one hold alone.
-  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `queue_size`: a held request keeps its place in flight.
-  Under a controller `queue_size` is the fleet's, so the gateway refuses no spec by it.
+  The start refuses an admission under `enforce` beside the priority scheduler, at its `scheduler.mode`: a request waits for its class in one hold alone.
+  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
+  Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   A pair that had its turn takes its prefill slot like any pair.
