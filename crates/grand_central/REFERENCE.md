@@ -418,9 +418,8 @@ Each refusal that prints "is not in this build" has an item here.
   Neither the gateway nor the stock controller takes a list of plugins yet.
 
 - A load report told to a stage that keeps reports (`Lifecycle::keeps_loads`), under a controller.
-  A controller tells none yet, so a spec that holds such a stage reads no load report under it, in any of its profiles.
-  No stock stage keeps reports: such a stage is one that a host registers.
-  In a host's own process the engine tells such a stage each load snapshot's new reports: [What a stateful stage hears](docs/extending.md#what-a-stateful-stage-hears) has the rule.
+  A controller tells none yet, so a spec that holds such a stage reads no load report under it.
+  No stock stage keeps reports: [What a stateful stage hears](docs/extending.md#what-a-stateful-stage-hears) has the rule.
 
 - A load poll more often than once a second, at a controller.
   The stock controller's `--load-monitor-interval` counts whole seconds, 1 at the least.
