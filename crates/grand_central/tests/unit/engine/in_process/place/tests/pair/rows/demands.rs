@@ -33,11 +33,28 @@ fn stating(list: &Arc<[Arc<dyn Worker>]>, other: Option<usize>) -> PublishedList
 /// one.
 fn demanding_by(
     engine: &'static InProcess,
+    lists: (&str, &str),
+    ruled: bool,
+    demands: Demands,
+    other: [Option<usize>; 2],
+    cell: Option<&RuleCell>,
+) -> (Result<(usize, usize), Unplaced>, usize) {
+    demanding_nth(engine, lists, ruled, demands, other, cell, 1)
+}
+
+/// [`demanding_by`], for the answer of the request's `nth` call over the
+/// same two lists, and the times that call asked the rule. Each call
+/// ahead of it is answered, and its placement dropped. A first call's
+/// decision makes the lists' records, so a later call finds them
+/// standing.
+fn demanding_nth(
+    engine: &'static InProcess,
     (prefills, decodes): (&str, &str),
     ruled: bool,
     demands: Demands,
     other: [Option<usize>; 2],
     cell: Option<&RuleCell>,
+    nth: usize,
 ) -> (Result<(usize, usize), Unplaced>, usize) {
     let (prefills, decodes) = (stated(prefills), stated(decodes));
     let mut lists = Lists::of(prefills.len(), decodes.len());
@@ -79,7 +96,12 @@ fn demanding_by(
         demands,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
-    let placed = engine.place(&request);
+    let mut placed = engine.place(&request);
+    for _ in 1..nth {
+        drop(placed);
+        asked.set(0);
+        placed = engine.place(&request);
+    }
     (
         placed.map(|placement| lists.places(&placement)),
         asked.get(),
@@ -160,6 +182,41 @@ fn every_row_is_answered_alike_behind_a_hard_demand_every_worker_meets() {
             }
             assert_eq!((engine.faults(), engine.unheard()), (0, 0));
         }
+    }
+}
+
+/// A pair's own request that states a hard demand every worker meets is
+/// answered as one that states none once its lists' records stand, too.
+/// Its hold then reads the two lists' entries, walks no list, and holds
+/// the request by the lines of one that states no demand (`both_meet`).
+/// Both pickers take turns. Every ruled row holds its whole answer at a
+/// second call over the same lists, under either word of the binding, and
+/// under a binding that sheds its rule is called as often there. With a
+/// cell lent beside the rule the first call fills the cell, and the
+/// second reads it as a request that states no demand reads it.
+#[test]
+fn every_row_is_answered_alike_behind_such_a_demand_once_its_lists_were_read() {
+    let none = Demands::default();
+    let wire = Demands { runtime: 2, ..none };
+    for sheds in [true, false] {
+        let engine = round_robin(sheds);
+        for row in ROWS.iter().filter(|row| row.kind != Kind::Unruled) {
+            let lists = (row.prefills, row.decodes);
+            let second = |demands: Demands, cell: Option<&RuleCell>| {
+                demanding_nth(engine, lists, true, demands, [None; 2], cell, 2)
+            };
+            let (said, calls) = second(none, None);
+            let (answered, called) = second(wire, None);
+            let name = format!("{}; sheds: {sheds}", row.name);
+            assert_eq!(answered.err(), said.err(), "{name}");
+            if sheds {
+                assert_eq!(called, calls, "{name}: the rule's calls");
+            }
+            let cell = RuleCell::new();
+            let (answered, _) = second(wire, Some(&cell));
+            assert_eq!(answered.err(), said.err(), "{name}; behind a cell");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
     }
 }
 

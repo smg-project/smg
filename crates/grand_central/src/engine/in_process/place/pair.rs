@@ -498,9 +498,12 @@ pub(super) fn place<'a>(
 /// fills the cell asks the rule as the hold does, and that time is its
 /// own too: the count of its budget starts ahead of the rule's first call
 /// there ([`kept_ahead`]). A pair's own request that states a hard demand
-/// is held by the hold itself, which cuts the cell's word of each list by
-/// the workers that meet the demand ([`Ahead::of`]). A request that lends
-/// none has the other instance, which holds no line of the cell's.
+/// reads the cell so too where both lists' records stand and every worker
+/// of both meets the demand ([`both_meet`]): the demand cuts no word of
+/// it. Another such request is held by the hold itself, which cuts the
+/// cell's word of each list by the workers that meet the demand
+/// ([`Ahead::apart`]). A request that lends none has the other instance,
+/// which holds no line of the cell's.
 #[inline(never)]
 fn held_first<'a, const LENT: bool>(
     engine: Loaded<'static, '_>,
@@ -752,6 +755,15 @@ pub(super) fn nobody_named(
 /// states no demand runs no walk here, and such a list is its
 /// decision's to refuse.
 ///
+/// Where every worker of both lists meets the demand, by the lists' own
+/// entries ([`both_meet`]), the demand leaves nobody out, and the request
+/// is held as one that states none: by the same lines, and by its cell
+/// where it lends one ([`kept_held`]). No list is walked for it. The
+/// entries are read where the lists' records stand: nothing is made for
+/// the test, and no fault can come of it. Lists whose records are not
+/// made yet are walked as before, and so are lists an entry of which
+/// fails the demand.
+///
 /// A list the demand left nobody is read here as one none of whose
 /// workers the rule refuses. Such a call is held where the rule takes a
 /// worker of the other list, or where the demand left both lists nobody,
@@ -834,23 +846,19 @@ impl Ahead {
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
-        let spec = engine.document.spec.engine();
-        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
-            return Ok(Self::default());
-        }
-        if demanding_alone(request) {
-            return Self::among(engine, request, lists, request.demands, call);
-        }
-        call.begin(request);
-        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
-        let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
-        Ok(Self::kept(lists, prefills, decodes))
+        Self::either::<false>(engine, request, lists, call)
     }
 
     /// [`Self::of`], out of line, for the instance of a request that lends
     /// a cell: its hold reads the cell first ([`kept_held`]) and asks here
     /// only where no cell is read. The hold's lines then stand outside the
     /// lines a cell's reader runs.
+    ///
+    /// Over lists whole, that reader has asked the lists' entries of a
+    /// request that states a hard demand, and sent it here: an entry does
+    /// not meet the demand, or a list's records do not stand yet. They are
+    /// not asked again: the request is held among the workers that meet
+    /// its demand ([`Self::among`]).
     ///
     /// # Errors
     ///
@@ -862,7 +870,38 @@ impl Ahead {
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
-        Self::of(engine, request, lists, call)
+        Self::either::<true>(engine, request, lists, call)
+    }
+
+    /// The lines of [`Self::of`], and of [`Self::apart`] under `READ`: the
+    /// hold behind a cell's reader. A pair's own request that states a
+    /// hard demand is held as one that states none where both lists'
+    /// records stand and every worker of both meets the demand
+    /// ([`both_meet`]), and among the workers that meet it else
+    /// ([`Self::among`]). Under `READ` a request over lists whole was
+    /// asked that by the reader, and is not asked it again. Laid into each
+    /// of the two.
+    #[inline(always)]
+    fn either<const READ: bool>(
+        engine: Loaded<'static, '_>,
+        request: &PlaceRequest<'_>,
+        lists: &PairLists<'_>,
+        call: &mut Call,
+    ) -> Result<Self, Unplaced> {
+        let spec = engine.document.spec.engine();
+        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+            return Ok(Self::default());
+        }
+        if demanding_alone(request) {
+            let sent_on = READ && lists.prefill_places.is_none() && lists.decode_places.is_none();
+            if sent_on || !both_meet(engine, request, lists) {
+                return Self::among(engine, request, lists, request.demands, call);
+            }
+        }
+        call.begin(request);
+        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
+        let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
+        Ok(Self::kept(lists, prefills, decodes))
     }
 
     /// [`Self::of`] for a pair's own request that states a hard demand
@@ -879,7 +918,9 @@ impl Ahead {
     /// each such request reads one clock here. A request that reads the
     /// rule's word of both lists reads no clock for it. A fault of the
     /// walk answers the call. Out of line: a request that states no
-    /// demand runs none of it.
+    /// demand runs none of it, nor does one whose demand every worker of
+    /// both lists meets by the lists' entries where their records stand
+    /// ([`both_meet`]).
     #[cold]
     #[inline(never)]
     fn among(
@@ -896,8 +937,7 @@ impl Ahead {
         // where the cell does not hold its word of each list yet: the walk
         // ahead of such an ask is the request's time too, and the count
         // starts here. A cell that holds both words is read with no clock.
-        let asked = |cell: &RuleCell| cell.prefills.get().is_some() && cell.decodes.get().is_some();
-        if !cell.is_some_and(asked) {
+        if !cell.is_some_and(holds_both) {
             call.begin(request);
         }
         let among = meeting(engine, demands, lists, &mut meets)?;
@@ -998,9 +1038,17 @@ pub(super) struct Kept<'w> {
 /// `None` where no cell is read here: the request lends none, or its
 /// caller states a place of either list, and a cell keeps the rule's word
 /// of a list whole. Nor is one read here for a pair's own request that
-/// states a hard demand ([`demands_alone`]): the hold reads its cell, and
-/// cuts the cell's word by the workers that meet the demand
-/// ([`Ahead::of`]).
+/// states a hard demand ([`demands_alone`]) which a worker of its lists
+/// may fail: the hold reads its cell, and cuts the cell's word by the
+/// workers that meet the demand ([`Ahead::apart`]).
+///
+/// Where both lists' records stand and every worker of both meets such a
+/// demand, the demand cuts no word of the cell, and the cell is read as
+/// for a request that states none ([`kept_met`]).
+///
+/// Laid into each of its sites: a request that states no demand runs the
+/// lines it ran, and the lines of one that states a demand stand apart.
+#[inline(always)]
 pub(super) fn kept_held<'w>(
     engine: Loaded<'_, '_>,
     request: &PlaceRequest<'w>,
@@ -1009,8 +1057,43 @@ pub(super) fn kept_held<'w>(
 ) -> Option<Kept<'w>> {
     let cell = request.admits_kept?;
     let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
-    let read = whole && !demanding_alone(request);
-    read.then(|| read_kept(engine, request, lists, cell, call))
+    if !whole {
+        return None;
+    }
+    if demanding_alone(request) {
+        return kept_met(engine, request, lists, cell, call);
+    }
+    Some(read_kept(engine, request, lists, cell, call))
+}
+
+/// [`kept_held`] for a pair's own request that states a hard demand, over
+/// lists whole: the cell's reader where every worker of both lists meets
+/// the demand, by the lists' own entries ([`both_meet`]). `None` where an
+/// entry does not meet it, and where a list's records do not stand yet:
+/// the hold then walks the lists and cuts the cell's word.
+///
+/// The count of the budget starts where that hold starts it for such a
+/// request ([`Ahead::among`]): where the rule may be asked here and the
+/// cell does not hold its word of each list yet. Out of line: a request
+/// that states no demand runs none of it.
+#[inline(never)]
+fn kept_met<'w>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'w>,
+    cell: &'w RuleCell,
+    call: &mut Call,
+) -> Option<Kept<'w>> {
+    if !both_meet(engine, request, lists) {
+        return None;
+    }
+    // The two tests ahead of the rule, as the reader makes them: where one
+    // of them answers the hold, nothing is asked and no clock is read.
+    let spec = engine.document.spec.engine();
+    if !holds_both(cell) && spec.pair_turns_for(request.model) && !nothing_pairs(lists) {
+        call.begin(request);
+    }
+    Some(read_kept(engine, request, lists, cell, call))
 }
 
 /// [`Ahead::of`]'s tests, in its order, over the places `cell` keeps of
@@ -1373,6 +1456,42 @@ fn demands_alone(request: &PlaceRequest<'_>) -> Demands {
 #[inline]
 fn demanding_alone(request: &PlaceRequest<'_>) -> bool {
     !request.demands.is_none() && matches!(request.lists, WorkerLists::Pair(_))
+}
+
+/// Whether every worker of both of a pair's lists meets what its role is
+/// held to of `request`'s demands, by each list's own entry
+/// ([`PoolRecords::all_meet`](crate::engine::records::PoolRecords::all_meet)).
+/// The demands then narrow neither list, whatever places are stated for
+/// it: [`meeting`] would keep each list's places as they are stated. A
+/// list whose role is held to no part of the demands meets them.
+///
+/// Each list's records are read where they stand: the value its cell took
+/// first, under the engine's document, with its records made. Nothing is
+/// made here, so the test refuses no list lent wrong and stands under no
+/// catch. `false` where the records of either list do not stand yet, as
+/// where an entry fails the demands: [`meeting`] then reads both lists,
+/// makes what is not made, and walks.
+///
+/// Out of line: the hold of a request that states no demand runs none of
+/// it, and keeps the lines it had.
+#[inline(never)]
+fn both_meet(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>, lists: &PairLists<'_>) -> bool {
+    let demands = request.demands;
+    let meets = |list: LentList<'_>, role: Role| {
+        let members = engine.members_kept(list);
+        let records = members.and_then(|members| members.records.get());
+        records.is_some_and(|records| {
+            let demands = demands.held_by(role);
+            demands.is_none() || records.all_meet(demands)
+        })
+    };
+    meets(lists.prefill, Role::Prefill) && meets(lists.decode, Role::Decode)
+}
+
+/// Whether `cell` holds the rule's word of each of its two lists: a
+/// request that reads such a cell asks the rule of neither list.
+fn holds_both(cell: &RuleCell) -> bool {
+    cell.prefills.get().is_some() && cell.decodes.get().is_some()
 }
 
 /// The places of each of a pair's two lists whose worker meets what its
