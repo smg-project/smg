@@ -243,9 +243,12 @@ whole-host exclusion. Without `resources`, existing behavior is unchanged.
 reservation and must match the shared runner's configured GPU count.
 
 Deploy and qualify [infra #12 then #11](https://github.com/andyluo7/vllm-router-ci/pull/11)
-before merging shared callers. Preserve the existing exclusive SMG registrations,
-preclaim and recovery services; the infra-managed preclaim must reject retained
-shared claims while holding the host lock. Router and SMG can then merge independently.
+before merging shared callers, including dedicated shared runner registrations
+with the labels above. Without a matching registration, Actions stays queued;
+installing the container hook alone is insufficient. Preserve the existing
+exclusive SMG registrations and recovery behavior; its deployed preclaim must
+participate in the admission gate and reject retained shared claims while holding
+the host lock. After this host acceptance, Router and SMG can merge independently.
 Infra #12 alone supports exclusive admission; it does not enable shared callers.
 
 The installed infra container hook validates the node/GPU request and acquires
