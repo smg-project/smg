@@ -285,7 +285,7 @@ So set `share` to one over the number of gateways.
 
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
-Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
+Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by default, so one minute can spend up to twice its amount.
 So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
 A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
