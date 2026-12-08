@@ -7,6 +7,7 @@
 use std::{collections::HashSet, fmt, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
+use smg_gateway_api::compiler::SelfEndpointPicker;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::config::{ConfigError, ConfigResult};
@@ -31,7 +32,7 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_SUBDOMAIN_LEN: usize = 253;
 
 /// Gateway API v1 address type reported in `Gateway.status.addresses`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GatewayAddressType {
     IpAddress,
     Hostname,
@@ -48,7 +49,7 @@ impl GatewayAddressType {
 }
 
 /// Validated address published in `Gateway.status.addresses`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GatewayAddress {
     pub kind: GatewayAddressType,
     pub value: String,
@@ -185,6 +186,88 @@ impl fmt::Display for GatewayRef {
     }
 }
 
+/// Parse `--gateway-endpoint-picker` (`[namespace/]service[:port]`) into a
+/// [`SelfEndpointPicker`].
+///
+/// Validates that `service` is a lowercase RFC 1035 DNS label (1..=63 chars),
+/// optional `namespace` is a lowercase RFC 1123 DNS label (1..=63 chars),
+/// optional `port` is in `1..=65535`, and no scheme or extra `:` / `/`
+/// separators appear.
+fn parse_endpoint_picker(raw: &str) -> ConfigResult<SelfEndpointPicker> {
+    if raw.is_empty() {
+        return Err(ConfigError::invalid_value(
+            "gateway_api.endpoint_picker",
+            raw,
+            "must be formatted as `[namespace/]service[:port]`",
+        ));
+    }
+
+    let (target, port) = if let Some((head, port_str)) = raw.split_once(':') {
+        if port_str.contains(':') || port_str.contains('/') {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.endpoint_picker",
+                raw,
+                "must be formatted as `[namespace/]service[:port]` without a scheme or extra `:`/`/`",
+            ));
+        }
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.endpoint_picker",
+                raw,
+                "port must be an integer in 1..=65535",
+            ));
+        }
+        let parsed_port: u16 = port_str.parse().ok().filter(|&p| p != 0).ok_or_else(|| {
+            ConfigError::invalid_value(
+                "gateway_api.endpoint_picker",
+                raw,
+                "port must be an integer in 1..=65535",
+            )
+        })?;
+        (head, Some(parsed_port))
+    } else {
+        (raw, None)
+    };
+
+    let (namespace, name) = if let Some((ns, svc)) = target.split_once('/') {
+        if svc.contains('/') {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.endpoint_picker",
+                raw,
+                "must contain at most one `/` (`[namespace/]service[:port]`)",
+            ));
+        }
+        if !is_rfc1123_label(ns) {
+            return Err(ConfigError::invalid_value(
+                "gateway_api.endpoint_picker",
+                raw,
+                format!(
+                    "namespace {ns:?} must be a lowercase RFC 1123 DNS label (1..={MAX_DNS_LABEL_LEN} chars, `[a-z0-9-]`, alphanumeric start/end)"
+                ),
+            ));
+        }
+        (Some(ns.to_string()), svc)
+    } else {
+        (None, target)
+    };
+
+    if !is_rfc1035_label(name) {
+        return Err(ConfigError::invalid_value(
+            "gateway_api.endpoint_picker",
+            raw,
+            format!(
+                "service name {name:?} must be a lowercase RFC 1035 DNS label (1..={MAX_DNS_LABEL_LEN} chars, `[a-z0-9-]`, alphabetic start, alphanumeric end)"
+            ),
+        ));
+    }
+
+    Ok(SelfEndpointPicker {
+        name: name.to_string(),
+        namespace,
+        port,
+    })
+}
+
 /// CLI flags for native Kubernetes Gateway API mode (flattened into `CliArgs`
 /// behind `#[cfg(feature = "gateway-api")]`).
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -252,6 +335,14 @@ pub struct GatewayApiArgs {
         help_heading = "Gateway API"
     )]
     pub gateway_addresses: Vec<String>,
+
+    /// SMG's own Kubernetes Service (`[namespace/]service[:port]`) accepted as `InferencePool.spec.endpointPickerRef` (for GAIE <=v1.5 pools where the field is required; `namespace` restricts acceptance to pools in that namespace, while omitting it accepts the name from pools in any namespace since each pool's ref resolves in its own namespace)
+    #[arg(
+        long = "gateway-endpoint-picker",
+        value_name = "[NAMESPACE/]SERVICE[:PORT]",
+        help_heading = "Gateway API"
+    )]
+    pub gateway_endpoint_picker: Option<String>,
 }
 
 impl GatewayApiArgs {
@@ -266,6 +357,7 @@ impl GatewayApiArgs {
             watch_backend_tls: self.gateway_watch_backend_tls,
             lease_name: self.gateway_lease_name.clone(),
             gateway_addresses: self.gateway_addresses.clone(),
+            endpoint_picker: self.gateway_endpoint_picker.clone(),
         }
     }
 }
@@ -285,6 +377,8 @@ pub struct GatewayApiConfig {
     pub lease_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gateway_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_picker: Option<String>,
 }
 
 impl Default for GatewayApiConfig {
@@ -298,6 +392,7 @@ impl Default for GatewayApiConfig {
             watch_backend_tls: false,
             lease_name: None,
             gateway_addresses: Vec::new(),
+            endpoint_picker: None,
         }
     }
 }
@@ -331,6 +426,14 @@ impl GatewayApiConfig {
             ));
         }
         Ok(out)
+    }
+
+    /// Parse `endpoint_picker` into a [`SelfEndpointPicker`] when set.
+    pub fn parsed_endpoint_picker(&self) -> ConfigResult<Option<SelfEndpointPicker>> {
+        self.endpoint_picker
+            .as_deref()
+            .map(parse_endpoint_picker)
+            .transpose()
     }
 
     /// Resolve the `Lease` name used for leader-elected `.status` writes.
@@ -406,6 +509,7 @@ impl GatewayApiConfig {
         }
 
         let _ = self.parsed_gateway_addresses()?;
+        let _ = self.parsed_endpoint_picker()?;
 
         let Some(admin_port) = admin_port else {
             return Err(ConfigError::IncompatibleConfig {
@@ -552,6 +656,10 @@ fn is_rfc1123_segment(value: &str) -> bool {
 
 fn is_rfc1123_label(value: &str) -> bool {
     value.len() <= MAX_DNS_LABEL_LEN && is_rfc1123_segment(value)
+}
+
+fn is_rfc1035_label(value: &str) -> bool {
+    is_rfc1123_label(value) && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
 }
 
 /// Validates a lowercase Kubernetes `IsDNS1123Subdomain` value (at most 253

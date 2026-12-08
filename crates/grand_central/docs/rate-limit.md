@@ -2,7 +2,8 @@
 
 **Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
-A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
+A host's own process and a controller each keep a budget for each kind of token.
+A host's own process charges a single request's cached part by estimate, and the wire carries a refusal's amount.
 Proposed and not built: a pair's, an encode request's or a controller's estimate.**
 
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.

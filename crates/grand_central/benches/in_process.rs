@@ -1280,6 +1280,16 @@ const CELLS: &[Cell] = &[
         document: drawn_beside_two_rings,
         ..Cell::PLAIN
     },
+    // The `power_of_two` cell behind a binding that asks a tenant no turn
+    // states: each turn's binding is found by its request, as under
+    // `power_of_two_by_size`, and by the lookup of every binding, where
+    // that cell's is found among the bindings its model's list keeps.
+    Cell {
+        name: "power_of_two_by_tenant",
+        document: || by_tenant("power_of_two"),
+        validated: stating_tenants,
+        ..Cell::PLAIN
+    },
     // The `power_of_two_by_size` document under the callers and the host
     // of `cache_aware_held`, then the same with the estimate asked in the
     // size's place. A turn's binding is found by its request in both. By
@@ -1405,6 +1415,13 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "round_robin_by_size",
         document: || sized("round_robin"),
+        ..Cell::PLAIN
+    },
+    // `power_of_two_by_tenant` under a preset one pick decides.
+    Cell {
+        name: "round_robin_by_tenant",
+        document: || by_tenant("round_robin"),
+        validated: stating_tenants,
         ..Cell::PLAIN
     },
     Cell {
@@ -1563,6 +1580,31 @@ fn sized(name: &str) -> PolicySpec {
     asks.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
     document
+}
+
+/// The document of a cell named by a preset and `_by_tenant`
+/// (`power_of_two_by_tenant`, `round_robin_by_tenant`): the preset `name`
+/// behind a copy of its binding that asks a tenant. No turn of such a cell
+/// states a tenant: the preset's own binding takes each, past the one that
+/// asks. A tenant is neither a prompt's size nor a band, so a list keeps
+/// no binding of the model, and the lookup of every binding finds each
+/// turn's.
+fn by_tenant(name: &str) -> PolicySpec {
+    let mut document = preset(name);
+    let mut asks = document.bindings[0].clone();
+    asks.matcher.tenant = Some("another".to_owned());
+    document.bindings.insert(0, asks);
+    document
+}
+
+/// [`by_tenant`]'s document as a host that states each request's tenant
+/// applies it: a binding matches by a tenant over such a catalog alone.
+/// The catalog says the words of every other cell's too
+/// ([`labelled::applied`]).
+fn stating_tenants(document: &PolicySpec) -> AppliedSpec {
+    let catalog = smg_grand_central::stages::StageRegistry::builtin().holding_labels();
+    let catalog = catalog.following_first_decisions().stating_tenants();
+    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
 /// `document`, of a cell that matches by a prompt's size ([`by_size`],

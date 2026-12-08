@@ -231,7 +231,7 @@ It refuses to start on any of these, and names the field:
 | Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
-| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request is in such a range. |
+| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request states a band in such a range. The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches. |
 | A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |

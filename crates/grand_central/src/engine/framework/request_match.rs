@@ -145,9 +145,9 @@ impl HeaderAsked {
     }
 }
 
-// `asks_nothing` and `holds` each name every field of the struct in one
-// pattern, so a field added later stops the build here until both have
-// answered for it.
+// `asks_nothing`, `holds` and, in a build with the engine in process,
+// `sizes_and_bands` each name every field of the struct in one pattern, so
+// a field added later stops the build here until each has answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
@@ -205,6 +205,40 @@ impl RequestMatch {
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
             && (!ESTIMATED || uncached.is_none_or(left))
+    }
+
+    /// The prompt sizes and the priority bands this match takes, where it
+    /// asks nothing else of a request: every size where it states none,
+    /// and every band. `None` where it asks a request's tenant, a header
+    /// or its estimated uncached tokens: such a match is asked of a
+    /// request's facts whole ([`Self::holds`]).
+    ///
+    /// A match that answers here holds for a request's facts where their
+    /// size lies in the first range and their band in the second, and
+    /// nowhere else: the two tests [`Self::holds`] runs for it. A host's
+    /// list of one model's workers keeps the two ranges of each binding
+    /// its model's requests can take ([`Engine::takers_at`]).
+    #[cfg(feature = "in-process")]
+    const fn sizes_and_bands(&self) -> Option<((u32, u32), (i32, i32))> {
+        let Self {
+            prompt_size,
+            uncached,
+            tenant,
+            priority,
+            header,
+        } = self;
+        if uncached.is_some() || tenant.is_some() || header.is_some() {
+            return None;
+        }
+        let sizes = match prompt_size {
+            Some(sizes) => *sizes,
+            None => (0, u32::MAX),
+        };
+        let bands = match priority {
+            Some(bands) => *bands,
+            None => (i32::MIN, i32::MAX),
+        };
+        Some((sizes, bands))
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
@@ -712,6 +746,53 @@ impl Engine {
                 (bindings.find(named), None)
             }
         }
+    }
+
+    /// The bindings a request of `model` can take at `phase` under a
+    /// document that states a request field, in the document's order:
+    /// each binding whose pattern takes the model and that covers the
+    /// phase. `kept` is handed each one's place, the binding, and the
+    /// prompt sizes and the priority bands it takes
+    /// ([`RequestMatch::sizes_and_bands`]), and says what its caller keeps
+    /// of it. Beside what it kept stands the place a lent word states
+    /// where none of them takes a request ([`Self::place_of_no_binding`]).
+    ///
+    /// `None` under a document that states no request field: its lookup
+    /// asks no request. `None` too where the two ranges do not say what
+    /// such a binding takes: one of them asks a request's tenant, a
+    /// header or its estimated uncached tokens, or one asks a band under
+    /// a document that states a tenant's highest band, where the band a
+    /// match reads is cut by a lookup of the tenant ([`ByModel::walked`]).
+    /// The engine's lookup then answers each request, as before.
+    ///
+    /// A host's list of one model's workers asks it once, at its first
+    /// single request ([`Self::takers_of`]). A plain request of that
+    /// model is then found its binding among these alone, by its size
+    /// and its band: the bindings of other models are not read, and no
+    /// name is compared.
+    #[cfg(feature = "in-process")]
+    pub(super) fn takers_at<T>(
+        &self,
+        model: &str,
+        phase: Phase,
+        mut kept: impl FnMut(u32, &Entry, (u32, u32), (i32, i32)) -> T,
+    ) -> Option<(Vec<T>, usize)> {
+        let table = self.by_model.as_deref()?;
+        if !table.asks_requests() {
+            return None;
+        }
+        let mut takers = Vec::new();
+        for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
+            if !entry.binding.matches_as(&entry.glob, model, phase) {
+                continue;
+            }
+            let (sizes, bands) = asks.sizes_and_bands()?;
+            if asks.priority.is_some() && table.bands.is_some() {
+                return None;
+            }
+            takers.push(kept(at, entry, sizes, bands));
+        }
+        Some((takers, self.place_of_no_binding()))
     }
 
     /// [`Self::resolve_of`] at the request's own phase, for a decision the

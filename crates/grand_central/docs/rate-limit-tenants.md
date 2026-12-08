@@ -58,13 +58,46 @@ bindings:
     admission: shared
 ```
 
-Each tenant may send 600 requests and two million tokens a minute, and a request past either is refused.
+Each tenant's budget is 600 requests and two million tokens a minute, and a request that finds no room in either is refused.
+The example writes no `burst_s`, so a budget starts with a minute's amount, and one minute can take up to twice that: [How a budget is counted](#how-a-budget-is-counted).
 All tenants together may send thirty million tokens a minute.
 That second limit is only counted, since `count-only` is its default.
 
 An admission may have rate limits alone, as here, or rate limits together with load limits.
 A binding that names the admission switches both on.
 The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
+
+An older spec may write words that left this block: it is refused at the first of them, one word at a time.
+[The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
+An admission was on then only where it wrote `enabled: true`, and is on now wherever a binding names it.
+So an admission of rate limits that was off then counts now, and refuses where a limit's `mode` is `enforce`.
+To keep one off, take its name out of each binding: a spec that left `enabled` out meets no refusal for it.
+
+A spec that wrote `enabled: false` under a binding's name is refused in words that say so:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  shared:
+    enabled: false
+    rate_limits:
+      - by: admission
+        tokens_per_minute: 30000000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: shared
+```
+
+```text
+admissions.shared.enabled = false is not left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off
+```
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
@@ -127,6 +160,7 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `burst_s` | The seconds of each amount that a full bucket holds, from 1 to 60: [How a budget is counted](#how-a-budget-is-counted). | `60` |
 | `mode` | `count-only` checks and counts; `enforce` also refuses. | `count-only` |
 
 A limit sets one amount at least, of the five, and a request needs room in each.

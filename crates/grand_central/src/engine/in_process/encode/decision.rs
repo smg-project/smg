@@ -5,8 +5,11 @@
 //! [`decide`] is one decision over the three lists, and issues no lease.
 //! [`decided`] is that decision with the lease a pick issues, as the
 //! engine of a gateway's own process takes it. Under a document that
-//! turns an admission on, every entry asks it of the request ahead of
-//! its decision ([`asked_of_its_admission`]).
+//! turns an admission on, every entry asks a request its admission ahead
+//! of its decision ([`asked_of_its_admission`]), where a binding of the
+//! request's model names one that is on: its prefills' list says so
+//! ([`asks_its_admission`]). A request of a model whose bindings name
+//! none is asked nothing.
 //!
 //! The lists a host hands for such a request, and the entries that take
 //! these steps, stand in the parent.
@@ -297,7 +300,9 @@ fn declined_ahead(
 /// of its decision: the one that issues a lease ([`decided`]), the one
 /// that issues none ([`Loaded::decide_encode_without_lease`]) and the
 /// lists' own ([`EncodeLists::decide`]). So a request is charged and
-/// judged once by whichever call decides it.
+/// judged once by whichever call decides it. Each makes the call behind
+/// one test ([`asks_its_admission`]): a request of a model whose bindings
+/// name no admission that is on is asked nothing.
 ///
 /// Two requests are asked nothing here. One is a request that these lists
 /// leave to its pair ([`left_to_its_pair`]): the pair's own decision asks
@@ -539,6 +544,31 @@ fn asked_or_sized<'m>(
         return asked_with_encoders(own, lists, facts, (&pair, item), loads, entry, now);
     }
     asked_over(own, facts, &pair, entry, loads, now)
+}
+
+/// Whether an encode request is asked its admission at its entry
+/// ([`asked_of_its_admission`]): the document turns an admission on, and a
+/// binding that the request's model can take names one that is on, by the
+/// word of the request's prefills' list
+/// ([`PoolMembers::admits_ahead`](super::super::PoolMembers::admits_ahead)).
+/// The list is asked by the phase the request's facts state, which is the
+/// phase its limits and its judge find its binding by.
+///
+/// A request of a model whose bindings name no admission is charged
+/// nothing and held by nothing, whatever another model's admission writes.
+/// It pays the document's test and the list's word here, and runs neither
+/// the limits' step nor the judge: the ask stands out of line behind this
+/// test, at each of the three entries.
+#[inline]
+pub(super) fn asks_its_admission(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'_>,
+    facts: &RequestFacts<'_>,
+) -> bool {
+    own.document.admits && {
+        let prefills = own.members_of(lists.pair.prefill);
+        prefills.admits_ahead(&own.document.spec, facts.model, facts.phase)
+    }
 }
 
 /// The encoders' road of an encode request's ask
@@ -1325,11 +1355,15 @@ fn decided_sizing<'p>(
 /// The pass itself writes its word of the pair for every request: one
 /// byte pair at its start and one where it decides the pair.
 ///
-/// Under a document that names an admission that is on, the request is
+/// Under a document that names an admission that is on, a request is
 /// asked of its admission ahead of the decision
-/// ([`asked_of_its_admission`]). `late` is the request as the engine's own
-/// call made it. One test of the document's word stands here for it: a
-/// document that turns no admission on runs no instruction of the ask.
+/// ([`asked_of_its_admission`]), where a binding of its model names one
+/// that is on. `late` is the request as the engine's own call made it.
+/// Two tests stand here for it ([`asks_its_admission`]): the document's
+/// word, and behind it the word of the request's prefills' list. A
+/// request of a model whose bindings name none pays both and is asked
+/// nothing. A document that turns no admission on pays the first alone,
+/// and runs no instruction of the ask.
 /// Its pass still pays for the place of that call, in the moves that
 /// keep its values where a call leaves them. A request its admission
 /// refuses is answered ahead of its shadows: none is asked, and none is
@@ -1365,7 +1399,10 @@ pub(in crate::engine::in_process) fn decided<'p>(
     late: Option<&super::super::made::Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    if own.document.admits {
+    // A request of a model whose bindings name no admission is asked
+    // nothing: one test of the document's word and one of its prefills'
+    // list stand here for it.
+    if asks_its_admission(own, lists, &request.facts) {
         // The ask reads a copy: the decision's own items are lent to no
         // call, and stay where the pass keeps them.
         let copy = items;

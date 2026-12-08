@@ -96,6 +96,8 @@ mod vetoed;
 
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
+#[cfg(feature = "in-process")]
+pub(crate) use alone::ModelTakers;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};

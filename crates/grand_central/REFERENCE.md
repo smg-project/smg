@@ -314,13 +314,7 @@ Each refusal that prints "is not in this build" has an item here.
   Every other load limit refuses the name.
   What an admission runs stands under [Admissions](#admissions).
 
-- A queue's order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: `order` in a queue of an admission's `scheduler`.
-  The spec lists `smallest-first`, and the validator refuses it by its name in every host.
-  Every host that holds requests runs `first-fit`, `best-fit` and `tenant-fair`, each in a queue that states a `starvation_threshold_ms`.
-  A host that states no request's tenant refuses `tenant-fair` as not in this build.
-  The policy spec has [the built orders](docs/policy-spec.md#admissions).
-
-- A placed request put out before its first byte, for the kinds of request that an SMG gateway never puts out: a queue's `can_preempt`.
+- A placed request put out before its first data frame, for the kinds of request that an SMG gateway never puts out: a queue's `can_preempt`.
   The gateway takes the word, and puts no such request out: the hold's guide lists [the kinds](docs/hold-low-priority-requests.md#which-requests-it-holds).
   It runs the word for every other request, alone and under a controller, ahead of an answer's first data frame.
   Under a controller the standalone service names the lease of a request that an arrival may put out to the gateway that holds it.
@@ -416,6 +410,14 @@ Each refusal that prints "is not in this build" has an item here.
 - A plugin that a stock program loads.
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
+
+- A load report told to a stage that keeps reports (`Lifecycle::keeps_loads`), under a controller.
+  A controller tells none yet, so a spec that holds such a stage reads no load report under it.
+  No stock stage keeps reports: [What a stateful stage hears](docs/extending.md#what-a-stateful-stage-hears) has the rule.
+
+- A load poll more often than once a second, at a controller.
+  The stock controller's `--load-monitor-interval` counts whole seconds, 1 at the least.
+  An SMG gateway alone polls as often as every 100 ms, by `--load-monitor-interval-ms`.
 
 - A plugin's state dump in the snapshot call, `GetSnapshot`.
   The plugins slice tells each plugin a controller was handed: its name, the digest of its bytes, its instances, its traps, its budget hits, its declines and whether its breaker is open.

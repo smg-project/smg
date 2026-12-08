@@ -144,8 +144,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, NotAlone, OwnPicker,
-        Picker, Place, PoolWord, ShadowRows,
+        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
+        OwnPicker, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -417,8 +417,22 @@ const fn picks_alone(word: Option<AloneWord>) -> bool {
 /// ([`PoolMembers::alone_at`]): the model, the document's word of its
 /// single place, the place of its binding in the document's order, and the
 /// fingerprint of the model's name, which a key's session is made from
-/// ([`PoolMembers::alone_for_key`]).
-type AloneKept = (Box<str>, Option<AloneWord>, Option<u32>, ModelFingerprint);
+/// ([`PoolMembers::alone_for_key`]). Last, under a document that states a
+/// request field, the bindings that model's single requests can take
+/// ([`PoolMembers::alone_and_kept`]).
+type AloneKept = (
+    Box<str>,
+    Option<AloneWord>,
+    Option<u32>,
+    ModelFingerprint,
+    Option<ModelTakers>,
+);
+
+/// What a list keeps of its first asking under a document that asks a word
+/// ahead of a decision ([`PoolMembers::reads_signal`]): the model and the
+/// phase it was asked for, and the list's three words for a decision of
+/// that model at that phase.
+type AheadKept = (Box<str>, Phase, (bool, bool, bool));
 
 /// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
 /// profile, the place of the list's cut for its binding's mask, and the
@@ -495,22 +509,26 @@ pub(crate) struct PoolMembers {
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
     /// The model and the phase the list was first asked for under a
-    /// document that asks a word ahead of a decision, and the list's two
+    /// document that asks a word ahead of a decision, and the list's three
     /// words for a decision of that model at that phase. The first says
     /// whether it reads a named signal ([`Self::reads_signal`]): such a
     /// decision reads the list's signal cells beside its records. The
     /// second says whether a made single request is asked a word ahead
-    /// ([`Self::asks_ahead`]). A single request's list is asked for the
-    /// single phase, a pair's prefills for the prefill phase and its
-    /// decodes for the decode phase.
-    ahead: OnceLock<(Box<str>, Phase, (bool, bool))>,
+    /// ([`Self::asks_ahead`]). The third says whether a binding the
+    /// model's requests can take names an admission that is on
+    /// ([`Self::admits_ahead`]): an encode request reads it off its
+    /// prefills' list. A single request's list is asked for the single
+    /// phase, a pair's prefills for the prefill phase and its decodes for
+    /// the decode phase.
+    ahead: OnceLock<AheadKept>,
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
     /// The model of the list's first single request and what one pick
     /// decides of that model's single place ([`Self::alone`]). Beside
     /// them, the place of that model's binding in the document's order
-    /// ([`Self::alone_at`]).
+    /// ([`Self::alone_at`]), and the bindings its requests can take where
+    /// their own facts find them ([`Self::alone_and_kept`]).
     alone: OnceLock<AloneKept>,
     /// The model of the list's first single request that asked it, and
     /// that model's labelled place where it has one: the word of a place
@@ -884,7 +902,7 @@ impl PoolMembers {
         spec: &AppliedSpec,
         model: &str,
     ) -> (Option<AloneWord>, Option<u32>, ModelFingerprint) {
-        let (named, alone, at, fingerprint) = match self.alone.get() {
+        let (named, alone, at, fingerprint, _) = match self.alone.get() {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
@@ -892,6 +910,34 @@ impl PoolMembers {
             (*alone, *at, *fingerprint)
         } else {
             (self.alone_other(spec, model), None, ModelFingerprint::NONE)
+        }
+    }
+
+    /// [`Self::alone`], and beside it what the list keeps of its first
+    /// model where `model` is that model: one read of what the list keeps
+    /// and one compare of the model's name answer both. `None` beside
+    /// the word of another model.
+    ///
+    /// The placing call asks it where a plain request's binding is found
+    /// by the request's own facts, behind a word that names no profile
+    /// (`place::found_by_request`). What the list keeps then holds the
+    /// bindings its model's single requests can take
+    /// ([`Engine::takers_of`]), and a request of the list's model is
+    /// asked by those and by no other.
+    #[inline]
+    fn alone_and_kept(
+        &self,
+        spec: &AppliedSpec,
+        model: &str,
+    ) -> (Option<AloneWord>, Option<&AloneKept>) {
+        let kept = match self.alone.get() {
+            Some(kept) => kept,
+            None => self.alone_keep(spec, model),
+        };
+        if *kept.0 == *model {
+            (kept.1, Some(kept))
+        } else {
+            (self.alone_other(spec, model), None)
         }
     }
 
@@ -971,7 +1017,8 @@ impl PoolMembers {
         self.alone.get_or_init(|| {
             let at = spec.engine().binding_position(model, Phase::Single);
             let word = Self::alone_found(spec, model);
-            (model.into(), word, at, ModelFingerprint::of(model))
+            let takers = spec.engine().takers_of(model, Phase::Single);
+            (model.into(), word, at, ModelFingerprint::of(model), takers)
         })
     }
 

@@ -111,7 +111,7 @@ Every word here is one the crate's own pages use.
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request, by a fact such as its model, phase, prompt size, header, tenant or priority, except `labels`, which limits the workers. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
-| priority band | A request's class as a number, 200, 100, 0 or -100, and 0 when the request names none; the `x-smg-priority` header names the class. | |
+| priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
 | priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
 | label | A `key` or `key=value` that a worker registers with; a binding can limit its requests to the workers that carry its labels. | A metric's label: a name on its series, such as `policy`. |
 | override | A binding's `override: allowed`, which lets a request name its profile in the header `x-smg-policy-profile`. | The gateway's `--routing-key-override` flag, which turns on sticky sessions. |

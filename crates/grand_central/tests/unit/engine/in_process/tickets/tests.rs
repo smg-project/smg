@@ -31,6 +31,7 @@ mod leader_terms;
 mod order;
 mod pass;
 mod put_out;
+mod smallest_first;
 mod tenants;
 mod ticket_ends;
 mod turned;

@@ -131,12 +131,13 @@ pub(crate) struct BandEntries {
     /// fill: 1 less the reserves of the entries over it.
     factors: [f64; Self::LEVELS],
     /// What the entries' orders (a queue's `order`) ask of a turn and of
-    /// a filing, three bits: [`Self::CHOOSES`] where an entry says an
+    /// a filing, four bits: [`Self::CHOOSES`] where an entry says an
     /// order other than `fifo`, [`Self::EVERY_TURN`] where such an order
-    /// gives every turn of its bands ([`BandTerms::every_turn`]), and
-    /// [`Self::BY_TENANT`] where one files its tickets by tenant. One
-    /// byte: a filing reads it whole ([`Self::chooses`]), and a turn by
-    /// one compare ([`Self::walks`]).
+    /// gives every turn of its bands ([`BandTerms::every_turn`]),
+    /// [`Self::OWN_FILING`] where one files its tickets a second time,
+    /// and [`Self::BY_TENANT`] where it files them by tenant. One byte: a
+    /// filing reads it whole ([`Self::chooses`]), and a turn by one
+    /// compare ([`Self::walks`]).
     chosen: u8,
     /// The entries that may put a placed request of a lower band out
     /// (`can_preempt`), a bit an entry in the document's order
@@ -173,11 +174,16 @@ impl BandEntries {
     /// The bit of an entry whose order gives every turn of its bands.
     const EVERY_TURN: u8 = 2;
 
+    /// The bit of an entry whose order files a ticket a second time, in
+    /// an order of its own: `tenant-fair` by its request's tenant, and
+    /// `smallest-first` by its size. Such an order gives every turn too.
+    /// The byte's top bit: a filing reads this word by one test of the
+    /// byte's sign.
+    const OWN_FILING: u8 = 0x80;
+
     /// The bit of an entry whose order files a ticket by its request's
-    /// tenant: `tenant-fair`. Such an order gives every turn too. The
-    /// byte's top bit: a filing reads this word by one test of the byte's
-    /// sign.
-    const BY_TENANT: u8 = 0x80;
+    /// tenant: `tenant-fair`.
+    const BY_TENANT: u8 = 0x40;
 
     /// No entry: every band reads the hold's own words.
     pub(crate) const NONE: Self = Self {
@@ -215,7 +221,10 @@ impl BandEntries {
                 entries.chosen |= Self::EVERY_TURN;
             }
             if entry.queue_order == QueueOrder::TenantFair {
-                entries.chosen |= Self::BY_TENANT;
+                entries.chosen |= Self::OWN_FILING | Self::BY_TENANT;
+            }
+            if entry.queue_order == QueueOrder::SmallestFirst {
+                entries.chosen |= Self::OWN_FILING;
             }
         }
         // The entries that age, the lowest band's first: the order a pass
@@ -369,6 +378,14 @@ impl BandEntries {
     /// its earliest ticket's own turn.
     pub(crate) const fn every_turn(&self) -> bool {
         self.chosen & Self::EVERY_TURN != 0
+    }
+
+    /// Whether an entry's order files a ticket a second time, in an order
+    /// of its own (a queue's `order: tenant-fair` or `smallest-first`):
+    /// the filing of a ticket under such entries files it there, ahead of
+    /// its pass. A band reads its own entry's order ([`Self::order_of`]).
+    pub(crate) const fn own_filing(&self) -> bool {
+        self.chosen & Self::OWN_FILING != 0
     }
 
     /// Whether an entry's order files a ticket by its request's tenant
@@ -733,8 +750,8 @@ impl LoadLimits {
     /// booking that follows, and that booking judges again. A load limit
     /// found at its ceiling is marked crossed, as a booking marks it.
     ///
-    /// Out of line: the turn of a band that says `first-fit` asks it, and
-    /// neither road of the rule's two other callers holds a word of it.
+    /// Out of line: the turn of a band whose order is not `fifo` asks it,
+    /// and neither road of the rule's two other callers holds a word of it.
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked, pools: u8) -> bool {
         self.candidate_where::<true>(part, pools)
@@ -762,13 +779,14 @@ impl LoadLimits {
     /// counts no worker: no part fits there.
     ///
     /// The pass of a band that says `best-fit` reads it once a turn, and
-    /// sets each ticket's part against it ahead of the ticket's look. It
-    /// passes no part: the look does ([`Self::candidate`]). It tells the
-    /// parts that cannot fit on it, which need no look
-    /// ([`Measure::left_by`]). It writes no sum and marks no load limit
-    /// crossed.
+    /// sets each ticket's part against it ahead of the ticket's look. A
+    /// pass of `first-fit` reads it behind its first look, and again
+    /// behind each ticket it gave. It passes no part: the look does
+    /// ([`Self::candidate`]). It tells the parts that cannot fit on it,
+    /// which need no look ([`Measure::left_by`]). It writes no sum and
+    /// marks no load limit crossed.
     ///
-    /// Out of line: that pass alone asks it.
+    /// Out of line: those passes alone ask it.
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
         let mut measure = Measure::NONE;
@@ -1021,11 +1039,11 @@ impl LoadLimits {
     }
 }
 
-/// The measure of one turn of a band that says `best-fit`
-/// ([`LoadLimits::measure`]): the tightest load limit that sizes a
-/// request, as that turn finds it, with its room and the terms a part is
-/// sized by on it. The looks of one turn read one measure, so each
-/// ticket's part is set against the same room.
+/// The measure of one turn of a band that says `best-fit`, or of a pass
+/// of `first-fit` behind its first look ([`LoadLimits::measure`]): the
+/// tightest load limit that sizes a request, as that turn finds it, with
+/// its room and the terms a part is sized by on it. The looks of one turn
+/// read one measure, so each ticket's part is set against the same room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
     /// The room the load limit has for a part of the turn's band, in the

@@ -56,6 +56,7 @@ mod order;
 mod put_out;
 mod signals;
 mod sized;
+mod smallest_first;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under

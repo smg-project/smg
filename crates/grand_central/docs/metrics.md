@@ -472,7 +472,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
-- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first byte.
+- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first data frame.
   `band` is the band of the request put out, and `by_band` the band of the arrival.
 
 - An admission writes it under a queue that says `can_preempt`, at zero too, for each pair of the four named bands that the queue allows.
@@ -493,6 +493,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A gateway may refuse a request just as its worker's answer ends.
   That request was put out, and its lease counts as a lost try.
+
+- A controller may name a request that its gateway never puts out: the hold's guide lists [the kinds](hold-low-priority-requests.md#which-requests-it-holds).
+  The gateway does nothing then: the arrival waits on, and the lease counts as a lost try.
 
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
