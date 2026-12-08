@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::chat::ChatStreamChoiceRef;
 use serde::Serialize;
-use symphony::Event;
+use symphony::{DropReason, Event};
 
 use crate::routers::grpc::proto_wrapper::ProtoGenerateStreamChunk;
 
@@ -93,7 +93,7 @@ impl Provenance {
     pub(super) fn observe(
         &mut self,
         event: &Event<'_>,
-        closing: Option<&Event<'_>>,
+        pending: &mut std::vec::Drain<'_, Event<'_>>,
     ) -> Option<InternalContent> {
         if self.failed {
             return None;
@@ -118,20 +118,52 @@ impl Provenance {
         } else {
             ""
         };
-        let closing = match closing {
-            Some(Event::ToolCallEnd { source, .. }) => source.text.as_ref(),
-            _ => "",
+        // Recovery can drop a partial tag between the closing JSON fragment
+        // and the end of this call. Align the intervening bytes in wire order.
+        let closing = if let Event::ToolCallArguments { index, .. } = event {
+            let following = pending.as_slice();
+            let wrappers = following
+                .iter()
+                .take_while(|event| {
+                    matches!(
+                        event,
+                        Event::Dropped {
+                            why: DropReason::Wrapper,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            match following.get(wrappers) {
+                Some(Event::ToolCallEnd { index: end, .. }) if index == end => {
+                    &following[..=wrappers]
+                }
+                _ => &[],
+            }
+        } else {
+            &[]
         };
-        let parts = [opening, source.text.as_ref(), closing];
+        let parts = [opening, source.text.as_ref()]
+            .into_iter()
+            .chain(closing.iter().filter_map(|event| match event {
+                Event::Dropped { text, .. } | Event::ToolCallEnd { source: text, .. } => {
+                    Some(text.text.as_ref())
+                }
+                _ => None,
+            }));
         let mut rest: &[u8] = self.raw.make_contiguous();
+        let mut remaining = 0;
         for part in parts {
             let Some(next) = rest.strip_prefix(part.as_bytes()) else {
                 self.disable();
                 return None;
             };
             rest = next;
+            remaining += part.len();
         }
-        let mut remaining = parts.into_iter().map(str::len).sum::<usize>();
+        if !closing.is_empty() {
+            let _ = pending.nth(closing.len() - 1);
+        }
         self.raw.drain(..remaining);
         let mut content = InternalContent::default();
         while remaining > 0 {

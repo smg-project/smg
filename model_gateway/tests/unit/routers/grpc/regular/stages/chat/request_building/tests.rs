@@ -258,3 +258,108 @@ fn the_set_aside_follows_what_the_constraint_answers() {
     );
     assert_eq!(set_aside_for(true, None, false), aside(false, false));
 }
+
+#[tokio::test]
+async fn kimi_internal_content_only_requests_extra_scores_from_grpc() {
+    use std::time::Duration;
+
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::routers::grpc::{
+        client::GrpcClient,
+        test_engine::mock_engine,
+        zmq_client::{EosTokenIds, ZmqEngineClient},
+    };
+
+    const KIMI: &str = "kimi-k3.1-pro";
+    let (url, server) = mock_engine(KIMI).await;
+    let grpc = GrpcClient::connect(&url, "sglang")
+        .await
+        .expect("mock gRPC worker");
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (handshake, input, output) = (
+        endpoint("hs.sock"),
+        endpoint("in.sock"),
+        endpoint("out.sock"),
+    );
+    let (zmq, engine) = tokio::join!(
+        ZmqEngineClient::connect(
+            &handshake,
+            &input,
+            &output,
+            1,
+            KIMI.to_string(),
+            EosTokenIds::default(),
+            RuntimeType::Sglang,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+        ),
+    );
+    let _engine = engine.expect("mock ZMQ worker");
+    for (client, grpc) in [
+        (BackendClient::Grpc(grpc), true),
+        (BackendClient::Zmq(zmq.expect("mock ZMQ connection")), false),
+    ] {
+        for logprobs in [false, true] {
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": KIMI,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": true,
+                    "logprobs": logprobs,
+                    "stream_options": {"include_internal_content": true}
+                }))
+                .unwrap(),
+            );
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, KIMI.to_string(), components());
+            ctx.state.clients = Some(ClientSelection::Single {
+                client: client.clone(),
+            });
+            ctx.state.reading = Some(symphony::Reading(
+                Arc::new(::symphony::formats::kimi_k3()),
+                false,
+            ));
+            ctx.state.preparation = Some(PreparationOutput::Chat {
+                token_ids: vec![1, 2, 3],
+                processed_messages: ProcessedMessages {
+                    text: "<prompt>".to_string(),
+                    unbilled_prompt_tokens: 0,
+                    continued_final_message: false,
+                    generation_prompt: true,
+                },
+                tool_constraints: Ok(symphony::Prepared::None),
+            });
+            let stage = ChatRequestBuildingStage::new(PlanSettings {
+                inject_pd_metadata: false,
+                plan_kind: ExecutionPlanKind::Single,
+            });
+            let built = stage
+                .build_plan(&mut ctx)
+                .await
+                .map_err(|err| err.status())
+                .unwrap();
+            let ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Sglang(
+                request,
+            ))) = built.plan
+            else {
+                panic!("expected an SGLang request on both transports");
+            };
+            assert_eq!(
+                request.return_logprob,
+                grpc || logprobs,
+                "grpc={grpc}, logprobs={logprobs}"
+            );
+        }
+    }
+    server.abort();
+}

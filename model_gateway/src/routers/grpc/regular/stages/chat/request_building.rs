@@ -9,6 +9,7 @@ use smg_grpc_client::FormatSetAside;
 use crate::routers::{
     error,
     grpc::{
+        backend_client::BackendClient,
         common::stages::helpers::{self, TagForStart},
         context::{
             stage_output, AttemptStamp, BuildOutput, ExecutionPlan, PlanSettings,
@@ -137,7 +138,7 @@ pub(crate) async fn build_chat_backed_plan(
                 options,
             )?;
             request.extend_stop_token_ids(&engine_stop_ids);
-            if include_internal_content {
+            if include_internal_content && matches!(client, BackendClient::Grpc(_)) {
                 if let ProtoGenerateRequest::Sglang(request) = &mut request {
                     request.return_logprob = true;
                 }

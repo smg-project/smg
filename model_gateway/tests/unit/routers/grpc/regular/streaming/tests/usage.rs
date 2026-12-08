@@ -2985,26 +2985,27 @@ async fn a_collected_symphony_answer_builds_its_logprob_rows_a_chunk_between_two
 async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
     const ANSWER_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
     const THINK_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
-    const CALL: &[&str] = &[
-        "<|open|>call tool=\"",
-        "lookup\" index=\"1\"<|sep|>",
-        "<|open|>argument key=\"text\" type=\"string\"<|sep|>",
-        r#"a"b\c"#,
-        "<|close|>argument<|sep|>",
-        "<|close|>call<|sep|>",
-    ];
-    for (enabled, declared_name, thinks) in [
-        (false, "lookup", false),
-        (true, "lookup", false),
-        (true, "other", false),
-        (true, "other", true),
+    for (enabled, declared_name, thinks, argument_closer) in [
+        (false, "lookup", false, "<|close|>argument<|sep|>"),
+        (true, "lookup", false, "<|close|>argument<|sep|>"),
+        (true, "other", false, "<|close|>argument<|sep|>"),
+        (true, "other", true, "<|close|>argument<|sep|>"),
+        (true, "lookup", false, "<|close|>argument"),
     ] {
+        let call = [
+            "<|open|>call tool=\"",
+            "lookup\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"text\" type=\"string\"<|sep|>",
+            r#"a"b\c"#,
+            argument_closer,
+            "<|close|>call<|sep|>",
+        ];
         let mut output = Vec::new();
         if thinks {
             output.extend(["<|close|>think<|sep|>", "<|open|>response<|sep|>"]);
         }
         output.extend(["<|close|>response<|sep|>", "<|open|>tools<|sep|>"]);
-        output.extend_from_slice(CALL);
+        output.extend_from_slice(&call);
         output.extend(["<|close|>tools<|sep|>", "<|close|>message<|sep|>"]);
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "kimi-k3.1-pro", "messages": [], "stream": true,
@@ -3102,7 +3103,7 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
             json!({"text": r#"a"b\c"#})
         );
         if enabled {
-            let expected: Vec<u32> = CALL.concat().chars().map(u32::from).collect();
+            let expected: Vec<u32> = call.concat().chars().map(u32::from).collect();
             let prefix = if thinks { 39964 } else { 12092 };
             assert_eq!(&ids[..3], &[163587, prefix, 163589]);
             assert_eq!(&scores[..3], &[-9999.0; 3]);

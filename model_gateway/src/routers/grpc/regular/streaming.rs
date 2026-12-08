@@ -1973,16 +1973,9 @@ impl StreamingProcessor {
         emit_usage_null: bool,
     ) -> bool {
         while let Some(event) = events.next() {
-            let internal = provenance.as_deref_mut().and_then(|provenance| {
-                let closing = match (&event, events.as_slice().first()) {
-                    (
-                        Event::ToolCallArguments { index, .. },
-                        Some(Event::ToolCallEnd { index: end, .. }),
-                    ) if index == end => events.next(),
-                    _ => None,
-                };
-                provenance.observe(&event, closing.as_ref())
-            });
+            let internal = provenance
+                .as_deref_mut()
+                .and_then(|provenance| provenance.observe(&event, events));
             let Some(mut choice) = adapt::chat::into_delta_ref(index, event) else {
                 continue;
             };
