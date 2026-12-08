@@ -176,7 +176,7 @@ fn decode_key_read_by(
     let own = engine.document.spec.engine();
     let overrides = ran.is_some_and(|at| !own.placed_by_rule(at));
     if from != KeyRead::NONE && read && overrides {
-        let [first, _] = held.key_read().sides();
+        let [first, _] = held.stated_key_read().sides();
         held.set_key_read(KeyReads::of([first, from]));
     }
 }

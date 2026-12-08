@@ -51,7 +51,10 @@ use crate::{
     names::numbered,
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
-    tracking::lease::{EventKind, EventSet, Membership},
+    tracking::{
+        lease::{EventKind, EventSet, Membership},
+        placement::Told,
+    },
 };
 
 /// What a pair's entry does beside its decision
@@ -162,7 +165,15 @@ pub(in crate::engine) struct InForce {
     /// profile's name ([`labels::of`]), as strings that live as long as
     /// the process. Made once, here: naming the profile of a placement
     /// takes no lock.
-    labels: Box<[&'static str]>,
+    ///
+    /// Beside each label stands what a leased placement the profile
+    /// decided is told ([`Self::told_at`]): whether the document takes an
+    /// end ([`Self::tells_ends`]), and whether the profile's picker picks
+    /// by itself
+    /// ([`Engine::placed_by_rule`](crate::engine::Engine::placed_by_rule)
+    /// says which leave the placement to a sessions rule). The walk that
+    /// names the placement's profile reads both off one row.
+    labels: Box<[(&'static str, Told)]>,
     /// Whether a stage of the document reads a named signal
     /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells)),
     /// read once, here. Under such a document a single request whose
@@ -288,14 +299,14 @@ pub(in crate::engine) struct InForce {
     /// first test reads this word: a document that states a limit alone
     /// runs the rows it ran.
     pub(super) settles_alone: bool,
-    /// Whether a leased placement of the document tells its end
-    /// ([`Loaded::tells_ends`]): a stage or the session table takes the
-    /// end of a lease ([`Self::takes`]), or the document states a limit of
-    /// tokens ([`Self::settles`]), whose true-up takes the end of a lease.
-    /// Read once, here. Under a limit of tokens the word is the
-    /// document's, and no one lease's: every leased placement of such a
-    /// document tells its end, and the limits take that of a request they
-    /// charged.
+    /// Whether a leased placement of the document tells its end: a stage
+    /// or the session table takes the end of a lease ([`Self::takes`]), or
+    /// the document states a limit of tokens ([`Self::settles`]), whose
+    /// true-up takes the end of a lease. Read once, here. Under a limit of
+    /// tokens the word is the document's, and no one lease's: every leased
+    /// placement of such a document tells its end, and the limits take
+    /// that of a request they charged. The call that places a request
+    /// reads it beside the deciding profile's label ([`Self::told_at`]).
     tells_ends: bool,
     /// The generation behind whose leases a pair's decode call issues its
     /// side in line: the document's own. A call behind a lease that bears
@@ -794,6 +805,12 @@ impl InForce {
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
         let owes_sends_alone = engine.owes_sends_alone();
+        // One row a profile: its label, and what a leased placement it
+        // decided is told. The document's word on an end is every row's.
+        let told = |at| Told::of(tells_ends, !engine.placed_by_rule(at));
+        let labels = labels::of(&spec);
+        let labels = labels.iter().zip(0u16..);
+        let labels = labels.map(|(label, at)| (*label, told(at))).collect();
         let (first_ask, single_first) = FirstAsk::of(
             &spec,
             hears_beside_table,
@@ -808,7 +825,7 @@ impl InForce {
             owes_sends_alone,
             single_first,
             first_ask,
-            labels: labels::of(&spec),
+            labels,
             signals: needs.signal_cells,
             labels_road: holds_labels || admits,
             holds_labels,
@@ -1150,7 +1167,20 @@ impl InForce {
     #[inline]
     pub(super) fn label_at(&self, position: u16) -> &'static str {
         let label = self.labels.get(usize::from(position));
-        label.copied().unwrap_or("")
+        label.map_or("", |(label, _)| *label)
+    }
+
+    /// The label of the profile at `position` in the document, and what a
+    /// leased placement that profile decided is told
+    /// ([`Loaded::told_at`]), off the profile's one row. Where the
+    /// document holds no profile there, the empty label, and the word of
+    /// a picker that picks by itself: no profile leaves such a placement
+    /// to a sessions rule.
+    #[inline]
+    pub(super) fn told_at(&self, position: u16) -> (&'static str, Told) {
+        let told = self.labels.get(usize::from(position));
+        told.copied()
+            .unwrap_or_else(|| ("", Told::of(self.tells_ends, true)))
     }
 
     /// What hears a word of a lease issued under `generation`, an earlier
@@ -1386,16 +1416,23 @@ impl Deref for AtEntry {
 }
 
 impl<'d> Loaded<'_, 'd> {
-    /// Whether a leased placement of the document this decision runs under
-    /// tells its end ([`InForce::tells_ends`]): what the call that places
-    /// a request states of its placement, for the split that keeps
-    /// something for that word
-    /// ([`Placement::sides`](crate::tracking::Placement::sides)). A stage
-    /// or the session table takes a lease's end, or the document states a
-    /// limit of tokens, whose true-up takes the end of a lease.
+    /// The label of the profile at `position` of the document this
+    /// decision runs under ([`Self::label_at`]), and what the call that
+    /// places a request states of a leased placement that profile decided
+    /// ([`Told`]), off the profile's one row.
+    ///
+    /// One word is whether such a placement tells its end
+    /// ([`InForce::tells_ends`]), for the split that keeps something for
+    /// that word ([`Placement::sides`](crate::tracking::Placement::sides)):
+    /// a stage or the session table takes a lease's end, or the document
+    /// states a limit of tokens, whose true-up takes the end of a lease.
+    /// The other is whether the profile's picker picks by itself, so that
+    /// a sessions rule that read a request's key stood over it as an
+    /// override
+    /// ([`Placement::key_read`](crate::tracking::Placement::key_read)).
     #[inline]
-    pub(crate) fn tells_ends(self) -> bool {
-        self.document.tells_ends
+    pub(crate) fn told_at(self, position: u16) -> (&'static str, Told) {
+        self.document.told_at(position)
     }
 
     /// What hears a word of a lease issued under `generation`, by the

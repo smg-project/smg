@@ -178,7 +178,10 @@ pub(super) struct Made<'r, 'a> {
     /// document no sessions rule of which can override a picker
     /// ([`Engine::a_rule_overrides`](crate::engine::Engine::a_rule_overrides)):
     /// no placement under it states a word. The walk that makes the
-    /// request's placement reads it there (`place::states_key_read`).
+    /// request's placement reads it there: a pair's and an encode
+    /// request's to judge their sides (`place::states_key_read`), and a
+    /// single request's to tell its guard the kind as it is
+    /// ([`DecisionGuard::tell_key_from`](crate::tracking::DecisionGuard)).
     pub(super) key_from: Cell<KeyRead>,
     /// The number a pair's request names its decode by, where the decision
     /// counts it behind the prefill it picks ([`Call::named_decode`]): the
