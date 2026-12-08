@@ -1066,6 +1066,12 @@ fn asks_on(engine: Loaded<'static, '_>, model: &str, pick: AlonePick, call: &Cal
 /// one pick decides has no filter but a worker's own test of its health.
 /// No hold is kept for such a request, and no decision is made again.
 ///
+/// A retry's pick comes here where its rule took the worker at the pick
+/// and refuses it at the call's ask. Its profile may list the filter of
+/// the workers tried, which this walk does not read: such a pick stands
+/// with each worker the retry tried ahead of it
+/// ([`super::single::alone_retried`]), so the walk reads none of them.
+///
 /// The rule is asked ahead of a worker's read, of a worker ready or not,
 /// as the hold asks it ([`hold_to_rule`]). Where it takes no worker that
 /// is eligible, what it answered here is that hold: the places it took are

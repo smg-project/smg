@@ -515,6 +515,12 @@ pub struct PlaceRequest<'a> {
     /// them all, the pick keeps nobody and the retry is decided as above.
     /// At that pick the rule is asked as inside a decision: it asks the
     /// engine nothing, and its panic reaches the caller.
+    /// Where it refuses the pick at that second call, the retry goes on
+    /// as a first attempt whose pick it refuses, above. Under
+    /// `passthrough` the rule is then asked on of the workers behind the
+    /// pick. So a retry that is held off the workers it tried is picked
+    /// there only where each of them stands ahead of the pick, and it is
+    /// handed none of them while another worker can be sent to.
     /// A first call may ask the
     /// rule of any worker
     /// of its lists, picked or not. A pick it is asked of is ready. A

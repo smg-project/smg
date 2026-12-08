@@ -899,7 +899,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
 11. The answer is the decision with its lease.
 
-**A retry** names the workers it tried and takes the full path.
+**A retry** names the workers it tried and takes the full path, but for the two below that a set's turn or one pick answers.
 How its tried workers are widened:
 
 - Where its list holds several workers of one engine, the ranks of a data-parallel engine, the engine over worker lists names every worker of a tried worker's engine as tried before the key's pin is read and the filters run.
@@ -925,8 +925,13 @@ The pick is made among the workers the route's rule takes.
 The rule is asked of each worker the pick lands on that is eligible and that the retry did not try, and of the pick once more.
 It is asked there of four workers at the most, as many as a decision names targets.
 Where it refuses all four, the pick names nobody: the rule is asked of the whole list only behind a decision, as before.
+A rule that refuses the pick at that second call sends the retry on as a first attempt whose pick it refuses.
+Under `passthrough` the rule is then asked on of the workers behind the pick, a walk that leaves no worker out.
+So a retry that states a rule is picked there only where each worker it tried stands ahead of the pick.
+No road then hands a retry a worker it tried while another can be sent to.
 Where the pick names nobody, the retry takes the full path, which hands a tried worker again where no other is left.
-A retry over a list of ranks takes the full path too, and so does one under a host's own picker or beside a scorer.
+A retry that names a worker it tried, over a list of ranks and under a profile that lists `not-tried`, takes the full path too.
+So does one under a host's own picker or beside a scorer.
 So does one whose demand a worker of its list fails: the full path holds it to the workers that meet the demand.
 
 Every other retry is decided as a first attempt is, by the full path where its draw keeps nobody.

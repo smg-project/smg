@@ -5917,8 +5917,11 @@ impl Engine {
     /// that picks in a list's order ([`PICKS_IN_ORDER`]), by its builder's
     /// word ([`Self::made_by_a_catalog`]). No for a position past this
     /// document's profiles. The call that places a request asks it behind
-    /// a pick its route's rule refused, and nowhere else: under such a
-    /// picker the rule is asked on of the list in its order.
+    /// a pick its route's rule refused: under such a picker the rule is
+    /// asked on of the list in its order. A retry's one pick asks it too,
+    /// where the retry states a rule and names a worker it tried: that
+    /// walk leaves no worker out, so such a pick keeps each worker tried
+    /// ahead of it (`in_process::single::alone_retried`).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn picks_in_order(&self, position: u16) -> bool {

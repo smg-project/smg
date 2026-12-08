@@ -6,8 +6,12 @@
 //! are the ones its whole decision answers, under a rule too. And which
 //! retries are made as before: one under a document that keeps a sample,
 //! one whose pick keeps nobody, one whose rule refuses a decision's count
-//! of workers, one whose demand a worker fails, one over a list where an
-//! engine holds several workers and one under a host's own picker.
+//! of workers, one whose demand a worker fails, one that names a worker it
+//! tried over a list where an engine holds several workers, one that
+//! states a rule under the picker that picks in a list's order with a
+//! worker it tried behind its pick, and one under a host's own picker.
+//! And that a rule which refuses at the call's ask the pick it took hands
+//! the retry no worker it tried while another can be sent to.
 
 use super::{super::target::Counted, *};
 use crate::engine::in_process::single::tests::engines;
@@ -450,10 +454,11 @@ fn a_retrys_pick_asks_its_rule_of_a_decisions_count_of_workers() {
 }
 
 /// A rule that panics at a retry's pick reaches the retry's caller, as one
-/// that panics at a first attempt's pick does. The engine counts no fault
-/// of its own, the rule is asked no more, and no request is made behind
-/// the panic. Under `passthrough`, over 4 workers, a retry that tried the
-/// first worker has its rule asked of the second, where the rule panics.
+/// that panics at a first attempt's pick does: the caller is handed the
+/// rule's own panic, by its words. The engine counts no fault of its own,
+/// the rule is asked no more, and no request is made behind the panic.
+/// Under `passthrough`, over 4 workers, a retry that tried the first
+/// worker has its rule asked of the second, where the rule panics.
 #[test]
 fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -473,10 +478,141 @@ fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     };
     let faults = engine.faults();
     let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
-    assert!(placed.is_err(), "the rule's panic reaches the caller");
+    let panic = placed.expect_err("the rule's panic reaches the caller");
+    let said = panic.downcast_ref::<String>().map(String::as_str);
+    let own = said.is_some_and(|said| said.contains("this rule panics"));
+    assert!(own, "the panic is the rule's own: {said:?}");
     assert_eq!(asked.get(), 1, "the rule is asked no more");
     assert_eq!(engine.faults(), faults, "no fault of the engine's");
     assert_eq!(shown.every.get(), 0, "no request is made behind it");
+}
+
+/// Under the picker that picks in a list's order, a retry that states a
+/// rule is picked only where each worker it tried stands ahead of the
+/// pick: the call asks a rule that refuses the pick on of the list behind
+/// it, and that walk leaves no worker out. Under `passthrough`, over 4
+/// workers and a rule that takes them all, a retry that tried the first
+/// two lands on the third with no request made. One that tried the third
+/// would be picked at the first, ahead of the worker it tried: it is made,
+/// and its decision names the first worker. So is one that tried the first
+/// and the third, which lands on the second, and one that names a worker
+/// its list does not hold.
+///
+/// A picker that draws is asked on of no list, so its retry is picked
+/// wherever the worker it tried stands: under `random`, over 3 workers, a
+/// retry that tried the last is picked with no request made, ahead of it.
+#[test]
+fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids = ids_of(&list);
+    // A worker of no place in the list: a longer list's last.
+    let longer = pool(5);
+    let apart = [worker_id(longer[4].as_ref())];
+    let admits = |_: &dyn Worker| true;
+    // Where a retry over `list`, published as `members`, that tried `tried`
+    // lands under `engine` and the rule, and whether its request was made.
+    let placed = |engine: &'static InProcess,
+                  members: &PublishedList,
+                  list: &[Arc<dyn Worker>],
+                  tried: &[WorkerId]| {
+        let shown = Counted::of(&[]);
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..retry(members.lent(), tried, &shown)
+        };
+        let placement = engine.place(&request).expect("a placement");
+        (place_in(list, &placement), shown.every.get() > 0)
+    };
+    let in_order = hosted(engine_of(&shown("passthrough")));
+    let lands = |tried: &[WorkerId]| placed(in_order, &members, &list, tried);
+    assert_eq!(lands(&ids[..2]), (2, false), "both tried ahead");
+    assert_eq!(lands(&ids[2..3]), (0, true), "one tried behind");
+    let around = [ids[0], ids[2]];
+    assert_eq!(lands(&around), (1, true), "one ahead and one behind");
+    assert_eq!(lands(&apart), (0, true), "one of no place in the list");
+    let drawn = hosted(engine_of(&shown("random")));
+    let short = pool(3);
+    let lent = PublishedList::new(Arc::clone(&short));
+    let last = [worker_id(short[2].as_ref())];
+    let mut picked = 0;
+    for _ in 0..64 {
+        let (at, made) = placed(drawn, &lent, &short, &last);
+        assert!(at < 2, "off the worker tried");
+        picked += usize::from(!made);
+    }
+    assert!(picked > 0, "no drawn retry was picked ahead of its worker");
+}
+
+/// A rule may refuse at the call's ask the worker it took at a retry's
+/// pick, and the retry is then handed no worker it tried while another
+/// can be sent to. The rule here takes every worker but the first it is
+/// asked of, which it refuses from its second call on: a retry's pick is
+/// taken at the pick and refused at the call's ask.
+///
+/// Under `passthrough` the call asks such a rule on of the list behind the
+/// pick. Over 3 workers, a retry that tried the first is picked at the
+/// second, behind the worker it tried: the rule refuses that pick at the
+/// call's ask, and the walk hands the third, with no request made. A
+/// retry that tried the second worker would be picked at the first, ahead
+/// of it, so it is made: its decision passes the first, which the rule now
+/// refuses, and the second it tried, and hands the third.
+///
+/// Under `random` the call decides again behind such a pick, off the
+/// workers tried: a retry that tried the second of 3 workers lands on the
+/// one of the other two that its rule did not refuse, by a decision.
+#[test]
+fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids = ids_of(&list);
+    // The first worker the rule was asked of, and whether it refused it.
+    let (first, turned) = (Cell::new(None), Cell::new(false));
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        let Some(refused) = first.get() else {
+            first.set(Some(id));
+            return true;
+        };
+        turned.set(turned.get() || refused == id);
+        refused != id
+    };
+    // Where a retry that tried `tried` lands under `engine` and a rule
+    // that was asked of nobody yet, and whether its request was made.
+    let placed = |engine: &'static InProcess, tried: &[WorkerId]| {
+        first.set(None);
+        turned.set(false);
+        let shown = Counted::of(&[]);
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..retry(members.lent(), tried, &shown)
+        };
+        let placement = engine.place(&request).expect("a placement");
+        (place_in(&list, &placement), shown.every.get() > 0)
+    };
+    let in_order = hosted(engine_of(&shown("passthrough")));
+    let behind = placed(in_order, &ids[..1]);
+    assert_eq!(behind, (2, false), "asked on, behind the pick");
+    assert!(turned.get(), "the rule refused the pick at the call's ask");
+    let ahead = placed(in_order, &ids[1..2]);
+    assert_eq!(ahead, (2, true), "past the worker tried behind the pick");
+    let drawn = hosted(engine_of(&shown("random")));
+    let mut turns = 0;
+    for _ in 0..32 {
+        let (at, made) = placed(drawn, &ids[1..2]);
+        assert_ne!(at, 1, "the worker tried");
+        // A retry all of whose draws land on the worker it tried is made
+        // at once: its rule is asked of its decision's target alone.
+        if turned.get() {
+            let refused = first
+                .get()
+                .and_then(|id| ids.iter().position(|&at| at == id));
+            assert_ne!(Some(at), refused, "the worker the rule refused");
+            assert!(made, "the call decided again");
+            turns += 1;
+        }
+    }
+    assert!(turns > 0, "no pick was refused at the call's ask");
 }
 
 /// The places picked for a retry under its route's rule are the places its

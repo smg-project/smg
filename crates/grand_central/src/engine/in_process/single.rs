@@ -86,13 +86,16 @@
 //! two that draw, and under a document that takes no word on a lease and
 //! keeps no sample. The pick is the picker's own over the list, among the
 //! workers the rule takes, held off the workers tried where the place's
-//! profile lists that filter. Only a list where each engine holds one
-//! worker is picked so, and a pick that keeps nobody leaves the retry to
-//! the whole pass, as one whose rule refuses a decision's count of workers
-//! does. A rotation's retry turns the set of
-//! the workers it is left, by the records' own form ([`retried`]), and a
-//! host's own picker is asked for its `pick` at a retry, as before. So is
-//! every retry a host's own maker hands.
+//! profile lists that filter. A retry held off a worker so is picked only
+//! over a list where each engine holds one worker. Under the picker that
+//! picks in a list's order, one that states a rule is picked only where
+//! each worker it tried stands ahead of the pick: a rule that refuses the
+//! pick at the call's ask is asked on of the list behind it. A pick that
+//! keeps nobody leaves the retry to the whole pass, as one whose rule
+//! refuses a decision's count of workers does. A rotation's retry turns
+//! the set of the workers it is left, by the records' own form
+//! ([`retried`]), and a host's own picker is asked for its `pick` at a
+//! retry, as before. So is every retry a host's own maker hands.
 //!
 //! **What is refused by name.** The list a host hands is its request's own:
 //! every worker of it is dialed on a wire the request states. A list that is
@@ -370,10 +373,18 @@ pub(super) fn alone_by(
 /// nobody and reads no worker behind them: a rule that takes few workers
 /// of a long list is asked of the list by the hold alone, as before. The
 /// call asks the rule of the pick once more, as of any pick
-/// (`place::single::ask`), and that answer stands. A rule that refuses
-/// there the worker it took here sends the retry on as a first attempt
-/// whose pick its rule refuses: under `passthrough` it is asked on of the
-/// list in its order, of a worker the retry tried too.
+/// (`place::single::ask`), and that answer stands.
+///
+/// A rule that refuses there the worker it took here sends the retry on
+/// as a first attempt whose pick its rule refuses, and no road of it hands
+/// the retry a worker it tried while another can be sent to. Under a
+/// picker that draws the call decides again, and that decision is the
+/// whole pass's, off the workers tried. Under the picker that picks in a
+/// list's order the rule is asked on of the list behind the pick
+/// (`place::asked_on`), a walk that leaves no worker out. So there a
+/// retry that states a rule is picked only where each worker it tried has
+/// a place in the list ahead of the pick ([`PoolRecords::place_of`]): the
+/// walk then reads none of them.
 ///
 /// The rule is asked through `made`, under a catch of its own
 /// ([`Made::asked_at_a_pick`]): the engine's catch would count its panic a
@@ -387,9 +398,15 @@ pub(super) fn alone_by(
 /// - where a worker of the list may fail the retry's demands, by the
 ///   list's own entry ([`PoolRecords::all_meet`]): the pass holds such a
 ///   retry to the workers that meet them ([`held`]);
-/// - over a list where an engine holds several workers
-///   ([`PoolRecords::has_ranks`]), since a tried worker there names every
-///   worker of its engine ([`PoolRecords::tried_engines`]);
+/// - for a retry held off a worker it tried, over a list where an engine
+///   holds several workers ([`PoolRecords::has_ranks`]): a tried worker
+///   there names every worker of its engine
+///   ([`PoolRecords::tried_engines`]). A retry that names nobody, or whose
+///   profile keeps the workers tried, is picked over such a list too;
+/// - under the picker that picks in a list's order, for a retry that
+///   states a rule, where a worker it tried stands behind the pick or has
+///   no place in the list: the rule's walk behind a refused pick would
+///   read that worker;
 /// - where the pick keeps nobody: a list every eligible worker of which
 ///   was tried is handed whole, where the filter of the workers tried
 ///   steps aside.
@@ -427,7 +444,8 @@ pub(super) fn alone_retried(
     // tried.
     let demands = demands.held_by(plain.phase.role());
     let off_tried = leaves_tried && !tried.is_empty();
-    let mut ids: &[WorkerId] = &[];
+    // The list's records, where the pick is held off a worker.
+    let mut listed = None;
     if off_tried || !demands.is_none() {
         let records = members.records(spec, &own.clock);
         if !(demands.is_none() || records.all_meet(demands)) {
@@ -437,9 +455,10 @@ pub(super) fn alone_retried(
             if records.has_ranks() {
                 return None;
             }
-            ids = records.ids();
+            listed = Some(records);
         }
     }
+    let ids = listed.map_or(&[][..], PoolRecords::ids);
     let pool = PoolWord {
         rows: workers.len(),
         word: &members.rotation.0,
@@ -468,6 +487,18 @@ pub(super) fn alone_retried(
         })
     })?;
     let place = u32::try_from(position).ok()?;
+    // The call asks the rule of the pick once more, and a rule may refuse
+    // there the worker it took here. Under the picker that picks in a
+    // list's order the call then asks it on of the list behind the pick
+    // (`place::asked_on`), a walk that leaves no worker out. So such a pick
+    // stands only where each worker the retry tried has a place in the
+    // list ahead of it: the walk then reads none of them.
+    if let (Some(records), Some(_)) = (listed, admits) {
+        let ahead = |id: &WorkerId| records.place_of(*id).is_some_and(|at| at < place);
+        if spec.engine().picks_in_order(profile.0) && !tried.iter().all(ahead) {
+            return None;
+        }
+    }
     Some(AlonePick {
         place,
         profile: profile.0,
