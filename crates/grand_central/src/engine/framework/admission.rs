@@ -1101,6 +1101,13 @@ impl LoadLimits {
         self.hears_no_report.load(Relaxed)
     }
 
+    /// Tells these load limits that their host hears no load report
+    /// ([`Self::hears_no_report`]): said once and for good, by the
+    /// admissions that made them ([`Admitted::hear_no_report`]).
+    fn hear_no_report(&self) {
+        self.hears_no_report.store(true, Relaxed);
+    }
+
     /// Whether `rule` counts nothing in this host: it reads a report, and
     /// the host hears none. Such a load limit is told nowhere. No turn of
     /// it is said ([`Self::edges`]), and no series shows it
@@ -2062,7 +2069,7 @@ impl Admitted {
     pub(crate) fn hear_no_report(&self) {
         self.hears_no_report.store(true, Relaxed);
         for known in &self.kept.lock().known {
-            known.load_limits.hears_no_report.store(true, Relaxed);
+            known.load_limits.hear_no_report();
         }
     }
 
@@ -2082,7 +2089,7 @@ impl Admitted {
         // their making: their first restate says no turn of a load limit
         // that reads one.
         if self.hears_no_report.load(Relaxed) {
-            load_limits.hears_no_report.store(true, Relaxed);
+            load_limits.hear_no_report();
         }
         kept.known.push(Known {
             admission,

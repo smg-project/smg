@@ -779,14 +779,8 @@ fn step_as<'m>(
     }
     // An admission that keeps no booking is under `count-only`.
     let enforce = keeps && load_limits.hold().enforce;
-    // The ticket the request hands back: a controller's word of it, or the
-    // one a host's own placing call carries. An admission under `count-only`
-    // issued no ticket, and takes none back.
-    let ticket = match asker {
-        Some(asker) => asker.ticket,
-        None => late.and_then(Made::ticket).map(|ticket| ticket.id),
-    }
-    .filter(|_| enforce);
+    // The ticket the request hands back ([`stated`]).
+    let ticket = stated(late, asker, enforce);
     let part = Part {
         uncached: left.unwrap_or(0),
         ..Part::of(facts)
@@ -831,13 +825,17 @@ fn step_as<'m>(
     // is held under no load limit that reads a report ([`unjudged`]). Its
     // host hears no load report under a controller, so such a load limit
     // counts no worker there, and would hold the request to its longest
-    // wait. The request goes on, with no ticket and no count. So does one
-    // that states no ticket, by whichever call, once the load limits know
-    // of such a host ([`LoadLimits::hears_no_report`]). The test stands
-    // behind the load limits' own pass: a request that fits pays nothing
-    // for it.
-    let unheard = ticket.is_none() && load_limits.hears_no_report();
-    if (unjudged(late) || unheard) && load_limits.reads_reports() {
+    // wait. The request goes on, with no ticket and no count.
+    if unjudged(late) && load_limits.reads_reports() {
+        return Step::Go;
+    }
+    // So does one that states no ticket, by whichever call, once the load
+    // limits know of such a host ([`LoadLimits::hears_no_report`]). That
+    // word is one byte, read here; the rest of the rule stands out of
+    // line ([`unheard`]). Both tests stand behind the load limits' own
+    // pass: a request that fits runs neither, and neither keeps a word
+    // of the request across that pass.
+    if load_limits.hears_no_report() && unheard(load_limits, late, asker, enforce) {
         return Step::Go;
     }
     if !enforce {
@@ -931,6 +929,42 @@ fn passed<'m>(
     // A part that weighs on no load limit is no booking: no count of sends
     // would end it, so it ends here, at the value's drop.
     Step::Go
+}
+
+/// The ticket a request hands back: a controller's word of it, or the one
+/// a host's own placing call carries. An admission under `count-only`
+/// issued no ticket, and takes none back: `enforce` says that the
+/// admission holds.
+#[inline(always)]
+fn stated(late: Option<&Made<'_, '_>>, asker: Option<&Asker>, enforce: bool) -> Option<u64> {
+    match asker {
+        Some(asker) => asker.ticket,
+        None => late.and_then(Made::ticket).map(|ticket| ticket.id),
+    }
+    .filter(|_| enforce)
+}
+
+/// Whether a request that did not pass, under load limits whose host
+/// hears no load report ([`LoadLimits::hears_no_report`]), is held under
+/// none of them: it states no ticket, and a load limit of theirs reads a
+/// report ([`LoadLimits::reads_reports`]). One that states a ticket takes
+/// its turn as before.
+///
+/// Out of line and cold, behind the host's one byte: in a host that hears
+/// load reports a request runs none of it. The ticket is read here off
+/// what the step was handed ([`stated`]). In line the rule read the
+/// step's own reading of it, which then stayed in a register across the
+/// load limits' pass: every request paid for that, one that fits too,
+/// counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn unheard(
+    load_limits: &LoadLimits,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    enforce: bool,
+) -> bool {
+    stated(late, asker, enforce).is_none() && load_limits.reads_reports()
 }
 
 /// Whether the word the file was handed of a request is its host's own
