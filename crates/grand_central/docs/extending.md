@@ -533,6 +533,12 @@ One stage that keeps the default gives up, for its whole profile, what the table
 | `Filter::row_wise` | It keeps or drops a row by that row alone, and answers the same however often it is asked. | That pass, and the pass under a hash ring that places a keyed request by itself. |
 | `Picker::takes_best` | It compares every row it is handed and takes the best scores among them, in their order. It draws between equal scores alone. | The pass where `consistent-hash` is the profile's one scorer. Under any other scorer its profile reads every worker. |
 
+The engine says which stage costs a profile its pass: `Engine::worker_reads` prints one row for each profile at each place that a binding names it for.
+A gateway prints those rows under [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start).
+A row that says `every worker` names the stage, the method that it answers by, and what would spare the pass.
+A row of a draw says where a scorer that reads who holds a request's prefix scores the workers drawn alone.
+A plugin's stage keeps each default.
+
 One more method costs on a served controller alone.
 `refuses_by_reports` answers `true` by default.
 A stage that only places, or refuses by nothing its gateways report, answers `false`, as the scorer and the picker above do.

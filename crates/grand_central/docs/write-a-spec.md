@@ -234,6 +234,9 @@ Check a spec in the program that will run it, because each program supports a di
   The gateway's `--print-policy-spec` prints the spec that its routing flags, such as `--policy`, amount to.
   The gateway accepts that print unchanged as a spec file.
 
+The gateway's check also says what a request reads of its workers under each profile of a spec that passes.
+Where a profile reads every worker for each request, its row names the stage that causes it.
+
 A refusal gives the reason, and usually the place of the fault.
 The place is a field's path, a binding's number or a profile's name.
 For example, this is how a gateway refuses a spec whose `plugins` block names a plugin that it never loaded:

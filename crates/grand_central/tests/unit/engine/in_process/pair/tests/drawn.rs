@@ -1994,3 +1994,35 @@ fn a_prefill_draw_past_a_full_prefill_counts_no_survivors() {
     assert!(written < 32, "{written} records written");
     assert_eq!(decision.trace().survivors.get(), None, "{decision:?}");
 }
+
+/// What the engine says a pair reads of its lists
+/// ([`Engine::worker_reads`]) is what a pair's placing reads. A pair that
+/// picks of two under a scorer that reads a row alone is decided by its
+/// draws: the host is asked of the places they name and of no other. Under
+/// `prefix-affinity` a request reads the workers its host lists, and the
+/// pair is decided over its two lists whole: the host is asked of every
+/// prefill. The engine words each of the two as its row says.
+#[test]
+fn a_pair_reads_its_lists_as_the_engine_says_of_its_profiles() {
+    for (scorer, draws) in [("least-requests", true), ("prefix-affinity", false)] {
+        let document = PolicySpec::pair_presets("power_of_two", "power_of_two");
+        let mut document = document.expect("the pair presets");
+        document.generation = 3;
+        for side in ["prefill", "decode"] {
+            let profile = document.profiles.get_mut(side).expect("the side's profile");
+            profile.score = vec![scorer.into()];
+        }
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        let said = spec.engine().worker_reads().to_string();
+        let whole = said.matches("every worker of its side.").count();
+        let drawn = said.matches("draws, in lists of 8 workers or more").count();
+        let rows = if draws { (0, 2) } else { (2, 0) };
+        assert_eq!((whole, drawn), rows, "{scorer}: {said}");
+        let host = Host::under((spec, Arc::default()), 16, 16);
+        let counted = Counted::default();
+        let decision = host.decide(&counted, 5, None);
+        assert!(decision.pick().is_some(), "{scorer}: {decision:?}");
+        let (places, _) = counted.asked();
+        assert_eq!(places < 16, draws, "{scorer}: {places} capacity bits read");
+    }
+}

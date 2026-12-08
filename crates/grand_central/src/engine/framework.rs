@@ -96,6 +96,7 @@ mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
 mod vetoed;
+mod worker_reads;
 
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
@@ -120,6 +121,7 @@ pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneM
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_spec};
 use vetoed::{AllVetoed, Count, Half};
+pub use worker_reads::WorkerReads;
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
 /// leave nothing: the engines a retry already tried step aside while another
@@ -1467,11 +1469,10 @@ impl Profile {
     }
 
     /// Whether any stage may refuse a request by a report of leases
-    /// ([`Filter::refuses_by_reports`]).
+    /// ([`Filter::refuses_by_reports`]): the first that may is named where
+    /// the engine says what its profiles read ([`Self::by_reports`]).
     fn refuses_by_reports(&self) -> bool {
-        self.filters.iter().any(|f| f.refuses_by_reports())
-            || self.scorers.iter().any(|w| w.scorer.refuses_by_reports())
-            || self.picker.refuses_by_reports()
+        self.by_reports().is_some()
     }
 
     /// Whether a scorer of this profile places a request by the routing
@@ -5560,12 +5561,11 @@ fn open_held(
 /// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
 /// handed them behind a draw the rows named join
 /// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw.
+/// picker its profile does not draw. The first stage that keeps such a
+/// picker off its draw is named where the engine says what its profiles
+/// read ([`Profile::off_the_draw`]): this word is that there is none.
 fn draws_first(profile: &Profile) -> bool {
-    profile.picker.draws_first()
-        && profile.filters.iter().all(|f| f.row_wise())
-        && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
+    profile.picker.draws_first() && profile.off_the_draw().is_none()
 }
 
 /// The rows a host named join the rows a picker drew
@@ -8543,9 +8543,11 @@ impl Marks {
             [stage] => stage.weight > 0.0 && stage.sole_share().is_finite() && stage.scorer.owns(),
             _ => false,
         };
-        let row_wise = profile.filters.iter().all(|f| f.row_wise());
-        let takes_best = profile.picker.takes_best();
-        let owns = if (scoped | by_assignment) == 0 && alone && row_wise && takes_best {
+        // Every filter answers row by row and the picker takes the best
+        // scores: no stage keeps the scorer from placing alone
+        // ([`Profile::off_the_ring`]).
+        let unkept = profile.off_the_ring().is_none();
+        let owns = if (scoped | by_assignment) == 0 && alone && unkept {
             Self::OWNS
         } else {
             0

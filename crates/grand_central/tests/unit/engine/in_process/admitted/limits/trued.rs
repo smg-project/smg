@@ -627,3 +627,52 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     assert_eq!(words(), 0, "its release took the word");
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)]);
 }
+
+/// What the engine says of its profiles' reads holds under a limit
+/// (`Engine::worker_reads`). A place that is charged and then picked reads
+/// as one pick, a labelled place too. Under a limit of tokens its request
+/// is made and takes its whole decision, so no row says one pick there.
+/// The words that the placing call is answered say the same of each place.
+#[test]
+fn the_engines_rows_of_a_charged_place_follow_its_limit() {
+    let text = |limit: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,"view":{{"labels":["zone"]}},
+            "profiles":{{"turns":{{"filter":["healthy","not-overloaded","not-tried"],
+              "pick":"round-robin"}}}},
+            "admissions":{{"batch":{{"rate_limits":[{{"by":"admission",{limit}}}]}}}},
+            "bindings":[
+              {{"match":{{"model":"zoned","labels":["zone"]}},"profile":"turns",
+                "admission":"batch"}},
+              {{"match":{{"model":"*"}},"profile":"turns","admission":"batch"}}]}}"#
+        )
+    };
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .holding_labels();
+    let limits = [
+        (r#""requests_per_minute":600"#, true),
+        (r#""tokens_per_minute":600"#, false),
+    ];
+    for (limit, picked) in limits {
+        let document: PolicySpec = serde_json::from_str(&text(limit)).expect("a document");
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let host = hosted_as(applied.expect("the document validates"));
+        let in_force = host.in_force();
+        let engine = in_force.spec.engine();
+        let said = engine.worker_reads().to_string();
+        let single = |row: &&str| row.starts_with("- turns, single: ");
+        let rows: Vec<&str> = said.lines().filter(single).collect();
+        // The labelled place's row and the plain one's.
+        assert_eq!(rows.len(), 2, "{said}");
+        for row in rows {
+            let pick = row.starts_with("- turns, single: one pick of the picker `round-robin`");
+            assert_eq!(pick, picked, "{limit}: {row}");
+        }
+        let labelled = engine.labelled_for("zoned", Phase::Single);
+        assert_eq!(labelled.is_some(), picked, "{limit}");
+        let alone = engine.alone_for(MODEL, Phase::Single);
+        assert_eq!(alone.is_some(), picked, "{limit}");
+    }
+}

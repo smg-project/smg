@@ -1,6 +1,7 @@
 //! `--check-policy-spec` says whether a start of its command line would take
 //! the file of `--policy-spec`, and starts nothing. A spec that a start would
-//! take is one line on stdout and a zero exit. One that a start would refuse
+//! take is one line on stdout, then what a request reads of its workers
+//! under each profile, and a zero exit. One that a start would refuse
 //! is the start's own `Error:` line on stderr and exit 1. A line that the
 //! parser refuses is exit 2, as at a start. A warning that a start logs
 //! while it checks the spec is a `WARNING:` row on stderr, in the start's
@@ -103,6 +104,19 @@ fn held_port() -> io::Result<(TcpListener, String)> {
     Ok((held, port.to_string()))
 }
 
+/// The rows behind the first line of a check that passed, which says so of
+/// the spec at `path`: the heading of what a request reads of its workers,
+/// then one row for each profile at each place.
+fn rows_behind_the_pass<'a>(stdout: &'a str, path: &str) -> Vec<&'a str> {
+    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks");
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some(passes.as_str()), "{stdout}");
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    let heading = "Grand Central: what a request reads of its workers, by profile";
+    assert_eq!(lines.next(), Some(heading), "{stdout}");
+    lines.collect()
+}
+
 /// Whether `stderr` is one `Error:` line that holds `Grand Central:`.
 fn is_the_starts_refusal(stderr: &str) -> bool {
     let one_line = stderr
@@ -111,13 +125,25 @@ fn is_the_starts_refusal(stderr: &str) -> bool {
     one_line && stderr.starts_with("Error: ") && stderr.contains("Grand Central:")
 }
 
+/// A spec that passes is one line, then what a request reads of its
+/// workers under each profile, as the engine words it: one pick under the
+/// preset's rotation, and every worker under `best`, with the stage that
+/// causes the pass and what would spare it.
 #[test]
-fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
+fn a_spec_that_a_start_would_take_is_its_line_its_rows_and_a_zero_exit() {
+    const TURNS: &str = "- round_robin, single: one pick of the picker `round-robin`, with no \
+                         pass over every worker: no scorer of the profile orders the workers of \
+                         such a request.";
+    const BEST: &str = "- default, single: every worker. The picker `best` takes the best scores \
+                        of every worker that the filters keep: it does not draw first. Each \
+                        filter and scorer of the profile reads a worker by that worker alone: \
+                        under a picker that draws first, as `power-of-two` does, a request reads \
+                        only the workers drawn.";
     let preset = PolicySpec::preset("round_robin").expect("a preset");
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
     // The port is held: a start of this line could not bind it.
     let (_held, port) = held_port().expect("a held port");
-    for words in [preset.as_str(), HOLDING] {
+    for (words, row) in [(preset.as_str(), TURNS), (HOLDING, BEST)] {
         let file = file_of(words).expect("a spec file");
         let path = file.path().to_str().expect("a UTF-8 path");
         let more = [
@@ -130,9 +156,8 @@ fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
         let answer = run(&line(path, &more)).expect("the binary runs");
         assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
         assert_eq!(text(&answer.stderr), "");
-        let passes =
-            format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-        assert_eq!(text(&answer.stdout), passes);
+        let said = text(&answer.stdout);
+        assert_eq!(rows_behind_the_pass(&said, path), [row]);
     }
 }
 
@@ -156,8 +181,8 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
     let started = run(&start).expect("the binary runs");
     let logged = text(&started.stdout);
     assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr));
-    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-    assert_eq!(text(&checked.stdout), passes);
+    let rows = text(&checked.stdout);
+    assert_eq!(rows_behind_the_pass(&rows, path).len(), 1, "{rows}");
     // One row in the shape of the command line's own warnings: no clock,
     // no level and no source file stand in it.
     let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
@@ -194,8 +219,12 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     let logged = text(&started.stdout);
     let said = text(&checked.stderr);
     assert_eq!(checked.status.code(), Some(0), "{said}");
-    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-    assert_eq!(text(&checked.stdout), passes);
+    // The pass, and a row of what a request reads for each of its profiles.
+    let reads = text(&checked.stdout);
+    let read = rows_behind_the_pass(&reads, path);
+    for profile in ["- rest, single: ", "- ring, single: "] {
+        assert!(read.iter().any(|row| row.starts_with(profile)), "{reads}");
+    }
     let rows: Vec<&str> = said.lines().collect();
     let [of_depth, of_ring] = rows.as_slice() else {
         panic!(

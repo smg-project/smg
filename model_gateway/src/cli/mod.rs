@@ -828,10 +828,11 @@ struct RoutingArgs {
     print_policy_spec: bool,
 
     /// Check the file of --policy-spec as a start of this command line
-    /// checks it, say the result in one line, and exit. The whole line is
+    /// checks it, say the result, and exit. The whole line is
     /// read as a start reads it, since a spec's checks read it too: the
     /// priority scheduler's flags, the tenant header's and the overload
-    /// thresholds. A spec that a start would take is one line on stdout and
+    /// thresholds. A spec that a start would take is one line on stdout,
+    /// then what a request reads of its workers under each profile, and
     /// exit 0. One that a start would refuse is the start's own error line
     /// on stderr and exit 1. A warning that a start logs while it checks
     /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
@@ -2272,7 +2273,7 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 /// of the banner. The configuration is built as a start builds it, which
 /// reads the spec's file, and the spec is checked as a start checks it
 /// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error return, so its line is a start's own.
+/// stdout and its answer's rows. A refusal is the error return, a start's own.
 /// A warning that a start logs in that check is a `WARNING:` row on
 /// stderr ([`warning_rows`]): its subscriber stands from that call to the
 /// answer, and the configuration's build runs ahead of it.
@@ -2306,9 +2307,9 @@ pub(super) fn main_from_args(
         let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
         let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
         let _rows_until_the_answer = tracing::subscriber::set_default(rows);
-        server::policy_spec_checked(&config, extensions)?;
+        let reads = server::policy_spec_checked(&config, extensions)?;
         let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
-        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        println!("Grand Central: the policy spec {file} passes this gateway's checks{reads}");
         return Ok(ExitCode::SUCCESS);
     }
     cli_args.announce(

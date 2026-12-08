@@ -2762,17 +2762,19 @@ async fn build_app_context(
 /// table of policy stages the host added. Nothing is built or started, and
 /// a refusal reads as a start's own. A spec that passes is warned of as a
 /// start's engine warns of the spec it takes: the check starts no engine
-/// to say so.
+/// to say so. The answer is the engine's own words of what a request reads.
 pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (policy, _) =
         AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
     if let Some((_, spec)) = &policy {
         smg_grand_central::engine::InProcess::warn_of_start(spec);
     }
-    Ok(())
+    let heading = "\nGrand Central: what a request reads of its workers, by profile\n";
+    let reads = policy.map(|(_, spec)| format!("{heading}{}", spec.engine().worker_reads()));
+    Ok(reads.unwrap_or_default())
 }
 
 /// What the start line says places this process's requests: the policy

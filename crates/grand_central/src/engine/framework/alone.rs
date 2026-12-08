@@ -198,7 +198,7 @@ impl fmt::Display for InTheWay {
 /// variant but `Every` carries what stands in the way of every other request, and of a caller
 /// that asks for picks of a picker alone.
 #[derive(Clone, Copy)]
-enum OnePick {
+pub(super) enum OnePick {
     /// Every request: nothing stands in the way.
     Every,
     /// A request that states no key of the binding's sessions rule: the rule's assignment
@@ -256,12 +256,12 @@ pub(crate) enum AloneAsks {
 /// document, the phase, and the profile the binding resolves the phase to
 /// with that profile's position.
 #[derive(Clone, Copy)]
-struct Named<'a> {
-    at: u32,
-    binding: &'a Binding,
-    phase: Phase,
-    index: u16,
-    profile: &'a Profile,
+pub(super) struct Named<'a> {
+    pub(super) at: u32,
+    pub(super) binding: &'a Binding,
+    pub(super) phase: Phase,
+    pub(super) index: u16,
+    pub(super) profile: &'a Profile,
 }
 
 impl Engine {
@@ -807,7 +807,7 @@ impl Engine {
 
     /// Every place a binding of the document names: each binding in the
     /// document's order, at each phase its plan has a profile for.
-    fn places(&self) -> impl Iterator<Item = Named<'_>> {
+    pub(super) fn places(&self) -> impl Iterator<Item = Named<'_>> {
         const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
         let bindings = (0_u32..).zip(&self.bindings);
         bindings.flat_map(move |(at, entry)| {
@@ -888,7 +888,7 @@ impl Engine {
     /// stages are asked first ([`Self::stage_in_the_way`]), then the binding in a fixed order. A
     /// binding that lists labels gets none of the keyless or unread answers: one pick, or a
     /// decision with no request made, would step past them.
-    fn one_pick(&self, place: Named<'_>) -> OnePick {
+    pub(super) fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
             let by_assignment = matches!(stage, InTheWay::Picker(_))
@@ -1097,7 +1097,7 @@ impl Engine {
     /// does not charge and then pick or draw at that place: its request is made for its whole
     /// decision.
     #[cfg(feature = "in-process")]
-    fn trues_at(&self, at: u32) -> bool {
+    pub(super) fn trues_at(&self, at: u32) -> bool {
         let admitted = self.admitted.as_ref();
         admitted.is_some_and(|admitted| admitted.trues_at(at))
     }
