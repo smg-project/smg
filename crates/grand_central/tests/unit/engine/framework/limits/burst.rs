@@ -145,17 +145,17 @@ fn a_bucket_of_a_whole_count_holds_it_and_sixty_seconds_are_the_amount_to_the_bi
     // their product with sixty, over sixty, is another number.
     for stated in 1..=2_000 {
         for share in [0.01, 0.1, 0.3, 0.7, 1.0] {
-            let whole = Budget::of([Some(stated), None, None, None, None], share);
-            let [amount, ..] = whole.0;
-            let [sixty, ..] = whole.bursting(60).0;
+            let whole = || Budget::of([Some(stated), None, None, None, None], share);
+            let [amount, ..] = whole().0;
+            let [sixty, ..] = whole().bursting(60).0;
             assert_eq!(
-                sixty.bucket.to_bits(),
-                amount.whole.to_bits(),
+                sixty.bucket.get().to_bits(),
+                amount.whole.get().to_bits(),
                 "{stated} at a share of {share}"
             );
-            let [one, ..] = whole.bursting(1).0;
-            assert!(one.bucket < amount.whole, "{stated} at {share}");
-            assert_eq!(one.a_micro.to_bits(), amount.a_micro.to_bits());
+            let [one, ..] = whole().bursting(1).0;
+            assert!(one.bucket.get() < amount.whole.get(), "{stated} at {share}");
+            assert_eq!(one.a_micro.get().to_bits(), amount.a_micro.get().to_bits());
         }
     }
 }

@@ -549,8 +549,8 @@ fn a_word_takes_sixteen_bytes() {
 #[test]
 fn a_counter_settles_by_the_gateway_limiters_rule() {
     let budget = Budget::of([None, Some(600), None, None, None], 1.0);
-    let [_, tokens, ..] = budget.0;
-    let left = |counter: &Counter<PLAIN>| tokens.whole - counter.spent[1];
+    let tokens = budget.0[1].whole.get();
+    let left = |counter: &Counter<PLAIN>| tokens - counter.spent[1];
     let mut counter = Counter::default();
     assert!(counter.charge(&budget, 100.0, 0));
     assert_eq!(left(&counter), 500.0);
@@ -566,8 +566,8 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
                 refilled_at: 0,
             };
             counter.true_up(&budget, delta, 0);
-            let available = tokens.whole - spent;
-            let settled = (available - delta).min(tokens.whole);
+            let available = tokens - spent;
+            let settled = (available - delta).min(tokens);
             assert_eq!(left(&counter), settled, "spent {spent}, delta {delta}");
         }
     }

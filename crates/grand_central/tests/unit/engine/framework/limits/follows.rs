@@ -47,9 +47,9 @@ fn spent(limit: &Limit) -> f64 {
 fn bits(budget: &Budget) -> Vec<[u64; 4]> {
     let words = |amount: &Amount| {
         [
-            amount.whole.to_bits(),
-            amount.bucket.to_bits(),
-            amount.a_micro.to_bits(),
+            amount.whole.get().to_bits(),
+            amount.bucket.get().to_bits(),
+            amount.a_micro.get().to_bits(),
             amount.stated.to_bits(),
         ]
     };
@@ -130,15 +130,11 @@ fn a_turn_states_the_budget_of_a_limit_built_at_that_share() {
         let share = 1.0 / f64::from(hosts);
         limit.turn(share, 0);
         assert_eq!(
-            bits(&limit.standing::<EVERY>()),
+            bits(&limit.budget),
             bits(&built(share).budget),
             "{hosts} hosts"
         );
     }
-    // A counter of two amounts reads the first two as turned.
-    limit.turn(0.25, 0);
-    let (plain, every) = (limit.standing::<PLAIN>(), limit.standing::<EVERY>());
-    assert_eq!(bits(&plain)[..PLAIN], bits(&every)[..PLAIN]);
 }
 
 /// A limit under a share that its document writes as a number never
@@ -149,7 +145,7 @@ fn a_limit_under_a_written_share_never_turns() {
     assert!(!limit.follows());
     let built = bits(&limit.budget);
     limit.turn(0.125, MINUTE);
-    assert_eq!(bits(&limit.standing::<EVERY>()), built);
+    assert_eq!(bits(&limit.budget), built);
     assert_eq!(hint(&limit, 30_000, MINUTE), None, "a half of the amount");
 }
 
@@ -268,8 +264,9 @@ fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
 }
 
 /// One judgment reads one budget: while a writer turns the limit between
-/// two counts, every read finds the three numbers of an amount as one
-/// write left them.
+/// two counts, every read under the limit's counter's lock, where a
+/// judgment reads, finds the three numbers of an amount as one turn left
+/// them.
 #[test]
 fn a_read_beside_a_turn_reads_one_budget() {
     // Told a count ahead of the two threads: no read meets the wait.
@@ -287,7 +284,7 @@ fn a_read_beside_a_turn_reads_one_budget() {
             let of = |share: f64| bits(&numbered(60_000, 6, share).budget)[1];
             let (whole, half) = (of(whole), of(half));
             while !stop.load(Relaxed) {
-                let read = bits(&limit.standing::<PLAIN>())[1];
+                let read = limit.locked(|| bits(&limit.budget)[1]);
                 assert!(read == whole || read == half, "{read:?}");
             }
         });

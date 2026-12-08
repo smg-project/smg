@@ -1610,12 +1610,6 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         Self::warn_of_start(&next.spec);
-        // The count of hosts is the engine's, and no document's: the
-        // admissions of this document that follow it stand at the count
-        // stated so far from their first request on. Ahead of the
-        // take-over: no limit of this document holds a counter yet, so
-        // the turn settles none.
-        self.follow_hosts(&next, Instant::now());
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept
@@ -1647,6 +1641,13 @@ impl InProcess {
                 admitted.settle(&self.clock, Instant::now());
             }
         }
+        // The count of hosts is the engine's, and no document's: the
+        // admissions of this document that follow it stand at the count
+        // stated so far from their first request on. Behind the take-over
+        // and the standing limits' settle: a limit of this document writes
+        // its budget under the locks of the counters that it took over,
+        // which the amounts that stood have paid to this instant.
+        self.follow_hosts(&next, Instant::now());
         let (number, words) = (next.applied, next.words());
         // A standing document that holds requests issues no decode side
         // in line, and one that states a limit of tokens tells no lease

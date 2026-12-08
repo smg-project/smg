@@ -494,3 +494,45 @@ fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     // three that met a budget spent.
     assert_eq!(limits_of(engine), [([4, 5, 0, 0, 0], 1)]);
 }
+
+/// A document put in force under `share: auto` takes the standing
+/// document's counters over, and stands at the count from its first
+/// request on. Four requests a minute at one host: three pass under the
+/// first document. Under the second they are spent still: one more
+/// passes, and the next is shed.
+#[test]
+fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
+    let following = |number: u64| {
+        let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
+        let mut document = limiting(stock("round_robin"), number, limits);
+        for admission in document.admissions.values_mut() {
+            admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+        }
+        let catalog = StageRegistry::builtin()
+            .stating_tenants()
+            .stating_priorities()
+            .stating_hosts();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        applied.expect("the document validates")
+    };
+    let engine = hosted_as(following(1));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).map(drop)
+    };
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    engine.admitted_swept(Instant::now());
+    for _ in 0..3 {
+        assert_eq!(place(), Ok(()));
+    }
+    engine.apply(following(2)).expect("a later generation");
+    assert!(!engine.awaits_hosts(), "it stands at the count");
+    assert_eq!(place(), Ok(()), "the fourth of the four");
+    let shed = place();
+    assert!(
+        matches!(shed, Err(Unplaced::Shed { .. })),
+        "the three of the standing document are spent under this one: {shed:?}"
+    );
+}
