@@ -461,6 +461,17 @@ pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
+/// The round trip of each ask a gateway sends its controller for a pair:
+/// the pair's first ask (`kind="pair"`) and its decode asked again behind
+/// the prefill (`kind="decode"`), from the instant the route begins to
+/// state the ask to its answer, or to the end of the wait
+/// (`outcome="unanswered"`). An ask that never left the gateway (no
+/// session, no credit, a request its engine decides without asking, a
+/// decode the gateway placed itself) is not observed. Its name takes the
+/// duration buckets.
+pub(crate) const CONTROLLER_ASK_DURATION_SECONDS: &str =
+    "smg_router_controller_ask_duration_seconds";
+
 /// Histogram buckets for `smg_router_time_to_first_token_seconds`: six per
 /// decade (1, 1.5, 2, 3, 5, 7.5) from 10 ms to 10 s, where a first-token
 /// objective lives, then coarser to two minutes; a first token later than that
@@ -806,6 +817,10 @@ pub(crate) fn init_metrics() {
     describe_histogram!(
         DISPATCH_WAIT_AFTER_BODY_SECONDS,
         "Dispatch wait without the upload of the request body, by router_type, backend_type, model, endpoint (gRPC only; observed wherever smg_router_dispatch_wait_seconds is, under the same labels and buckets): smg_router_dispatch_wait_seconds less the time the read of the request body waited for the client; authentication, the wait for an admission permit, the run of WASM modules, parsing, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are in both; the body's upload is in smg_router_dispatch_wait_seconds alone; a body that came whole and a later turn of a Responses tool loop take nothing off and observe the same value in both; a multipart upload is measured as any other body"
+    );
+    describe_histogram!(
+        CONTROLLER_ASK_DURATION_SECONDS,
+        "Round trip of each ask a gateway under a controller sends for a pair, by kind (pair: the pair's first ask; decode: its decode asked again behind the prefill) and outcome (answered: the controller's decision or Busy came back inside the gateway's wait; unanswered: the wait ran out, or the session ended under a decode's ask): from the route's statement of the ask to its answer or the wait's end; an ask that never left (no session, no credit, a request the gateway's engine decides without asking, a decode the gateway placed itself) is not observed, nor a pair's ask whose session ended under it"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",

@@ -13,7 +13,13 @@
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{
-    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+    borrow::Borrow,
+    fmt,
+    future::Future,
+    num::NonZeroU16,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -56,7 +62,7 @@ use crate::{
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
+        metrics::{metrics_labels, Metrics, CONTROLLER_ASK_DURATION_SECONDS},
     },
     policies::{
         as_consistent_hashing,
@@ -1403,6 +1409,19 @@ fn classic_single(
 /// where no answer comes. The route of either waits on its ticket and
 /// asks again ([`turn`]).
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
+
+/// Records one ask of a pair's controller that left the gateway
+/// ([`CONTROLLER_ASK_DURATION_SECONDS`]): `kind` is `pair` for the pair's
+/// first ask and `decode` for its decode asked again behind the prefill,
+/// `heard` whether the controller's answer came back inside the wait (its
+/// `Busy` is an answer: it decided nothing, in its own round trip), and
+/// `since` the instant the route began to state the ask. The engine says
+/// which asks left and were heard ([`Asked::heard`], [`DecodeAsked::heard`]).
+fn ask_timed(kind: &'static str, heard: bool, since: Instant) {
+    let outcome = if heard { "answered" } else { "unanswered" };
+    metrics::histogram!(CONTROLLER_ASK_DURATION_SECONDS, "kind" => kind, "outcome" => outcome)
+        .record(since.elapsed().as_secs_f64());
+}
 
 /// Who decides a request a route is about to place, a single request or a
 /// pair ([`OwnPlacer::decider`]).
@@ -3215,6 +3234,7 @@ impl Asking {
         }
         let (engine, under) = (self.engine, &*self.under);
         let profile = named_profile(engine, inputs.headers);
+        let since = Instant::now();
         let ask = with_pair_request(
             engine,
             registry,
@@ -3234,7 +3254,13 @@ impl Asking {
             // The ask's frame states the issued id: its answer is placed later.
             no_id,
         );
-        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                ask_timed("pair", heard, since);
+            }
+            AskedPair(Box::new(asked))
+        }))
     }
 }
 
@@ -4456,12 +4482,19 @@ impl Asking {
         decode: &Placed,
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
+        let since = Instant::now();
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
                 side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
             })
         })?;
-        Some(Box::pin(async move { AskedDecode(ask.await) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                ask_timed("decode", heard, since);
+            }
+            AskedDecode(asked)
+        }))
     }
 
     /// The second half: places the pair's decode by the controller's

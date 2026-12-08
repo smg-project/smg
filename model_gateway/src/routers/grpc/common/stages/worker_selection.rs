@@ -6409,6 +6409,25 @@ mod tests {
             selections.any(|line| line.contains("policy=\"controller\""))
         }
 
+        /// The asks of `kind` whose round trip the gateway timed under
+        /// `outcome`, by the count of the case's recorder.
+        fn asks_timed(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            kind: &str,
+            outcome: &str,
+        ) -> u64 {
+            let (kind, outcome) = (format!("kind=\"{kind}\""), format!("outcome=\"{outcome}\""));
+            counted
+                .render()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("smg_router_controller_ask_duration_seconds_count{")
+                })
+                .filter(|line| line.contains(&kind) && line.contains(&outcome))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        }
+
         /// A gateway under a controller asks it for a gRPC single request's
         /// worker, in the stage's own turn. The controller's decision
         /// places the request on the gateway's own object of the worker,
@@ -7220,12 +7239,18 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(10), asked)
                     .await
                     .expect("a placement of the controller's");
+                // The ask the controller answered was timed.
+                assert!(asks_timed(counted, "pair", "answered") >= 1);
 
                 // The controller stops: the session ends, and the gateway
-                // decides the pair by itself over the list it followed.
+                // decides the pair by itself over the list it followed. No
+                // ask leaves, and no round trip is timed.
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
+                let timed = |outcome| asks_timed(counted, "pair", outcome);
+                let before = [timed("answered"), timed("unanswered")];
                 assert!(!turn().await.tells_end());
+                assert_eq!([timed("answered"), timed("unanswered")], before);
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
@@ -8347,8 +8372,25 @@ mod tests {
         ///
         /// The encode stage of the same gateway names the controller too:
         /// its own cases ask it for an encode request's decode.
-        #[tokio::test]
-        async fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+        ///
+        /// Each decode call the controller answered is timed as an ask of
+        /// the decode. The case's turns run on one thread under a recorder
+        /// of its own, as the pair's do.
+        #[test]
+        fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(a_later_decode_asked(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn a_later_decode_asked(counted: &metrics_exporter_prometheus::PrometheusHandle) {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8411", "grpc://127.0.0.1:8412"];
             let (controller, _spec) = controller_picking_the_decode_later().await;
             let address = controller
@@ -8429,6 +8471,8 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(20), kept)
                     .await
                     .expect("the controller names the pair's decode again");
+                // Each call the controller answered was timed.
+                assert!(asks_timed(counted, "decode", "answered") >= 4);
                 until("the pairs' ends to leave the controller's counts", || {
                     read() == [0, 0]
                 })

@@ -242,6 +242,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
+| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a pair. See [The controller's round trip](#the-controllers-round-trip). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -279,6 +280,21 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Under a supplied policy document that name runs nothing.
 
 - `worker_type` holds `prefill` and `decode` for a pair's two selections, whatever `policy` holds.
+
+### The controller's round trip
+
+A gateway under a controller waits for each of its answers, 5 ms at most, and decides by itself where none comes.
+`smg_router_controller_ask_duration_seconds` times each ask it sends for a pair, from the route's statement of the ask to the answer or the wait's end.
+
+- `kind` is `pair` for the pair's first ask, and `decode` for its decode asked again behind the prefill (a spec whose plan picks the decode after the prefill).
+- `outcome` is `answered` where the controller's decision, or its `Busy`, came back inside the wait, and `unanswered` where the wait ran out, or the session ended under a decode's ask.
+- An ask that never left the gateway is not observed: one with no session or no credit, or of a request the gateway's engine decides without asking.
+  Nor is a decode the gateway placed itself behind a first answer that came late.
+- A pair's ask whose session ended under it is not observed either: the link answers it as it answers an ask with no session.
+- The name takes the duration buckets (`--prometheus-duration-buckets`): give the list edges under a millisecond to read a round trip on a local network.
+
+An `answered` p99 that nears 5 ms, or a share of `unanswered` that grows, says the gateway decides more requests by itself.
+The share of `smg_worker_selection_total` under `policy="controller"` falls with it.
 
 ### The match ratio
 
