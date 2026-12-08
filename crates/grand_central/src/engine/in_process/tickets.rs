@@ -132,8 +132,9 @@ pub(crate) trait Room {
     /// The measure of a turn of `band`: the tightest load limit that sizes
     /// a request, as the turn finds it, with its room for a part of the
     /// band ([`Measure`]). The pass of a band that says `best-fit` reads
-    /// it once a turn, and sets each candidate's part against it. It
-    /// writes no sum. Every room answers it itself, as it answers a look.
+    /// it once a turn, and sets each candidate's part against it. A pass
+    /// of `first-fit` reads it behind its first look. It writes no sum.
+    /// Every room answers it itself, as it answers a look.
     fn measure(&self, band: i32) -> Measure;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
