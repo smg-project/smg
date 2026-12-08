@@ -1046,7 +1046,10 @@ impl<const N: usize> Counters<N> {
     /// returns: the one lock of a limit by admission, or each shard's of a
     /// table by tenant, taken in the shards' order and held together.
     /// Every judgment reads its limit's budget under one of them. So what
-    /// `turn` writes of that budget, no judgment reads in part.
+    /// `turn` writes of that budget, no judgment reads in part. A table's
+    /// turn waits for each shard's judgment in flight, and holds the
+    /// judgments of the shards it has taken for the length of the write: a
+    /// handful of stores, where a count of hosts moved.
     fn locked<R>(&self, turn: impl FnOnce() -> R) -> R {
         match self {
             Self::Admission(counter) => {
@@ -1237,7 +1240,10 @@ impl Limit {
     /// paid by those amounts, and the new ones pay the time behind it. A
     /// counter keeps what its key spent. So a larger part opens room at
     /// once, and under a smaller one a counter that stands over its new
-    /// bucket refuses until the refill has paid.
+    /// bucket refuses until the refill has paid. A counter that no request
+    /// charges between its settle and the write below is paid that stretch
+    /// by the new amounts: the length of one pass over the limit's
+    /// counters, at the most.
     ///
     /// The numbers are written in the budget's own place, under every lock
     /// of the limit's counters ([`Counters::locked`]). A judgment reads
