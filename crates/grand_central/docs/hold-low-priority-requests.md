@@ -454,7 +454,7 @@ A load limit of the `single` pool takes it, in a gateway's own process or at a c
 So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 On the `decode` pool it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
-No test runs it on a pair's pools yet: [What works where](what-works-where.md) lists where each feature runs.
+No test of the gateway runs it on a pair's pools yet: [What works where](what-works-where.md) lists where each feature runs.
 
 Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
 With another size no block of a prompt matches the controller's index of cache events.
