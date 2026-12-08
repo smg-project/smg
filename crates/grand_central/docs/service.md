@@ -641,6 +641,14 @@ The `client` feature turns on `follower` and `controller` together.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
 
+- A pair may go unanswered for a cause that the link states, as no session or no answer in time.
+  Where the gateway sheds such a pair for want of a worker and one came free on each side, it may ask its own engine once more.
+
+- The pair that this second ask places tells the service nothing of its end.
+  A pick that the gateway gave up is asked once: the service charged that request.
+
+- A pair that the placing call does not ask of the service by its own rule is asked once.
+
 - It says the veto of its own circuit breaker.
   Where an answer names a worker that breaker refuses, the gateway passes the target over.
   It tells the service where another worker stands.

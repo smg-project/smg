@@ -126,7 +126,11 @@ request ──> route (HTTP or gRPC, any family)
   A veto can lift between the engine's read of a worker and the gateway's, and classic makes one pass more there.
   The second answer is the request's, and no pair is asked a third time.
   The first refusal's count is taken back ahead of the second ask (`InProcess::take_back`), so the engine counts the answer of the call, once.
-  An encode request and a pair under a controller's answer are asked once.
+  An encode request that carries an item is asked once, and so is a pair under its controller's answer: a pick, also one that the gateway gives up, or a refusal.
+  A pair whose answer states why its controller gave none, as where the controller was away, answered behind the route's wait or left the request to its host, is asked once more, as the pairs of a gateway with no controller are.
+  That second ask holds no answer of the controller's, so its pair tells the controller nothing of its end.
+  A pick that the gateway gives up was charged by its controller: a second ask would state that request as the gateway's own, and its end would charge the gateway's limits of tokens.
+  A pair that the placing call asks of no controller by its own rule is asked once too: its answer states no cause, and the gateway reads it as it reads a pick.
   A refusal that no veto caused is asked twice in that state too: a stage, a binding's labels or a hard demand that keeps nobody of a side.
   A pair that the second ask places books no part of its admission's load limits ahead of its send, as a pair asked again behind a prefill's wait books none.
 

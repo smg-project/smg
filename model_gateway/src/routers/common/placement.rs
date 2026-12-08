@@ -2993,6 +2993,24 @@ impl AskedPair<'_> {
     pub(crate) fn refused(&self) -> bool {
         self.0.refused()
     }
+
+    /// Whether the answer states why the controller gave none
+    /// ([`smg_grand_central::engine::Asked::unavailable`]), as where it was
+    /// away, answered behind the route's wait, or left the request to its
+    /// host. The gateway's own engine decides such a request, and the
+    /// pair's arm may ask that engine once more behind its miss
+    /// ([`pair_and_encoders_by_engine`]). A pick is no such answer, nor is
+    /// one that is given up: its controller charged that request, the
+    /// engine takes it as passed, and an ask made once more would state it
+    /// as the engine's own.
+    ///
+    /// Nor is the answer of a request that the placing call asks of no
+    /// controller by its own rule, as a pair whose profile name is too
+    /// long for a frame. That answer states no cause: it reads here as a
+    /// pick does, and the pair is asked once.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.0.unavailable().is_some()
+    }
 }
 
 impl Asking {
@@ -3496,9 +3514,14 @@ fn with_pair_request<'e, R>(
 /// engine once more, and that answer is the call's ([`pair_came_free`]): a
 /// classic placement makes one pass more there. Nothing of the first miss
 /// is written, and the engine takes its count back
-/// ([`InProcess::take_back`]). An encode request, a pair under a
-/// controller's answer and an ask that was itself made again at its
-/// attempt are asked once.
+/// ([`InProcess::take_back`]). An encode request with items, a pair under
+/// a controller's pick or its refusal and an ask that was itself made
+/// again at its attempt are asked once. So is a pair that the placing call
+/// asks of no controller by its own rule: its answer states no cause, and
+/// reads as a pick does. A pair whose answer states why its controller
+/// gave none ([`AskedPair::unanswered`]) is asked once more, as the pairs
+/// of a gateway with no controller are. The ask made once more holds no
+/// answer, so its pair tells the controller nothing of its end.
 ///
 /// Any other miss is judged from the pools, as a classic pass judges its own
 /// ([`failure_from`]). Where a pair stands over the vetoes alone
@@ -3651,11 +3674,17 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // The amount that a limit's refusal of the request names: the ask
     // below reads it off the request, which the refusal's answer outlives.
     let mut lacking = None;
-    // Whether the call is a pair's own, with no items, that the gateway's
-    // own engine alone answers: read ahead of the ask, which takes a
-    // controller's answer. Each caller hands both as constants, so no
-    // placed request pays for the word.
-    let own = encode.is_none() && answer.is_none();
+    // Whether the call is a pair's own, with no items, whose route holds
+    // no controller's answer, or holds one that states why the controller
+    // gave none. A controller's refusal is the request's answer, and a
+    // pick that is given up was charged by its controller: neither is
+    // asked again. Nor is a pair that the placing call asks of no
+    // controller by its own rule: its answer states no cause, and reads as
+    // a pick does. Read ahead of the ask, which takes the answer whole. A
+    // caller with no controller hands both as constants, so its placed
+    // request pays nothing for the word; under an answer it is one read of
+    // the answer's state.
+    let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let placed = with_pair_request(
         engine,
         registry,
