@@ -360,18 +360,36 @@ fn a_requests_vision_is_its_encoders_to_meet_where_it_has_items() {
 /// states nothing, and neither side is judged. A completion's bound
 /// beside them judges the decodes alone, and the input's bound each side.
 ///
-/// A side that is judged writes the places it keeps into its decision's
+/// A side that is judged is walked where a worker of its list may fail
+/// its part, and then writes the places it keeps into its decision's
 /// list for it: the thread's list here, where no decision is asked
-/// inside another. So a list that still holds its mark tells a side
-/// this decision's demand did not judge.
+/// inside another. A side whose every worker meets its part by the
+/// list's own entry is not walked. So a list that still holds its mark
+/// tells a side this decision's demand did not walk. The pair's two
+/// workers state a window under the bounds asked: a side those bounds
+/// judge is walked and keeps nobody, and the request is shed under the
+/// window's stage.
 #[test]
 fn a_demand_for_the_media_alone_judges_no_side_of_the_requests_pair() {
     // A place no list holds: the mark of a list that was not written.
     const MARK: u32 = u32::MAX;
     // Both encoders push with their role and process references by their
-    // own pipeline. The first takes images.
+    // own pipeline. The first takes images. The prefill and the decode
+    // each state a window of 512, under the bounds asked here.
     let pushing = Enc::on(0).pushing().processing(false);
-    let fleet = fleet((0, 0), [pushing.seeing(), pushing]);
+    let encoders = [pushing.seeing(), pushing];
+    let narrow = |_: usize| FixedFacts {
+        demands: DemandFacts {
+            window: 512,
+            ..DemandFacts::default()
+        },
+        ..FixedFacts::default()
+    };
+    let mut host = Host::of(1, 1, 2);
+    host.says(0, narrow);
+    host.says(1, narrow);
+    host.says(2, |place| encoders[place].fixed());
+    let fleet = (host, encoders.map(Enc::facts));
     // The sides of the pair one decision's demand judged, the prefills'
     // and then the decodes', and the place of the encoder its item went
     // to.
@@ -401,13 +419,13 @@ fn a_demand_for_the_media_alone_judges_no_side_of_the_requests_pair() {
         output_window: 1_024,
         ..pixels
     };
-    let decodes = ([false, true], Ok(0));
+    let decodes = ([false, true], Err("context-window"));
     assert_eq!(judged(image, budget), decodes, "a budget: the decodes");
     let prompt = Demands {
         input_window: 1_024,
         ..pixels
     };
-    let each = ([true, true], Ok(0));
+    let each = ([true, true], Err("context-window"));
     assert_eq!(judged(image, prompt), each, "the input: each side");
 }
 

@@ -1687,6 +1687,10 @@ fn held<'a>(
 /// the demands, it is held to no more than its host said. Where none does,
 /// the answer is the demand that took the last worker.
 ///
+/// A list whose own entry meets the demands is not walked: every worker of
+/// it meets them, the demand is judged once for the list
+/// ([`PoolRecords::all_meet`]), and `kept` stands as it was.
+///
 /// The places are written into `kept`, a list its caller keeps: a single
 /// request's is its thread's ([`held`]), and each side of a pair has its
 /// own, judged by what that side's role is held to ([`super::pair`]).
@@ -1695,6 +1699,11 @@ pub(super) fn held_in<'a>(
     cx: Constraints<'a>,
     kept: &'a mut Vec<u32>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
+    // Every worker of the list meets the demands, by the list's own
+    // entry: no row is judged, and `kept` stands as it was.
+    if records.all_meet(cx.demands) {
+        return Ok(cx);
+    }
     match records.meeting(cx.demands, cx.places, kept) {
         None => Ok(cx),
         Some(unmet) if kept.is_empty() => Err(unmet),
