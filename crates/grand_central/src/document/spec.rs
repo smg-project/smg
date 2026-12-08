@@ -1463,8 +1463,9 @@ pub struct KeySourceSpec {
     /// one the request names, or the one the prefill's own profile picks.
     /// A request under the `epd` plan names the workers of its pair so,
     /// on each side that scores so, and no encoder. Where its decode's
-    /// side alone scores so, such a request is shed under `target-worker`
-    /// where it carries an item or needs a decode that takes images.
+    /// side alone scores so, a request that carries an item or needs a
+    /// decode that takes images goes to the decode at its number, behind
+    /// the prefill its profile picks.
     /// Default false.
     #[serde(skip_serializing_if = "is_default")]
     pub target: bool,
@@ -1704,9 +1705,9 @@ pub struct AdmissionLoadLimit {
     /// `sent.uncached_tokens`: a send counts there at the prompt left to
     /// prefill, and a request at its estimate of that. A load limit of the
     /// `prefill` or `decode` side takes it too in a host's own process,
-    /// where `pd-pair` bindings alone name its admission: the standalone
-    /// service refuses it there. A decode worker prefills nothing, so the
-    /// name reads whole tokens on that side.
+    /// where `pd-pair` and `epd` bindings alone name its admission: the
+    /// standalone service refuses it there. A decode worker prefills
+    /// nothing, so the name reads whole tokens on that side.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,
@@ -1874,7 +1875,9 @@ pub enum QueueOrder {
     BestFit,
     /// Listed, and not built: the validator refuses it.
     SmallestFirst,
-    /// Listed, and not built: the validator refuses it.
+    /// Tenants take turns in a ring: the next tenant whose earliest ticket
+    /// fits goes, and requests of no tenant take turns as one tenant.
+    /// No ticket passes a starved one.
     TenantFair,
 }
 
@@ -1921,10 +1924,9 @@ pub struct AdmissionQueue {
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
     /// The order of the waiting tickets of each of the queue's bands:
-    /// `fifo`, or `first-fit` or `best-fit`, each of which needs the
-    /// queue's `starvation_threshold_ms`. `smallest-first` and
-    /// `tenant-fair` are listed, and refused until a build has them. Left
-    /// out, it is `fifo`.
+    /// `fifo`, or `first-fit`, `best-fit` or `tenant-fair`, each of which
+    /// needs the queue's `starvation_threshold_ms`. `smallest-first` is
+    /// listed, and refused until a build has it. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
 }

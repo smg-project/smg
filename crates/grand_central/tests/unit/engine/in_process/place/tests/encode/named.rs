@@ -2327,23 +2327,39 @@ fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
     }
 }
 
-/// An encode request named on its decode side alone misses its worker, for
-/// the decode's side, where its binding lists labels, whatever its number.
-/// Its decision counts a number among the decodes it is lent and takes no
-/// labels' road with one: it would count the decodes the labels leave out.
-/// A request that names no worker goes to workers that carry the labels on
-/// each of its three lists.
-///
-/// A labelled pair named so has its number counted
-/// (`a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out`).
-/// An encode request's count under labels is not built.
+/// A labelled encode request whose decode's side alone reads the name
+/// counts its decodes as a labelled pair named so does
+/// (`a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out`):
+/// the number counts the decodes the labels leave out too. A number that
+/// reaches a decode that carries them is placed there, behind a prefill
+/// and with an encoder that carry them. One that reaches a decode they
+/// leave out is shed under the target's name, for the decodes, and so is
+/// a number past the count and a name that is no number. A request that
+/// names no worker goes to workers that carry the labels on each of its
+/// three lists.
 #[test]
-fn a_labelled_encode_request_named_on_its_decode_side_alone_misses_its_worker() {
+fn a_labelled_encode_request_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out(
+) {
     let engine = gold_of("round_robin", "consistent_hashing");
     // Prefills 0 and 1 carry the label, decodes 1 and 2, and encoder 1.
     let three = gold_lists([&[true, true, false], &[false, true, true], &[false, true]]);
     let at = |number: &str| named(engine, &three, three.lists((&[PLAIN; 2], &[1; 3])), number);
-    for number in ["0", "1", "2", "3", "one"] {
+    for (number, reached) in [("1", 1), ("2", 2)] {
+        for _ in 0..4 {
+            let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, number)];
+            let request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);
+            let placement = engine.place(&request).expect("a placement");
+            let (prefill, decode, encoders) = three.places(&placement);
+            assert!(prefill < 2, "names {number}: prefill {prefill}");
+            assert_eq!(decode, reached, "names {number}");
+            assert_eq!(
+                encoders,
+                [1],
+                "names {number}: the encoder that carries the label"
+            );
+        }
+    }
+    for number in ["0", "3", "7", "one"] {
         assert_eq!(at(number), Err(missed_on(PairSide::Decode)), "{number}");
     }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {

@@ -339,7 +339,8 @@ enum Clock {
 }
 
 /// The booked tokens of a decision's surviving members: the most, the least,
-/// and the first member that holds the least, by its position in `members`.
+/// and the first member that holds the least, by the place among the
+/// survivors of the row that took it.
 #[derive(Clone, Copy, Debug)]
 struct Loads {
     most: u64,
@@ -348,6 +349,15 @@ struct Loads {
     /// Whether a worker stood in two of the surviving rows: a member's
     /// stamp then names the first of its rows alone.
     twice: bool,
+}
+
+/// Where a row's worker has its member ([`Pool::member_at`]).
+#[derive(Clone, Copy, Debug)]
+enum MemberAt {
+    /// At the row's own position.
+    Row,
+    /// Where its id names it.
+    Named(u32),
 }
 
 impl Bucket {
@@ -785,9 +795,29 @@ impl Pool {
     /// No member is searched for: a view in another order, or with two
     /// rows a worker, costs a lookup a row.
     fn member_of(&self, position: u32, id: WorkerId) -> Option<u32> {
-        match self.members.get(position as usize) {
-            Some(member) if member.id == id => Some(position),
-            _ => Self::looked_up(&self.by_id, id),
+        match Self::member_at(&self.members, &self.by_id, position as usize, id)? {
+            MemberAt::Row => Some(position),
+            MemberAt::Named(member) => Some(member),
+        }
+    }
+
+    /// Where the worker `id` has its member, for a row at `position`: at
+    /// that position where the member there bears the id, else where the
+    /// id names it. It reads the split borrows of a partition, so the
+    /// seating pass and [`Self::member_of`] ask one test and cannot drift
+    /// apart. Laid in line: a caller that takes the member at the row's
+    /// own position takes it under this test's bound, and asks no second
+    /// one.
+    #[inline(always)]
+    fn member_at(
+        members: &[Member],
+        by_id: &FxHashMap<WorkerId, u32>,
+        position: usize,
+        id: WorkerId,
+    ) -> Option<MemberAt> {
+        match members.get(position) {
+            Some(member) if member.id == id => Some(MemberAt::Row),
+            _ => Self::looked_up(by_id, id).map(MemberAt::Named),
         }
     }
 
@@ -826,9 +856,12 @@ impl Pool {
     /// from the last the pool handed out, and a member whose stamp is past
     /// the pass's start is taken in it. So nothing is cleared between two
     /// decisions, and a member's stamp tells its first row's place among
-    /// the survivors, which the decision's lead is written by. The pass
-    /// stands out of line: laid into the scorer, its loop kept the loads
-    /// and the lists' addresses in memory, a store and a load a row.
+    /// the survivors, which the decision's lead is written by. The lightest
+    /// member is kept by the stamp of the row that took it, and answered by
+    /// that row's place: the pass counts the stamps anyway, and holds no
+    /// row's position past the read of its member. The pass stands out of
+    /// line: laid into the scorer, its loop kept the loads and the lists'
+    /// addresses in memory, a store and a load a row.
     #[inline(never)]
     fn seat<const LISTED: bool, const KEPT: bool>(
         &mut self,
@@ -852,7 +885,9 @@ impl Pool {
             ..
         } = self;
         let members = members.get_mut(..seats)?;
-        let (mut most, mut least, mut lightest) = (0u64, u64::MAX, usize::MAX);
+        // The stamp of the row that took the lightest member: the pass's
+        // start while no load read under the type's top.
+        let (mut most, mut least, mut lightest) = (0u64, u64::MAX, since);
         let mut twice = false;
         // How many of the view's fenced rows stand before the row at hand.
         let mut behind = 0;
@@ -864,18 +899,20 @@ impl Pool {
                 }
             }
             let position = row.wrapping_sub(behind as u32) as usize;
-            let member = match members.get(position) {
-                Some(member) if member.id == id => position,
-                _ => match Self::looked_up(by_id, id) {
-                    Some(member) => member as usize,
-                    None if LISTED && fenced.iter().any(|&(_, fenced)| fenced == id) => continue,
-                    None => return None,
-                },
+            let taken = match Self::member_at(members, by_id, position, id) {
+                // The usual row: its member stands at its own position,
+                // which the test read under its bound.
+                Some(MemberAt::Row) => &mut members[position],
+                // A member past the seats is a kept place's: the view shows
+                // its worker again.
+                Some(MemberAt::Named(member)) => members.get_mut(member as usize)?,
+                None if LISTED && fenced.iter().any(|&(_, fenced)| fenced == id) => continue,
+                None => return None,
             };
-            // A member past the seats is a kept place's: the view shows
-            // its worker again.
-            let taken = members.get_mut(member)?;
             if taken.seat > since {
+                // A worker in two of the rows is the rare one: the row
+                // that takes its member first falls through.
+                std::hint::cold_path();
                 twice = true;
                 continue;
             }
@@ -884,16 +921,16 @@ impl Pool {
             most = most.max(load);
             if load < least {
                 least = load;
-                lightest = member;
+                lightest = stamp;
             }
         }
-        if lightest == usize::MAX {
+        if lightest == since {
             return Self::seated_at_the_top(members, since, twice);
         }
         Some(Loads {
             most,
             least,
-            lightest,
+            lightest: (lightest - since - 1) as usize,
             twice,
         })
     }
@@ -904,15 +941,15 @@ impl Pool {
     /// own order has it.
     #[cold]
     fn seated_at_the_top(members: &[Member], since: u64, twice: bool) -> Option<Loads> {
-        let (lightest, _) = members
+        let first = members
             .iter()
-            .enumerate()
-            .filter(|(_, member)| member.seat > since)
-            .min_by_key(|(_, member)| member.seat)?;
+            .map(|member| member.seat)
+            .filter(|&seat| seat > since)
+            .min()?;
         Some(Loads {
             most: u64::MAX,
             least: u64::MAX,
-            lightest,
+            lightest: (first - since - 1) as usize,
             twice,
         })
     }
@@ -1606,22 +1643,30 @@ impl Scorer for Bucket {
             pool.cut_if_due(facts.now_micros, self.interval_micros);
             let spills = loads.most - loads.least > self.abs_threshold
                 && loads.most as f64 > f64::from(self.rel_threshold) * loads.least as f64;
+            // The lead by the place among the survivors of the row that
+            // took its member: the lightest member's where the loads
+            // spill, else the owner's of the request's size.
             let leads = if spills {
                 Some(loads.lightest)
             } else {
                 pool.owner(sized_by(facts.prompt_tokens, facts.prompt_chars))
+                    .and_then(|member| pool.row_of(member))
+            };
+            let Some(at) = leads else {
+                return TieBand::NORMALIZED;
             };
             if !loads.twice {
                 // Each worker stands in one row: the lead's is the row
                 // that took its member.
-                if let Some(at) = leads.and_then(|member| pool.row_of(member)) {
-                    if let Some(score) = out.get_mut(at) {
-                        *score = 1.0;
-                    }
+                if let Some(score) = out.get_mut(at) {
+                    *score = 1.0;
                 }
-            } else if let Some(id) = leads.and_then(|member| pool.worker(member)) {
+            } else if let Some(lead) = kept.get(at).and_then(|&row| candidates.get(row as usize)) {
+                // Every row of the lead's worker leads. The row that took
+                // a member bears its worker's id: the member stood at the
+                // row's position under that id, or the id named it.
                 for (&row, score) in kept.iter().zip(out) {
-                    if candidates[row as usize].id == id {
+                    if candidates[row as usize].id == lead.id {
                         *score = 1.0;
                     }
                 }

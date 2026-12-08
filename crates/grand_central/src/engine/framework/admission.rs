@@ -1101,6 +1101,13 @@ impl LoadLimits {
         self.hears_no_report.load(Relaxed)
     }
 
+    /// Tells these load limits that their host hears no load report
+    /// ([`Self::hears_no_report`]): said once and for good, by the
+    /// admissions that made them ([`Admitted::hear_no_report`]).
+    fn hear_no_report(&self) {
+        self.hears_no_report.store(true, Relaxed);
+    }
+
     /// Whether `rule` counts nothing in this host: it reads a report, and
     /// the host hears none. Such a load limit is told nowhere. No turn of
     /// it is said ([`Self::edges`]), and no series shows it
@@ -1845,6 +1852,16 @@ impl Admitted {
         limited.is_some_and(|limited| limited.trues)
     }
 
+    /// Whether a load limit of the admission that the binding at `at` names
+    /// reads the tokens left to prefill: [`Self::sized`] of that one
+    /// admission. The load limits of any other binding size no request by
+    /// its estimate ([`LoadLimits::sized`]).
+    pub(crate) fn sized_at(&self, at: u32) -> bool {
+        let named = self.of_binding(at);
+        let of = named.and_then(|admission| self.admissions.get(admission));
+        of.is_some_and(|of| of.rules.iter().any(|rule| rule.left.is_some()))
+    }
+
     /// Whether the binding at `at` names an admission that is on: one that
     /// states a load limit, or one that states a rate limit.
     pub(crate) fn named_at(&self, at: u32) -> bool {
@@ -2062,7 +2079,7 @@ impl Admitted {
     pub(crate) fn hear_no_report(&self) {
         self.hears_no_report.store(true, Relaxed);
         for known in &self.kept.lock().known {
-            known.load_limits.hears_no_report.store(true, Relaxed);
+            known.load_limits.hear_no_report();
         }
     }
 
@@ -2082,7 +2099,7 @@ impl Admitted {
         // their making: their first restate says no turn of a load limit
         // that reads one.
         if self.hears_no_report.load(Relaxed) {
-            load_limits.hears_no_report.store(true, Relaxed);
+            load_limits.hear_no_report();
         }
         kept.known.push(Known {
             admission,
@@ -2770,6 +2787,15 @@ impl Engine {
     pub(crate) fn limits_by_tenant(&self) -> bool {
         let admitted = self.admitted.as_ref();
         admitted.is_some_and(|admitted| admitted.limits_by_tenant())
+    }
+
+    /// Whether an admission that is on orders a queue's tickets by tenant
+    /// (`order: tenant-fair`): the order files a ticket by its request's
+    /// tenant ([`BandEntries::by_tenant`]), so the document reads one
+    /// ([`Self::asks_of_callers`]).
+    pub(crate) fn orders_by_tenant(&self) -> bool {
+        let mut admissions = self.admitted.iter().flat_map(|on| &on.admissions);
+        admissions.any(|of| of.hold.entries.by_tenant())
     }
 
     /// The admission that the bindings of `model` at `phase` name, where

@@ -762,8 +762,9 @@ impl<'a> PairLists<'a> {
             unmet: None,
         };
         let sides = [side(self.prefill_places), side(self.decode_places)];
-        // An encode request names no decode by a number: nothing is
-        // counted beside its sides.
+        // An encode request's door states the places its number counts
+        // to the decision's scratch itself, the decodes its host lent:
+        // nothing is counted beside its sides here.
         let ([prefills, decodes], _) = held_to_labels(sides, mask, records, kept, (true, false));
         let lists = PairLists {
             prefill_places: prefills.places,
@@ -1793,6 +1794,16 @@ pub(super) trait PairStep {
         prefills: &[AffinityFacts],
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
+
+    /// Whether the step sizes its request by its prefills' column. An
+    /// encode request's pass states what its prefill holds for such a
+    /// request alone ([`overlap::state`]), so its send counts what its step
+    /// booked for. A pair's pass states it for every pair, and asks nothing
+    /// here. [`NoStep`] sizes none.
+    #[inline(always)]
+    fn sizes(&self) -> bool {
+        false
+    }
 }
 
 /// No step: the word of a pair that takes none inside its decision.
@@ -1825,6 +1836,11 @@ where
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         (self.0)(facts, prefills, cx)
+    }
+
+    #[inline(always)]
+    fn sizes(&self) -> bool {
+        true
     }
 }
 

@@ -33,7 +33,7 @@ A limit of an admission that is on counts under `count-only` and refuses under `
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
 
-The form main reserves is still read.
+The form v1 reserved is still read.
 `admission: { enabled: false }` names no admission, and so does the key with nothing under it.
 `admission: { enabled: true }` stays refused, and the refusal names the new form.
 So a spec that wrote the reserved form still validates.
@@ -49,11 +49,12 @@ It also refuses these:
 | `admissions.NAME.scheduler` | A scheduler with no load limit, and a load limit with no scheduler. |
 | `admissions.NAME.scheduler.queues` | No queue, a fifth queue, and two queues whose ranges leave a band between them. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
-| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them. |
+| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them, and a ninth of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
@@ -69,11 +70,9 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - Those of one plan name one admission among them: each names it, or names none.
   Two names would keep two orders over one pool.
+  The rule stands beside labels: two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
-
-- The rule of one admission stands beside labels.
-  Two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
@@ -315,7 +314,7 @@ No release held either old word, and the wire carries neither.
 - **The entry's own number.**
   A line had a limit: its capacity less its headroom, summed over its pool.
   A load limit's number is its *ceiling*, so no sentence reads "a load limit's limit".
-  The entry's five fields kept their names in that piece.
+  The entry's five fields kept their names in that piece, and `capacity` has since become `capacity_per_worker`.
 
 - **`limits` beside it.**
   A bare `limits` beside `load_limits` reads as the general word.

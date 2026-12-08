@@ -15,11 +15,12 @@
 //! **What the canary decides over.** The records, the counts and the
 //! session pins the binding's own profile would read, and the affinity
 //! rows named for that profile where the canary profile reads a column
-//! ([`Engine::decide_by_canary`]). The validator takes a canary only
-//! where those are what its profile would be handed live. The rows a key
-//! names say what the binding's own profile would, so no keyed request is
-//! answered by them here: the canary's whole decision follows the key's
-//! pin itself.
+//! ([`Engine::decide_by_canary`]). The validator takes a canary where
+//! those are what its profile would be handed live, and in the two shapes
+//! below, where the canary profile reads rows or a ring place of its own.
+//! The rows a key names say what the binding's own profile would, so no
+//! keyed request is answered by them here: the canary's whole decision
+//! follows the key's pin itself.
 //!
 //! **Rows of its own.** A canary profile may read who holds a prompt
 //! behind a binding's own profile that reads none

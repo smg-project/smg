@@ -22,14 +22,14 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     admitted, asked_on, asks_on, decide, hold_ahead, hold_to_rule, named, picked, raise, sendable,
-    walk, worker_picked,
+    states_key_read, walk, worker_picked,
 };
 use crate::{
     document::{spec::AppliedSpec, DerivedKey},
     engine::{
         decision::{Decision, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
-        framework::{admission::FIRST, AloneAsks, DRAW_FROM},
+        framework::{AloneAsks, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
@@ -577,7 +577,7 @@ pub(super) enum Charged {
 /// The charge and the pick of a call's plain request at a charged place,
 /// behind the pick ahead that named none ([`behind_pick`]). The request
 /// is charged first, by the step that charges a whole decision
-/// ([`admitted::charge`](super::super::admitted::charge)), over the facts that
+/// ([`admitted::charge_unmade`](super::super::admitted::charge_unmade)), over the facts that
 /// find its binding ([`matched_of`]) and the size it states of its body.
 /// A request that its host says it asks again
 /// is charged nothing ([`PlaceRequest::asked_again`]). One that a limit in
@@ -612,11 +612,10 @@ pub(super) fn charged_ahead(
             return Ok(Ok(Charged::No));
         };
         if !request.asked_again {
-            let (facts, size) = (matched_of(request), request.body_tokens);
+            let facts = matched_of(request);
             let now = Instant::now();
             // A host's own request: no call's request and no asker's word.
-            let refused =
-                super::super::admitted::charge(engine, &facts, size, FIRST, None, None, now);
+            let refused = super::super::admitted::charge_unmade(engine, &facts, request, now);
             if let Some(refused) = refused {
                 // The limit's shed, as a whole decision answers it.
                 names_amount(request, &refused);
@@ -648,7 +647,7 @@ pub(super) fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
 /// `facts` are the ones that find the request's binding ([`matched_of`]),
 /// and they are given the budget and the seed a draw's facts state. The
 /// request is charged by the step that charges a whole decision
-/// ([`admitted::charge`](super::super::admitted::charge)), at the draw's own
+/// ([`admitted::charge_unmade`](super::super::admitted::charge_unmade)), at the draw's own
 /// instant, over those facts and the size it states of its body: a limit
 /// by tenant reads the tenant there. A request that its host says it asks
 /// again is charged nothing ([`PlaceRequest::asked_again`]).
@@ -688,9 +687,8 @@ fn charge_ahead_of_draw(
     facts.seed = fresh_seed();
     let now = Instant::now();
     if !request.asked_again {
-        let size = request.body_tokens;
         // A host's own request: no call's request and no asker's word.
-        let refused = super::super::admitted::charge(engine, facts, size, FIRST, None, None, now);
+        let refused = super::super::admitted::charge_unmade(engine, facts, request, now);
         if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
             names_amount(request, &refused);
@@ -1375,6 +1373,12 @@ where
             Ok(placement)
         }
         None => {
+            // The word on the request's key is stated where the walk makes
+            // the placement's guard, off the maker's own cell
+            // ([`states_key_read`]). The cell is borrowed here, ahead of
+            // the call's list of misses: the maker borrows that list.
+            let from = &made.key_from;
+            let states = |held: &mut _| states_key_read(engine, request, held, from);
             // The pass writes its decision ahead of every answer but a
             // place. The walk reads it in this room: taken out of it, the
             // decision was copied once more on every road. The walk makes
@@ -1403,26 +1407,35 @@ where
                 }
             };
             let missed = &mut call.missed;
-            let taken = walk(engine, decided, *later, now, missed, owes, |target| {
-                let worker = at(target.position);
-                // The lookup's answer stands for a target it asked, and a
-                // noted pick's own read for its worker.
-                let sendable = sent.answer(target.position).unwrap_or_else(|| {
-                    worker.is_some_and(|worker| {
-                        // A request with no rule is sent to a worker that
-                        // is ready.
-                        if RULE {
-                            sendable(request, worker.as_ref())
-                        } else {
-                            ready(worker.as_ref())
-                        }
-                    })
-                });
-                match worker {
-                    Some(worker) if sendable => Ok((Arc::clone(worker), None)),
-                    _ => Err([Some(target.id), None]),
-                }
-            });
+            let taken = walk(
+                engine,
+                decided,
+                *later,
+                now,
+                missed,
+                owes,
+                states,
+                |target| {
+                    let worker = at(target.position);
+                    // The lookup's answer stands for a target it asked, and
+                    // a noted pick's own read for its worker.
+                    let sendable = sent.answer(target.position).unwrap_or_else(|| {
+                        worker.is_some_and(|worker| {
+                            // A request with no rule is sent to a worker that
+                            // is ready.
+                            if RULE {
+                                sendable(request, worker.as_ref())
+                            } else {
+                                ready(worker.as_ref())
+                            }
+                        })
+                    });
+                    match worker {
+                        Some(worker) if sendable => Ok((Arc::clone(worker), None)),
+                        _ => Err([Some(target.id), None]),
+                    }
+                },
+            );
             // One match takes the placement out of the walk's answer. A
             // `?` ahead of a `let else` takes it out in two steps, and a
             // build copies it at each.

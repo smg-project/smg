@@ -568,6 +568,8 @@ The `client` feature turns on `follower` and `controller` together.
 - A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
   It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
 
+- A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
+
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
   Each side's dispatch and end are reported on the session.
@@ -1520,6 +1522,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
 
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
+  The stock controller holds a decode to that word on one runtime alone, the one whose encoders push their output.
 
 - A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
   The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.

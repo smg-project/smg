@@ -104,6 +104,10 @@ A supplied spec's record carries none.
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 
+- A rate limit under `count-only` with no room for a request names its amount too ([count-only](rate-limit.md#count-only-and-what-an-operator-sees)), in a cell of its own: `PlaceRequest::would_refuse_kept`.
+  The request goes on, and the call clears no cell: lend one that holds none.
+  Under a controller the answer's amount is written in the same cell.
+
 - A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
   The shed's count is taken back, so the host's call counts its answer once.
   Any other miss takes nothing back.
@@ -134,6 +138,9 @@ A supplied spec's record carries none.
 
 - Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
   An encode request that names a worker and is answered as a pair states what a pair does.
+
+- An encode request of a held band states what a pair does too, under a load limit that reads `sent.uncached_tokens`.
+  Its admission sizes it by its prefills' column, as it sizes a pair.
 
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 

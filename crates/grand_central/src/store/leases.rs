@@ -60,10 +60,11 @@ impl LeaseState {
 /// pick's other targets and every target's rank, so a `Dispatched` that
 /// names a target by its index finds the worker. It keeps too what the
 /// pick stated of its first target, where its issuer hands that
-/// (`Self::stating`): the dispatch a file tells later is lent it. A
-/// controller's record keeps the pick's word that its request's part
-/// stands booked on an admission's load limits. It keeps too the word that a
-/// dispatch of its own side named no target of the pick
+/// (`Self::stating`): the dispatch a file tells later is lent it, and a
+/// single's end behind that dispatch. A controller's record keeps the
+/// pick's word that its request's part stands booked on an admission's
+/// load limits. It keeps too the word that a dispatch of its own side
+/// named no target of the pick
 /// (`Self::untaken`). Kept inline: a record is filed inside a decision's
 /// clock. The default is a pick of one target at rank 0 that states
 /// nothing.

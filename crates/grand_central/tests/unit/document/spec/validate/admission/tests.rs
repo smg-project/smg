@@ -966,6 +966,82 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     assert!(serde_json::from_value::<Admission>(inside).is_err());
 }
 
+/// An admission of the old layout with a load limit wrote its cap, its
+/// longest wait and its retry range: none had a default. It wrote no range
+/// of bands where it held the bands under 0, the old default. So every such
+/// admission meets the cap's refusal, and that sentence names the range
+/// that holds the old bands. It names it every time, beside the new
+/// layout's words too: an old range is refused ahead of the cap, so no
+/// document that meets the cap's refusal still writes one. A queue that
+/// writes the named range holds the bands under 0, as before. A queue that
+/// leaves its range out holds band 0 and every band above it too.
+#[test]
+fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
+    let old = json!({
+        "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4 }],
+        "queue_size": 8,
+        "queue_timeout_ms": 1000,
+        "retry_after_s": { "min": 1, "max": 2 }
+    });
+    let told = "admissions.held.queue_size = 8 is not left out: a queue under `scheduler.queues` \
+                states its `size` and holds the bands of its `priority`, every band where it \
+                states none; an admission of the old layout that wrote no `priority` held the \
+                bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all \
+                queues is `scheduler.size`";
+    let beside = admission(json!({ "queue_size": 8 }));
+    for document in [listing(old), listing(beside)] {
+        assert_eq!(refusal(&document).to_string(), told);
+    }
+    // The range between the sentence's ticks, as a queue writes it.
+    let named = "priority: { max: -1 }";
+    assert!(told.contains(&format!("`{named}`")), "{told}");
+    let queue = |range: &str| -> AdmissionQueue {
+        let written = format!("{{ {range}size: 8, timeout_ms: 1000 }}");
+        serde_yaml::from_str(&written).expect("a well-formed queue")
+    };
+    assert_eq!(bands_of(&queue(&format!("{named}, "))), (i32::MIN, -1));
+    assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
+}
+
+/// An admission of the old layout that wrote `enabled: false` was off, also
+/// where a binding named it. A binding's name now turns an admission on, so
+/// that admission is on once the word is out. Its refusal says so in that
+/// case alone, with what keeps the admission off: its name taken out of
+/// each binding. Every other writing of the word is told where an admission
+/// is on and off, and no more: one written `true` stays on under its
+/// binding's name, and one that no binding names stays off.
+#[test]
+fn an_old_switch_off_under_a_bindings_name_is_told_what_keeps_it_off() {
+    let off = admission(json!({ "enabled": false }));
+    // The sentence of where an admission is on: every writing of the word
+    // is told it.
+    let plain = "is not left out: an admission is on where a binding names it, and off where none \
+                 does";
+    // Under a binding's name `false` is told it with one clause more. The
+    // longer sentence is built over the plain one, so that the two keep
+    // one text.
+    let clause = "this one was off, and a binding names it: it turns on when the word goes, so \
+                  take its name out of each binding to keep it off";
+    let told = format!("admissions.held.enabled = false {plain}; {clause}");
+    assert_eq!(refusal(&holding(off.clone())).to_string(), told);
+    let on = admission(json!({ "enabled": true }));
+    for (document, value) in [
+        (listing(off), "false"),
+        (holding(on.clone()), "true"),
+        (listing(on), "true"),
+    ] {
+        let words = refusal(&document).to_string();
+        assert_eq!(words, format!("admissions.held.enabled = {value} {plain}"));
+    }
+    // With the word out and the name kept the admission is on: the stock
+    // catalog states no band, and a build without the engine over worker
+    // lists runs none, so it is refused as not in this build. With the name
+    // out too it is off, and the document is taken.
+    let kept = holding(least()).validate();
+    assert!(matches!(kept, Err(SpecError::NotInBuild { .. })));
+    assert!(listing(least()).validate().is_ok());
+}
+
 /// An admission of rate limits alone that a binding names is on, whatever
 /// it wrote before the layout turned, and is judged by every rule of one
 /// that is on: a limit by tenant under a host that states no tenant is told
@@ -1512,14 +1588,15 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
 /// request by its estimate, the engine over worker lists: on a load limit
 /// of the `single` side, in a host's own process and in a host that reads
 /// no `share`, as the standalone service is, and on one of either side of
-/// a pair where bindings of the plan `pd-pair` alone name its admission
-/// and the host's requests are not made of frames. Everywhere else it is
+/// a pair where bindings of the plans `pd-pair` and `epd` alone name its
+/// admission and the host's requests are not made of frames: a request
+/// with an item to encode is sized as its pair is. Everywhere else it is
 /// refused as any name that a load limit does not know, at the same path
 /// and in the same kind: on a load limit of the encoders, on one of a
-/// pair's side in an admission that a binding of the plan `single` or
-/// `epd` names or in a host whose requests are made of frames, as the
-/// standalone service's are, and in a build without that engine. The
-/// reason says which load limit takes the name.
+/// pair's side in an admission that a binding of the plan `single` names
+/// or in a host whose requests are made of frames, as the standalone
+/// service's are, and in a build without that engine. The reason says
+/// which load limit takes the name.
 #[test]
 fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefill() {
     let named = |pool: Option<&str>, coefficient: f64| {
@@ -1530,8 +1607,8 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         load_limit(changed)
     };
     let single = |pool: Option<&str>, coefficient: f64| holding(named(pool, coefficient));
-    // One binding of `plan`, whose admission's one load limit reads `pool`.
-    let paired = |plan: &str, pool: &str| {
+    // One binding of `plan` that names the admission `held`.
+    let binding = |plan: &str| {
         let mut binding = json!({
             "plan": plan,
             "profiles": { "prefill": "p", "decode": "d" },
@@ -1540,21 +1617,17 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         if plan == "epd" {
             binding["profiles"]["encode"] = json!("p");
         }
-        document(json!({ "held": named(Some(pool), 1.0) }), json!([binding]))
+        binding
     };
-    // The admission of a `pd-pair` binding that a binding of the plan
+    // The bindings `bindings`, whose admission's one load limit reads `pool`.
+    let bound =
+        |pool: &str, bindings: Value| document(json!({ "held": named(Some(pool), 1.0) }), bindings);
+    let paired = |plan: &str, pool: &str| bound(pool, json!([binding(plan)]));
+    // The admission of a binding of `plan` that a binding of the plan
     // `single` names too, for another model.
-    let mixed = |pool: &str| {
-        let pair = json!({
-            "plan": "pd-pair",
-            "profiles": { "prefill": "p", "decode": "d" },
-            "admission": "held"
-        });
+    let mixed = |plan: &str, pool: &str| {
         let alone = json!({ "match": { "model": "solo" }, "profile": "p", "admission": "held" });
-        document(
-            json!({ "held": named(Some(pool), 1.0) }),
-            json!([alone, pair]),
-        )
+        bound(pool, json!([alone, binding(plan)]))
     };
     let unknown = bad(
         "admissions.held.load_limits[0].used",
@@ -1563,29 +1636,29 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
     for side in ["prefill", "decode", "encode"] {
         assert_eq!(refused_field(&single(Some(side), 1.0)), unknown, "{side}");
     }
-    for side in ["prefill", "decode"] {
-        assert_eq!(refused_field(&mixed(side)), unknown, "{side}, mixed");
+    for plan in ["pd-pair", "epd"] {
+        for side in ["prefill", "decode"] {
+            let refused = refused_field(&mixed(plan, side));
+            assert_eq!(refused, unknown, "{plan}, {side}, mixed");
+        }
+        // No count takes an encoder's send.
+        let refused = refused_field(&paired(plan, "encode"));
+        assert_eq!(refused, unknown, "{plan}, encode");
     }
-    for (plan, side) in [
-        ("pd-pair", "encode"),
-        ("epd", "prefill"),
-        ("epd", "decode"),
-        ("epd", "encode"),
-    ] {
-        assert_eq!(
-            refused_field(&paired(plan, side)),
-            unknown,
-            "{plan}, {side}"
-        );
-    }
-    let said = paired("epd", "prefill").validate().expect_err("refused");
+    let said = paired("epd", "encode").validate().expect_err("refused");
     let said = said.to_string();
     assert!(said.contains("a load limit of the `single` side"), "{said}");
     #[cfg(not(feature = "in-process"))]
     {
         assert_eq!(refused_field(&single(None, 1.0)), unknown);
-        for side in ["prefill", "decode"] {
-            assert_eq!(refused_field(&paired("pd-pair", side)), unknown, "{side}");
+        for (plan, side) in [
+            ("pd-pair", "prefill"),
+            ("pd-pair", "decode"),
+            ("epd", "prefill"),
+            ("epd", "decode"),
+        ] {
+            let refused = refused_field(&paired(plan, side));
+            assert_eq!(refused, unknown, "{plan}, {side}");
         }
     }
     #[cfg(feature = "in-process")]
@@ -1598,8 +1671,26 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
             assert!(taken.is_ok(), "{side:?}: {:?}", taken.err());
         }
         for side in ["prefill", "decode"] {
-            let taken = paired("pd-pair", side).validate_in(&host, &[]);
-            assert!(taken.is_ok(), "{side}: {:?}", taken.err());
+            for plan in ["pd-pair", "epd"] {
+                let taken = paired(plan, side).validate_in(&host, &[]);
+                assert!(taken.is_ok(), "{plan}, {side}: {:?}", taken.err());
+            }
+            // The admission of a `pd-pair` binding that an `epd` binding
+            // names too, for another model.
+            let mut encode = binding("epd");
+            encode["match"] = json!({ "model": "seen" });
+            let both = bound(side, json!([encode, binding("pd-pair")]));
+            let taken = both.validate_in(&host, &[]);
+            assert!(taken.is_ok(), "{side}, both plans: {:?}", taken.err());
+        }
+        // A load limit of the `single` side reads no side of a pair's plan
+        // or of an encode request's, and such a binding refuses its
+        // admission: the name reaches their requests by their own sides
+        // alone.
+        for plan in ["pd-pair", "epd"] {
+            let written = json!({ "held": named(None, 1.0) });
+            let (path, _) = refused_field(&document(written, json!([binding(plan)])));
+            assert_eq!(path, "bindings[0].admission", "{plan}");
         }
         let path = "admissions.held.load_limits[0].used.sent.uncached_tokens";
         for (coefficient, written) in [(0.0, "0"), (-1.0, "-1")] {
@@ -1625,15 +1716,21 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
             assert_eq!(refused, unknown, "{side} under a host that reads no share");
         }
         // A host whose requests are made of frames, as the standalone
-        // service's are, sizes no pair: it refuses the name on a pair's
-        // sides too, where `pd-pair` bindings alone name the admission.
+        // service's are, sizes no pair and no request with an item to
+        // encode: it refuses the name on a pair's sides too, where bindings
+        // of the plans `pd-pair` and `epd` alone name the admission.
         #[cfg(feature = "controller")]
-        for side in ["prefill", "decode"] {
+        for (plan, side) in [
+            ("pd-pair", "prefill"),
+            ("pd-pair", "decode"),
+            ("epd", "prefill"),
+            ("epd", "decode"),
+        ] {
             let frames = StageRegistry::builtin()
                 .reading_no_share()
                 .stating_places_by_frames();
-            let refused = refused_in(paired("pd-pair", side), &frames);
-            assert_eq!(refused, unknown, "{side} of a pair under a host of frames");
+            let refused = refused_in(paired(plan, side), &frames);
+            assert_eq!(refused, unknown, "{plan}, {side} under a host of frames");
         }
     }
 }

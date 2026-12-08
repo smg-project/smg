@@ -1844,8 +1844,9 @@ struct Buffers {
     turnless: bool,
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
-    /// ([`Constraints::counted`]): the word a pair's door states to the
-    /// scratch ([`Scratch::count_among`]). No other decision reads them.
+    /// ([`Constraints::counted`]): the word the door of a pair or of an
+    /// encode request states to the scratch ([`Scratch::count_among`],
+    /// [`Scratch::counted_places`]). No other decision reads them.
     counted: Vec<u32>,
     /// The draw behind which a decision made with these buffers answered a
     /// host that it asks to be asked again ([`run_drawn_written`]): that
@@ -2660,12 +2661,27 @@ impl Scratch {
     /// take the list: every pass that names a decode by its number runs
     /// on them. Where a side its rule or its picker's assignment places
     /// is run over the single plan's buffers, the decode side's are
-    /// swapped in for the run, and the list goes with them. The door of a
-    /// pair whose binding lists labels states it, for a request that names
-    /// its decode by a number, and so pays one copy of the list there.
+    /// swapped in for the run, and the list goes with them. The doors of
+    /// a pair and of an encode request whose binding lists labels state
+    /// it, for a request that names its decode by a number, and so pay
+    /// one copy of the list there. An encode request whose demand cuts
+    /// its decodes writes the list in place instead
+    /// ([`Self::counted_places`]).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
         self.decode.count_among(places);
+    }
+
+    /// The list of the places a decode's number counts
+    /// ([`Self::count_among`]), where it stands: for a writer that makes or
+    /// cuts it in place and pays no copy. An encode request's door writes
+    /// it there, the places its host lent that meet the request's demand.
+    /// The encode pass then holds it to the decodes it admits, as it holds
+    /// the side's own places: the number counts no decode that the pass
+    /// turns away. Every writer leaves the places ascending, each once,
+    /// with every place of the side among them.
+    pub(crate) fn counted_places(&mut self) -> &mut Vec<u32> {
+        &mut self.decode.counted
     }
 
     /// States whether nobody reads the best rows of a trace made with this
@@ -7519,6 +7535,10 @@ pub struct Engine {
     /// Per profile, what its stages ask of a decision beyond the profile's
     /// own run ([`Marks`]).
     marks: Vec<Marks>,
+    /// Whether a sessions rule of some binding can stand over a picker that
+    /// picks by itself ([`Self::a_rule_overrides`]): said once at the build.
+    #[cfg(feature = "in-process")]
+    rule_overrides: bool,
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
@@ -9594,6 +9614,13 @@ impl Engine {
         let mut some_stand = [false; 2];
         #[cfg(feature = "in-process")]
         let mut every_pair = true;
+        // A sessions rule is an override where it stands over a picker that
+        // picks by itself. One word for the document: some binding states a
+        // rule, and some profile's picker does not leave its placement to
+        // one, whichever binding or canary runs that profile.
+        #[cfg(feature = "in-process")]
+        let rule_overrides = bindings.iter().any(|binding| binding.sessions.is_some())
+            && marks.iter().any(|marks| !marks.by_assignment());
         let bindings = bindings
             .into_iter()
             .enumerate()
@@ -9757,6 +9784,8 @@ impl Engine {
             sessions,
             assignment: AssignmentStages::default(),
             marks,
+            #[cfg(feature = "in-process")]
+            rule_overrides,
             head_places,
             #[cfg(feature = "in-process")]
             shadow_rings,
@@ -11799,6 +11828,28 @@ impl Engine {
         self.entry(model, phase).map(|entry| &entry.binding)
     }
 
+    /// Whether the picker of the profile at `position` leaves the placement
+    /// to its binding's sessions rule ([`Picker::by_assignment`]): the mark
+    /// the engine kept of the profile where it was built, read at no
+    /// decision. `false` where the engine holds no profile there.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn placed_by_rule(&self, position: u16) -> bool {
+        let marks = self.marks.get(usize::from(position));
+        marks.is_some_and(|marks| marks.by_assignment())
+    }
+
+    /// Whether a sessions rule of this engine can stand over a picker that
+    /// picks by itself, as an override of it: some binding states a rule,
+    /// and some profile's picker does not leave its placement to one
+    /// ([`Self::placed_by_rule`]). One word of the build for the whole
+    /// document, whichever binding or canary runs such a profile. `false`
+    /// says that no decision of this engine is a rule's override of a
+    /// picker.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn a_rule_overrides(&self) -> bool {
+        self.rule_overrides
+    }
+
     /// The first binding that matches, beside what the build derived from
     /// it: the engine's own lookup. By the table where the engine holds
     /// one ([`ByModel`]), and by a walk of the bindings where it holds
@@ -12032,12 +12083,12 @@ impl Engine {
         })
     }
 
-    /// Whether the profile a decision resolves to reads sent prefixes: a
-    /// stage of it reads them, in the rows its decisions are named
-    /// ([`Self::affinity_rows_cap`]) or, where it is named no row, in the
-    /// column it is handed whole. The answer is of what the
-    /// build kept: the in-process engine asks it as it reads a pool's
-    /// table, and no stage is asked again.
+    /// Whether the profile that answers for the holders of `model`
+    /// ([`Self::holders`]) reads sent prefixes: a stage of it reads them,
+    /// in the rows its decisions are named ([`Self::affinity_rows_cap`])
+    /// or, where it is named no row, in the column it is handed whole.
+    /// The answer is of what the build kept: the in-process engine asks
+    /// it as it reads a pool's table, and no stage is asked again.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_for(&self, model: &str, phase: Phase) -> bool {
         self.needs.sent_prefixes
@@ -12235,18 +12286,20 @@ impl Engine {
         self.most_rows
     }
 
-    /// The accounting time, in milliseconds, of the profile a decision of
-    /// `phase` for `model` resolves to: `0` where it writes none, and
-    /// where no binding matches. Under a time the engine over worker
-    /// lists reads and writes its record of sent prefixes for every worker
-    /// of a list whose model's index holds a block, and reads a placement
-    /// while it is inside the time: what the router decided and the
-    /// engines have not yet reported. It is the classic policy's
-    /// `selection_accounting_ttl_ms`. The pool's table reads the word
-    /// once, beside the record's ([`Self::pool_record_for`]), and of the
-    /// same profile ([`Self::holders`]): where the model's first binding
-    /// asks a fact of the request, the first of its bindings whose profile
-    /// reads who holds a prompt. A binding's shadow reads under no time.
+    /// The accounting time, in milliseconds, of the profile that answers
+    /// for the holders of `model` at `phase` ([`Self::holders`]): `0`
+    /// where it writes none, and where no binding matches. Under a time
+    /// the engine over worker lists reads and writes its record of sent
+    /// prefixes for every worker of a list whose model's index holds a
+    /// block, and reads a placement while it is inside the time: what the
+    /// router decided and the engines have not yet reported. It is the
+    /// classic policy's `selection_accounting_ttl_ms`. The pool's table
+    /// reads the word once, beside the record's
+    /// ([`Self::pool_record_for`]), and of the same profile: where the
+    /// model's first binding asks a fact of the request, the first of its
+    /// bindings whose profile reads who holds a prompt, and under a canary
+    /// that alone reads who holds a prompt, the canary's. A binding's
+    /// shadow reads under no time.
     #[cfg(feature = "in-process")]
     pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase).map_or(0, |(_, index, _)| {

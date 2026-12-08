@@ -67,9 +67,10 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A queue's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Yes on a `single` binding, without `--priority-scheduler-enabled`. On a `pd-pair` or `epd` binding: not yet proved | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A queue's held request that goes ahead of its band's first one, where it fits and the first one does not, [`order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A queue's held request that goes ahead of its band's earlier ones, where it fills the tightest load limit best, [`order: best-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's held requests that take turns by tenant, [`order: tenant-fair`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities`, `holding_requests` and `stating_tenants` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events. A request counts whole under a profile that names no holders, or where its blocks are cut at another size | Yes |
-| That load limit on a `pd-pair` binding's `prefill` or `decode` side | Not yet proved | No | No | Yes |
+| That load limit on the `prefill` or `decode` side of a `pd-pair` or an `epd` binding | Not yet proved | No | No | Yes |
 | A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes on a `single` binding, over gRPC and HTTP, by admission and by tenant. On a `pd-pair` or `epd` binding: not yet proved | Yes | Yes. With a limit `by: tenant`: `stating_tenants` |
 | A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Yes over gRPC by admission in `enforce`. Otherwise not yet proved. A route that reads no cached part counts a whole prompt as uncached | Yes on a `single` binding: by tenant under `enforce` over gRPC and HTTP; uncached input over gRPC also by admission and under `count-only`. `pd-pair` and `epd` bindings: not yet proved | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
@@ -95,7 +96,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 ## Not built in any program
 
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
-- A band's queue order other than `fifo`, `first-fit` and `best-fit`: the spec lists `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
+- A band's queue order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: the spec lists `smallest-first`, and the validator refuses it by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.

@@ -21,8 +21,8 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [Decision 6](design-decisions.md#decision-6-a-gateway-under-a-controller-that-gets-no-answer-in-time) of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
 **Six parts of this page are proposed, and one is a note.**
-[A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word is a decision.
-[The order inside a band](#the-order-inside-a-band) proposes one word more, and one criterion of fit for every order.
+[A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word has its decision.
+[The order inside a band](#the-order-inside-a-band) adds one word more, a queue's `order`, and one criterion of fit for every order.
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
 
 [A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
@@ -31,7 +31,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 
 Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
 Built too: that term on a `pd-pair` binding's two load limits, in a host's own process.
-Built too: a queue's word `order`, with its orders `fifo`, `first-fit` and `best-fit`.
+Built too: a queue's word `order`, with its orders `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
 Built too: the block `scheduler`, which states the hold's words beside `rate_limits` and `load_limits`.
 No build has the rest, and this page removes, renames and changes no flag.
 
@@ -84,7 +84,7 @@ flowchart TD
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
-| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single` side and on a pair's sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term for an encode request and on a pair's sides at a controller; a gateway's case of it on a pair's sides, and under a controller. |
+| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single`, `prefill` and `decode` sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term on the `prefill` and `decode` sides at a controller; a gateway's case of it on those sides, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -124,8 +124,8 @@ A binding that takes one class by a header can name an admission that its neighb
 
 **One new term, by which a load limit sizes a request at the tokens that its worker must compute.**
 Built: the term on a load limit of the `single` side, in a host's own process and at a controller, as far as [Build order](#build-order) says.
-Built too: the term on a load limit of a `pd-pair` binding's two sides, in a host's own process.
-Proposed and not built: an encode request's part, and a pair's sides at a controller.
+Built too: the term on a load limit of the `prefill` or `decode` side, for a pair and for an encode request, in a host's own process.
+Proposed and not built: those two sides at a controller.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -152,9 +152,9 @@ There a send to a holder counts the prompt left to prefill, and that profile's s
 
 **A term of a load limit, `sent.uncached_tokens`.**
 A load limit of the `single` side reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
-A load limit of a `pd-pair` binding's `prefill` or `decode` side reads it in a host's own process, where bindings of the plan `pd-pair` alone name its admission.
-An admission that a binding of another plan names keeps the rule of the `single` side.
-An encode request's part and a pair's sides at a controller are still to come: every other load limit refuses the name.
+A load limit of the `prefill` or `decode` side reads it in a host's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+An admission that a `single` binding names too keeps the rule of the `single` side.
+Those two sides at a controller are still to come: every other load limit refuses the name, a load limit of the encoders among them.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -243,6 +243,10 @@ A held request is sized by the rows that its decision is named, on whichever roa
 
 - A pair is sized by its prefills' column, where its own profile reads holders at the prefill phase.
   The estimate reads the column's deepest entry among the prefills that the pair can go to.
+
+- An encode request of a held band is sized as its pair is, with an item or with none.
+  One of a band that its admission does not hold takes no step and states no holding.
+  Its send counts whole, where a pair's send counts what its prefill leaves.
 
 - Three roads fill that column: the index's rows, the record's rows, and the match of a tree that the host lends for the prefill phase.
 
@@ -757,7 +761,7 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Not built: preemption, which decision 34 recommends later.
 
-That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
+The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to four queues.
 A queue's words are a hold's words, so a scheduler and a load limit come together.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
@@ -769,7 +773,7 @@ Left out, the cap is the sum of the queues' sizes.
 An admission is on where a binding names it: no word of the block switches it.
 Decision 57 gave the block these three parts.
 
-| The gateway's scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
+| In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
 | A class, by `X-SMG-Priority`. | `priority`: the queue's bands, `min` and `max`, as `match.priority` reads them. The header stays the host's. | No band stands in two queues, and none is left out between two. | Every band |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
@@ -792,7 +796,7 @@ Decision 57 gave the block these three parts.
   The scheduler's cap still bounds the tickets of all its queues together.
 
 - **What the engine keeps of a queue.**
-  A queue is the hold itself where it reserves nothing, states no threshold, is `fifo`, has the cap as its `size` and waits the longest among such queues.
+  One queue is the hold itself: the one that reserves nothing, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
   Every other queue is an entry of the hold, with its own words.
 
 - **A scheduler of one queue** with its range, its `size` and its `timeout_ms` alone, under no larger cap, keeps no entry.
@@ -814,7 +818,7 @@ Decision 57 gave the block these three parts.
   A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
 
 - **A reserve is kept whole.**
-  The scheduler holds back only a reserve's unused part: it counts each class's slots, and it can preempt.
+  The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
   A pool's reports state no band, and the engine puts no request out.
   So a share stays free whoever fills the rest, but for a starved ticket.
 
@@ -847,11 +851,11 @@ Decision 57 gave the block these three parts.
   An ask states the band as its host stated it, and the controller cuts it by its own spec.
 
 - **Preemption.**
-  The scheduler cancels a lower class's request that has sent no byte.
+  The priority scheduler cancels a lower class's request that has sent no byte.
   Here that needs the wire's reserved `Preempt`, a host's word that no byte was sent, a worker's cancel and a refusal of its own.
   Decision 34 recommends later.
 
-The queues below give three bands numbers of the scheduler's defaults, in a scheduler that holds every band up to 100.
+The queues below give three bands numbers of the priority scheduler's defaults, in a scheduler that holds every band up to 100.
 A queue for the bands 1 to 99 stands between them, since the ranges leave no band out.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
 
@@ -867,12 +871,12 @@ The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and 
 ## The order inside a band
 
 **One word, a queue's `order`, says which ticket of a band goes next.**
-Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit` and `best-fit`, as far as [Build order](#build-order) says.
-Proposed and not built: `smallest-first` and `tenant-fair`, which the validator refuses by name.
+Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`, as far as [Build order](#build-order) says.
+Proposed and not built: `smallest-first`, which the validator refuses by name.
 
 Bands stay strict among themselves, but for a starved ticket.
 The word stands in a queue of `scheduler.queues`, beside the threshold that it needs, and its default is `fifo`.
-Decisions 35, 36, 52 and 53 are this section's.
+Decisions 35, 36, 52, 53 and 58 are this section's.
 
 | `order` | The ticket that goes next | What it reads | Its bound and its cost | Its risk | Recommended |
 |---|---|---|---|---|---|
@@ -880,15 +884,17 @@ Decisions 35, 36, 52 and 53 are this section's.
 | `first-fit` | The earliest candidate. | Each ticket's part, which a ticket keeps. | The band's first 32 tickets, one look each: where an order is woken and its first ticket does not fit, and behind a filing that would fit. | Small tickets pass a large one until it has waited its entry's threshold. | Built. |
 | `best-fit` | The candidate that leaves the least room on the measure load limit. Behind its pass, the band's earliest ticket where it fits. | The same parts, and each load limit's room. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
 | `smallest-first` | The one with the fewest prompt tokens. | A ticket's tokens. | An ordered queue: one insert a ticket. | Large prompts starve. A prompt's size is not its work: nobody knows the output's. | List alone. |
-| `tenant-fair` | Tenants by turns, each tenant's earliest. | Each ticket's tenant, which its host must state. | A ring of the tenants that wait: one step a turn. | One tenant can still fill the queue, so it needs a size by tenant too. | List alone. |
+| `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the band's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
 A ticket is a *candidate* where its part fits every load limit of its admission now, each load limit by its own size, under its band's ceiling.
-The reach is the band's first 32 tickets, and no ticket passes a starved one.
+An order's reach is 32 tickets of one band, and no ticket passes a starved one.
 `fifo` asks it of the first ticket alone, and `first-fit` takes the earliest candidate.
+`first-fit` and `best-fit` reach the band's first 32 tickets, and `tenant-fair` the earliest ticket of each of 32 tenants.
 
-Under `best-fit` the order's pass goes first at every turn.
+Under `best-fit` and `tenant-fair` the order's pass goes first at every turn.
 Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
+The first one that does not fit ends the turn: no lower band goes, and the ticket is tried again at the next turn.
 
 **`first-fit`, as built.**
 
@@ -927,6 +933,9 @@ Behind it the band's earliest tickets take their turns by arrival, each while it
   A ticket whose booking lost its room is passed for the rest of the pass.
   The pass ends at the first choice with no candidate, or once 32 bookings were lost.
 
+- The reach ends at the first ticket that waited its entry's threshold, as the walk of `first-fit` does.
+  So no ticket passes a starved one, behind a leader change too.
+
 - Its cost, where room opens: one read of the measure, then each of the 32 tickets' parts set against it.
   Only a ticket that can fit on the measure and would leave less than the choice so far gets a look: 32 looks a turn at the most.
 
@@ -936,6 +945,55 @@ Behind it the band's earliest tickets take their turns by arrival, each while it
 
 - On a prefill pool it sends the largest work first, which is the wait at the head that `first-fit` ends.
   It is `first-fit`'s walk with another choice, at every turn of its band: the first ticket is one candidate among the reach's.
+
+**`tenant-fair`, as built.**
+
+- It gives turns to tenants in a ring, at every turn of its band.
+  The next tenant whose earliest ticket is a candidate takes one turn and goes to the ring's back.
+
+- Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
+
+- A ticket's tenant is its request's, as `match.tenant` reads one, kept by its fingerprint.
+  Requests of no tenant stand in one line, which takes turns as one tenant: a caller gains no turn by leaving the fact out.
+
+- Inside one tenant's line the order is arrival, and only its earliest ticket is looked at.
+  A tenant whose earliest ticket does not fit keeps its place in the ring.
+
+- Only a turn by the ring sends its tenant to the ring's back.
+  A tenant whose line emptied leaves the ring, and joins its back with its next ticket.
+
+- A turn by arrival tells the ring nothing, and pays nothing for it.
+  Its ticket stays in its line until a pass drops it at the line's front.
+  Once the rings hold twice the tickets that wait, a filing walks them and drops every ticket that waits no more.
+
+- A pass goes down the ring once, and gives each tenant whose earliest ticket fits its turn.
+  A tenant that took its turn stands at the ring's back, and the pass comes to it again.
+  It ends at the ring's end, or once 32 tenants gave no turn.
+
+- A starved ticket is found in the band's order of arrival, as under every order.
+  While the band's earliest ticket is starved, or stands in no line, no tenant takes a turn by the ring, and the band is `fifo`.
+
+- The band keeps the ring and each waiting tenant's line, beside its order of arrival.
+  A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
+
+- Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
+  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one.
+
+- A pass first looks up whether the band's earliest ticket stands in a line.
+  A pass's looks are its turns and 32 more at the most: a ticket that does not fit is looked at once.
+
+- Under a controller the ring is the fleet's: an ask states its tenant already.
+  With no controller each gateway keeps a ring of its own.
+  A host that states no tenant refuses the order in an admission that is on, as it refuses a limit by tenant.
+
+- A ticket filed while its entry said another order stands in no line.
+  Nor does an older leader's ticket filed ahead of a ticket of its band.
+  Such a ticket goes by its arrival, as under `fifo`.
+  Behind a first ticket in a line, no ticket has waited longer.
+
+- A band's pass goes once a turn.
+  Behind the turn by arrival of a ticket in no line, the band's next tickets go by arrival too, each while it fits.
+  The ring gives turns again at the next turn.
 
 - **Every order but `fifo` needs ageing.**
   The validator refuses one in a band with no `starvation_threshold_ms`.
@@ -953,9 +1011,10 @@ Behind it the band's earliest tickets take their turns by arrival, each while it
 
 **The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
 Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
-Built too: a pair's two load limits' reading, in a host's own process.
+Built too: the reading of the two sides' load limits, for a pair and for an encode request, in a host's own process.
+
 A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
-Proposed and not built: every other load limit's reading, and a rate limit's for a pair, an encode request and a controller's ask.
+Proposed and not built: those two sides' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -987,6 +1046,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
+| Neither, for an encode request under no admission | 11.5 to 18.0 instructions more a decision by the placing call, on top of the first row, and level by the engine's own entry. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
@@ -996,6 +1056,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new term on an encode request's two load limits | A held encode request: 1,034 to 2,262 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
@@ -1232,8 +1293,8 @@ Under `--grand-central on`, a spec that holds meets them so:
 - On main the gateway states a band with its priority scheduler on or off.
   This design refuses a holding spec beside that scheduler, so it reads the band with the scheduler off.
 
-- The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant.
-  Each is read with the scheduler off too, and the contract now says 0 where the host states none.
+- The band is the class the `X-SMG-Priority` header names, by the priority scheduler's own classes and its bound for a tenant.
+  Each is read with that scheduler off too, and the contract now says 0 where the host states none.
 
 - An encode request states its caller as every request does.
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
@@ -1297,7 +1358,7 @@ A flag passes three steps, each in a release of its own:
   Each carries `Retry-After`.
 
 - **A take-over changes answers.**
-  A scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
+  The priority scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
   The release that takes a row's first step says so.
 
 ## Count-only
@@ -1620,14 +1681,14 @@ Log lines come at an edge, and none at a request:
 
 - **`best-fit`, as built.**
   A turn reads the measure once, 135 instructions, and a look reads 124.
-  Under the word a ticket's issue reads level with first-fit's, and its turn pays 944 instructions more than first-fit's.
+  Under the word a ticket's issue reads level with first-fit's, and its turn pays 898 instructions more than first-fit's.
 
-- **Under `best-fit` an order that stops at a full load limit pays 283 fewer than first-fit's**: the measure says that the ticket cannot fit, and no look is taken.
+- **Under `best-fit` an order that stops at a full load limit pays 347 fewer than first-fit's**: the measure says that the ticket cannot fit, and no look is taken.
 
 - **The worst pass under `best-fit` loses 32 bookings**: 32 reads of the measure and 528 looks, about 70,000 instructions by those figures.
   No cell counts it.
 
-- **A spec without `best-fit` reads level**: main's six cells, and the cells of `fifo` and of `first-fit`, move by 38 instructions at the most.
+- **A spec without `best-fit` reads level**: main's six cells move by 4 instructions at the most, and the cells of `fifo` and of `first-fit` read 5 to 32 fewer.
 
 - **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
 
@@ -1667,6 +1728,18 @@ Log lines come at an edge, and none at a request:
 - **The exception is a pair beside a limit that states tokens**: 16 instructions more at 8 workers and 17 at 64.
 
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
+
+- **An encode request's two load limits, as built.**
+  Under `enforce` a held encode request pays 1,034 to 2,262 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+
+- **That price by the encode request's profile.**
+  `encode_round_robin` and `encode_least_load` read 1,034 to 1,082, and `encode_cache_aware` 1,655 at 8 workers and 2,262 at 64.
+
+- **An encode request under no admission pays for the term on its two sides**: 11.5 to 18.0 instructions more a decision by the placing call.
+  `encode_round_robin` and `encode_least_load` read 17.7 to 18.0 more, and `encode_cache_aware` 17.3 at 8 workers and 11.5 at 64.
+
+- **The cause is the placing call's own function**: 16 moves and one jump more, with no new test and no new call.
+  By the engine's own entry the three cells read level.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
@@ -1781,6 +1854,11 @@ The piece that tells a lease's words in line beside a kept booking moved four pa
 A pair pays two instructions a told word there: the compiler lays two words of the word's value on the stack ahead of the split by kind.
 The six single cells read level, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
 
+The piece that ends a pair's completion where no count and no stage takes one moved four pair cells with no admission on, by `decide_at`.
+`pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most: each side's completion built a word that nobody took, and the decode's built its lent lease first.
+`power_of_two` and `least_load` read 1.0 to 1.2 fewer.
+The other single cells read level by both entries, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
+
 The cells to count, head against parent:
 
 - The `in_process` cells `round_robin`, `random`, `passthrough`, `power_of_two`, `least_load` and `bucket`, at 8 and 64 workers.
@@ -1841,7 +1919,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
    Without it a controller hands tickets to gateways that refuse them.
 
 8. Which header states the band in an SMG gateway.
-   Recommended: `X-SMG-Priority`, with the scheduler's own classes and tenant bound, each read with the scheduler off.
+   Recommended: `X-SMG-Priority`, with the priority scheduler's own classes and tenant bound, each read with that scheduler off.
    The contract's sentence "0 without a scheduler" then changes: it now says 0 where the host states none.
 
 9. How a load limit avoids flapping.
@@ -1928,7 +2006,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 29. A scheduler's list `queues`: at most four queues, each for a range of bands.
     Recommended: yes.
-    It is where an admission keeps the scheduler's words by class, and a plan's bindings still name one admission.
+    It is where an admission keeps the priority scheduler's words by class, and a plan's bindings still name one admission.
 
 30. A queue's own `size` and `timeout_ms`.
     Recommended: yes.
@@ -1936,10 +2014,10 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 31. A band's reserve, `reserved_share`.
     Recommended: a share of every load limit's ceiling, kept free but for a starved ticket, and no floor: a load limit's ceiling is no count of slots.
-    The scheduler's road holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
+    The priority scheduler holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
 
 32. Ageing, `starvation_threshold_ms`.
-    Recommended: yes, as the scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter.
+    Recommended: yes, as the priority scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter.
     A band that states none does not age.
 
 33. A tenant's highest band.
@@ -1956,7 +2034,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
-    The word refuses `smallest-first` and `tenant-fair` each until its build lands.
+    The word refuses `smallest-first` until its build lands.
     Every order but `fifo` requires a threshold.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
@@ -2021,6 +2099,10 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     The rule of `has-room` writes `capacity_per_worker` too.
     [A scheduler by band](#a-scheduler-by-band) states the block.
 
+58. The meaning of `tenant-fair`: tenants by turns in a ring, each by its earliest ticket, and requests of no tenant as one tenant.
+    Recommended: define it so, with a reach of 32 tenants.
+    One tenant can still fill its queue, so it needs a size by tenant too.
+
 ## Build order
 
 Each piece lands alone.
@@ -2084,8 +2166,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
 9. **`first-fit`**, behind the ageing of piece 8.
 
-   Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit` and `best-fit`.
-   Proposed and not built: `smallest-first` and `tenant-fair`, each a piece of its own in that engine.
+   Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
+   Proposed and not built: `smallest-first`, a piece of its own in that engine.
    No case of the gateway reads the word yet, and none asks a controller with it.
 
 10. **The flags' road**, row by row as each is decided.
@@ -2107,10 +2189,10 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     A held band's request takes its step inside its binding's naming.
     `first-fit` then reads that size, where piece 9 has it.
 
-    Built so far: the term on a load limit of the `single` side and of a `pd-pair` binding's two sides, in a host's own process.
+    Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
-    The cases of a pair's sides are the crate's own: no case of the gateway runs the term on a pair's load limit yet.
-    Still to build: an encode request's part.
+    The two sides' cases are the crate's own: no case of the gateway runs the term there yet.
+    Still to build: the statement for an encode request of a band that its admission does not hold; until then its send counts whole.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 

@@ -100,6 +100,14 @@ pub(super) fn of(name: &str) -> PolicySpec {
     PolicySpec::epd_presets(name, name, name).expect("a preset's name")
 }
 
+/// The encode document of the cell `encode_cache_aware`: the cache-aware
+/// preset on each side of the pair, whose profile reads who holds the
+/// prompt, and the encoders taken in turn.
+pub(super) fn holding() -> PolicySpec {
+    let side = "cache_aware";
+    PolicySpec::epd_presets("round_robin", side, side).expect("a preset's name")
+}
+
 /// The encode document of the cells named `encode_ring...`: the encode side
 /// places an item by the plain ring, and each side of the pair takes its
 /// workers in turn.

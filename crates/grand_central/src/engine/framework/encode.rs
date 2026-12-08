@@ -594,6 +594,19 @@ fn admitted_places<'a>(
     (!held_off).then_some(places.as_slice())
 }
 
+/// Holds the places a decode's number counts
+/// ([`Scratch::counted_places`]) to the decodes that take images, as
+/// [`admitted_places`] holds the side's own.
+///
+/// Cold and out of line: only a request that names its decode by a number
+/// under a binding that lists labels states such places, and the pass
+/// stays laid out as it was for every other request.
+#[cold]
+#[inline(never)]
+fn hold_to_vision(counted: &mut Vec<u32>, decodes: &[Candidate]) {
+    counted.retain(|&at| decodes.get(at as usize).is_some_and(|row| row.vision));
+}
+
 /// What a request wants of an encoder: its media, its wire, and its part
 /// of a hard demand ([`Constraints::demands`] of the encode side). One
 /// value for every test of the pass, so each reads one request.
@@ -1529,6 +1542,13 @@ impl Engine {
                 *room = gap(PLACES);
                 return;
             };
+            // A number that counts more places than the side may take
+            // ([`Constraints::counted`]) counts the decodes this pass
+            // admits among them, as it does where it counts the side's
+            // own: the list is held in place to those that take images.
+            if decode_cx.counted {
+                hold_to_vision(scratch.counted_places(), pools.decodes);
+            }
             decode_held = Constraints {
                 places: Some(places),
                 ..*decode_cx

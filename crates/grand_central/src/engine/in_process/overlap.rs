@@ -42,7 +42,7 @@
 //! (`Table::tree_alone`) can be decided inside a lent token tree's match
 //! beside an index that holds a block too. So can a request hashed by its
 //! text whose host lends no string tree and names its entry in the token
-//! tree (`Table::sent_of_text`): no index speaks of text.
+//! tree (`Table::sent`): no index speaks of text.
 //!
 //! Under a hash index a single request is decided inside the placement map
 //! its host lends ([`CacheIndexes::placement_map`]), by the index crate's
@@ -1474,29 +1474,25 @@ struct Table {
     /// ([`Self::named_by_record`]): said once, where the table is read.
     names: bool,
     /// The host's token tree for the place, where it lends one and the
-    /// profile reads a record. It is asked for where the model has no
+    /// profile reads a record, by what a request's hashes were computed
+    /// over ([`sent_slot`]). It is asked for where the model has no
     /// index of cache events that holds a block ([`Self::holds`]), and
     /// beside one for a reader of its holders in a tree alone
-    /// ([`Self::tree_alone`]). A request whose host names its entry is
-    /// decided inside the tree's match. The handle is the host's own tree,
-    /// kept while the table stands.
-    sent: Option<Arc<TokenTree>>,
+    /// ([`Self::tree_alone`]): each kind then holds the one tree. A
+    /// request hashed by its text reads no index, so beside an index that
+    /// holds a block a host that lends the place no string tree is asked
+    /// for its token tree too, for a single request of a reader that is no
+    /// reader of a tree alone: the text's kind alone holds it, and the
+    /// index decides a request of token ids. A request whose host names
+    /// its entry is decided inside its kind's tree, which one load reads.
+    /// The handle is the host's own tree, kept while the table stands.
+    sent: [Option<Arc<TokenTree>>; 2],
     /// The host's string tree for the place, where it lends one and the
     /// profile reads a record: a request hashed by its text whose host
     /// names its entry is decided inside the tree's match, under a model
     /// with an index of cache events too. The host's own tree, as
     /// [`Self::sent`] is.
     sent_text: Option<Arc<StringTree>>,
-    /// The host's token tree for the place, kept for a request hashed by
-    /// its text alone. Such a request reads no index, so beside an index
-    /// of cache events that holds a block ([`Self::holds`]) a host that
-    /// lends the place no string tree is asked for its token tree too,
-    /// for a single request of a reader that is no reader of a tree
-    /// alone, where [`Self::sent`] is not asked for. A request hashed by
-    /// its text whose host names its entry is decided inside the tree's
-    /// match. A request of token ids never reads the field: the index
-    /// decides that one. The host's own tree, as [`Self::sent`] is.
-    sent_of_text: Option<Arc<TokenTree>>,
     /// The host's placement map for the place under a hash index
     /// ([`IndexKind::Hash`]), where it lends one: the one answer to whether
     /// it does, asked at the table's read. The table then reads no index
@@ -1525,6 +1521,15 @@ struct Table {
     ruled: WarmUpState,
     /// The earliest end among the rows.
     first_end: u64,
+}
+
+/// Which tree of [`Table::sent`] a request is decided inside, by what its
+/// hashes were computed over: the kind's own index.
+const fn sent_slot(kind: HashKind) -> usize {
+    match kind {
+        HashKind::Token => 0,
+        HashKind::Text => 1,
+    }
 }
 
 /// A duration in microseconds, saturating.
@@ -1699,9 +1704,8 @@ impl Table {
             lookup: false,
             hashes: false,
             boundaries: None,
-            sent: None,
+            sent: [None, None],
             sent_text: None,
-            sent_of_text: None,
             placed: None,
             block: spec.block_size(),
             by_address: Box::default(),
@@ -1895,7 +1899,9 @@ impl Table {
                 );
             }
             if (single || table.side_lent) && (!table.holds || table.tree_alone) {
-                table.sent = lent.and_then(|indexes| indexes.token_tree(named, phase));
+                // A request of either kind is decided inside the one tree.
+                let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
+                table.sent = [tree.clone(), tree];
             }
             if single {
                 // A request of text reads no index: its tree is asked for
@@ -1905,10 +1911,11 @@ impl Table {
                 // in its token tree: beside an index that holds a block
                 // that tree is asked for too, for a request of text alone.
                 if table.sent_text.is_none() && table.holds && !table.tree_alone {
-                    table.sent_of_text = lent.and_then(|indexes| indexes.token_tree(named, phase));
+                    table.sent[sent_slot(HashKind::Text)] =
+                        lent.and_then(|indexes| indexes.token_tree(named, phase));
                 }
             }
-            let lent_tokens = table.sent.is_some() || table.sent_of_text.is_some();
+            let lent_tokens = table.sent.iter().any(Option::is_some);
             if lent_tokens || table.sent_text.is_some() {
                 table.by_address = rows_by_address(workers);
             }
@@ -3039,7 +3046,7 @@ impl Table {
         if !self.side_lent || self.holds {
             return None;
         }
-        self.sent.as_deref()
+        self.sent[sent_slot(HashKind::Token)].as_deref()
     }
 
     /// The table and its tree, where a pair's side over the place is
@@ -4960,7 +4967,7 @@ impl Table {
     /// a request hashed by its text in the string tree. A host that lends
     /// no string tree can name a request of text in its token tree, and
     /// that request is decided there beside an index that holds a block
-    /// too ([`Self::sent_of_text`]). Where its host lends the place a
+    /// too ([`Self::sent`]). Where its host lends the place a
     /// placement map under a hash index, it is decided inside that map
     /// ([`Self::decide_in_map`]), at the instant `now`
     /// answers: the decision's own, asked on that road alone, once, where
@@ -5020,14 +5027,10 @@ impl Table {
         // The entry is asked for where the host lends the place a tree,
         // once, by the tree's own page. Beside an index that holds a block
         // a request hashed by its text has one too, where its host lends
-        // the place no string tree. That tree is read behind the kind's
-        // test: a request of token ids loads no field more, and neither
-        // does a request of text whose table holds a string tree.
-        let text = facts.hash_kind == HashKind::Text;
-        let mut sent = self.sent.as_deref();
-        if sent.is_none() && text && self.sent_text.is_none() {
-            sent = self.sent_of_text.as_deref();
-        }
+        // the place no string tree. The table holds the tree by the
+        // request's kind, so one load reads it: no test of the kind and no
+        // second field stand on a request's road.
+        let sent = self.sent[sent_slot(facts.hash_kind)].as_deref();
         let keyed = sent.and_then(|sent| Some((sent, token_key(sent.page_size())?)));
         if let Some((sent, key)) = keyed {
             let facts = &*facts;
@@ -5044,6 +5047,7 @@ impl Table {
         }
         // A request hashed by its text is asked for its entry where the
         // host lends the place a string tree, once.
+        let text = facts.hash_kind == HashKind::Text;
         let sent = self.sent_text.as_deref().filter(|_| text);
         if let Some((sent, key)) = sent.and_then(|sent| Some((sent, text_key()?))) {
             let facts = &*facts;

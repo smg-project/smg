@@ -118,7 +118,7 @@ use super::{
     admitted, binding_labels,
     made::{first_ask, unjudged, Made},
     overlap,
-    request::Ticket,
+    request::{would_refuse_into, Ticket},
     single,
     tickets::{self, Asked},
     with_shadow::Beside,
@@ -128,7 +128,8 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            Decision, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED,
+            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
+            ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
@@ -480,6 +481,67 @@ pub(crate) fn take_unfiled() -> Charged {
     UNFILED.replace(Charged::NONE)
 }
 
+thread_local! {
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the request that the calling thread decides for a controller
+    /// ([`would_refuse_unfiled`]), until the thread takes it behind that
+    /// request's decision ([`take_would_refuse`]). None where no such
+    /// limit lacked.
+    static WOULD_REFUSE: Cell<Option<LimitAmount>> = const { Cell::new(None) };
+}
+
+/// Leaves with the calling thread ([`WOULD_REFUSE`]) that a rate limit
+/// under `count-only` had no room for `amount` at the request that the
+/// thread decides for a controller. The limits' teller says it there for
+/// such a request, and for no request of a host's own process
+/// ([`admitted::charge`]). The cell keeps the word by the rule of each
+/// cell that keeps one ([`would_refuse_into`]).
+///
+/// The teller calls it with no lock of a limit held, for a request that a
+/// limit had no room for. In line there, it calls nothing and allocates
+/// nothing: it reads the cell and stores one amount.
+#[inline(always)]
+pub(super) fn would_refuse_unfiled(amount: LimitAmount) {
+    WOULD_REFUSE.with(|kept| would_refuse_into(kept, amount));
+}
+
+/// The charge of a request that a controller decides begins, and
+/// `asker` is what the controller says of its ask.
+///
+/// The thread's cell stands empty there ([`WOULD_REFUSE`]): the thread
+/// took its last word behind that request's decision
+/// ([`take_would_refuse`]). A debug build asserts that. A road that
+/// decided such a request and then never took the word would leave it for
+/// the thread's next answer, which would state it of another request:
+/// such a road fails its cases here. The test stands ahead of the charge
+/// and at no put: each limit of one request's admission that lacks puts.
+#[inline(always)]
+pub(super) fn would_refuse_begins(asker: Option<&Asker>) {
+    debug_assert!(
+        asker.is_none() || WOULD_REFUSE.get().is_none(),
+        "an amount that a limit lacked waits with this thread at the next charge: {:?}",
+        WOULD_REFUSE.get()
+    );
+}
+
+/// Takes the amount that a rate limit under `count-only` had no room for
+/// at the request that the calling thread decided last for a controller
+/// ([`would_refuse_unfiled`]), once: none waits behind the take. None
+/// where no such limit lacked.
+///
+/// A controller's deciding thread takes it behind each frame's decision,
+/// whatever became of that decision. An answer that leaves states it
+/// beside its decision, and the word of a frame that is answered `Busy`,
+/// or whose decision panicked, ends there. So a word never outlasts its
+/// own request's frame.
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(dead_code, reason = "a controller's deciding thread calls it")
+)]
+pub(crate) fn take_would_refuse() -> Option<LimitAmount> {
+    WOULD_REFUSE.take()
+}
+
 /// [`Booking::keep_pair`] under a document that states a limit of tokens:
 /// behind a pair's first decision and its issue, what the limits charged
 /// the pair, `word`, is kept under the pair's lease. It is kept with the
@@ -655,8 +717,9 @@ impl<'m> Unfiled<'m> {
 /// covers is asked of such load limits ahead of its decline. A single request
 /// of such load limits takes the step with its estimate ([`single_sized`]),
 /// and so does a pair that is sized by its prefills' column
-/// ([`pair_step`]). A caller that read the load limits' word ahead of the
-/// step reads it once: the step is in line there.
+/// ([`pair_step`]), or an encode request that is ([`encode_step`]). A
+/// caller that read the load limits' word ahead of the step reads it once:
+/// the step is in line there.
 ///
 /// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 #[inline(always)]
@@ -717,14 +780,8 @@ fn step_as<'m>(
     }
     // An admission that keeps no booking is under `count-only`.
     let enforce = keeps && load_limits.hold().enforce;
-    // The ticket the request hands back: a controller's word of it, or the
-    // one a host's own placing call carries. An admission under `count-only`
-    // issued no ticket, and takes none back.
-    let ticket = match asker {
-        Some(asker) => asker.ticket,
-        None => late.and_then(Made::ticket).map(|ticket| ticket.id),
-    }
-    .filter(|_| enforce);
+    // The ticket the request hands back ([`stated`]).
+    let ticket = stated(late, asker, enforce);
     let part = Part {
         uncached: left.unwrap_or(0),
         ..Part::of(facts)
@@ -769,13 +826,17 @@ fn step_as<'m>(
     // is held under no load limit that reads a report ([`unjudged`]). Its
     // host hears no load report under a controller, so such a load limit
     // counts no worker there, and would hold the request to its longest
-    // wait. The request goes on, with no ticket and no count. So does one
-    // that states no ticket, by whichever call, once the load limits know
-    // of such a host ([`LoadLimits::hears_no_report`]). The test stands
-    // behind the load limits' own pass: a request that fits pays nothing
-    // for it.
-    let unheard = ticket.is_none() && load_limits.hears_no_report();
-    if (unjudged(late) || unheard) && load_limits.reads_reports() {
+    // wait. The request goes on, with no ticket and no count.
+    if unjudged(late) && load_limits.reads_reports() {
+        return Step::Go;
+    }
+    // So does one that states no ticket, by whichever call, once the load
+    // limits know of such a host ([`LoadLimits::hears_no_report`]). That
+    // word is one byte, read here; the rest of the rule stands out of
+    // line ([`unheard`]). Both tests stand behind the load limits' own
+    // pass: a request that fits runs neither, and neither keeps a word
+    // of the request across that pass.
+    if load_limits.hears_no_report() && unheard(load_limits, late, asker, enforce) {
         return Step::Go;
     }
     if !enforce {
@@ -871,6 +932,42 @@ fn passed<'m>(
     Step::Go
 }
 
+/// The ticket a request hands back: a controller's word of it, or the one
+/// a host's own placing call carries. An admission under `count-only`
+/// issued no ticket, and takes none back: `enforce` says that the
+/// admission holds.
+#[inline(always)]
+fn stated(late: Option<&Made<'_, '_>>, asker: Option<&Asker>, enforce: bool) -> Option<u64> {
+    match asker {
+        Some(asker) => asker.ticket,
+        None => late.and_then(Made::ticket).map(|ticket| ticket.id),
+    }
+    .filter(|_| enforce)
+}
+
+/// Whether a request that did not pass, under load limits whose host
+/// hears no load report ([`LoadLimits::hears_no_report`]), is held under
+/// none of them: it states no ticket, and a load limit of theirs reads a
+/// report ([`LoadLimits::reads_reports`]). One that states a ticket takes
+/// its turn as before.
+///
+/// Out of line and cold, behind the host's one byte: in a host that hears
+/// load reports a request runs none of it. The ticket is read here off
+/// what the step was handed ([`stated`]). In line the rule read the
+/// step's own reading of it, which then stayed in a register across the
+/// load limits' pass: every request paid for that, one that fits too,
+/// counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn unheard(
+    load_limits: &LoadLimits,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    enforce: bool,
+) -> bool {
+    stated(late, asker, enforce).is_none() && load_limits.reads_reports()
+}
+
 /// Whether the word the file was handed of a request is its host's own
 /// process's: such a host mints under the bit of its own ids, and a
 /// controller under its term. Out of line and cold, and read off what
@@ -937,6 +1034,9 @@ fn filed<'m>(
         part,
         pools: booked_on,
         seed: facts.seed,
+        // The tenant's fingerprint, 0 for a request that states none: a
+        // ticket filed under `tenant-fair` joins that tenant's line.
+        tenant: facts.tenant.hash,
         ticket: asker.ticket,
         wait_left: asker.wait_left,
         minted_under: asker.minted_under,
@@ -1640,11 +1740,16 @@ pub(super) fn pair<'m>(
 /// no holding, and its send counts whole. It takes its step ahead of its
 /// decision at its whole prompt, as under load limits of any other term
 /// ([`pair`]).
+///
+/// An encode request is asked the same of the lists of its own road: its
+/// pair's two, and its encoders' behind them where it states an item and
+/// its load limits may read their pool ([`super::encode`]). Its prefills'
+/// list is the first of them, as a pair's is.
 #[inline]
-pub(super) fn pair_inside<'m>(
+pub(super) fn pair_inside<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; 2],
+    sides: [&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1664,10 +1769,10 @@ pub(super) fn pair_inside<'m>(
 /// document runs neither.
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m>(
+fn pair_reads_holders<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; 2],
+    sides: [&'m PoolMembers; N],
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1721,6 +1826,35 @@ pub(super) fn pair_step<'m>(
         load_limits,
         facts,
         FIRST | DECODES,
+        late,
+        None,
+        now,
+        keeps,
+        Some(left),
+    )
+}
+
+/// [`pair_step`] for an encode request that is sized by its prefills'
+/// column ([`pair_inside`]), over `road`, the pools of its own road: its
+/// pair's two, and the encoders' too where it states an item and its load
+/// limits may read their pool. Its part is its pair's: the estimate on the
+/// prefills and the whole prompt on the decodes. No part books on a load
+/// limit of the encoders, which only gates.
+pub(super) fn encode_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    road: u8,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+    left: u32,
+) -> Step<'m> {
+    let keeps = load_limits.hold().keeps();
+    step_as(
+        own,
+        load_limits,
+        facts,
+        road,
         late,
         None,
         now,

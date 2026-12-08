@@ -2,13 +2,16 @@
 //! the turn: under a queue that says `first-fit`, a request that fits
 //! passes a waiting ticket of its band that does not. Under one that says
 //! `best-fit`, the waiting ticket that fills the room goes ahead of the
-//! band's earliest one.
+//! band's earliest one. Under one that says `tenant-fair`, the band's
+//! tenants take turns.
 
 use super::*;
 
 /// The engine of a document whose admission holds the band -100 in a
 /// queue of its own, which ages and states `order`, or no order. Its one
 /// load limit reads the tokens sent: two workers of a hundred tokens each.
+/// Its host states each request's band and its tenant, and holds requests:
+/// an order by tenant is taken under a host that states tenants alone.
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
     // The queue's own longest wait leaves its threshold far off: no
@@ -28,7 +31,14 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
         { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
-    hosted(&document)
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests()
+        .stating_tenants();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    Box::leak(Box::new(InProcess::new(
+        applied.expect("the document validates"),
+    )))
 }
 
 /// A request that fits arrives behind a waiting ticket of its band that
@@ -129,5 +139,54 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
         ];
         assert_eq!(held(engine), (vec![used], 3), "{order}: on the turns");
         drop((stays, placed));
+    }
+}
+
+/// A band's tenants take turns from the request to the turn. One tenant's
+/// two requests wait ahead of another's one, and room opens for two of the
+/// three. Under `tenant-fair` each tenant's first request goes, and the
+/// first tenant's second one waits. Under `fifo` the two that came first
+/// go. A request's tenant is its own, as its host states it. The order
+/// alone has the document read it: a host that reads a caller's tenant
+/// only where the document asks reads it under `tenant-fair`, with no
+/// match, limit or cut by tenant beside the order.
+#[test]
+fn tenants_take_turns_under_tenant_fair_alone() {
+    let ids = [7_u32; 150];
+    for order in ["tenant-fair", "fifo"] {
+        let engine = ordered(Some(order));
+        let asks = engine.in_force().spec.engine().asks_of_callers();
+        assert_eq!(asks, (order == "tenant-fair", true), "{order}");
+        let members = PublishedList::new(pool(2));
+        let place = |tokens: usize, tenant: Option<&'static str>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                tenant,
+                ..request(-100, 0, None, lists)
+            })
+        };
+        let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("no room for it: {other:?}"),
+        };
+        let fitted = place(150, None).expect("room");
+        let first = waits(place(100, Some("a")));
+        let second = waits(place(100, Some("a")));
+        let other = waits(place(100, Some("b")));
+        drop(fitted);
+        engine.sweep(Instant::now());
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        let by_tenant = order == "tenant-fair";
+        assert_eq!(
+            [first, second, other].map(turned),
+            [true, !by_tenant, by_tenant],
+            "{order}"
+        );
+        assert_eq!(held(engine).0, [200.0], "{order}: two turns booked");
     }
 }

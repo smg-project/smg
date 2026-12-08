@@ -1116,6 +1116,10 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         "--gateway-watch-backend-tls",
         "--gateway-lease-name",
         "custom-lease",
+        "--gateway-address",
+        "10.20.30.40",
+        "--gateway-address",
+        "Hostname:gw.example.com",
         "--admin-port",
         "9001",
         "--health-check-port",
@@ -1142,6 +1146,29 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
             .unwrap()
             .as_deref(),
         Some("custom-lease")
+    );
+    assert_eq!(
+        enabled_cfg.gateway_api.gateway_addresses,
+        vec![
+            "10.20.30.40".to_string(),
+            "Hostname:gw.example.com".to_string(),
+        ]
+    );
+
+    // Invalid `--gateway-address` fails `ConfigValidator` through the real CLI path.
+    let bad_addr_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-address",
+        "http://gw.example.com",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_addr_err.to_string().contains("gateway_addresses"),
+        "{bad_addr_err}"
     );
 
     // Missing `--admin-port` fails `ConfigValidator` through the real CLI path.

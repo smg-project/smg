@@ -170,7 +170,7 @@ fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
 }
 
 /// [`counted_as`] for a limit that does not enforce.
-fn counted(policies: &PolicyRegistry) -> [u64; 2] {
+pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
     counted_as(policies, "would-refuse")
 }
 

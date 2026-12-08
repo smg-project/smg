@@ -82,8 +82,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "follower")]
+use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
-use crate::engine::view::Session;
+use crate::{engine::view::Session, tracking::placement::KeyReads};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -144,10 +146,18 @@ enum Arm<D> {
     Link(Box<Linked<D>>),
 }
 
-/// A handle's link, and what a decode call over it keeps.
+/// A handle's link, what its answer stated beside the decision, and what
+/// a decode call over it keeps.
 #[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, by the number that the
+    /// link's answer stated for it (`Decision.would_refuse`). It is kept
+    /// as told, and read where the handle's holder asks
+    /// ([`DecisionGuard::would_refuse`]): an answer that states none pays
+    /// no reading of it. Zero where the answer stated none.
+    would_refuse: i32,
     /// The engine of the host that placed the request by the link's answer
     /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
     /// call's decode call. None for a handle its host asked by itself,
@@ -247,6 +257,12 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// ([`Self::set_takes_end`]). `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
+    /// What the decision's placement states of its request's routing key,
+    /// both sides in one byte, as the call that placed the request
+    /// stated it ([`Self::set_key_read`]). Nothing where no call stated
+    /// it.
+    #[cfg(feature = "in-process")]
+    key_read: KeyReads,
     /// The three sizes the decode side's words state: the lease's own, and
     /// a decode call's from the call that picks the side. Nothing reads a
     /// single's.
@@ -371,6 +387,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             later,
             #[cfg(feature = "in-process")]
             takes_end: false,
+            #[cfg(feature = "in-process")]
+            key_read: KeyReads::NONE,
             stated,
             target,
             owed,
@@ -737,6 +755,25 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Owed::Later { held_blocks, .. } => held_blocks,
             _ => 0,
         }
+    }
+
+    /// States what the decision's placement states of its request's
+    /// routing key, a side. The call that places a request states it
+    /// where its walk makes the placement, and the placement reads it
+    /// ([`Self::key_read`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn set_key_read(&mut self, read: KeyReads) {
+        self.key_read = read;
+    }
+
+    /// What the decision's placement states of its request's routing key,
+    /// a side ([`Self::set_key_read`]): nothing where no call stated it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn key_read(&self) -> KeyReads {
+        self.key_read
     }
 
     /// The engine of this process the handle decides by. `None` for a
@@ -1357,9 +1394,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// its number, behind the prefill its profile picks: its decision
     /// counts the number among the decodes its encode pass admits. A
     /// number that reaches none of them sheds the request so too, for the
-    /// decode's side, and so does every number under a binding that lists
-    /// labels. This process's one call answers each the same way where its
-    /// host states no rule of its route
+    /// decode's side. Under a binding that lists labels it goes on
+    /// counting those decodes, whatever their labels, and takes the one it
+    /// reaches only where that decode carries them. This process's one
+    /// call answers each the same way where its host states no rule of its
+    /// route
     /// ([`InProcess::place`](crate::engine::InProcess::place)). A
     /// controller older than this read places the request by the rest of
     /// its document, and its session tells no difference: both speak one
@@ -1606,6 +1645,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Ok((decided, later)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
+                    would_refuse: told.would_refuse,
                     host: None,
                     out: false,
                 })),
@@ -1619,6 +1659,21 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, as the answer over the
+    /// handle's link stated it beside its decision
+    /// (`Decision.would_refuse`): the limit refused nothing, and the
+    /// request went on. None where the answer stated none or an amount
+    /// that this build does not know, and for a handle of the host's own
+    /// engine: that engine writes the word in the cell its request lends
+    /// ([`PlaceRequest::would_refuse_kept`](crate::engine::PlaceRequest::would_refuse_kept)).
+    pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
+        match &self.arm {
+            Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
         }
     }
 

@@ -838,6 +838,33 @@ impl Engine {
         entry.is_some_and(|entry| matches!(entry.binding.plan, Plan::Epd { .. }))
     }
 
+    /// Whether a binding of the plan `epd` whose prefill profile reads who
+    /// holds a prompt names an admission that is on, one of whose load
+    /// limits reads the tokens left to prefill ([`Admitted::sized_at`]). An
+    /// encode request is sized by its estimate under such a binding alone:
+    /// its decision declines a request of any other plan's binding
+    /// ([`Self::binds_epd`]), a request is held by the admission that its
+    /// own binding names, and one whose prefill profile reads no holder
+    /// has no estimate. The side's own profile answers for its holders: no
+    /// canary of the plan reads them alone. A document reads the word once,
+    /// at its build.
+    ///
+    /// [`Admitted::sized_at`]: super::admission::Admitted::sized_at
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sizes_epd(&self) -> bool {
+        let Some(admitted) = self.admitted() else {
+            return false;
+        };
+        let mut bindings = self.bindings.iter().enumerate();
+        bindings.any(|(at, entry)| {
+            let prefill = profile_index(&entry.binding, Phase::Prefill).map(usize::from);
+            let needs = prefill.and_then(|index| self.profile_needs.get(index));
+            matches!(entry.binding.plan, Plan::Epd { .. })
+                && u32::try_from(at).is_ok_and(|at| admitted.sized_at(at))
+                && needs.is_some_and(|needs| needs.affinity)
+        })
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the
@@ -1422,7 +1449,9 @@ impl Engine {
     /// where it names its requests by their tenants (`canary.tenants`). An
     /// admission that is on reads the band where it states a load limit: it
     /// judges a request by it. One that states a limit by tenant reads
-    /// the tenant: the limit counts a request by it. A document that
+    /// the tenant: the limit counts a request by it. So does one whose
+    /// queue says `order: tenant-fair`: the order files a ticket by its
+    /// request's tenant. A document that
     /// states a tenant's highest band (`tenants`) reads both: the engine
     /// cuts a request's band by its tenant. A
     /// host whose catalog says it states the two facts may read each at a
@@ -1441,7 +1470,7 @@ impl Engine {
         let (tenant, priority) = asked.map_or((false, false), ByModel::asks_tenant_and_band);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         #[cfg(feature = "in-process")]
-        let tenant = tenant || self.limits_by_tenant();
+        let tenant = tenant || self.limits_by_tenant() || self.orders_by_tenant();
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)
     }

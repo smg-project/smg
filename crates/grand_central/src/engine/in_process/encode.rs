@@ -47,14 +47,15 @@ use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
 use self::decision::{
-    asked_of_its_admission, decide, decided_keeping, decided_unfiled, left_to_its_pair, Entry,
+    asked_of_its_admission, asked_sizing, decide, decided_keeping, decided_unfiled,
+    left_to_its_pair, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
     overlap,
     pair::{
         listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
-        PairLists, Room, BUFFERS,
+        NoStep, PairLists, PairStep, Room, StepBy, BUFFERS,
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
@@ -63,7 +64,8 @@ use super::{
 #[cfg(any(doc, test))]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
-    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, TARGET_WORKER},
+    affinity_feed::Feed,
+    decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS},
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
@@ -73,7 +75,7 @@ use crate::engine::{
     },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
-    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
     TokenKey,
 };
 
@@ -91,6 +93,19 @@ mod tests;
 /// the decode of such a request is not asked again.
 pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
     !items.keys.is_empty() && demands != demands.beside_encoders()
+}
+
+/// The part of a request's hard demand that its pair's two sides are held
+/// to. A request with items (`items`) leaves its media's demands to its
+/// encoders ([`Demands::beside_encoders`]), and one with none holds its
+/// pair to all of them. The sides' cut and the places a decode's number
+/// counts read the one part ([`EncodeLists::meeting`]).
+fn pair_demands(stated: Demands, items: bool) -> Demands {
+    if items {
+        stated.beside_encoders()
+    } else {
+        stated
+    }
 }
 
 /// An encode request's three lists as their host lends them for one
@@ -318,12 +333,16 @@ impl EncodeLists<'_> {
             engine.cut_made(request, true);
         }
         // The decision below asks no admission, and declines no request
-        // ahead of its pass: the ask stands here.
+        // ahead of its pass: the ask stands here. A request that is sized
+        // by its prefills' column is judged inside that decision, on a
+        // road of its own, and the ask says which request is.
         if engine.document.admits {
-            let asked = (&items, Entry::Lists);
-            let refused =
-                asked_of_its_admission(engine, self, request, asked, loads, None, None, now);
-            if let Step::Answer(refused) = refused {
+            let (asked, mut sized) = ((&items, Entry::Lists), None);
+            let step = asked_sizing(engine, self, request, asked, loads, None, now, &mut sized);
+            if let Some(sized) = sized {
+                return self.decide_sizing(engine, loads, now, request, items, placed, sized);
+            }
+            if let Step::Answer(refused) = step {
                 placed.clear();
                 return refused;
             }
@@ -346,9 +365,90 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
+            NoStep,
             &mut decision,
         );
         debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
+        decision
+    }
+
+    /// [`Self::decide`] for a request that takes its admission step inside
+    /// its decision, under the load limits and over the road of `sized`
+    /// ([`asked_sizing`]). The request is sized by its prefills' column, as
+    /// the placing call sizes it ([`decided`]): the two entries count one
+    /// request alike. The limits charge it first, and the shed of a request
+    /// that a limit in `enforce` refuses is its answer.
+    ///
+    /// This entry issues no lease whose word would end a booking, and keeps
+    /// none, as a pair's lists do ([`PairLists::decide`]). Under
+    /// `count-only` the step is taken once, at the request's estimate
+    /// ([`once`](super::hold::once)). What it books stands through the
+    /// decision and ends behind it. A decision that is declined ahead of
+    /// its columns takes the step behind it, at the whole prompt. Load
+    /// limits under `enforce` take no step here.
+    ///
+    /// Out of line and cold, with a closure of its own: no other request
+    /// runs its copy of the decision.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the lists' own decision of an encode request, its load limits and their road"
+    )]
+    fn decide_sizing(
+        &self,
+        engine: Loaded<'_, '_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        (load_limits, road): SizedRoad<'_>,
+    ) -> Decision {
+        if let Some(refused) =
+            super::admitted::charged_first(engine, &request.facts, None, None, now)
+        {
+            placed.clear();
+            return refused;
+        }
+        // Under `enforce` the step reads as taken from the start.
+        let mut taken = load_limits.hold().enforce.then_some(Step::Go);
+        let stepped = StepBy(
+            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+                super::hold::once(&mut taken, || {
+                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    super::hold::encode_step(engine, load_limits, facts, road, None, now, left)
+                })
+            },
+        );
+        let sides = self.asked(engine);
+        // No tree is asked for, as at the entry above.
+        let mut decision = undecided();
+        self.decide_over::<false>(
+            engine,
+            sides,
+            None,
+            loads,
+            now,
+            request,
+            items,
+            placed,
+            |_| None,
+            |_| true,
+            |_| true,
+            SessionCountedUnder::default,
+            None,
+            stepped,
+            &mut decision,
+        );
+        debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
+        // A decision that reached no column was declined ahead of it, and
+        // takes the step here. What the step booked ends at this drop.
+        let facts = &request.facts;
+        let whole = load_limits.left(facts.prompt_size(), 0);
+        let behind =
+            || super::hold::encode_step(engine, load_limits, facts, road, None, now, whole);
+        drop(taken.unwrap_or_else(behind));
         decision
     }
 
@@ -461,10 +561,9 @@ impl EncodeLists<'_> {
             held: self.encoders_held,
             ..spent
         };
-        let mut sides = stated;
+        let sides = pair_demands(stated, items);
         if items {
             encode_cx.demands = stated.beside_pair();
-            sides = stated.beside_encoders();
         }
         let [prefill_kept, decode_kept] = kept;
         let kept = [prefill_kept, decode_kept];
@@ -522,9 +621,15 @@ impl EncodeLists<'_> {
     /// The decision is written into `into`, which the caller lends, as a
     /// pair's is into its room ([`PairLists::decide_sides`]): each road
     /// here writes it once, and the thread's buffers answer nothing.
+    ///
+    /// `stepped` is the admission's step of a request that is sized by its
+    /// prefills' column, taken where the pass is handed that column, ahead
+    /// of every stage, as a pair's is ([`PairStep`]). A step that answers
+    /// is the decision, and no encoder is placed. Every other request
+    /// hands [`NoStep`], and its pass holds no instruction of the step.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's inputs, the encode side's and the decision's room"
+        reason = "a pair's inputs, the encode side's, the admission's step and the decision's room"
     )]
     fn decide_over<'p, const TREES: bool>(
         &self,
@@ -541,6 +646,7 @@ impl EncodeLists<'_> {
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         mut room: Option<Room<'_, '_>>,
+        mut stepped: impl PairStep,
         into: &mut Decision,
     ) {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
@@ -698,6 +804,10 @@ impl EncodeLists<'_> {
             // document.
             let held;
             let lending;
+            // The decode side's part of the request's demand, where the
+            // request names its decode by a number on the labels' road:
+            // the number then counts the places its host lent that meet it.
+            let mut counting = None;
             let lent = if engine.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
                 // reads a named signal, or names an admission that is on.
@@ -723,19 +833,6 @@ impl EncodeLists<'_> {
                     let mut stated = None;
                     mask = spec.engine().pair_labels_lent(facts, &mut stated);
                     lending = stated;
-                    // A number beside places takes no labels' road: the
-                    // pass counts a number among the decodes it is lent,
-                    // and would count those the labels leave out. Under a
-                    // binding that lists a label the request misses its
-                    // worker, for the decode's side, as every such request
-                    // did before its number was counted.
-                    if mask != 0 && cx.target_worker.is_some() {
-                        placed.clear();
-                        let (seed, generation) = (facts.seed, pool.generation);
-                        *into = shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation)
-                            .of_side(PairSide::Decode);
-                        return;
-                    }
                 } else {
                     mask = 0;
                     lending = None;
@@ -750,7 +847,7 @@ impl EncodeLists<'_> {
                         Ok(None) => None,
                         Ok(Some(cut)) => {
                             let lists = (prefill_records, decode_records);
-                            let judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
+                            let mut judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
                             // A request with no item reads no encoder: a
                             // side its demand leaves nobody sheds it, as
                             // below. Neither list of the pair is empty on
@@ -762,6 +859,20 @@ impl EncodeLists<'_> {
                                 *into = shed(ShedReason::NoEndpoints, stage, seed, generation)
                                     .of_side(side);
                                 return;
+                            }
+                            // A number goes on counting the decodes its
+                            // host lent, whatever their labels, as a
+                            // labelled pair's does. The decode's side says
+                            // so ([`Constraints::counted`]), and the
+                            // places are stated to the decision's scratch
+                            // below, held to that side's part of the
+                            // request's demand. So a number that reaches a
+                            // decode the labels leave out, or goes past
+                            // the count, misses its worker.
+                            if cx.target_worker.is_some() {
+                                judged.0[1].counted = true;
+                                let sides = pair_demands(cx.demands, carries);
+                                counting = Some(sides.held_by(Role::Decode));
                             }
                             Some(judged)
                         }
@@ -861,6 +972,15 @@ impl EncodeLists<'_> {
                                 prefill_column: &[AffinityFacts],
                                 decode_column: &[AffinityFacts],
                                 answer: &mut Decision| {
+                // The admission's step of a request that is sized by its
+                // prefills' column stands here, ahead of every stage, as a
+                // pair's does ([`PairStep`]). A step that answers is the
+                // decision: a ticket or a refusal, and no encoder.
+                if let Some(answered) = stepped.take(facts, prefill_column, prefill_cx) {
+                    placed.borrow_mut().clear();
+                    *answer = answered;
+                    return;
+                }
                 let pools = PairPools {
                     prefills,
                     decodes,
@@ -884,12 +1004,34 @@ impl EncodeLists<'_> {
                     limit: Some(&limit),
                     ..EncodePool::default()
                 };
+                // The places a number counts on the labels' road: the
+                // decodes its host lent that meet the decode side's part of
+                // the demand, whatever their labels, written where the
+                // decision reads them ([`Scratch::counted_places`]). The
+                // pass holds them to the decodes it admits.
+                if let Some(demands) = counting {
+                    let places = pair.decode_places.unwrap_or_default();
+                    if demands.is_none() {
+                        scratch.count_among(places);
+                    } else {
+                        let list = scratch.counted_places();
+                        let _ = decode_records.meeting(demands, Some(places), list);
+                    }
+                }
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
                 engine.decide_encode_pair_into(
                     facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
                     scratch, placed, answer,
                 );
+                // A request that is sized by its prefills' column states
+                // what its prefill holds, as a pair's pick does: its first
+                // target is that prefill, and its send then counts what its
+                // step booked for. No other request states one here.
+                if stepped.sizes() {
+                    let column = Feed::Column(prefill_column);
+                    overlap::state(answer, column, facts, spec.block_size());
+                }
                 let decision = &*answer;
                 // An entry that lent room for its pair's side shadows: each
                 // is asked here, right behind the pass, under the
@@ -1229,7 +1371,7 @@ impl Loaded<'_, '_> {
             let into = &mut decision;
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, room, into,
+                counted, room, NoStep, into,
             );
             debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
             decision

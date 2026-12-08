@@ -185,12 +185,12 @@ For any other, the frame's one decision is the engine's over its three lists, he
 What that decision answers for its encoders stands, and so does a gap it names over the lists whole, as in the one call (section 8.2).
 Any other shed of it with no endpoint, or for workers over their thresholds, is the pair's shed under `target-worker`.
 
-Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to.
-It counts the number itself, as a pair's frame's does **[built]**.
+**[built]** Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to.
+It counts the number itself, as a pair's frame's does.
 It counts among the lent decodes that its encode pass admits, behind the prefill it picks, as in the one call (section 8.2).
 
-A number that reaches none of them sheds the frame under `target-worker`, for the decode's side, and any other answer of that decision stands as it is.
-Under a binding that lists labels such a frame is shed that way whatever its number, as in the one call: counting it there is **[planned]** (section 8.2).
+A number that reaches none of those decodes sheds the frame under `target-worker`, for the decode's side, and any other answer of that decision stands as it is.
+Under a binding that lists labels the number still counts those decodes, whatever their labels, and is placed only on one that carries them (section 8.2).
 
 An encode request's frame that states no number pays one test of it.
 A controller older than this read decides the frame as one that names no worker.
@@ -354,6 +354,8 @@ No window holds a write back, and no call publishes, wakes or waits.
 The code that keeps the objects writes one with every object it builds.
 `Objects::row_of` gives a worker's whole record back from the object and its remainder, with no read of the store's table.
 A decision reads the remainder's facts, among them the record's id, whether the worker takes images, its wire modes and from where it is reached.
+It reads a decode's word on images on one runtime alone, the one whose encoders push their output.
+A decode of any other named runtime is lent as one that takes images, as a gateway states of its own worker.
 A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too.
 A record that states no descriptor is read by what its worker object offers a partner: the pairing facts the object derives of the record's labels and engine kind, as a gateway reads them of its own worker.
 A host that keeps worker objects reads the prepared-input contract of the worker object alone.

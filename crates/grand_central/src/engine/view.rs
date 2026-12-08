@@ -1782,9 +1782,10 @@ pub struct Constraints<'a> {
     /// `target-worker` too.
     ///
     /// An encode request's decision counts the number so too, among the
-    /// decodes its encode pass admits. Its door takes no labels' road with
-    /// a number: under a binding that lists labels such a request is shed
-    /// under `target-worker`, for the decode's side.
+    /// decodes its encode pass admits. Under a binding that lists labels
+    /// its door holds the side to the decodes that carry them as well, and
+    /// the number goes on counting the lent decodes that the pass admits,
+    /// whatever their labels.
     ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
@@ -1820,12 +1821,13 @@ pub struct Constraints<'a> {
     /// vetoes refuse read the side's own places. `false`: the number
     /// counts those.
     ///
-    /// Private to the crate. Its one writer is the door of a pair whose
-    /// binding lists labels: the labels cut the side's places, and the
-    /// number goes on counting the places the pair's host lent that meet
-    /// the request's demand, as it counts them under any binding. The
-    /// door writes the places to the scratch it hands the decision, and
-    /// says so here.
+    /// Private to the crate. Its writers are the doors of a pair and of
+    /// an encode request whose binding lists labels: the labels cut the
+    /// side's places, and the number goes on counting the places the
+    /// pair's host lent that meet the request's demand, as it counts them
+    /// under any binding. The door writes the places to the scratch it
+    /// hands the decision, and says so here. An encode request's pass
+    /// then holds them to the decodes it admits.
     ///
     /// The places stand in the scratch and not here. As a list of this
     /// record they made it two words longer, and every pair's decision

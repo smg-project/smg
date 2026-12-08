@@ -173,7 +173,7 @@ A load limit and a scheduler come together: a spec that writes one without the o
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
 
 One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` bindings alone name its admission.
+A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
 ### `admissions.<name>.scheduler`
@@ -194,7 +194,7 @@ Every other load limit refuses it.
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
-| `order` | string | `fifo`, `first-fit` or `best-fit`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, or the tightest fit. |
+| `order` | string | `fifo`, `first-fit`, `best-fit` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, or the next tenant's earliest that fits. |
 
 A request whose band no queue takes is never held.
 A queue that states no `priority` takes every band, so it is its scheduler's one queue.
@@ -216,7 +216,13 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
 The words stay known for one release.
+A ninth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
+
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
+The old `enabled` was `false` by default: an admission that wrote `false`, or left the word out, is on now where a binding names it.
+A spec that left the word out meets no refusal for it.
+To keep such an admission off, take its name out of each binding.
+Two other fields named `enabled` stand as they were: the form `admission: { enabled: false }` on a binding, and a binding's `overload.enabled`.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|

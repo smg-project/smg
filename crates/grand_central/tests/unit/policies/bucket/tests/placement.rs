@@ -324,6 +324,59 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
 }
 
 #[test]
+fn the_balance_rule_leads_by_the_row_that_took_the_least_booked_worker() {
+    // The second of three workers is the least booked: 40 apart, 100 over
+    // 90. In another order of the view it stands in the last row, off its
+    // member's place, and that row leads.
+    let (scorer, pool) = booked(32, 1.5, &[100, 60, 80]);
+    let turned: Vec<Candidate> = [2, 0, 1]
+        .iter()
+        .enumerate()
+        .map(|(position, &row)| Candidate {
+            position: position as u32,
+            ..pool[row]
+        })
+        .collect();
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(2));
+
+    // Two rows of one worker behind the row of the least booked one: the
+    // lead is told by the place of the row that took its member, and no
+    // row of the other worker leads.
+    let pool = self::pool(2);
+    let listed = [
+        pool[0],
+        Candidate {
+            position: 1,
+            dp_rank: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            ..pool[1]
+        },
+    ];
+    let scorer = self::scorer(32, 1.5, 5);
+    led(&scorer, &listed, 0, SECOND);
+    book(&scorer, &listed, 0, 100, SECOND);
+    let turned = [
+        Candidate {
+            position: 0,
+            ..pool[1]
+        },
+        Candidate {
+            position: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            dp_rank: 1,
+            ..pool[0]
+        },
+    ];
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(0));
+}
+
+#[test]
 fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     let engine = PolicySpec::preset("bucket")
         .expect("the preset's form")

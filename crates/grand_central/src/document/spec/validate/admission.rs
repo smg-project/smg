@@ -78,6 +78,10 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 /// limit by tenant would count nobody there.
 const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
 
+/// What this build lacks under a host that states no request's tenant: an
+/// order by tenant would find every ticket in the one line there.
+const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
+
 /// What an admission with a load limit is held to: it states a scheduler.
 const NO_SCHEDULER: &str =
     "a scheduler with one queue or more: an admission with a load limit states one";
@@ -114,7 +118,7 @@ const OLD_WORDS: [(&str, &str); 7] = [
     ),
     (
         "queue_size",
-        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; the cap over all queues is `scheduler.size`",
+        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; an admission of the old layout that wrote no `priority` held the bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all queues is `scheduler.size`",
     ),
     (
         "queue_timeout_ms",
@@ -129,6 +133,12 @@ const OLD_WORDS: [(&str, &str); 7] = [
         "left out: the list is written `scheduler.queues`, and an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`",
     ),
 ];
+
+/// What an admission that wrote `enabled: false` is told where a binding
+/// names it. The old layout held such an admission off. A binding's name
+/// now turns an admission on, so the sentence says what keeps it off.
+const OFF_UNDER_A_NAME: &str =
+    "left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off";
 
 /// What a load limit that still writes the old word of its capacity is
 /// told, and a rule of `has-room` that does.
@@ -168,17 +178,19 @@ const OTHER_TALLY: &str =
 enum Sizing {
     /// None: the host's engine sizes no request by its estimate.
     Nowhere,
-    /// A load limit of the `single` side alone: a binding of another plan
-    /// than `pd-pair` names the admission, or none names it, or the host's
-    /// requests are made of frames. No build sizes a request with an item
-    /// to encode by its estimate, a load limit of a pair's side is no side
-    /// of the plan `single`, and a host of frames sizes no pair: it judges
-    /// a pair ahead of its decision, at its whole prompt.
+    /// A load limit of the `single` side alone: a binding of the plan
+    /// `single` names the admission, or none names it, or the host's
+    /// requests are made of frames. A load limit of a pair's side is no
+    /// side of the plan `single`, and a host of frames sizes no pair and no
+    /// request with an item to encode: it judges each ahead of its
+    /// decision, at its whole prompt.
     Single,
     /// A load limit of the `single` side, and of a pair's two sides: the
     /// prefills by the estimate, the decodes at the whole prompt. Bindings
-    /// of the plan `pd-pair` alone name the admission, and the host's
-    /// requests are not made of frames.
+    /// of the plans `pd-pair` and `epd` alone name the admission, and the
+    /// host's requests are not made of frames. A request with an item to
+    /// encode is sized as its pair is, and no count takes an encoder's
+    /// send: a load limit of the encoders' pool takes no such name.
     Sides,
 }
 
@@ -247,10 +259,10 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        // A host of frames sizes no pair: it judges a pair ahead of its
-        // decision, at its whole prompt.
-        let pairs = !host.asks_by_frames && named_by_pairs_alone(spec, name);
-        let sizing = match (host.sizes_by_estimate, pairs) {
+        // A host of frames sizes no pair and no request with an item to
+        // encode: it judges each ahead of its decision, at its whole prompt.
+        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,
             (true, true) => Sizing::Sides,
@@ -275,6 +287,14 @@ pub(super) fn check_admissions(
         if let Some(index) = admission.rate_limits.iter().position(unstated) {
             let path = format!("{}.rate_limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
+        }
+        // The same rule for a queue's order by tenant: the first queue of
+        // the list that says it.
+        let fair = |queue: &AdmissionQueue| queue.order == Some(QueueOrder::TenantFair);
+        let mut queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+        if let Some(index) = queues.position(fair).filter(|_| !host.states_tenants) {
+            let path = format!("{}.scheduler.queues[{index}].order", at.0);
+            deferred.note(path, TENANT_FAIR_WITH_NO_TENANT);
         }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
@@ -301,10 +321,11 @@ pub(super) fn check_admissions(
     Ok(())
 }
 
-/// Whether bindings of the plan `pd-pair` alone name the admission `name`,
-/// and one does: its load limits then read a pair's two sides, and no
-/// side of another plan.
-fn named_by_pairs_alone(spec: &PolicySpec, name: &str) -> bool {
+/// Whether bindings of the plans `pd-pair` and `epd` alone name the
+/// admission `name`, and one does: its load limits then read a pair's two
+/// sides, an encode request's pair among them, and no side of the plan
+/// `single`.
+fn named_by_sided_plans_alone(spec: &PolicySpec, name: &str) -> bool {
     let mut plans = spec.bindings.iter().filter_map(|binding| {
         let names = matches!(
             &binding.admission,
@@ -312,7 +333,8 @@ fn named_by_pairs_alone(spec: &PolicySpec, name: &str) -> bool {
         );
         names.then(|| binding.plan.unwrap_or_default())
     });
-    plans.next() == Some(PlanName::PdPair) && plans.all(|plan| plan == PlanName::PdPair)
+    let sided = |plan| matches!(plan, PlanName::PdPair | PlanName::Epd);
+    plans.next().is_some_and(sided) && plans.all(sided)
 }
 
 /// One admission's fields. A word that left the layout is refused first
@@ -329,7 +351,7 @@ fn check_admission(
     sizing: Sizing,
     named: bool,
 ) -> Result<(), SpecError> {
-    check_old_words(admission, at)?;
+    check_old_words(admission, at, named)?;
     let load_limits = admission.load_limits.len();
     if load_limits > MAX_ADMISSION_LOAD_LIMITS {
         let written = format!("{load_limits} load limits");
@@ -361,8 +383,11 @@ fn check_admission(
 /// that names the word's new place. It is refused wherever it is written,
 /// at its old default too. The check stands ahead of every check of the
 /// new layout: a document in the old layout is told where its word went,
-/// never that a word of the new layout is unset.
-fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
+/// never that a word of the new layout is unset. An admission that wrote
+/// `enabled: false` and that a binding names (`named`) was off, and is on
+/// once the word is out: it is told what keeps it off
+/// ([`OFF_UNDER_A_NAME`]).
+fn check_old_words(admission: &Admission, at: &At, named: bool) -> Result<(), SpecError> {
     let written = [
         &admission.enabled,
         &admission.mode,
@@ -374,6 +399,8 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
     ];
     for ((word, reason), written) in OLD_WORDS.into_iter().zip(written) {
         if let Some(Written(written)) = written {
+            let off = named && word == "enabled" && written == "false";
+            let reason = if off { OFF_UNDER_A_NAME } else { reason };
             return Err(at.bad(word, written, reason));
         }
     }
@@ -613,9 +640,10 @@ const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &
             "smallest-first",
             "a built order: no build has `smallest-first` yet, write `fifo` or `first-fit`",
         )),
+        QueueOrder::TenantFair if ages => None,
         QueueOrder::TenantFair => Some((
             "tenant-fair",
-            "a built order: no build has `tenant-fair` yet, write `fifo` or `first-fit`",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
         )),
     }
 }
@@ -675,10 +703,11 @@ fn check_load_limit(
         // takes, so the names' one resolver does not know it. A load limit of
         // the `single` side takes it where the host's engine sizes a request
         // by its estimate, and so does one of a pair's side where bindings of
-        // the plan `pd-pair` alone name its admission and the host's requests
-        // are not made of frames ([`Sizing`]). Any other load limit is refused
-        // the name at the path and by the fault of a name the resolver does
-        // not know, with a reason that says which load limit takes it.
+        // the plans `pd-pair` and `epd` alone name its admission and the
+        // host's requests are not made of frames ([`Sizing`]). Any other load
+        // limit is refused the name at the path and by the fault of a name
+        // the resolver does not know, with a reason that says which load
+        // limit takes it.
         let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
             Some(named_term(signals, at, "used", name)?)
         } else if own {

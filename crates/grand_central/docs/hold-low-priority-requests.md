@@ -68,9 +68,17 @@ bindings:
 | a queue's `size` | 500 | The most requests the queue holds at once, from 1 to 65535. |
 | a queue's `timeout_ms` | 60000 | The longest a request waits in the queue, from 1 to 3599999 milliseconds. |
 
+A scheduler must state `retry_after_s` and `queues`, and each queue its `size` and `timeout_ms`: every other word has a default.
+A queue whose `order` is not `fifo` must state `starvation_threshold_ms` too.
 The binding switches the admission on by naming it.
 An admission that no binding names is off: it checks and counts nothing.
 This spec writes only the words that it needs: [Load limits](#load-limits) lists a load limit's other words, and [Admissions](policy-spec.md#admissions) shows the block with every word.
+
+A spec from an earlier release may write words that left this block: it is refused at the first of them, one word at a time.
+[The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
+An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: { max: -1 }`, as the queue above does.
+An admission was on then only where it wrote `enabled: true`, and is on now wherever a binding names it.
+To keep one off, take its name out of each binding: a spec that left `enabled` out meets no refusal for it.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
@@ -153,7 +161,7 @@ It reads the sends already made, so two requests decided at the same moment can 
 
 ## Where it runs
 
-A scheduler has two modes.
+An admission's `scheduler` has two modes.
 Under `count-only`, the default, it checks each request and counts what it would hold, and holds nothing.
 Under `enforce` it holds.
 
@@ -171,8 +179,9 @@ A hold stands under each plan.
 A binding's *plan* says which roles of worker one decision covers: [Prefill-decode and encode](prefill-decode-and-encode.md) explains the three plans.
 The `epd` plan covers a prefill-decode pair and *encode* workers, which serve a request's images and other media.
 
-A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: that scheduler already makes requests wait by class.
+A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: the priority scheduler already makes requests wait by class.
 It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
+The priority scheduler is the gateway's own, set by its flags; this page's plain *scheduler* is always an admission's `scheduler` block.
 
 ## Which requests it holds
 
@@ -201,7 +210,49 @@ A request whose band no queue takes is never held.
 
 A scheduler lists one to four queues, and each states its `size` and its `timeout_ms`: its cap and its longest wait.
 No band stands in two queues, and the queues' ranges leave no band between them.
+Every whole number is a band, so a scheduler that holds band 100 and band -100 holds each band between them too, in one of its queues.
 A request of a queue at its `size` is refused as at a full hold, while the other queues' requests are still held.
+
+To give `interactive`, band 100, and `bulk`, band -100, a queue each, a third queue takes the bands between them:
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    load_limits:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { min: 100, max: 100 }
+          size: 100
+          timeout_ms: 10000
+        - priority: { min: -99, max: 99 }
+          size: 300
+          timeout_ms: 60000
+        - priority: { max: -100 }
+          size: 100
+          timeout_ms: 600000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+The middle queue holds band 0, so an unmarked request waits in it too.
+A request is of band 100 only where its tenant may state `interactive`.
+A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
+
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
@@ -209,9 +260,11 @@ A queue can also state `starvation_threshold_ms`: the age at which its first wai
 Where room opens, a starved request that fits goes ahead of every higher band, and ahead of a request that arrives.
 A queue that states no threshold does not age.
 
-A queue's `order` says which waiting request of a band goes next: `fifo`, the default, or `first-fit` or `best-fit`, each of which needs the queue's `starvation_threshold_ms`.
+A queue's `order` says which waiting request of a band goes next: `fifo`, the default, or `first-fit`, `best-fit` or `tenant-fair`, each of which needs the queue's `starvation_threshold_ms`.
 Under `first-fit`, where the first held request does not fit, the earliest of its band's first 32 that fits goes, then the next, while room lasts.
 Under `best-fit`, whenever room opens, the one of its band's first 32 that fits and fills the tightest load limit best goes, then the next.
+
+Under `tenant-fair` the band's tenants take turns: the next tenant whose earliest request fits goes, and requests of no tenant take turns as one.
 
 Under every order, no request passes one that has waited the queue's threshold, and no request of a lower band passes this way.
 A request that arrives takes its place behind the waiting requests of its band, and the order may then choose it.
@@ -259,7 +312,7 @@ The scheduler's `size`, 500, bounds both queues together.
 A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
 A request of such a lower queue waits at its own part of a load limit, while the queue's bands and those above them are still placed.
 A starved request is the exception: it is tried against the load limit's whole ceiling.
-A queue reserves only where another queue's band lies under it: the second queue above runs to the lowest band, so it may not.
+A queue reserves only where another queue's band lies under it: the example's second queue, `{ max: -1 }`, runs to the lowest band, so it may not.
 
 ## Load limits
 
@@ -299,7 +352,7 @@ One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 
 A load limit of the `single` pool takes it, in a gateway's own process or at a controller.
-So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plan `pd-pair` alone name its admission.
+So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 On the `decode` pool it counts whole tokens: a decode worker prefills nothing.
 No test of the gateway runs it under a controller or on a pair's pools yet: [What works where](what-works-where.md) lists where each feature runs.
 
@@ -530,7 +583,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 ## Not built yet
 
 - A `sent.` value in a load limit of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses one is refused.
-- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool, unless bindings of the plan `pd-pair` alone name its admission: a spec that uses it there is refused.
+- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
   A controller refuses it on those two pools, whatever names the admission.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 

@@ -259,6 +259,45 @@ fn a_request_that_the_count_of_requests_refuses_is_never_named() {
     drop(placed);
 }
 
+/// A limit under `count-only` that states an input kind refuses nothing.
+/// A request that it has no room for is placed, and its host reads the
+/// amount in the cell it lends ([`PlaceRequest::would_refuse_kept`]): the
+/// charge inside the decision tells it, as the step ahead of one does.
+#[test]
+fn a_counted_limit_of_a_kind_tells_the_host_the_amount_it_lacks() {
+    // 6,000 uncached tokens a minute, counted alone: one whole body, and
+    // no second.
+    let limits = json!([{
+        "by": "admission",
+        "uncached_tokens_per_minute": 6_000,
+        "cached_tokens_per_minute": 12_000,
+        "mode": "count-only"
+    }]);
+    let engine = lent(&limiting(stock("cache_aware"), limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (seen, other) = (prompt(0), prompt(1_000_000));
+    let (first, second) = (Entry::of(&seen), Entry::of(&other));
+    let kept: [Cell<Option<LimitAmount>>; 2] = Default::default();
+    let whole = PlaceRequest {
+        would_refuse_kept: Some(&kept[0]),
+        ..stating(0, None, &members, &first)
+    };
+    let placed = engine.place(&whole).expect("room for one whole body");
+    assert_eq!(kept[0].get(), None, "the limit had room");
+    // Another prompt has no holder: its whole body is charged as uncached.
+    let over = PlaceRequest {
+        would_refuse_kept: Some(&kept[1]),
+        ..stating(0, None, &members, &second)
+    };
+    let counted = engine
+        .place(&over)
+        .expect("a counted limit refuses nothing");
+    assert!(second.asked() > 0, "charged inside its decision");
+    assert_eq!(kept[1].get(), Some(LimitAmount::UncachedTokens));
+    drop((placed, counted));
+}
+
 /// A request that passes the look may still be refused inside its
 /// decision: the look asks no kind for a part of the body, and the charge
 /// is the real test. The request is named. Nobody holds its prompt, the

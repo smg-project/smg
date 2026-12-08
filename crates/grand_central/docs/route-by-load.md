@@ -179,7 +179,8 @@ Of the built-in stages, those are `least-load`, `least-cost` with a `sent.` term
 ## Keep workers from overfilling
 
 The `has-room` filter with a rule keeps only workers whose load is under a capacity you set.
-This spec adds one to the `least_load` preset's profile:
+This spec adds one to the filters of the `least_load` preset, in a profile named `default`.
+It writes no binding: one profile with no bindings takes every request that one worker answers alone, as [Bindings](write-a-spec.md#bindings) says.
 
 ```yaml
 apiVersion: smg.policy/v1

@@ -116,15 +116,18 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 ## What is not built yet
 
+Each item opens with what is not built.
+The rows under it say where that is refused, and often what runs beside it.
+
 - A media demand for one side of a pair.
   A request's image demand holds both sides: a host cannot state it for the prefill alone.
   No stage reads a demand: the door keeps the workers that meet it ahead of every stage.
   The service page has [the rule](docs/service.md#holding-a-decision).
 
-- A worker's number counted among the workers a binding's labels leave (`match.labels`).
+- A worker's number counted among only the workers that a binding's labels keep (`match.labels`).
   The engine takes the field under every plan, from a host whose stage catalog says that it holds labels: `StageRegistry::holding_labels`.
   The stock controller and the SMG gateway say so.
-  A request that names its worker by a number counts the workers the labels leave out too, and a number that reaches one of them is shed.
+  Today a request that names its worker by a number counts the workers that the labels leave out too, and a number that reaches one of them is shed.
   An empty list sets nothing.
 
 - A binding's labels at an SMG gateway's draw of a router family, in these cases.
@@ -145,7 +148,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
   It refuses two such bindings that name two keys, or whose profiles read a hash ring by two rules or one alone: a frame's key and its ring places are read where no estimate is taken.
-  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request: a longer prompt finds no binding where its frame is made, and that frame states neither.
+  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request.
+  Where a frame is made no estimate is taken: a prompt longer than `max` finds no binding there, so its frame states neither a key nor a ring's place.
   A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
   A frame's blocks are of the size its gateway cut them at: cut at another size than the workers', none matches the service's index, and the request counts whole.
   A frame that names its worker is matched by its whole prompt in the standalone service, and so is a frame over no list.
@@ -223,15 +227,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The validator refuses a source on a binding that the estimate can give a request whose whole prompt finds a binding that does not name the same one, or no binding.
   It names the source's path, in words that name the estimate.
 
-- A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
-  No case checks those two there yet: one case places that router's pair by a tenant and by a header.
-  Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
-  The stock controller takes either plan beside any request field but `match.uncached_tokens`.
-  A host where the engine runs in its own process takes that field too, on a binding of either plan.
-  It keeps each of a pair's two records under the binding its own frame's facts resolve to.
-  `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
-  The stock controller states both.
-
 - A side of a `pd-pair` or an `epd` binding of such a document whose profile reads who holds a prompt, the encode side among them.
   A side whose profile reads a hash ring is refused there too where its binding names a canary, the canary's sides among them.
   Each refusal names its path.
@@ -277,7 +272,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
   A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service.
   The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
-  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` bindings alone name its admission.
+  A load limit of the `prefill` or `decode` side reads it in a host's own process alone, where `pd-pair` and `epd` bindings alone name its admission.
   Every other load limit refuses the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
@@ -292,9 +287,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
-- A queue's order other than `fifo`, `first-fit` and `best-fit`: `order` in a queue of an admission's `scheduler`.
-  The spec lists `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
-  Every host that holds requests runs `first-fit` and `best-fit`, each in a queue that states a `starvation_threshold_ms`.
+- A queue's order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: `order` in a queue of an admission's `scheduler`.
+  The spec lists `smallest-first`, and the validator refuses it by its name in every host.
+  Every host that holds requests runs `first-fit`, `best-fit` and `tenant-fair`, each in a queue that states a `starvation_threshold_ms`.
+  A host that states no request's tenant refuses `tenant-fair` as not in this build.
   The policy spec has [the built orders](docs/policy-spec.md#admissions).
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
@@ -365,6 +361,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
+
+- A rate limit's counts kept across a change of leader.
+  A new leader does not have the old leader's counts.
+
+- A spec store with more than one controller.
+  A standby gets its documents from a file only.
+
+- A leader's worker list copied by a standby under TLS.
+  A standby copies it only where the controllers start without `--tls-cert`.
 
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.

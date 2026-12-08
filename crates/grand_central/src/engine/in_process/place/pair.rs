@@ -52,13 +52,14 @@
 //! pair across them, and this walk tests no pair again.
 
 use std::{
+    cell::Cell,
     sync::{Arc, OnceLock},
     time::Instant,
 };
 
 use super::{
-    decide, hold_to_rule, raise, ready, sendable, taken_ahead, walk_naming_side, Call, Made,
-    PlaceRequest, Sent, Sides, Unplaced,
+    decide, hold_to_rule, key_verdicts, raise, ready, sendable, states_key_read, taken_ahead,
+    walk_naming_side, Call, Made, PlaceRequest, Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
@@ -70,13 +71,13 @@ use crate::{
             made::ready_by,
             pair::{shed_over, Turnless},
             request::{RuleCell, Taken},
-            Loaded,
+            InProcess, Loaded,
         },
         prefills_full,
         view::{Role, WorkerId},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
-    tracking::{Encoders, Placement},
+    tracking::{placement::KeyReads, DecisionGuard, Encoders, KeyRead, Placement},
 };
 
 /// The label of the profile that picked a pair's decode side under the
@@ -93,6 +94,9 @@ use crate::{
 /// it. An encode request's pair is labelled so too, under the `epd`
 /// plan. The empty label where no binding matches.
 ///
+/// `from` and `placement` go to that lookup alone, which states the
+/// side's word on the request's routing key too ([`decode_key_read_by`]).
+///
 /// Drawn into its caller, with [`decode_label_under`]: the lookup by the
 /// request stands out of line, so a pair's call holds the one lookup of
 /// its model and nothing else of the label.
@@ -101,10 +105,13 @@ fn decode_label<'r, 'a>(
     engine: Loaded<'a, '_>,
     request: &'r PlaceRequest<'a>,
     call: &'r Call,
+    from: &Cell<KeyRead>,
+    placement: &mut Placement<'_>,
 ) -> &'static str {
     let own = engine.document.spec.engine();
     let position = own.decode_profile_of(request.model);
-    let position = position.or_else(|| decode_asked(engine, request, call));
+    let position =
+        position.or_else(|| decode_asked(engine, request, call, from, placement.lease_mut()));
     position.map_or("", |position| engine.label_at(position))
 }
 
@@ -113,7 +120,9 @@ fn decode_label<'r, 'a>(
 /// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)):
 /// the decode profile of the binding `request` takes, found by the facts
 /// a binding's match reads ([`Made::matched`]). No request is made for
-/// it.
+/// it. The side's word on the request's routing key is stated here too,
+/// under that profile ([`decode_key_read_by`]): the walk left it to the
+/// request.
 ///
 /// The facts are stated as `call`'s own ([`Made::asked`]): under a
 /// document a binding of which matches by a request's estimated uncached
@@ -130,10 +139,46 @@ fn decode_asked<'r, 'a>(
     engine: Loaded<'a, '_>,
     request: &'r PlaceRequest<'a>,
     call: &'r Call,
+    from: &Cell<KeyRead>,
+    held: Option<&mut DecisionGuard<&'static InProcess>>,
 ) -> Option<u16> {
     let spec = &engine.document.spec;
     let asked = Made::asked(engine, request, call);
-    spec.engine().decode_profile_by(&asked.matched(spec))
+    let ran = spec.engine().decode_profile_by(&asked.matched(spec));
+    decode_key_read_by(engine, ran, from, held);
+    ran
+}
+
+/// States the word of a pair's decode side on its request's routing key
+/// ([`Placement::key_read`]) into the guard `held`, where the request
+/// alone says which profile ran the side: the one at `ran`. The walk
+/// stated none for such a side: its lookup of the model answered no
+/// profile ([`super::decode_key_read_into`]). The side states the kind of
+/// the key's source, off the maker's own cell `from`, where its decision
+/// carries a verdict of the key ([`key_verdicts`]) and the profile's
+/// picker picks by itself
+/// ([`Engine::placed_by_rule`](crate::engine::Engine::placed_by_rule)).
+/// The first side's word stands as the walk stated it. A placement that
+/// holds no lease states none.
+///
+/// The two lookups by a request call it, so the word follows the side's
+/// label: no call that a model's lookup answers comes here.
+fn decode_key_read_by(
+    engine: Loaded<'_, '_>,
+    ran: Option<u16>,
+    from: &Cell<KeyRead>,
+    held: Option<&mut DecisionGuard<&'static InProcess>>,
+) {
+    let (from, Some(held)) = (from.get(), held) else {
+        return;
+    };
+    let read = key_verdicts(held.decision()).is_some_and(|(_, decode)| decode);
+    let own = engine.document.spec.engine();
+    let overrides = ran.is_some_and(|at| !own.placed_by_rule(at));
+    if from != KeyRead::NONE && read && overrides {
+        let [first, _] = held.key_read().sides();
+        held.set_key_read(KeyReads::of([first, from]));
+    }
 }
 
 /// [`decode_label`] of a pair that says whether the binding's canary decided
@@ -147,6 +192,13 @@ fn decode_asked<'r, 'a>(
 /// request, and under no other. An encode request's pair is labelled by it
 /// too.
 ///
+/// The call says it behind its walk, of the placement the walk wrote.
+/// `from`, the maker's own cell, and `placement` go to the lookups by the
+/// request alone, which state the side's word on the request's routing
+/// key too ([`decode_key_read_by`]): the walk stated that word where the
+/// model's lookup answers, the one this label reads first
+/// ([`super::decode_key_read_into`]).
+///
 /// The lookup of the model is drawn into the caller, and what it leaves
 /// stands out of line: a canary's pair whose model's first binding answers
 /// holds that one lookup and nothing else of the label.
@@ -156,13 +208,15 @@ pub(super) fn decode_label_under<'r, 'a>(
     request: &'r PlaceRequest<'a>,
     call: &'r Call,
     canary: bool,
+    from: &Cell<KeyRead>,
+    placement: &mut Placement<'_>,
 ) -> &'static str {
     let spec = engine.document.spec.engine();
     let named = canary.then(|| spec.canary_decode(request.model)).flatten();
     match named {
         Some(at) => engine.label_at(at),
-        None if canary => canary_label(engine, request, call),
-        None => decode_label(engine, request, call),
+        None if canary => canary_label(engine, request, call, from, placement.lease_mut()),
+        None => decode_label(engine, request, call, from, placement),
     }
 }
 
@@ -173,7 +227,10 @@ pub(super) fn decode_label_under<'r, 'a>(
 /// the canary's decode profile of the binding `request` takes, found as
 /// [`decode_asked`] finds that binding, by the facts of `call`'s own. No
 /// request is made for it. Where no pair binding takes the request, the
-/// label is [`decode_label`]'s.
+/// label is [`decode_label`]'s: the model's own decode profile, and behind
+/// it the one of the binding the request takes. The side's word on the
+/// request's routing key is stated here too, under the profile the label
+/// names ([`decode_key_read_by`]).
 ///
 /// Cold and out of line, as [`decode_asked`] is: a pair whose model's
 /// first binding answers never comes here.
@@ -183,14 +240,18 @@ fn canary_label<'r, 'a>(
     engine: Loaded<'a, '_>,
     request: &'r PlaceRequest<'a>,
     call: &'r Call,
+    from: &Cell<KeyRead>,
+    held: Option<&mut DecisionGuard<&'static InProcess>>,
 ) -> &'static str {
     let spec = &engine.document.spec;
+    let own = spec.engine();
     let asked = Made::asked(engine, request, call);
-    let at = spec.engine().canary_decode_by(&asked.matched(spec));
-    at.map_or_else(
-        || decode_label(engine, request, call),
-        |at| engine.label_at(at),
-    )
+    let facts = asked.matched(spec);
+    let ran = own.canary_decode_by(&facts);
+    let ran = ran.or_else(|| own.decode_profile_of(request.model));
+    let ran = ran.or_else(|| own.decode_profile_by(&facts));
+    decode_key_read_by(engine, ran, from, held);
+    ran.map_or("", |at| engine.label_at(at))
 }
 
 /// Whether the binding's canary decided the pairs of the decision `first`:
@@ -246,7 +307,10 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// request names ([`target::pair`](super::target::pair)).
 ///
 /// The placement names the request's routing value, and the profile of its
-/// decode side by its label ([`decode_label_under`]).
+/// decode side by its label ([`decode_label_under`]). It states that
+/// value's source for each side whose sessions rule read it
+/// ([`states_key_read`]), and the decode side's by its request where the
+/// request alone says which profile ran the side ([`decode_key_read_by`]).
 ///
 /// The request is made with no block of its prompt hashed where each of the
 /// two lists says that its side may be decided inside a token tree
@@ -338,6 +402,12 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     // any other the decision is asked where the call left it.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
     let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
+    // The word on the request's key is stated where the walk makes the
+    // placement's guard, off the maker's own cell ([`states_key_read`]).
+    // The cell is borrowed here, ahead of the call's own records: the
+    // maker borrows the call.
+    let from = &made.key_from;
+    let states = |guard: &mut _| states_key_read(engine, request, guard, from);
     // A pair's decision is whole: no one pick decides a place of two lists.
     // It is read where the decision wrote it: bound by value, the outcome
     // was copied out of its room once more.
@@ -354,10 +424,15 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
-    let placement = walk_naming_side(engine, decided, *later, now, missed, unsent, no_send, held)?;
+    let placement = walk_naming_side(
+        engine, decided, *later, now, missed, unsent, no_send, states, held,
+    )?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request, call, canary));
+        // The lookups by the request state the decode side's word on the
+        // key too, off the same cell ([`decode_key_read_by`]).
+        let label = decode_label_under(engine, request, call, canary, from, &mut placement);
+        placement.decode_profile = Some(label);
         // Under a spec a binding of which matches by a request's estimated
         // uncached tokens, the call's one count goes with the pair's lease:
         // its decode decided again states that count and takes none. A
@@ -498,9 +573,12 @@ pub(super) fn place<'a>(
 /// fills the cell asks the rule as the hold does, and that time is its
 /// own too: the count of its budget starts ahead of the rule's first call
 /// there ([`kept_ahead`]). A pair's own request that states a hard demand
-/// is held by the hold itself, which cuts the cell's word of each list by
-/// the workers that meet the demand ([`Ahead::of`]). A request that lends
-/// none has the other instance, which holds no line of the cell's.
+/// reads the cell so too where both lists' records stand and every worker
+/// of both meets the demand ([`both_meet`]): the demand cuts no word of
+/// it. Another such request is held by the hold itself, which cuts the
+/// cell's word of each list by the workers that meet the demand
+/// ([`Ahead::apart`]). A request that lends none has the other instance,
+/// which holds no line of the cell's.
 #[inline(never)]
 fn held_first<'a, const LENT: bool>(
     engine: Loaded<'static, '_>,
@@ -752,6 +830,15 @@ pub(super) fn nobody_named(
 /// states no demand runs no walk here, and such a list is its
 /// decision's to refuse.
 ///
+/// Where every worker of both lists meets the demand, by the lists' own
+/// entries ([`both_meet`]), the demand leaves nobody out, and the request
+/// is held as one that states none: by the same lines, and by its cell
+/// where it lends one ([`kept_held`]). No list is walked for it. The
+/// entries are read where the lists' records stand: nothing is made for
+/// the test, and no fault can come of it. Lists whose records are not
+/// made yet are walked as before, and so are lists an entry of which
+/// fails the demand.
+///
 /// A list the demand left nobody is read here as one none of whose
 /// workers the rule refuses. Such a call is held where the rule takes a
 /// worker of the other list, or where the demand left both lists nobody,
@@ -834,23 +921,19 @@ impl Ahead {
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
-        let spec = engine.document.spec.engine();
-        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
-            return Ok(Self::default());
-        }
-        if demanding_alone(request) {
-            return Self::among(engine, request, lists, request.demands, call);
-        }
-        call.begin(request);
-        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
-        let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
-        Ok(Self::kept(lists, prefills, decodes))
+        Self::either::<false>(engine, request, lists, call)
     }
 
     /// [`Self::of`], out of line, for the instance of a request that lends
     /// a cell: its hold reads the cell first ([`kept_held`]) and asks here
     /// only where no cell is read. The hold's lines then stand outside the
     /// lines a cell's reader runs.
+    ///
+    /// Over lists whole, that reader has asked the lists' entries of a
+    /// request that states a hard demand, and sent it here: an entry does
+    /// not meet the demand, or a list's records do not stand yet. They are
+    /// not asked again: the request is held among the workers that meet
+    /// its demand ([`Self::among`]).
     ///
     /// # Errors
     ///
@@ -862,7 +945,38 @@ impl Ahead {
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
-        Self::of(engine, request, lists, call)
+        Self::either::<true>(engine, request, lists, call)
+    }
+
+    /// The lines of [`Self::of`], and of [`Self::apart`] under `READ`: the
+    /// hold behind a cell's reader. A pair's own request that states a
+    /// hard demand is held as one that states none where both lists'
+    /// records stand and every worker of both meets the demand
+    /// ([`both_meet`]), and among the workers that meet it else
+    /// ([`Self::among`]). Under `READ` a request over lists whole was
+    /// asked that by the reader, and is not asked it again. Laid into each
+    /// of the two.
+    #[inline(always)]
+    fn either<const READ: bool>(
+        engine: Loaded<'static, '_>,
+        request: &PlaceRequest<'_>,
+        lists: &PairLists<'_>,
+        call: &mut Call,
+    ) -> Result<Self, Unplaced> {
+        let spec = engine.document.spec.engine();
+        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+            return Ok(Self::default());
+        }
+        if demanding_alone(request) {
+            let sent_on = READ && lists.prefill_places.is_none() && lists.decode_places.is_none();
+            if sent_on || !both_meet(engine, request, lists) {
+                return Self::among(engine, request, lists, request.demands, call);
+            }
+        }
+        call.begin(request);
+        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
+        let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
+        Ok(Self::kept(lists, prefills, decodes))
     }
 
     /// [`Self::of`] for a pair's own request that states a hard demand
@@ -879,7 +993,9 @@ impl Ahead {
     /// each such request reads one clock here. A request that reads the
     /// rule's word of both lists reads no clock for it. A fault of the
     /// walk answers the call. Out of line: a request that states no
-    /// demand runs none of it.
+    /// demand runs none of it, nor does one whose demand every worker of
+    /// both lists meets by the lists' entries where their records stand
+    /// ([`both_meet`]).
     #[cold]
     #[inline(never)]
     fn among(
@@ -896,8 +1012,7 @@ impl Ahead {
         // where the cell does not hold its word of each list yet: the walk
         // ahead of such an ask is the request's time too, and the count
         // starts here. A cell that holds both words is read with no clock.
-        let asked = |cell: &RuleCell| cell.prefills.get().is_some() && cell.decodes.get().is_some();
-        if !cell.is_some_and(asked) {
+        if !cell.is_some_and(holds_both) {
             call.begin(request);
         }
         let among = meeting(engine, demands, lists, &mut meets)?;
@@ -998,9 +1113,17 @@ pub(super) struct Kept<'w> {
 /// `None` where no cell is read here: the request lends none, or its
 /// caller states a place of either list, and a cell keeps the rule's word
 /// of a list whole. Nor is one read here for a pair's own request that
-/// states a hard demand ([`demands_alone`]): the hold reads its cell, and
-/// cuts the cell's word by the workers that meet the demand
-/// ([`Ahead::of`]).
+/// states a hard demand ([`demands_alone`]) which a worker of its lists
+/// may fail: the hold reads its cell, and cuts the cell's word by the
+/// workers that meet the demand ([`Ahead::apart`]).
+///
+/// Where both lists' records stand and every worker of both meets such a
+/// demand, the demand cuts no word of the cell, and the cell is read as
+/// for a request that states none ([`kept_met`]).
+///
+/// Laid into each of its sites: a request that states no demand runs the
+/// lines it ran, and the lines of one that states a demand stand apart.
+#[inline(always)]
 pub(super) fn kept_held<'w>(
     engine: Loaded<'_, '_>,
     request: &PlaceRequest<'w>,
@@ -1009,8 +1132,43 @@ pub(super) fn kept_held<'w>(
 ) -> Option<Kept<'w>> {
     let cell = request.admits_kept?;
     let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
-    let read = whole && !demanding_alone(request);
-    read.then(|| read_kept(engine, request, lists, cell, call))
+    if !whole {
+        return None;
+    }
+    if demanding_alone(request) {
+        return kept_met(engine, request, lists, cell, call);
+    }
+    Some(read_kept(engine, request, lists, cell, call))
+}
+
+/// [`kept_held`] for a pair's own request that states a hard demand, over
+/// lists whole: the cell's reader where every worker of both lists meets
+/// the demand, by the lists' own entries ([`both_meet`]). `None` where an
+/// entry does not meet it, and where a list's records do not stand yet:
+/// the hold then walks the lists and cuts the cell's word.
+///
+/// The count of the budget starts where that hold starts it for such a
+/// request ([`Ahead::among`]): where the rule may be asked here and the
+/// cell does not hold its word of each list yet. Out of line: a request
+/// that states no demand runs none of it.
+#[inline(never)]
+fn kept_met<'w>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'w>,
+    cell: &'w RuleCell,
+    call: &mut Call,
+) -> Option<Kept<'w>> {
+    if !both_meet(engine, request, lists) {
+        return None;
+    }
+    // The two tests ahead of the rule, as the reader makes them: where one
+    // of them answers the hold, nothing is asked and no clock is read.
+    let spec = engine.document.spec.engine();
+    if !holds_both(cell) && spec.pair_turns_for(request.model) && !nothing_pairs(lists) {
+        call.begin(request);
+    }
+    Some(read_kept(engine, request, lists, cell, call))
 }
 
 /// [`Ahead::of`]'s tests, in its order, over the places `cell` keeps of
@@ -1373,6 +1531,42 @@ fn demands_alone(request: &PlaceRequest<'_>) -> Demands {
 #[inline]
 fn demanding_alone(request: &PlaceRequest<'_>) -> bool {
     !request.demands.is_none() && matches!(request.lists, WorkerLists::Pair(_))
+}
+
+/// Whether every worker of both of a pair's lists meets what its role is
+/// held to of `request`'s demands, by each list's own entry
+/// ([`PoolRecords::all_meet`](crate::engine::records::PoolRecords::all_meet)).
+/// The demands then narrow neither list, whatever places are stated for
+/// it: [`meeting`] would keep each list's places as they are stated. A
+/// list whose role is held to no part of the demands meets them.
+///
+/// Each list's records are read where they stand: the value its cell took
+/// first, under the engine's document, with its records made. Nothing is
+/// made here, so the test refuses no list lent wrong and stands under no
+/// catch. `false` where the records of either list do not stand yet, as
+/// where an entry fails the demands: [`meeting`] then reads both lists,
+/// makes what is not made, and walks.
+///
+/// Out of line: the hold of a request that states no demand runs none of
+/// it, and keeps the lines it had.
+#[inline(never)]
+fn both_meet(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>, lists: &PairLists<'_>) -> bool {
+    let demands = request.demands;
+    let meets = |list: LentList<'_>, role: Role| {
+        let members = engine.members_kept(list);
+        let records = members.and_then(|members| members.records.get());
+        records.is_some_and(|records| {
+            let demands = demands.held_by(role);
+            demands.is_none() || records.all_meet(demands)
+        })
+    };
+    meets(lists.prefill, Role::Prefill) && meets(lists.decode, Role::Decode)
+}
+
+/// Whether `cell` holds the rule's word of each of its two lists: a
+/// request that reads such a cell asks the rule of neither list.
+fn holds_both(cell: &RuleCell) -> bool {
+    cell.prefills.get().is_some() && cell.decodes.get().is_some()
 }
 
 /// The places of each of a pair's two lists whose worker meets what its

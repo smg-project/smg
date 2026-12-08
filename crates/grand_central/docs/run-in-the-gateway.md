@@ -64,6 +64,8 @@ Add `--policy-spec`, and such a gateway refuses to start: no routing policy plac
 Add `--grand-central on` to your current start line, and keep your routing flags.
 The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
 Grand Central then places the gateway's requests.
+The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
+The worker that a request goes to is not promised to be the one that the built-in policy would choose.
 
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.

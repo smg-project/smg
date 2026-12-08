@@ -144,18 +144,19 @@ fn named_decodes_held_to_gold() -> AppliedSpec {
     )
 }
 
-/// An encode request's frame named on its decode side alone is shed under
-/// `target-worker`, for the decode's side, where its binding lists labels,
-/// whatever its number. Its decision counts a number among the decodes it
-/// is lent, and takes no labels' road with one: it would count the decodes
-/// the labels leave out. One prefill, one decode of two and one encoder of
-/// two carry the tier. A frame that names no worker is answered the
-/// decode and the encoder that carry it.
+/// An encode request's frame named on its decode side alone has its number
+/// counted among the decodes it is lent, whatever their labels, where its
+/// binding lists labels. One prefill, one decode of two and one encoder of
+/// two carry the tier. The number of the decode that carries it is
+/// answered that decode, and each item the encoder that carries it. The
+/// number of the other decode, and one past the count, are shed under
+/// `target-worker`, for the decode's side. A frame that names no worker is
+/// answered the decode and the encoder that carry the tier.
 ///
 /// The one call:
-/// `a_labelled_encode_request_named_on_its_decode_side_alone_misses_its_worker`.
+/// `a_labelled_encode_request_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out`.
 #[test]
-fn a_labelled_frame_named_on_its_decode_side_alone_is_shed_for_that_side() {
+fn a_labelled_frame_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let of = |side, tier| of_tier(&store, &objects, side, tier);
@@ -167,8 +168,18 @@ fn a_labelled_frame_named_on_its_decode_side_alone_is_shed_for_that_side() {
     let applied = store.apply(named_decodes_held_to_gold());
     applied.expect("above the unbound start");
     let now = Instant::now();
+    let labelled = (BTreeSet::from([decode]), BTreeSet::from([encoder]));
+    let mut frame = encode_frame(1, 2);
+    frame.named_worker = Some(0);
+    let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
+    let decodes = pairs_of(&answer).into_iter().map(|(_, decode)| decode);
+    let named = (
+        decodes.collect::<BTreeSet<_>>(),
+        encoders_of(placed.as_ref()).into_iter().collect(),
+    );
+    assert_eq!(named, labelled, "the number of the decode that carries");
     let missed = Some((ShedReason::NoEndpoints, "target-worker"));
-    for number in 0..3 {
+    for number in 1..3 {
         let mut frame = encode_frame(1, 2);
         frame.named_worker = Some(number);
         let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
@@ -186,7 +197,6 @@ fn a_labelled_frame_named_on_its_decode_side_alone_is_shed_for_that_side() {
         decodes.extend(pairs_of(&answer).into_iter().map(|(_, decode)| decode));
         encoders.extend(encoders_of(placed.as_ref()));
     }
-    let labelled = (BTreeSet::from([decode]), BTreeSet::from([encoder]));
     assert_eq!(
         (decodes, encoders),
         labelled,

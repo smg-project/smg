@@ -332,3 +332,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
+| Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
+
+[The reference](../REFERENCE.md#what-is-not-built-yet) holds the whole list, with what refuses each case.

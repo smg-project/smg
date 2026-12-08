@@ -19,6 +19,7 @@ use smg_grand_central::{
         controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
         proto::{grand_central_client::GrandCentralClient, RegimeRequest},
     },
+    stages::StageRegistry,
     store::{
         EncodeHandoff, EncodeOffer, HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow,
     },
@@ -37,6 +38,9 @@ const HASHED_PRESET: &str = "cache_aware";
 /// The budget of tokens a minute that a limited row's admission states: no
 /// run spends it, so no request of the row is refused.
 const BUDGET: u32 = u32::MAX;
+/// The tokens a worker's sends may hold under a row's load limit: no run
+/// reaches it, so no request of the row is held.
+const ROOM: u32 = u32::MAX;
 
 /// The pair plan of the pair count cell: the plan of the engine's own
 /// pair cells (`pair_classes`), least load on each side.
@@ -225,7 +229,10 @@ fn offer(road: Road, role: Role) -> EncodeOffer {
 ///
 /// No member is probed ([`unprobed`]): each is ready by the connect signal
 /// the fill gives it, for a run of any length.
-fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
+///
+/// `catalog` is the controller's own, which a row under a load limit is
+/// validated over ([`sending`]).
+fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
         Fleet::Shared => vec![(String::new(), models)],
@@ -315,7 +322,14 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     if shape.road.limited() {
         document = limited(&document);
     }
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    // A row under a load limit is validated as the service validates a
+    // document it is handed, over the controller's own catalog: an
+    // admission under `enforce` asks a host that holds requests.
+    let spec = match shape.road.sent() {
+        Some(term) => AppliedSpec::validate_in(&sending(&document, term), catalog, &[]),
+        None => AppliedSpec::validate(&document),
+    };
+    let spec = spec.expect("the document validates");
     store.apply(spec).expect("above the unbound start");
     // The first model's members of each side, read off the holder's cut.
     let (first, on_file) = (model(0), objects.checkpoint(store).rows);
@@ -352,6 +366,25 @@ fn limited(document: &PolicySpec) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
+/// `document` under a load limit: its first binding names an admission
+/// that holds every band under zero in one queue, in `enforce`. Its one
+/// load limit reads `term` on the `single` side against [`ROOM`] a worker,
+/// which no run reaches: every request of the row is booked at its filing
+/// and placed, and none takes a ticket.
+fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
+    let mut written = serde_json::to_value(document).expect("the document serializes");
+    let load_limit = serde_json::json!({ "used": { term: 1 }, "capacity_per_worker": ROOM });
+    let scheduler = serde_json::json!({
+        "mode": "enforce",
+        "retry_after_s": { "min": 1, "max": 2 },
+        "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+    });
+    written["admissions"] =
+        serde_json::json!({ "batch": { "load_limits": [load_limit], "scheduler": scheduler } });
+    written["bindings"][0]["admission"] = "batch".into();
+    serde_json::from_value(written).expect("a well-formed document")
+}
+
 /// Serves a controller over the shape's fleet; returns once it leads.
 pub(super) fn serve(shape: Shape) -> Served {
     // The stock process's word at its start: it installs no recorder of the
@@ -382,7 +415,8 @@ pub(super) fn serve(shape: Shape) -> Served {
                         .expect("a listener of the configuration");
                 }
                 let store = controller.store();
-                fill(&store, &controller.workers(), shape);
+                let catalog = controller.stage_registry();
+                fill(&store, &controller.workers(), catalog, shape);
                 let addresses = controller.addresses();
                 let addr = addresses
                     .of(Scope::Gateway)
