@@ -121,6 +121,48 @@ async fn a_served_request_of_text_lands_where_its_prefix_was_sent() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
 }
 
+/// Beside an index of cache events that holds a block the replica's tree
+/// is asked for a frame of text too: a request hashed by its text reads no
+/// index. One worker of the model publishes cache events and stored a
+/// chain, so the model's index holds a block. The next requests of a text
+/// frame's prefix still land where the first was sent, though each lease
+/// on file books that worker, and its windows stand in the tree.
+#[tokio::test]
+async fn a_served_request_of_text_lands_where_its_prefix_was_sent_beside_an_index() {
+    let (mut bed, trees) = tree_bed();
+    let key = "http://events:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        wire_modes: WireModes::HTTP,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let hearing = written_ready(&bed.store, &bed.reads.objects, facts);
+    let tables = bed.reads.objects.kv_tables();
+    let tables = tables.expect("the holder keeps tables");
+    let stored = stored_chain(&tables, hearing, 1, &[9_000, 9_001]);
+    assert_eq!(stored, BatchOutcome::Applied);
+    let text = |id, seed| {
+        hashed_as(id, seed, |facts| {
+            facts.hash_kind = proto::HashKind::Text.into();
+            facts.block_size = 64;
+        })
+    };
+    let sent = picked(&bed.ask(text(1, 100)).await);
+    for (id, seed) in (2..=4).zip(101..) {
+        let returned = picked(&bed.ask(text(id, seed)).await);
+        assert_eq!(returned, sent, "request {id}");
+    }
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
+}
+
 /// A frame of text whose window is no whole number of tokens names no
 /// entry: its request is named no holder, and the next request of its
 /// prefix goes by load, to another worker than the one a lease books. The

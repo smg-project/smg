@@ -572,6 +572,7 @@ With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 
 - Cache events are token blocks, so the index of cache events is never asked for a text request.
+  A host that lends no string tree has its token tree read for one beside an index that holds a block too.
 
 - Where `prefix-affinity` reads the record of sent prefixes, it speaks for every worker of a text request's list, whatever the index holds for the worker.
 

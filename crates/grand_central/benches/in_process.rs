@@ -562,6 +562,28 @@ const CELLS: &[Cell] = &[
         document: || preset("cache_aware"),
         ..Cell::PLAIN
     },
+    // The `cache_aware_one_prompt` cell on a host that keeps an index of
+    // cache events that holds a block and lends both of its trees beside
+    // it, as a gateway does. A turn of token ids is the index's
+    // (`--entry place`). One stated as text is decided inside the string
+    // tree (`--entry place_text`).
+    Cell {
+        name: "cache_aware_one_prompt_beside",
+        document: || preset("cache_aware"),
+        behind: indexed::lends_both,
+        ..Cell::PLAIN
+    },
+    // The same on a host that holds no text: it lends a token tree alone
+    // beside its index, and names a turn stated as text in that tree by
+    // windows, as the crate's controller names a served request. A turn of
+    // token ids is the index's (`--entry place`). One stated as text is
+    // decided inside the token tree (`--entry place_text`).
+    Cell {
+        name: "cache_aware_one_prompt_served",
+        document: || preset("cache_aware"),
+        behind: indexed::lends_tokens,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_indexed",
         document: || preset("cache_aware"),

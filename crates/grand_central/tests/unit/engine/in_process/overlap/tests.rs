@@ -1304,7 +1304,7 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
 /// tree, and a request of text is decided inside it. A tokenized request
 /// under the same host is never asked for a text entry, and neither is a
 /// request of text whose host lends no string tree: that one is named no
-/// holder.
+/// holder where its host names it no entry in its token tree either.
 ///
 /// A host that keeps no index and lends both trees has each request
 /// decided in the tree of its kind. A request of text is asked for its
@@ -1346,7 +1346,8 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (tokenized, of_text) = (prompt(1_000, 4), worded(&text(2_000, 4)));
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 1);
     assert_eq!(asks(&bed, &request(&tokenized, 7, NOW)), 0);
-    // A host that lends its token tree alone: a text is named nobody.
+    // A host that lends its token tree alone, and names a text no entry
+    // in it: the text is named nobody.
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 0);

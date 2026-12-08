@@ -867,6 +867,7 @@ The lists below take the rows in that order.
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
 - Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
+  A request hashed by its text is decided there while they hold one too: no table speaks of text.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
   One hashed by its text names its windows the same way, and its match is stated in bytes.
