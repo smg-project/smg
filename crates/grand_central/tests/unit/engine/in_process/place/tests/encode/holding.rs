@@ -134,7 +134,7 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_states_none() {
 /// pair's do: under the `epd` presets whose prefill profile reads who
 /// holds a prompt the build says it, and under those that read none it
 /// says none. The word is the lookup's under both, by the call the encode
-/// pass asks it through. The documents written by hand, two of them
+/// pass asks it through. The documents written by hand, one of them
 /// stating a request field, stand in the pair's case of the same name.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
