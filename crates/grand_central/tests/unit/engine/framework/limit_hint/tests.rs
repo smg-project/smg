@@ -1,12 +1,21 @@
 use super::*;
 
 /// What a request that asks `asked` lacks of a budget of `budget` a minute
-/// of which `spent` is spent.
+/// of which `spent` is spent, where the bucket holds the whole budget.
 fn lack(asked: f64, spent: f64, budget: f64) -> Lack {
     Lack {
         asked,
         spent,
         budget,
+        bucket: budget,
+    }
+}
+
+/// [`lack`] where the bucket holds `seconds` of the budget's sixty.
+fn lack_in(asked: f64, spent: f64, budget: f64, seconds: f64) -> Lack {
+    Lack {
+        bucket: budget * seconds / 60.0,
+        ..lack(asked, spent, budget)
     }
 }
 
@@ -105,4 +114,74 @@ fn the_hint_is_the_longest_wait_and_zero_where_no_retry_helps() {
     assert!(Wait::None < Wait::Secs(1));
     assert!(Wait::Secs(1) < Wait::Secs(65_535));
     assert!(Wait::Secs(65_535) < Wait::Never);
+}
+
+/// A bucket of some seconds of the budget holds that part of it, and the
+/// budget still fills its whole amount in a minute. A request needs room
+/// in the bucket for what it asks: sixty a minute under one second of
+/// burst let one request through a full bucket, and the next waits a
+/// second. Sixty seconds are the whole budget.
+#[test]
+fn a_short_bucket_holds_its_seconds_of_the_budget() {
+    // One second of sixty a minute: a bucket of one.
+    assert_eq!(lack_in(1.0, 0.0, 60.0, 1.0).wait(), Wait::None);
+    assert_eq!(lack_in(1.0, 0.5, 60.0, 1.0).wait(), Wait::Secs(1));
+    assert_eq!(lack_in(1.0, 1.0, 60.0, 1.0).wait(), Wait::Secs(1));
+    assert_eq!(lack_in(1.0, 3.0, 60.0, 1.0).wait(), Wait::Secs(3));
+    // Ten seconds of six hundred a minute: a bucket of a hundred, which
+    // fills ten a second.
+    assert_eq!(lack_in(1.0, 99.0, 600.0, 10.0).wait(), Wait::None);
+    assert_eq!(lack_in(1.0, 100.0, 600.0, 10.0).wait(), Wait::Secs(1));
+    assert_eq!(lack_in(50.0, 100.0, 600.0, 10.0).wait(), Wait::Secs(5));
+    for (asked, spent) in [(1.0, 59.0), (1.0, 60.0), (30.0, 60.0), (61.0, 0.0)] {
+        assert_eq!(lack_in(asked, spent, 60.0, 60.0), lack(asked, spent, 60.0));
+    }
+}
+
+/// A request that asks more than the bucket holds, and no more than the
+/// whole budget, needs the bucket full: it counts for the whole bucket.
+/// It takes its whole ask, so the request behind it waits until the refill
+/// has paid what crossed the bucket and the bucket has room again. One
+/// that asks more than the whole budget is never taken, whatever the
+/// bucket holds.
+#[test]
+fn a_request_larger_than_the_bucket_needs_it_full_and_leaves_a_debt() {
+    // Six thousand a minute under one second of burst: a bucket of a
+    // hundred, which fills a hundred a second.
+    let larger = |spent| lack_in(800.0, spent, 6_000.0, 1.0);
+    assert_eq!(larger(0.0).wait(), Wait::None);
+    assert!(larger(0.0).room());
+    assert_eq!(larger(1.0).wait(), Wait::Secs(1));
+    assert_eq!(larger(100.0).wait(), Wait::Secs(1));
+    assert_eq!(larger(250.0).wait(), Wait::Secs(3));
+    // Behind it the counter holds its eight hundred spent. A request of one
+    // waits for seven hundred and one of them, and one of the bucket's
+    // size for the eight hundred.
+    assert_eq!(lack_in(1.0, 800.0, 6_000.0, 1.0).wait(), Wait::Secs(8));
+    assert_eq!(lack_in(100.0, 800.0, 6_000.0, 1.0).wait(), Wait::Secs(8));
+    assert_eq!(lack_in(1.0, 99.0, 6_000.0, 1.0).wait(), Wait::None);
+    // The whole budget is the most a request may ask.
+    assert_eq!(lack_in(6_000.0, 0.0, 6_000.0, 1.0).wait(), Wait::None);
+    assert_eq!(lack_in(6_001.0, 0.0, 6_000.0, 1.0).wait(), Wait::Never);
+    assert!(!lack_in(6_001.0, 0.0, 6_000.0, 1.0).room());
+}
+
+/// Room and no wait are one answer under every bucket: a limit charges a
+/// request by the first and names its wait by the second.
+#[test]
+fn room_is_said_exactly_where_no_wait_is() {
+    let mut rooms = 0;
+    for seconds in [1.0, 7.0, 30.0, 60.0] {
+        for budget in [6.0_f64, 60.0, 600.0, f64::INFINITY] {
+            for spent in [0.0, 0.5, 1.0, 9.0, 10.0, 100.0, 599.0, 600.0, 7_000.0] {
+                for asked in [0.0, 1.0, 2.5, 10.0, 60.0, 600.0, 601.0] {
+                    let lack = lack_in(asked, spent, budget, seconds);
+                    let room = lack.room();
+                    assert_eq!(room, lack.wait() == Wait::None, "{lack:?}");
+                    rooms += usize::from(room);
+                }
+            }
+        }
+    }
+    assert!(rooms > 100, "{rooms} rows of the table have room");
 }

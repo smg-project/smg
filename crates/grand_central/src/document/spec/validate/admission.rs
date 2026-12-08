@@ -13,7 +13,8 @@
 //! check of shape. That engine counts a limit of one that is on, in every
 //! host that runs it. Without it the limit is refused at its `rate_limits`.
 //! Every build refuses a limit in `enforce` whose amount times `share` is
-//! under 1, at its `mode`.
+//! under 1, at its `mode`, and seconds of burst outside 1 to 60, at that
+//! word.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -154,6 +155,9 @@ pub(super) const UNSET: &str = "unset";
 
 /// What an amount of a limit is held to.
 const LIMIT_AMOUNT: &str = "a whole number from 1 to 4294967295";
+
+/// What a limit's seconds of burst are held to.
+const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
 
 /// What a limit is held to: one of its five amounts is written.
 const NO_AMOUNT: &str =
@@ -438,7 +442,8 @@ fn written<T: fmt::Display>(range: &Bounds<T>) -> String {
 }
 
 /// An admission's limits under `at`: four at the most, each with an amount,
-/// and each amount a whole number from 1.
+/// each amount a whole number from 1, and its seconds of burst from 1 to
+/// 60.
 fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError> {
     if limits.len() > MAX_ADMISSION_LIMITS {
         let written = format!("{} rate limits", limits.len());
@@ -458,6 +463,10 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
             if amount == Some(0) {
                 return Err(at.bad(name, 0, LIMIT_AMOUNT));
             }
+        }
+        let seconds = limit.burst_s;
+        if !(1..=AdmissionRateLimit::MOST_BURST_SECONDS).contains(&seconds) {
+            return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
         }
     }
     Ok(())

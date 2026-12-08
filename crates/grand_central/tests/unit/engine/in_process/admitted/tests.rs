@@ -485,7 +485,8 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
 /// lease's word would end it.
 #[test]
 fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothing() {
-    // Two prefills of two sends each: this host's half of that room is two.
+    // Two prefills of two sends each: this host's half of that room is two,
+    // and it places one part more.
     let load_limits =
         json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -511,15 +512,15 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         lists.decide(engine, None, now, &mut request, None)
     };
 
-    // Three in a row pass: a part that stayed booked would leave the
-    // third no room.
-    for _ in 0..3 {
+    // Four in a row pass: a part that stayed booked would leave the
+    // fourth no room, behind the half and its one part more.
+    for _ in 0..4 {
         let own = decide();
         assert!(own.pick().is_some(), "no pick: {own:?}");
     }
     assert_eq!(
         counted(engine, Some(-100)),
-        (3, 0),
+        (4, 0),
         "the lists' own decision"
     );
     assert_eq!(
@@ -528,25 +529,26 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         "nothing stays booked"
     );
 
-    // Two placed pairs keep their parts booked: this host's half is full.
+    // Three placed pairs keep their parts booked: this host's half and
+    // one part more.
     let placing = request(-100, 0, WorkerLists::Pair(lists));
     let place = |_| engine.place(&placing).expect("a placement");
-    let placed: Vec<_> = (0..2).map(place).collect();
+    let placed: Vec<_> = (0..3).map(place).collect();
     assert_eq!(
         counted(engine, Some(-100)),
-        (5, 0),
+        (7, 0),
         "a placed pair is counted once"
     );
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0, 2)],
-        "two parts stand booked"
+        [(3.0, 4.0, 2)],
+        "three parts stand booked"
     );
     let own = decide();
     assert!(own.pick().is_some(), "placed at once: {own:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (5, 1),
+        (7, 1),
         "judged against the room the kept bookings leave"
     );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
@@ -554,12 +556,12 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (5, 2),
+        (7, 2),
         "a deciding thread's first decision"
     );
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0, 2)],
+        [(3.0, 4.0, 2)],
         "neither books a part"
     );
     drop(placed);

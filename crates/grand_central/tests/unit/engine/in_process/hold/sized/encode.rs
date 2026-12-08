@@ -311,19 +311,21 @@ fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (D
 /// read as they did. A request of a prompt nobody holds is counted
 /// `would-hold`. Each is decided with its item's encoder.
 ///
-/// At the whole `share` three prefill sends stand first, of 9,216 tokens
-/// together under a ceiling of 12,288. At the half `share` this host's part
-/// of the ceiling is 6,144, and one send of 4,096 stands first.
+/// Three prefill sends stand first, of 9,216 tokens together under a
+/// ceiling of 12,288. At a `share` of three quarters they are this host's
+/// whole part of the ceiling. A request at the floor passes beside them as
+/// the host's one part more, and a kept booking would hold the next. A
+/// whole prompt is more than the room that is left, at either share.
 #[test]
 fn the_lists_own_decision_judges_an_encode_request_by_its_estimate_under_count_only() {
     let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
     let trace = [(0, &seen), (-100, &other), (-100, &seen)];
-    for (share, standing) in [(1.0, &trace[..]), (0.5, &trace[..1])] {
+    for share in [1.0, 0.75] {
         let presets = keyed_by_block(encode_presets());
         let engine = log_hosted(&logging(presets, 1, pair_load_limits(), share));
         let three = Three::new();
         let mut sent = Vec::new();
-        for &(priority, tokens) in standing {
+        for (priority, tokens) in trace {
             let entry = Entry(tokens);
             let asked = encoding(priority, None, &three, &entry, Some(item()));
             let mut request = engine.place(&asked).map(Placement::kept).expect("room");

@@ -82,11 +82,13 @@ pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -
 
 /// Whether a holder lends a worker as one that takes images, where the
 /// worker's row says `own`: the row's word, but for a decode of a runtime
-/// that a gateway's own encode stage holds to no such word. That stage
-/// holds a decode to its `supports_vision` label on one runtime alone. A
-/// decode of every other runtime it names takes a request that forwards an
-/// image to its decode, whatever the label says. So a decode of such a
-/// runtime is lent as one that takes images, and its row keeps its word.
+/// whose decode is held to no such word. Which runtime holds its decode to
+/// its `supports_vision` label is the worker crate's rule
+/// ([`RuntimeType::decode_held_to_vision`]), and a gateway's own selection
+/// reads a decode by the same rule: its files call that method. A decode
+/// the rule holds to no label takes a request that forwards an image to
+/// its decode, whatever the label says. So such a decode is lent as one
+/// that takes images, and its row keeps its word.
 ///
 /// `kind` and `runtime` are the worker's own, as its object states them. A
 /// decode whose runtime name the worker crate reads as none keeps its
@@ -101,7 +103,7 @@ pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -
 #[cfg(feature = "in-process")]
 pub(super) fn lends_images(kind: WorkerType, runtime: RuntimeType, own: bool) -> bool {
     let held_to_no_word =
-        kind == WorkerType::Decode && runtime.is_specified() && runtime != RuntimeType::Vllm;
+        kind == WorkerType::Decode && runtime.is_specified() && !runtime.decode_held_to_vision();
     own || held_to_no_word
 }
 

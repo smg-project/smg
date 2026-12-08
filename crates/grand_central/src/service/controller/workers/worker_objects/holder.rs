@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+    },
     health::overload::OverloadThresholds,
     registry::WorkerRegistry,
 };
@@ -14,6 +17,36 @@ use crate::{
     store::MemoryStore,
     worker_host::{EventIndexes, KvTables, Members, Objects, SentTrees},
 };
+
+/// The timeout of a request the replica sends a worker, in seconds: the
+/// total of each client its caches build ([`http_clients`]), and what a
+/// registration states for a request of its own.
+pub(crate) const REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// How long a pooled connection of the replica's clients may idle, in
+/// seconds: what the worker crate's own client gives one. The replica's
+/// HTTP rows share a client, so with no bound a connection to a worker
+/// that left would stay in the pool while any other row held the client.
+const POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// A cache of the HTTP clients the replica dials workers with, under the
+/// replica's settings, which stand here once. `client_identity` and
+/// `ca_certificates` are its TLS settings. A client's total timeout is
+/// [`REQUEST_TIMEOUT_SECS`], and a pooled connection idles for
+/// [`POOL_IDLE_TIMEOUT_SECS`] at most. The clients are not built for
+/// HTTP/2 upstreams.
+pub(crate) fn http_clients(
+    client_identity: Option<Vec<u8>>,
+    ca_certificates: Vec<Vec<u8>>,
+) -> WorkerHttpClientCache {
+    WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity,
+        ca_certificates,
+        upstream_http2: false,
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        pool_idle_timeout_secs: POOL_IDLE_TIMEOUT_SECS,
+    })
+}
 
 /// What the replica's start gives the object of each row its discovery
 /// made, and of no other row. It has no debug text: it holds the key.
@@ -59,6 +92,16 @@ pub(crate) struct FoundDial {
 /// log. The key is the start's alone and no row holds it, so a replica
 /// started without it builds those objects with none. The same holds for
 /// the client identity and the private CAs such an object dials with.
+///
+/// The object of every other row that dials over HTTP is built with the
+/// client of the replica's own cache, which holds no client identity and
+/// no private CA ([`http_clients`]). So is the object of a row the
+/// discovery made, where the start gave neither. The replica's HTTP rows
+/// then hold one client and one pool, which the first such row's lay
+/// builds inside its write. Where the start gave an identity or a CA they
+/// hold two: the found one and the replica's own. An object builds a
+/// client of its own, at its first poll, only where the clients it is
+/// handed build none.
 ///
 /// A lease on file counts on its worker's object. The store keeps no count
 /// of its own: it is given the holder here, once, as the reader of its
@@ -114,10 +157,15 @@ impl WorkerObjects {
             Some(key) => objects.with_found_credential(key),
             None => objects,
         };
-        let objects = Arc::new(match found.clients {
+        let objects = match found.clients {
             Some(clients) => objects.with_found_http_clients(clients),
             None => objects,
-        });
+        };
+        // The replica's own clients, with no client identity and no private
+        // CA: the object of every other row that dials over HTTP takes its
+        // client there, so those rows hold one client and one pool.
+        let own = Arc::new(http_clients(None, Vec::new()));
+        let objects = Arc::new(objects.with_http_clients(own));
         // The first reader a store is given stays: a store has one holder.
         // A second holder built over the store keeps objects that no lease
         // of the store counts on.

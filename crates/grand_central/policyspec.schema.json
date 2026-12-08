@@ -1472,6 +1472,13 @@
           "format": "uint32",
           "minimum": 1
         },
+        "burst_s": {
+          "description": "The seconds of its rate that each budget's bucket holds: from 1 to\n60 (default 60, a whole minute's amount). A wave of requests behind\na quiet spell passes that part of a minute's amount and no more.\nA request that asks more than the bucket holds, and no more than a\nwhole minute's amount, passes a full bucket.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 60
+        },
         "mode": {
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"

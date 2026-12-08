@@ -1824,6 +1824,17 @@ pub struct AdmissionRateLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub output_tokens_per_minute: Option<u32>,
+    /// The seconds of its rate that each budget's bucket holds: from 1 to
+    /// 60 (default 60, a whole minute's amount). A wave of requests behind
+    /// a quiet spell passes that part of a minute's amount and no more.
+    /// A request that asks more than the bucket holds, and no more than a
+    /// whole minute's amount, passes a full bucket.
+    #[serde(
+        default = "AdmissionRateLimit::default_burst",
+        skip_serializing_if = "AdmissionRateLimit::bursts_by_default"
+    )]
+    #[schemars(extend("minimum" = 1, "maximum" = AdmissionRateLimit::MOST_BURST_SECONDS))]
+    pub burst_s: u32,
     /// Whether the limit refuses a request over its budget, or judges and
     /// counts alone (default `count-only`).
     #[serde(default, skip_serializing_if = "is_default")]
@@ -1831,6 +1842,30 @@ pub struct AdmissionRateLimit {
 }
 
 impl AdmissionRateLimit {
+    /// The word of a limit's seconds of burst, as a document writes it and
+    /// a refusal names it.
+    pub(crate) const BURST_SECONDS: &'static str = "burst_s";
+
+    /// The most seconds of burst a limit states: a whole minute's amount.
+    pub(crate) const MOST_BURST_SECONDS: u32 = 60;
+
+    /// The seconds of burst of a limit that states none: the most, so each
+    /// of its buckets holds a whole minute's amount.
+    const BURST_SECONDS_UNSTATED: u32 = Self::MOST_BURST_SECONDS;
+
+    const fn default_burst() -> u32 {
+        Self::BURST_SECONDS_UNSTATED
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    const fn bursts_by_default(seconds: &u32) -> bool {
+        *seconds == Self::BURST_SECONDS_UNSTATED
+    }
+
     /// The limit's five amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
     /// the output's, the uncached input's and the cached input's.

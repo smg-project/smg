@@ -179,8 +179,11 @@ pub struct WorkerFacts {
     /// The worker takes images, as its registration states: an encoder
     /// encodes them and a decode attends to them. A request that needs
     /// vision ([`Demands::vision`](crate::engine::demands::Demands::vision)) takes
-    /// no other worker. A registration that changes the bit changes the row
-    /// in place ([`Self::compare_to_standing`]): the worker keeps its id.
+    /// no other worker, but for a decode that its host holds to no such
+    /// bit: a worker host lends a decode of a named runtime other than the
+    /// one held to it as a worker that takes images, as a gateway's own
+    /// selection reads it. A registration that changes the bit changes the
+    /// row in place ([`Self::compare_to_standing`]): the worker keeps its id.
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.

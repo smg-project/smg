@@ -632,6 +632,67 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
     assert_eq!(refused_field(&second), told);
 }
 
+/// A limit may state its seconds of burst, from 1 to 60: what each of its
+/// buckets holds of its rate. A number outside them is refused at the
+/// word's own path, and one that is no count of seconds where the document
+/// is read. A limit that states none holds sixty, a whole minute's amount.
+/// Sixty written out reads as the same limit, down to the document's bytes
+/// and its digest, and another number is written back as it was written.
+#[test]
+fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
+    // No binding names the admission: the word's shape is checked in every
+    // build, also in one that runs no limit.
+    let stating = |seconds: Value| json!({ "by": "admission", "requests_per_minute": 600, "burst_s": seconds });
+    let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
+    let none = limit(json!({ "by": "admission", "requests_per_minute": 600 }));
+    assert!(none.validate().is_ok());
+    let unstated = &none.admissions["held"].rate_limits[0];
+    assert_eq!(unstated.burst_s, 60);
+    for seconds in [1, 30, 59] {
+        let taken = limit(stating(json!(seconds)));
+        assert!(taken.validate().is_ok(), "{seconds}");
+        let held = &taken.admissions["held"].rate_limits[0];
+        assert_eq!(held.burst_s, seconds);
+        let back = serde_json::to_value(held).expect("JSON");
+        assert_eq!(back, stating(json!(seconds)), "{seconds}");
+    }
+    let sixty = limit(stating(json!(60)));
+    assert!(sixty.validate().is_ok());
+    assert_eq!(&sixty.admissions["held"].rate_limits[0], unstated);
+    let bytes = |document: &PolicySpec| serde_json::to_string(document).expect("JSON");
+    assert_eq!(bytes(&sixty), bytes(&none));
+    let digest = |document: &PolicySpec| document.digest().expect("a digest").to_string();
+    assert_eq!(digest(&sixty), digest(&none));
+
+    let path = "admissions.held.rate_limits[0].burst_s";
+    for outside in [0, 61, 300, u32::MAX] {
+        let refused = limit(stating(json!(outside)));
+        let told = bad(path, &outside.to_string());
+        assert_eq!(refused_field(&refused), told, "{outside}");
+        // The refusal says the word and what the word is held to.
+        let said = refusal(&refused).to_string();
+        let held_to = "a whole number of seconds from 1 to 60";
+        assert!(said.contains(path) && said.contains(held_to), "{said}");
+    }
+    let no_count = [
+        json!(u64::from(u32::MAX) + 1),
+        json!(-1),
+        json!(1.5),
+        json!("1"),
+    ];
+    for unread in no_count {
+        let written = json!({ "rate_limits": [stating(unread.clone())] });
+        assert!(
+            serde_json::from_value::<Admission>(written).is_err(),
+            "{unread}"
+        );
+    }
+    // The second limit's fault is named at its own place.
+    let second = holding(json!({ "rate_limits": [stating(json!(1)), stating(json!(0))] }));
+    let told = bad("admissions.held.rate_limits[1].burst_s", "0");
+    assert_eq!(refused_field(&second), told);
+}
+
 /// A limit may state a budget for each kind of token, alone or beside its
 /// two amounts: the uncached input's, the cached input's and the output's.
 /// Each is an amount: a limit of one kind alone states one, and the

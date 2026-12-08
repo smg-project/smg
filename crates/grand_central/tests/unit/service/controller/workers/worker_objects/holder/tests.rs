@@ -291,3 +291,107 @@ async fn a_row_whose_engine_moved_reads_the_new_engine() {
     let labels = served().await;
     assert!(labels.values().any(|value| value == "second"), "{labels:?}");
 }
+
+/// The replica dials every row that dials over HTTP with one client of
+/// its own, which the first such row's lay builds: a row a control call
+/// wrote and a row its discovery made, where the start gave no client
+/// identity and no CA, hold the same one. So no object builds a client of
+/// its own at its first poll. A gRPC row's object holds none.
+#[test]
+fn the_replicas_http_rows_hold_one_client_from_their_lay() {
+    use crate::worker_host::DISCOVERY;
+
+    const SECOND: &str = "http://second:8000";
+    const FOUND: &str = "http://found:8000";
+    const GRPC: &str = "http://grpc:8000";
+    let (store, workers) = replica();
+    let at = |key: &str| WorkerFacts {
+        key: key.to_string(),
+        engine: key.to_string(),
+        ..facts(1, 1)
+    };
+    register(&store, &workers, facts(1, 1));
+    register(&store, &workers, at(SECOND));
+    let found = Registrant::provider(DISCOVERY, FOUND).expect("a whole maker");
+    let change = workers.objects().upsert(&store, at(FOUND), found);
+    assert!(change.is_some(), "the store took the found row");
+    register(&store, &workers, grpc_worker(GRPC, GRPC));
+    let held = |url: &str| {
+        let registry = workers.objects().registry();
+        let object = registry.get_by_url(url).expect("the row's object");
+        object.http_client_handle_if_initialized()
+    };
+    let first = held(URL).expect("a client from the row's lay");
+    for url in [SECOND, FOUND] {
+        let other = held(url).expect("a client from the row's lay");
+        assert!(Arc::ptr_eq(&first, &other), "{url}: the replica's one");
+    }
+    assert!(held(GRPC).is_none(), "a gRPC row's object");
+}
+
+/// A row the replica's discovery made keeps the start's found client where
+/// the start gave one. A row a control call wrote takes the replica's own,
+/// which the found clients are not: what the start gave for the workers
+/// its discovery finds reaches no other worker.
+#[test]
+fn a_found_row_keeps_the_starts_found_client_beside_the_replicas_own() {
+    use smg_worker::worker::HttpPoolConfig;
+
+    use crate::worker_host::DISCOVERY;
+
+    const FOUND: &str = "http://found:8000";
+    let store = Arc::new(MemoryStore::default());
+    let theirs = Arc::new(http_clients(None, Vec::new()));
+    let found = FoundDial {
+        clients: Some(Arc::clone(&theirs)),
+        ..FoundDial::default()
+    };
+    let start = Config::DEFAULT_WORKER_OVERLOAD;
+    let workers = WorkerObjects::stating(Arc::clone(&store), start, found);
+    register(&store, &workers, facts(1, 1));
+    let stated = WorkerFacts {
+        key: FOUND.to_string(),
+        engine: FOUND.to_string(),
+        ..facts(1, 1)
+    };
+    let maker = Registrant::provider(DISCOVERY, FOUND).expect("a whole maker");
+    let change = workers.objects().upsert(&store, stated, maker);
+    assert!(change.is_some(), "the store took the found row");
+    let held = |url: &str| {
+        let registry = workers.objects().registry();
+        let object = registry.get_by_url(url).expect("the row's object");
+        let client = object.http_client_handle_if_initialized();
+        client.expect("a client from the row's lay")
+    };
+    let found_client = theirs.get(&HttpPoolConfig::default(), false);
+    let found_client = found_client.expect("the found clients build one");
+    assert!(Arc::ptr_eq(&held(FOUND), &found_client), "the found row");
+    assert!(!Arc::ptr_eq(&held(URL), &found_client), "a control call's");
+}
+
+/// The replica's clients let a pooled connection idle for
+/// [`POOL_IDLE_TIMEOUT_SECS`] and no longer, as the worker crate's own
+/// client does: the client a default pool takes is the one of a pool that
+/// states that timeout, and not the one of a pool that states none. So a
+/// worker that left keeps no connection in the pool the workers that stay
+/// share. The found clients come from the same maker.
+#[test]
+fn the_replicas_clients_end_a_connection_that_idles() {
+    use smg_worker::worker::HttpPoolConfig;
+
+    assert_eq!(POOL_IDLE_TIMEOUT_SECS, 90);
+    let clients = http_clients(None, Vec::new());
+    let of = |idle: Option<u64>| {
+        let pool = HttpPoolConfig {
+            pool_idle_timeout_secs: idle,
+            ..HttpPoolConfig::default()
+        };
+        clients.get(&pool, false).expect("the clients build one")
+    };
+    let own = of(None);
+    assert!(Arc::ptr_eq(&own, &of(Some(POOL_IDLE_TIMEOUT_SECS))));
+    assert!(
+        !Arc::ptr_eq(&own, &of(Some(0))),
+        "a pool with no idle bound"
+    );
+}

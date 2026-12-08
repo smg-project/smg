@@ -495,15 +495,13 @@ fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
 }
 
 /// A decode is lent with its row's word on images on one runtime alone, the
-/// one a gateway's own encode stage holds to that word: the runtime whose
-/// encode handoff is a push. A decode of every other runtime the worker
-/// crate names is lent as one that takes images, whatever its row says. A
-/// decode whose runtime name that crate reads as none keeps its row's word,
-/// and so does a worker of another role under every name.
+/// one the worker crate's rule holds to that word, as a gateway's own
+/// selection reads a decode. A decode of every other runtime that crate
+/// names is lent as one that takes images, whatever its row says. A decode
+/// whose runtime name that crate reads as none keeps its row's word, and so
+/// does a worker of another role under every name.
 #[test]
 fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
-    use smg_worker::pd::encode::{encode_handoff, EncodeHandoff as Form};
-
     // What a decode of each runtime is lent as where its row says that it
     // takes no image. The match names every runtime and no rest: a runtime
     // added later does not build until its row is decided here.
@@ -526,12 +524,6 @@ fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
         RuntimeType::Generic,
         RuntimeType::External,
     ];
-    for runtime in named {
-        // The one runtime held to the word is the one that pushes.
-        let pushes = encode_handoff(runtime) == Some(Form::Push);
-        let held_to_no_word = runtime.is_specified() && !pushes;
-        assert_eq!(lent_as(runtime), held_to_no_word, "{runtime}");
-    }
     let names = named.map(|runtime| (runtime.as_str().to_string(), lent_as(runtime)));
     // Two names the worker crate reads as no runtime.
     let unread = [("one".to_string(), false), (String::new(), false)];

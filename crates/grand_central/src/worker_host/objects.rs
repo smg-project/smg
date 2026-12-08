@@ -745,8 +745,11 @@ impl<G: Generation> Objects<G> {
     /// did not register a found row dials that row's worker with them all
     /// the same, where it was started with the same files.
     ///
-    /// A row of any other maker keeps the worker crate's own client. An
-    /// object takes its client at its build: one that stands keeps it.
+    /// A row of any other maker takes none of them. It takes the host's
+    /// own where the host handed those too ([`Self::with_http_clients`]),
+    /// as the stock controller does, and keeps the worker crate's own
+    /// client else. An object takes its client at its build: one that
+    /// stands keeps it.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "the stock controller's holder hands them")
@@ -772,15 +775,32 @@ impl<G: Generation> Objects<G> {
     /// follows a list it did not write builds this cache with none.
     ///
     /// A gRPC row and a row of the host-local wire keep the worker crate's
-    /// own client, unbuilt. Under the stock controller, a row its own
-    /// discovery made keeps the client that controller builds for such
-    /// rows. An object takes its client at its build: one that stands
-    /// keeps it. Where the cache builds no client, one warning a process
-    /// says so, and each object keeps the worker crate's own.
+    /// own client, unbuilt. A row the host's own discovery made keeps its
+    /// found client where the host handed found clients too: the stock
+    /// controller hands both where its start gave a client identity or a
+    /// CA. An object takes its client at its build: one that stands keeps
+    /// it. Where the cache builds no client, one warning a process says
+    /// so, and each object keeps the worker crate's own.
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
         self
+    }
+
+    /// The host's own HTTP clients, where it handed them
+    /// ([`Self::with_http_clients`]). The stock controller's registrations
+    /// ask them too, so a registration's probe and its row's object hold
+    /// one client.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.http_clients.as_ref()
+    }
+
+    /// The host's found HTTP clients, where it handed them
+    /// ([`Self::with_found_http_clients`]), for the same asker.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn found_http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.found_clients.as_ref()
     }
 
     /// Build each object with `settings`, the host's own breaker settings:

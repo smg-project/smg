@@ -9,7 +9,7 @@ use super::*;
 /// A token for each microsecond of a minute: a budget that fills one
 /// token again in each microsecond, so the cases' refills are whole
 /// numbers.
-const A_MICRO: u32 = 60_000_000;
+pub(super) const A_MICRO: u32 = 60_000_000;
 
 /// A limit by `by` in `enforce` that states `requests` and `tokens` for a
 /// minute, and for the kinds what `kinds` states: the output's tokens,
@@ -215,6 +215,71 @@ fn a_cached_budget_in_debt_refuses_under_its_own_amount() {
         Err(out_of(LimitAmount::CachedTokens, 60))
     );
     assert!(judge_marking(&limits, NOBODY, 10, 2 * MINUTE, |_| ()).is_ok());
+}
+
+/// One limit by admission in `enforce` that states `tokens` for a minute
+/// and what `kinds` states, with buckets of `seconds` of its amounts.
+fn of_seconds(tokens: Option<u32>, kinds: [Option<u32>; 3], seconds: u32) -> [Limit; 1] {
+    let limit = Limit::new(RateLimitBy::Admission, None, tokens, 1.0);
+    [limit
+        .with_kinds(kinds, 1.0)
+        .bursting(seconds)
+        .enforcing(true)]
+}
+
+/// Each kind's bucket holds the limit's seconds of burst of its own
+/// amount. An answer takes the output's budget past its bucket, and every
+/// request is refused under that amount until the refill has paid it down
+/// to the bucket. The same answer leaves a bucket of the whole minute
+/// with room.
+#[test]
+fn a_kinds_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
+    // Six seconds of a token a microsecond: a bucket of six million.
+    let limits = of_seconds(None, [Some(A_MICRO), None, None], 6);
+    let word = charged(&limits, NOBODY, 0, MINUTE);
+    // An answer of half a minute's amount: twenty-four seconds over the
+    // bucket.
+    ended(&limits, word, (0, 0, A_MICRO / 2), MINUTE);
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 0, MINUTE, |_| ()),
+        Err(out_of(LimitAmount::OutputTokens, 24))
+    );
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 0, MINUTE + 23 * SECOND, |_| ()),
+        Err(out_of(LimitAmount::OutputTokens, 1)),
+        "a second over the bucket is left"
+    );
+    assert!(judge_marking(&limits, NOBODY, 0, MINUTE + 24 * SECOND, |_| ()).is_ok());
+    let [_, _, output, _, _] = spent(&limits[0]);
+    assert_eq!(output, f64::from(A_MICRO / 10), "the bucket's six million");
+
+    let whole = of_seconds(None, [Some(A_MICRO), None, None], 60);
+    let word = charged(&whole, NOBODY, 0, MINUTE);
+    ended(&whole, word, (0, 0, A_MICRO / 2), MINUTE);
+    assert!(judge_marking(&whole, NOBODY, 0, MINUTE, |_| ()).is_ok());
+}
+
+/// A request that asks more than a minute's amount of one budget is
+/// refused under that amount with no retry, under a short bucket too,
+/// though each bucket behind it has room. One of the minute's amount
+/// passes the full buckets, and the next is kept out by the budget whose
+/// bucket it crossed.
+#[test]
+fn a_request_over_a_minutes_amount_names_its_budget_under_a_short_bucket() {
+    // Six thousand tokens a minute and a million uncached, under a second
+    // of burst: buckets of a hundred and of a sixtieth of the million.
+    let limits = of_seconds(Some(6_000), [None, Some(1_000_000), None], 1);
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 6_001, MINUTE, |_| ()),
+        Err(out_of(LimitAmount::Tokens, 0))
+    );
+    assert_eq!(spent(&limits[0]), [0.0; 5], "nothing taken");
+    assert!(judge_marking(&limits, NOBODY, 6_000, MINUTE, |_| ()).is_ok());
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 10, MINUTE, |_| ()),
+        Err(out_of(LimitAmount::Tokens, 60))
+    );
+    assert_eq!(limits[0].read().refused, [0, 2, 0, 0, 0]);
 }
 
 /// A counter of five numbers names the first amount with no room in the

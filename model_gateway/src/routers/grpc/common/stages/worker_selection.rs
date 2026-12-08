@@ -4208,7 +4208,7 @@ impl WorkerSelectionStage {
                     .any(|e| capable(e) && compatible(e, worker))
         };
         let decode_vision = |worker: &dyn Worker| {
-            worker.metadata().spec.runtime_type != RuntimeType::Vllm
+            !worker.metadata().spec.runtime_type.decode_held_to_vision()
                 || worker.worker_type() != &WorkerType::Decode
                 || vision_capable(worker)
         };

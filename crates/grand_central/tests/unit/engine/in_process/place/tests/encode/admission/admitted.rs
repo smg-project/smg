@@ -323,10 +323,12 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
 /// none: the part is kept under its pair's lease, and that lease's word
 /// ends the booking. A request that finds no room behind the kept bookings
 /// is counted as one the admission would hold, and is placed all the same
-/// with nothing booked.
+/// with nothing booked. The host's half of the room and one part more
+/// book: the request behind them is the one that finds no room.
 #[test]
 fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
-    // Two prefills of two sends each: this host's half of that room is two.
+    // Two prefills of two sends each: this host's half of that room is two,
+    // and it places one part more.
     let load_limits =
         json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut written = load_limited(load_limits);
@@ -347,38 +349,40 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
         engine.place(&request).expect("a placement")
     };
 
-    // With an item, two requests book their parts: this host's half is full.
-    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
-    assert_eq!(counted(engine), (2, 0));
+    // With an item, three requests book their parts: this host's half and
+    // one part more.
+    let mut with_item: Vec<_> = (0..3).map(|_| place(Some(item))).collect();
+    assert_eq!(counted(engine), (3, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
-        "two parts stand booked"
+        [(3.0, 4.0)],
+        "three parts stand booked"
     );
-    let third = place(Some(item));
-    assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
+    let fourth = place(Some(item));
+    assert_eq!(counted(engine), (3, 1), "no room behind the kept bookings");
     let late = place(None);
     assert_eq!(
         counted(engine),
-        (2, 2),
+        (3, 2),
         "three lists with no item are judged against that room too"
     );
-    assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
+    assert_eq!(load_limits_of(engine), [(3.0, 4.0)], "neither books a part");
 
     // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),
-        [(1.0, 4.0)],
+        [(2.0, 4.0)],
         "the given-up part ended"
     );
-    // Three lists with no item book in the room that opened.
+    // Three lists with no item book in the room that opened: the one part
+    // past the half.
     let bare = place(None);
-    assert_eq!(counted(engine), (3, 2));
+    assert_eq!(counted(engine), (4, 2));
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
+        [(3.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, third, late));
+    drop((with_item, bare, fourth, late));
 }

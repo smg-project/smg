@@ -1195,27 +1195,27 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
 /// The gateway's start takes an admission under `count-only` that states a
 /// share under 1, and the engine books a request that passes until its
 /// send. The one worker's load limit has room for four sends, and this host's
-/// half is two. Two requests of a held band pass, and nothing of them is
-/// sent yet: the third finds their parts in the load limit and is counted
-/// `would-hold`. It is placed all the same, since no request waits under
-/// `count-only`. A request given up ahead of its send books its part no
-/// more: with the three given up, the next passes.
+/// half is two. Three requests of a held band pass, the half and one request
+/// more, and nothing of them is sent yet: the fourth finds their parts in the
+/// load limit and is counted `would-hold`. It is placed all the same, since
+/// no request waits under `count-only`. A request given up ahead of its send
+/// books its part no more: with the four given up, the next passes.
 #[tokio::test]
 async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = logging_at_a_share(&registry);
     let place = || ask(&registry, &policies, None).expect("no request waits under count-only");
-    let unsent = [place(), place(), place()];
+    let unsent = [place(), place(), place(), place()];
     assert_eq!(
         logged(&policies),
-        [2, 1],
-        "two parts stand in the load limit ahead of a send"
+        [3, 1],
+        "three parts stand in the load limit ahead of a send"
     );
     drop(unsent);
     let next = place();
     assert_eq!(
         logged(&policies),
-        [3, 1],
+        [4, 1],
         "a request given up books its part no more"
     );
     drop(next);

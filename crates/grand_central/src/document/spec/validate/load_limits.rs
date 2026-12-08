@@ -223,8 +223,10 @@ pub(super) fn admitted_of(
                 let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
                 let kinds = kinds.map(|(_, amount)| amount);
                 let enforces = limit.mode == AdmissionMode::Enforce;
+                let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
-                limit.with_kinds(kinds, share).enforcing(enforces)
+                let limit = limit.with_kinds(kinds, share).bursting(seconds);
+                limit.enforcing(enforces)
             };
             admitted.limit(
                 name,
