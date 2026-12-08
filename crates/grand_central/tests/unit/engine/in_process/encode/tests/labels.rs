@@ -405,10 +405,11 @@ fn a_labelled_encode_requests_number_counts_no_decode_that_takes_no_images() {
 /// does, so what that road answers ahead of the count stands for it too,
 /// whatever the number. A list the labels leave nobody sheds the request
 /// under the labels' name, for that list's side. A demand that leaves a
-/// side nobody hands the pass that side with no places, and the pass
-/// declines the number beside none under its own name, under labels as
-/// under none. Before the number was counted, a labelled request missed
-/// its worker ahead of both.
+/// side nobody sheds it under the demand's stage, for that side, under
+/// labels as under none: the door states the decode's side no number
+/// then, so the pass declines none for the places the demand took.
+/// Before the number was counted, a labelled request missed its worker
+/// ahead of both.
 #[test]
 fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_demands() {
     let (some, none): (&[bool], &[bool]) = (&[true, false], &[false, false]);
@@ -439,11 +440,37 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
             runtime: 7,
             ..Demands::default()
         };
-        for number in 0..4 {
-            let declined = (ShedReason::PolicyDeclined, "target-worker", None);
-            let answer = refused(&host, None, Some(number));
-            assert_eq!(answer, (Some(declined), 0), "{model}: {number}");
+        let wires = (ShedReason::NoEndpoints, "wires", Some(PairSide::Prefill));
+        for number in [None, Some(0), Some(1), Some(3)] {
+            let answer = refused(&host, None, number);
+            assert_eq!(answer, (Some(wires), 0), "{model}: {number:?}");
         }
+        // Beside no places its host lent, the number is declined first, as
+        // a pair's is: the pass is handed the decode side as its host
+        // stated it, with its number.
+        host.places = [None, None];
+        let declined = (ShedReason::PolicyDeclined, "target-worker", None);
+        let answer = refused(&host, None, Some(0));
+        assert_eq!(answer, (Some(declined), 0), "{model}: no places");
+    }
+
+    // A list of the pair that holds no worker is no pair, whatever the
+    // demand left of the other: the request is answered as its pair alone
+    // is, over no candidate. A number is declined there, as a pair's is.
+    for model in [MODEL, "model-b"] {
+        let mut host = carrying(gold(model), [&[], &[true, true], &[true]]);
+        host.says(1, |_| on(8));
+        host.says(2, |_| on(7));
+        host.places = [None, Some(vec![0, 1])];
+        host.demands = Demands {
+            runtime: 7,
+            ..Demands::default()
+        };
+        let none = (ShedReason::NoEndpoints, "none", Some(PairSide::Prefill));
+        assert_eq!(refused(&host, None, None), (Some(none), 0), "{model}");
+        let declined = (ShedReason::PolicyDeclined, "target-worker", None);
+        let answer = refused(&host, None, Some(0));
+        assert_eq!(answer, (Some(declined), 0), "{model}: a number");
     }
 }
 

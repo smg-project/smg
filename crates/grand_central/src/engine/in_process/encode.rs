@@ -534,7 +534,9 @@ impl EncodeLists<'_> {
     /// the prefills' first, where one did, and that side. Each side's
     /// constraints are then the request's own less its demand, with no
     /// list's places or mask, as a pair's records are handed them: they
-    /// are read for a list of the pair that holds no worker alone.
+    /// are read for a list of the pair that holds no worker alone. The
+    /// decode's state no number of the request's either: the demand
+    /// answers there, and no number is declined for the places it took.
     /// Out of line: its code stays off the path of a request that states
     /// no demand.
     #[inline(never)]
@@ -569,7 +571,17 @@ impl EncodeLists<'_> {
         let kept = [prefill_kept, decode_kept];
         match self.pair.sides_meeting(&spent, sides, lists, kept) {
             Ok([prefill_cx, decode_cx]) => ([prefill_cx, decode_cx, encode_cx], None),
-            Err(unmet) => ([spent, spent, encode_cx], Some(unmet)),
+            // A side the demand left nobody has no pair's decision to count
+            // a number: the decode's side states none here. Beside the
+            // places the demand took, the pass would decline that number
+            // ahead of the demand's own answer.
+            Err(unmet) => {
+                let unnamed = Constraints {
+                    target_worker: None,
+                    ..spent
+                };
+                ([spent, unnamed, encode_cx], Some(unmet))
+            }
         }
     }
 
@@ -950,7 +962,9 @@ impl EncodeLists<'_> {
                     // a pair's is ([`Constraints::target_worker`]). The
                     // demand's cut states places that the decodes' host
                     // never lent, and the number would count them: the pass
-                    // is handed the decode side as its host stated it.
+                    // is handed the decode side as its host stated it. That
+                    // side keeps its number where a demand left a side
+                    // nobody too, so this number is declined first there.
                     let [prefill_met, decode_met, encode_met] = met.each_ref();
                     if cx.target_worker.is_some() && decode_cx.places.is_none() {
                         ([prefill_met, &decode_cx, encode_met], demanded)

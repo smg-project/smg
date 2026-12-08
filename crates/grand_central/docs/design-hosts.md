@@ -796,6 +796,9 @@ A prefill over its thresholds alone opens the pair too where its profile weighs 
 A decision that states a number beside no places of its decode side is declined under `target-worker`, a pair's and an encode request's alike.
 A controller's served decision is lent the same decodes and stated the number its pair's frame carries (section 10.1).
 
+Beside places, a hard demand that leaves a side of an encode request's pair nobody sheds it under the demand's stage, behind its encoders' own answers, whatever its number.
+Over a list of the pair that holds no worker, the request is answered as its pair alone is: a number is declined there, as a pair's is.
+
 **[built]** An encode request can name its worker too: the number names its pair's workers, on each side that reads it, and no encoder.
 Classic takes such a request's pair by its pair selection, and picks an item's encoder under headers that hold the item's content hash alone (`assign_encode_workers` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 A request that names no worker is placed as under any other document.

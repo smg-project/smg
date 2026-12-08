@@ -1102,7 +1102,9 @@ impl Engine {
     /// the pair holds no row, the request is answered there as its pair
     /// alone is, over no candidate ([`Self::decide_over_an_empty_list`]):
     /// with `unmet`, `cx` and `decode_cx` are the request's own
-    /// constraints, with no list's places or mask. The
+    /// constraints, with no list's places or mask. `decode_cx` states no
+    /// number there, where its host stated places and the demand took
+    /// them: a number beside none is declined ahead of the demand. The
     /// encoders' `places` answer waits behind the side's stage, as it
     /// waits behind a gap of the pair's membership. A
     /// request with no item reads no encoder: its caller sheds it ahead of
