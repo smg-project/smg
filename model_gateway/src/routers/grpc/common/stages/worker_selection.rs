@@ -772,7 +772,6 @@ impl WorkerSelectionStage {
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
-                let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
                 let meets_partition = |worker: &dyn Worker| inputs.partition.met_by(worker);
                 let admits = inputs
                     .partition
@@ -788,7 +787,7 @@ impl WorkerSelectionStage {
                         inputs.context_requirements,
                         inputs.media,
                         admits,
-                        scope,
+                        scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                         inputs.text,
                         inputs.tokens(),
                         inputs.headers,
@@ -850,7 +849,7 @@ impl WorkerSelectionStage {
                             inputs.context_requirements,
                             inputs.media,
                             admits,
-                            scope,
+                            scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                             inputs.text,
                             inputs.tokens(),
                             inputs.headers,
@@ -909,7 +908,7 @@ impl WorkerSelectionStage {
                 };
                 match selected {
                     Ok(w) => {
-                        if let Some(pool) = scope {
+                        if let Some(pool) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
                             if !pool.accepts(w.worker().as_ref()) {
                                 return Err(pool_unavailable(format!(
                                     "Selected worker is outside InferencePool {pool}"
@@ -919,7 +918,7 @@ impl WorkerSelectionStage {
                         (WorkerSelection::Single { worker: w }, None)
                     }
                     Err(miss) => {
-                        if let Some(pool) = scope {
+                        if let Some(pool) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
                             let drawn = self.worker_registry.get_routing_pool(
                                 inputs.model_id,
                                 RoutingPool::GrpcPipelineRegular,

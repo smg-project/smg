@@ -396,7 +396,7 @@ pub(crate) async fn reconcile_inference_pools(
 }
 
 /// Watches Kubernetes Pods and live `InferencePoolTarget` updates, reconciling
-/// `smg.ai/inference-pool`-labelled workers owned by [`DiscoveryKind::InferencePool`].
+/// `smg.ai/inference-pool`-labelled workers owned by `DiscoveryKind::InferencePool`.
 ///
 /// Runs until dropped (the caller selects on its shutdown token) or until the
 /// `targets` watch sender is dropped.
