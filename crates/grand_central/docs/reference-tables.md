@@ -93,6 +93,7 @@ The leader holds the election's *lease* and renews it.
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
 | `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |
+| `--load-monitor-interval-ms` | None | The milliseconds between two polls of a worker's load, 100 at the least. Where set, it is the interval and the seconds are not read. |
 | `--worker-overload-waiting-requests` | 8 | The default overload threshold for a worker's queued requests. |
 | `--worker-overload-token-usage` | 0.8 | The default overload threshold for the share of a worker's KV cache in use. |
 | `--shutdown-settle-secs` | 5 | The seconds the listeners keep accepting calls after readiness fails, so that probes see the change first. |

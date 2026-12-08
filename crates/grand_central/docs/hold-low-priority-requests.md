@@ -85,7 +85,7 @@ The load limit adds two values for each worker: its queued requests, `load.queue
 `view.max_report_age_ms` is the longest age at which a load report still counts.
 Set it above the time between two reports, or each report goes stale before the next comes.
 A gateway that runs alone polls each worker's load every 10 seconds by default: `--load-monitor-interval` sets that in seconds, and `--load-monitor-interval-ms` in milliseconds.
-Under a [controller](#where-it-runs) the controller polls, every 10 seconds by default, and its own `--load-monitor-interval` sets that.
+Under a [controller](#where-it-runs) the controller polls, every 10 seconds by default, and its own two flags set that.
 
 The engine looks for room at each load report, and once a second in between.
 So a held request's turn can come up to a second after the request that made room for it ended.

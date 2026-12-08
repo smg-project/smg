@@ -178,6 +178,12 @@ struct Cli {
     #[arg(long, default_value_t = Config::DEFAULT_LOAD_POLL_INTERVAL.as_secs(), help_heading = "Load Monitoring")]
     load_monitor_interval: u64,
 
+    /// Milliseconds between two load polls, 100 at the least. When set it
+    /// is the interval, and --load-monitor-interval is not read for it; the
+    /// gateway's flag of the same name
+    #[arg(long, value_parser = load_monitor_interval_ms, help_heading = "Load Monitoring")]
+    load_monitor_interval_ms: Option<Duration>,
+
     /// Queued requests a worker's load report states, at or above which an
     /// engine's worker that registers no count of its own is vetoed as
     /// overloaded; from 1 to 2^63 - 1, the most a load report states; the
@@ -314,6 +320,15 @@ fn overload_token_usage(typed: &str) -> Result<f64, Refusal> {
     Ok(usage)
 }
 
+/// The interval `--load-monitor-interval-ms` is typed with, held to the
+/// configuration's bound where the command line is read: zero is refused,
+/// and so is a count under the least the monitor polls at.
+fn load_monitor_interval_ms(typed: &str) -> Result<Duration, Refusal> {
+    let every = Duration::from_millis(typed.parse()?);
+    Config::load_poll_in_bounds(every)?;
+    Ok(every)
+}
+
 impl Cli {
     /// Where the lease flags put the lease: a named object, a file, or
     /// this process when neither is given.
@@ -397,13 +412,25 @@ impl Cli {
                 }),
             })
             .collect();
+        // The milliseconds, where typed, are the interval, and the seconds
+        // are not read for it. A zero of the seconds is refused beside them
+        // all the same, as the gateway refuses it: the two programs take
+        // and refuse the same lines. Typed alone, a zero of the seconds
+        // reaches the configuration, whose check refuses it.
+        let load_poll_interval = match self.load_monitor_interval_ms {
+            Some(_) if self.load_monitor_interval == 0 => {
+                return Err(ConfigError::ZeroLoadPollInterval);
+            }
+            Some(every) => every,
+            None => Duration::from_secs(self.load_monitor_interval),
+        };
         Ok(Config {
             controller_id: self.controller_id.clone(),
             listeners,
             admin: self.admin_listen,
             shutdown_settle: Duration::from_secs(self.shutdown_settle_secs),
             shutdown_grace: Duration::from_secs(self.shutdown_grace_period_secs),
-            load_poll_interval: Duration::from_secs(self.load_monitor_interval),
+            load_poll_interval,
             worker_overload: OverloadThresholds {
                 waiting_requests: Some(self.worker_overload_waiting_requests),
                 token_usage: Some(self.worker_overload_token_usage),

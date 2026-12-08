@@ -72,10 +72,12 @@ const INTERVAL_MAX: Duration = Duration::from_secs(60);
 const LOST: &str = "this replica no longer leads under the WatchRegime stream's term";
 
 /// The interval a stream that asks for none is told at, and the shortest
-/// any stream is given: the load monitor's, cut as the monitor cuts it, to
-/// whole seconds and to one at the least. The reports move no faster.
+/// any stream is given: the load monitor's, one second at the least. Under
+/// a monitor that polls by the second or slower the reports move no
+/// faster. One that polls faster than the second brings reports faster
+/// than a stream is told: a stream's pace stays a second at the least.
 fn least(poll: Duration) -> Duration {
-    Duration::from_secs(poll.as_secs().max(1))
+    poll.max(Duration::from_secs(1))
 }
 
 /// What `request` asks for, or the refusal of a field by its name: its
