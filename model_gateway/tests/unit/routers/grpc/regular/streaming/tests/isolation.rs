@@ -30,7 +30,7 @@ use super::{
     symphony_chat::{assigned, assigned_message, scraped, series_line},
 };
 use crate::routers::{
-    common::{retry::is_retryable_response, snapshot::WorkerRegistry},
+    common::retry::is_retryable_response,
     grpc::{
         regular::processor::ResponseProcessor,
         utils::isolation::{arm_test_trap, READER_PANICKED_CODE},
@@ -95,11 +95,7 @@ async fn reader_panicked_body(response: Response) -> Value {
 }
 
 fn whole_reader() -> ResponseProcessor {
-    ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
+    ResponseProcessor::new()
 }
 
 /// The one `panicked` output of the qwen3 table in `scrape`.
@@ -123,7 +119,7 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
     let (payloads, scrape) = scraped(async {
-        let response = Arc::new(processor(true))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -209,7 +205,7 @@ async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_MESSAGES);
     let (payloads, scrape) = scraped(async {
-        let response = Arc::new(processor(true))
+        let response = Arc::new(processor())
             .process_messages_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -257,7 +253,6 @@ async fn a_reader_panic_answers_the_whole_message_with_a_500_under_its_code() {
         },
         assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
         dispatch(),
-        tokenizer,
         &mut decoder,
     ))
     .await;
@@ -280,7 +275,7 @@ async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
         scripted_stream(vec![chunk(0, "Hello world"), complete(0, "stop")], "0").await;
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
-    let response = Arc::new(processor(true))
+    let response = Arc::new(processor())
         .process_streaming_response(
             context::ExecutionResult::Single {
                 stream,
@@ -371,120 +366,24 @@ async fn another_task_runs_while_a_long_whole_chat_answer_is_read() {
     );
 }
 
-/// The second pass over a long whole answer, which replays its tokens for
-/// the reasoning spans where the vocabulary falls back to bytes and the
-/// decoder held a token, runs a chunk of tokens at a time as well: on the
-/// test's one thread another task finds the replay partly done, which it
-/// cannot while the replay holds the thread to its end. The reasoning tokens
-/// count as they did.
-#[tokio::test(flavor = "current_thread")]
-async fn another_task_runs_while_the_tokens_of_a_long_whole_chat_answer_are_replayed() {
+/// A byte-fallback tokenizer can hold part of an output token. The reader
+/// accounts for those tokens from the decoder's spans in a single pass.
+#[tokio::test]
+async fn a_whole_byte_fallback_answer_counts_thinking_without_replaying_its_tokens() {
     const THOUGHT: usize = 1_000;
-    let output = format!(
-        "<think>\u{FFFD}{}</think>{}",
-        "a".repeat(THOUGHT - 1),
-        "b".repeat(1_000)
-    );
-    let tokens = output.chars().count();
-    let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
-    let watched = Arc::clone(&counting);
-    let partly = Arc::new(AtomicBool::new(false));
-    let saw = Arc::clone(&partly);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test aborts the task before it ends"
-    )]
-    let other = tokio::spawn(async move {
-        loop {
-            if (1..tokens).contains(&watched.eager.load(Ordering::Relaxed)) {
-                saw.store(true, Ordering::Relaxed);
-            }
-            tokio::task::yield_now().await;
-        }
-    });
-    let (stream, server) = scripted_stream(vec![whole(&output)], "0").await;
-    let tokenizer: Arc<dyn Tokenizer> = counting.clone();
-    let mut decoder =
-        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
-    let older_reader = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::with_flags(
-            Arc::new(WorkerRegistry::new()),
-            None,
-            Some("qwen3".to_string()),
-        ),
-    );
-    let result = older_reader
-        .process_non_streaming_chat_response(
-            context::ExecutionResult::Single {
-                stream,
-                dispatch_start: Instant::now(),
-            },
-            chat_spec(false),
-            dispatch(),
-            tokenizer,
-            &mut decoder,
-            false,
-        )
-        .await;
-    other.abort();
-    server.abort();
-    let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
-    let answer = serde_json::to_value(&response).expect("an answer");
-    assert_eq!(
-        counting.eager.load(Ordering::Relaxed),
-        tokens,
-        "every token was replayed once"
-    );
-    assert_eq!(
-        answer["usage"]["completion_tokens_details"]["reasoning_tokens"], THOUGHT,
-        "{answer}"
-    );
-    assert!(
-        partly.load(Ordering::Relaxed),
-        "the replay of a long answer held the thread to its end"
-    );
-}
-
-/// The replay keeps no second copy of the answer's text: what it allocates
-/// follows the answer's tokens alone. Two answers of the same tokens, the
-/// one thought in characters of one byte and the other in characters of four,
-/// cost the replay the same, though the second is the longer by three bytes
-/// a character of its thought. The reasoning tokens count as they did.
-#[cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
-#[test]
-fn the_replay_of_a_whole_chat_answer_allocates_by_its_tokens_not_its_bytes() {
-    use crate::routers::grpc::testing::bytes_allocated_during;
-
-    const THOUGHT: usize = 1_000;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime");
-    // The bytes the thread allocates to read `output` whole, and the answer;
-    // the vocabulary of `counting` decides whether the tokens are replayed.
-    let read = |output: &str, counting: Arc<CountsDecodedTokens>| {
-        let (stream, server) = runtime.block_on(scripted_stream(vec![whole(output)], "0"));
-        let tokenizer: Arc<dyn Tokenizer> = counting;
+    for character in ['a', '😀'] {
+        let output = format!(
+            "<think>\u{FFFD}{}</think>{}",
+            character.to_string().repeat(THOUGHT - 1),
+            "b".repeat(1_000)
+        );
+        let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
+        let (stream, server) = scripted_stream(vec![whole(&output)], "0").await;
+        let tokenizer: Arc<dyn Tokenizer> = counting.clone();
         let mut decoder =
             StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
-        let reader = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::with_flags(
-                Arc::new(WorkerRegistry::new()),
-                None,
-                Some("qwen3".to_string()),
-            ),
-        );
-        let mut result = None;
-        let bytes = bytes_allocated_during(|| {
-            result = Some(runtime.block_on(reader.process_non_streaming_chat_response(
+        let result = ResponseProcessor::new()
+            .process_non_streaming_chat_response(
                 context::ExecutionResult::Single {
                     stream,
                     dispatch_start: Instant::now(),
@@ -494,50 +393,21 @@ fn the_replay_of_a_whole_chat_answer_allocates_by_its_tokens_not_its_bytes() {
                 tokenizer,
                 &mut decoder,
                 false,
-            )));
-        });
+            )
+            .await;
         server.abort();
-        let (response, _) = result
-            .expect("a read")
-            .unwrap_or_else(|response| panic!("{}", response.status()));
-        (bytes, serde_json::to_value(&response).expect("an answer"))
-    };
-    // The bytes the replay adds to the read of `output`.
-    let replay = |output: &str| {
-        let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
-        let (replayed, answer) = read(output, Arc::clone(&counting));
+        let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+        let answer = serde_json::to_value(&response).expect("an answer");
         assert_eq!(
             counting.eager.load(Ordering::Relaxed),
-            output.chars().count(),
-            "every token was replayed once"
+            0,
+            "the reader already has the spans of the original tokens"
         );
         assert_eq!(
             answer["usage"]["completion_tokens_details"]["reasoning_tokens"], THOUGHT,
             "{answer}"
         );
-        let (plain, _) = read(output, Arc::new(CountsDecodedTokens::default()));
-        replayed
-            .checked_sub(plain)
-            .expect("the replay adds to the read")
-    };
-    let output = |character: char| {
-        format!(
-            "<think>\u{FFFD}{}</think>b",
-            character.to_string().repeat(THOUGHT - 1)
-        )
-    };
-    let (narrow, wide) = (output('a'), output('\u{1F600}'));
-    let longer = wide.len() - narrow.len();
-
-    // The first read pays for what is built once.
-    replay(&narrow);
-    let (narrow_bytes, wide_bytes) = (replay(&narrow), replay(&wide));
-    assert!(
-        wide_bytes.abs_diff(narrow_bytes) < longer as u64,
-        "the replay allocated {narrow_bytes} B for an answer of {} B and {wide_bytes} B \
-         for one of the same tokens {longer} B longer",
-        narrow.len()
-    );
+    }
 }
 
 /// A long whole message is read a chunk of tokens at a time under the
@@ -575,7 +445,6 @@ async fn another_task_runs_while_a_long_whole_message_is_read() {
             },
             assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
             dispatch(),
-            tokenizer,
             &mut decoder,
         )
         .await;

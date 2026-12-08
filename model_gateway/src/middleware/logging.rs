@@ -391,37 +391,23 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
 }
 
 static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
-
-/// The response headers that describe how the gateway served a request: the
-/// worker that served it (`x-smg-routed-worker-id`, its address and
-/// data-parallel rank, which the access log reads on the way out) and the
-/// parser that read the answer (`x-smg-parser`). The request header of the
-/// same name, a client's choice of parser, is not one of them.
-const DEBUG_HEADERS: [&HeaderName; 2] = [&ROUTED_WORKER_ID, &PARSER];
-
 static PARSER: HeaderName = HeaderName::from_static("x-smg-parser");
 
-/// The response map that decides whether the client sees the debug headers
-/// (`DEBUG_HEADERS`). It runs outside the access log and removes them
-/// unless the gateway runs with `--debug-headers`.
+/// Strip backend parser identity from all responses. The routed worker ID is visible in debug mode.
 pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
     if enabled {
-        with_debug_headers
+        |mut response| {
+            response.headers_mut().remove(&PARSER);
+            response
+        }
     } else {
-        without_debug_headers
+        |mut response| {
+            let headers = response.headers_mut();
+            headers.remove(&PARSER);
+            headers.remove(&ROUTED_WORKER_ID);
+            response
+        }
     }
-}
-
-fn with_debug_headers(response: Response) -> Response {
-    response
-}
-
-fn without_debug_headers(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    for name in DEBUG_HEADERS {
-        headers.remove(name);
-    }
-    response
 }
 
 /// Custom on_request handler

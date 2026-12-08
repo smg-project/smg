@@ -1208,8 +1208,7 @@ struct DiscoveryArgs {
     /// ...) also gives the served model that vendor's contract profile under
     /// both names. An alias that is the name of a checkpoint Symphony lists
     /// gives the served model that checkpoint's table, where the served name
-    /// is not listed, the legacy parsers detect no parser by it and no
-    /// parser name is set for the model; of several such aliases the first
+    /// does not already select a format and no parser name is set for the model; of several such aliases the first
     /// in sorted order gives its table.
     #[arg(long = "model-alias", action = ArgAction::Append, value_parser = parse_model_alias, help_heading = "Service Discovery (Kubernetes)")]
     model_alias: Vec<String>,
@@ -1326,12 +1325,8 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    /// Send the response headers that describe how a request was served:
-    /// the worker it went to (x-smg-routed-worker-id) and the parser that
-    /// read the answer (x-smg-parser). Off by default: the worker's header is
-    /// its address, which a client outside the deployment should not see. The
-    /// access log records the worker either way under
-    /// --access-log-fields worker
+    /// Include the routed worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with --access-log-fields worker.
     #[arg(long, default_value_t = false, help_heading = "Logging")]
     debug_headers: bool,
 
@@ -1762,48 +1757,18 @@ struct ModelArgs {
     tokenizer_cache_l1_max_memory: usize,
 
     // ==================== Parsers ====================
-    /// Parser for reasoning models (e.g., deepseek-r1, qwen3). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag and
-    /// --tool-call-parser, before Symphony's registry, for every model; a
-    /// name here alone that a table answers to leaves a model the registry
-    /// knows to the registry and reads only the models it does not know: a
-    /// Symphony table's name here (and in
-    /// --tool-call-parser, or there alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for reasoning (e.g. qwen3). A known checkpoint keeps
+    /// its native format when only this flag names a format. If both flags name formats,
+    /// --tool-call-parser selects the format for both channels. Worker format labels take
+    /// precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
-    /// Parser for tool-call interactions (e.g., json, qwen). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag, for
-    /// every model, before Symphony's registry, which reads a model it knows
-    /// only where the flags select nothing: a Symphony table's name here (and in
-    /// --reasoning-parser, or here alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for tool calls (e.g. json or qwen3). When both flags
+    /// name formats, this format reads both tool calls and reasoning. Worker format labels
+    /// take precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
-
-    /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy); a model
-    /// whose cards mark a table is read by it under either choice. With
-    /// Symphony, a model's worker labels decide, else --tool-call-parser and
-    /// --reasoning-parser, else Symphony's registry for a model it knows (a
-    /// reasoning name alone that a table answers to comes after the
-    /// registry): a Symphony table's name reads with that table,
-    /// and so does a legacy parser's name whose format a table reads (qwen
-    /// for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so
-    /// existing flags keep a working parser); any other legacy parser's
-    /// name keeps the legacy parsers (the Symphony crate lists each with
-    /// the reason, passthrough among them), and no name leaves the legacy
-    /// parsers to detect. A request's X-SMG-Parser header overrides the
-    /// flag for that request.
-    #[arg(long, default_value = "symphony", value_parser = ["legacy", "symphony"], help_heading = "Parsers")]
-    parser: String,
 
     /// Path to MCP server configuration file
     #[arg(long, help_heading = "Parsers")]
@@ -2345,8 +2310,8 @@ mod tests {
     use crate::{
         config::{
             CacheIndexKind, ConfigError, ConfigResult, ConsulDiscoveryConfig, DiscoveryConfig,
-            FileDiscoveryConfig, ManualAssignmentMode, ParserChoice, PolicyConfig,
-            SlurmDiscoveryConfig, UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+            FileDiscoveryConfig, ManualAssignmentMode, PolicyConfig, SlurmDiscoveryConfig,
+            UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
         },
         server::posture::SecretSource,
     };
@@ -5271,30 +5236,6 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert!(!server_config.router_config.engine_metrics);
-    }
-
-    /// Symphony is the default parser in both conversions; `--parser legacy`
-    /// selects the per-model parsers, and any other name is refused by clap.
-    #[test]
-    fn parser_defaults_to_symphony_and_legacy_selects_the_legacy_parsers() {
-        let cli = cli_args_from(&[]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Symphony);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Symphony);
-
-        let cli = cli_args_from(&["--parser", "legacy"]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Legacy);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Legacy);
-
-        let cli = cli_args_from(&["--parser", "symphony"]);
-        assert_eq!(
-            cli.to_router_config(vec![], vec![]).unwrap().parser,
-            ParserChoice::Symphony
-        );
-        assert!(Cli::try_parse_from(["smg", "--parser", "fast"]).is_err());
     }
 
     /// clap rejects out-of-range probe ports at parse time (the `u16`

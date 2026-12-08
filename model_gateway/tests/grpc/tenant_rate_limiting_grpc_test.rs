@@ -842,7 +842,7 @@ async fn build_tool_loop_router(
     )
     .with_final_answer(1, FINAL_ANSWER);
     let (mut config, dir) = router_config(budget);
-    config.tool_call_parser = Some("qwen".into());
+    config.tool_call_parser = Some("qwen3".into());
     let app_context = match budget.and_then(Budget::rate_limit_manager) {
         Some(manager) => {
             grpc_test_context_with_rate_limiter(

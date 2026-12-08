@@ -241,7 +241,7 @@ fn assert_item_ids(object: &Value, stored: &Value, events: &[Value]) {
 async fn a_function_call_item_has_an_id_of_its_own_beside_its_call_id() {
     let script = Script {
         chunks: &["<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>"],
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         hosted_server: None,
         request_fields: json!({"input":"Hello","tools": [{
@@ -291,7 +291,7 @@ async fn inline_codex_calls_keep_their_identity_in_regular_responses() {
             r#"<tool_call>{"name":"apply_patch","arguments":{"input":"*** Begin Patch\n*** Add File: note.txt\n+Done\n*** End Patch"}}</tool_call>"#,
             r#"<tool_call>{"name":"collaboration.send_message","arguments":{"target":"/root","message":"Applied patch"}}</tool_call>"#,
         ],
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         hosted_server: None,
         request_fields: json!({"input": [
@@ -346,7 +346,7 @@ fn hosted_search_script(url: &str) -> Script {
         chunks: &[
             r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#,
         ],
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         hosted_server: Some(
             serde_json::from_value(json!({

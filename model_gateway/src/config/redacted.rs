@@ -142,7 +142,6 @@ const PLAIN: &[&str] = &[
     "trust_remote_code",
     "model_aliases",
     "disable_tokenizer_autoload",
-    "parser",
     "history_backend",
     "memory",
     "reasoning_parser",

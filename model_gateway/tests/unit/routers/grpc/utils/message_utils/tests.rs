@@ -33,34 +33,6 @@ fn omit_thinking_text_keeps_the_blocks_and_drops_their_text() {
 }
 
 #[test]
-fn anthropic_tool_use_id_swaps_standard_prefix() {
-    assert_eq!(
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-        "toolu_0123456789abcdef01234567"
-    );
-    // Deterministic: same input, same output.
-    assert_eq!(
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-    );
-}
-
-#[test]
-fn anthropic_tool_use_id_passes_other_shapes_through() {
-    // Prompt-visible / reference-correlated id formats keep their shape.
-    assert_eq!(anthropic_tool_use_id("Bash_3"), "Bash_3");
-    assert_eq!(
-        anthropic_tool_use_id("functions.get_weather:2"),
-        "functions.get_weather:2"
-    );
-    // Already-native ids are untouched.
-    assert_eq!(
-        anthropic_tool_use_id("toolu_0123456789abcdef01234567"),
-        "toolu_0123456789abcdef01234567"
-    );
-}
-
-#[test]
 fn test_simple_user_message() {
     let messages = vec![InputMessage {
         role: Role::User,

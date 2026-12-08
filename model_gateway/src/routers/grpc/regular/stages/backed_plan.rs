@@ -1,19 +1,7 @@
-//! The backend `GenerateRequest` the chat and Messages stages build alike
-//! once the worker is known, and the stamp a retry re-mints it from. The
-//! sequence is one ([`build`]): the request id stamped for the attempt
-//! (`helpers::resolve_request_id_stamp`), the forced call's grammar shaped
-//! for the worker (the bare calls behind a reasoning parser's gate, the
-//! thought and then the calls from the first token: the worker's
-//! `constrained_decoding_start` label, `utils::tool_constraints_for_worker`),
-//! the request built by the client for the stage's request type, the
-//! sampling defaults, the stops and the PD metadata
-//! (`helpers::finish_generate_request`), and the attempt stamp, which carries
-//! the unshaped constraint, or what derives the table's tag for a start (the
-//! `auto` tag, a JSON answer's), so a retry gives the worker it selects the
-//! same shaping (`helpers::ToolConstraintStamp`). Each stage keeps what
-//! differs ([`Inputs`]): the request its client builds from, the sampling
-//! mask, the id prefix, and where its media is assembled and its reasoning
-//! decision taken.
+//! Build the backend generate request and its retry stamp after the worker
+//! is selected. Chat and Messages share the request ID, sampling defaults,
+//! stop tokens and PD handoff. Dynamic constraint stamps regenerate a table's
+//! tag for the retry worker's grammar start and vocabulary.
 
 use std::sync::Arc;
 
@@ -34,7 +22,6 @@ use crate::routers::{
             PlanSettings, RequestContext, RequestType,
         },
         proto_wrapper::{MultimodalData, ProtoGenerateRequest},
-        utils,
     },
 };
 
@@ -123,34 +110,12 @@ pub(crate) fn build(
         disaggregated,
     );
 
-    // Now that the worker is known, a forced call's grammar takes the shape
-    // its engine needs: the bare calls behind a reasoning parser's gate, the
-    // thought and then the calls from the first token (the worker's
-    // `constrained_decoding_start` label; see `utils::tool_constraints_for_worker`).
-    // The unshaped constraint stays on the attempt stamp, or what derives the
-    // table's tag for a start (the `auto` tag, a JSON answer's): a retry gives
-    // the worker it selects the same shaping (`helpers::ToolConstraintStamp`).
-    let tool_parser = ctx
-        .components
-        .parser_resolver
-        .tool_parser_for(ctx.state.parser_names.as_ref(), model);
-    // The stamp keeps the unshaped constraint for a structural tag alone, and
-    // only where the table gives no tag (`helpers::ToolConstraintStamp::capture`):
-    // a table's tag or a JSON schema takes no copy.
+    // Only a fixed structural tag needs a copy for retries. A table derives its
+    // tag again for the selected worker, and a JSON schema needs no stamp.
     let unshaped_tool_constraints = tool_constraints
         .as_ref()
         .filter(|(kind, _)| table_tag.is_none() && kind == "structural_tag")
         .cloned();
-    let (tool_constraints, led_for_first_token) = utils::tool_constraints_for_worker(
-        &ctx.components.tool_parser_factory,
-        tool_parser.as_deref(),
-        tool_constraints,
-        ctx.state.workers.as_ref(),
-    )
-    .map_err(|e| {
-        error!(function = function, error = %e, "Failed to shape the tool constraint for the worker");
-        error::internal_error("invalid_tool_constraint", format!("Invalid tool constraint: {e}"))
-    })?;
 
     // The ids are the prompt; the text rides along only when the request
     // carries media (see `helpers::wire_prompt_text`).
@@ -178,7 +143,7 @@ pub(crate) fn build(
             tool_constraints,
             format_set_aside,
             require_reasoning,
-            first_token_grammar: first_token_tag || led_for_first_token,
+            first_token_grammar: first_token_tag,
         },
     )
     .map_err(|e| {
@@ -224,7 +189,6 @@ pub(crate) fn build(
         ),
         None => helpers::ToolConstraintStamp::capture(
             unshaped_tool_constraints,
-            tool_parser.as_deref(),
             first_token_tag,
             require_reasoning,
             &proto_request,

@@ -80,6 +80,7 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         proto_wrapper::ProtoRequest,
         regular::stages::testing::{components, mock_backend_client},
         testing::bytes_allocated_during,
+        utils::TagVocabulary,
     };
 
     /// A table's tag that derives none for any start.
@@ -90,7 +91,7 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         fn tag_for(
             &self,
             _start: GrammarStart,
-            _vocabulary: utils::TagVocabulary,
+            _vocabulary: TagVocabulary,
         ) -> Result<Option<String>, String> {
             Ok(None)
         }
@@ -161,10 +162,10 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
     // A structural tag with no table's tag: the stamp keeps the copy.
     let (request, stamp, bytes) = build_with("structural_tag", None);
     assert_eq!(request.structural_tag(), Some(text.as_str()));
-    let Some(helpers::ToolConstraintStamp::Registry { constraint, .. }) = stamp else {
-        panic!("the unshaped constraint on the stamp")
+    let Some(helpers::ToolConstraintStamp::Fixed { tag, .. }) = stamp else {
+        panic!("a fixed structural tag on the stamp")
     };
-    assert_eq!(constraint, ("structural_tag".to_string(), text.clone()));
+    assert_eq!(tag, text);
     assert!(
         bytes >= mib as u64,
         "the copy takes its text: {bytes} bytes"

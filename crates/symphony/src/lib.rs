@@ -7,12 +7,8 @@
 //! one event, including bytes that were dropped or could not be parsed, so nothing disappears
 //! silently.
 //!
-//! This crate replaced the separate tool-call and reasoning parser crates on the gateway's request
-//! path: the gateway reads a model's output through it by default, and the older readers stay
-//! behind `--parser legacy` (or a request's `X-SMG-Parser: legacy`) and read the models no table
-//! reads yet. Its formats are proven against recorded fixtures before they are wired in. The
-//! design and the delivery plan live with the maintainers; the short version is in this crate's
-//! `README.md`.
+//! The gateway uses these format tables for chat completions, Responses and Messages on the
+//! gRPC and ZMQ paths. The same engine serves the standalone parsing endpoints.
 //!
 //! The standard this crate is held to is craftsmanship: code that reads as well as it runs, with no
 //! compromise kept for convenience. A change whose only reason is "this can be better" is welcome.
