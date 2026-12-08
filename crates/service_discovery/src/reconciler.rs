@@ -479,11 +479,6 @@ pub(super) async fn reconcile(
     // A worker listed again is added under the hold of the removal that
     // drains it: a scheme-less address is published in the form its removal
     // was asked under. A registration's hold is the queue's to refuse.
-    #[cfg(any(test, feature = "kubernetes"))]
-    let registered_keys: HashSet<EndpointKey> = registered
-        .iter()
-        .map(|worker| worker.endpoint.key())
-        .collect();
     let draining: HashSet<EndpointKey> = registered
         .iter()
         .filter(|worker| worker.drain == Drain::Reclaimable)
@@ -539,6 +534,17 @@ pub(super) async fn reconcile(
             ),
         }
     }
+
+    #[cfg(any(test, feature = "kubernetes"))]
+    let registered_keys: HashSet<EndpointKey> =
+        if kind == DiscoveryKind::InferencePool && !additions.is_empty() {
+            registered
+                .iter()
+                .map(|worker| worker.endpoint.key())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
     for worker in additions {
         info!(

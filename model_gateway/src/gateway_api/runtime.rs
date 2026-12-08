@@ -443,7 +443,11 @@ pub struct InferencePoolIntegration {
     pub data: Router,
     /// The discovery host whose worker registry and job queue receive
     /// `InferencePool`-projected workers, or `None` when local Pod discovery is
-    /// withheld (for example on a controller follower).
+    /// withheld (for example on a controller follower, where `InferencePool`
+    /// backends are served only from controller-supplied workers labelled
+    /// `smg.ai/discovery-provider=inference-pool` and
+    /// `smg.ai/inference-pool=<ns>/<name>`, and otherwise return `503`
+    /// `inference_pool_unavailable`).
     pub host: Option<Arc<dyn DiscoveryHost>>,
 }
 
@@ -453,9 +457,13 @@ fn unpack_inference_integration(
     match inference {
         Some(integration) => {
             if integration.host.is_none() {
-                info!(
+                warn!(
                     "Gateway API InferencePool local Pod discovery is disabled (no local \
-                     discovery host provided, e.g. controller follower mode)"
+                     discovery host provided, e.g. controller follower mode); InferencePool \
+                     backends are served only from controller-supplied workers labelled \
+                     smg.ai/discovery-provider=inference-pool and \
+                     smg.ai/inference-pool=<ns>/<name>, otherwise requests return 503 \
+                     inference_pool_unavailable"
                 );
             }
             (
