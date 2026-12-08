@@ -845,9 +845,13 @@ Behind its first ask given up, a rule the request states is asked of the place t
 A rule that refuses the prefill there sheds the request under `target-worker`, whatever that ask was given up for.
 
 **[built]** Where the decode's side alone is the plain hash ring, an encode request the pass is laid for is held to the decode it names as a pair is.
-Its call lends the places of the decodes that can be sent to and states the number to each of its decisions, and a request with no prefill that opens its pair is placed as one that names no worker.
-A decision counts the number among the lent decodes that its encode pass admits, over the partners of the prefill it picks: a decode that takes no images takes no number of a request held to them.
+Its call lends the places of the decodes that can be sent to, and states the number to each of its decisions.
+A request with no prefill that opens its pair is placed as one that names no worker.
+
+A decision counts the number among the lent decodes that its encode pass admits, over the partners of the prefill it picks.
+A decode that takes no images takes no number of a request held to them.
 Classic's stage keeps such a request off those decodes ahead of its pair selection's count (`eligible` in `worker_selection.rs`).
+
 A number that reaches none of the decodes the pass admits sheds the request under `target-worker`, for the decode's side, as a number past the list does.
 Under a binding that lists labels such a request is shed under `target-worker` for the decode's side, whatever its number: counting it among the lent decodes there is **[planned]**.
 Any other answer of the call stands as it is, as for a pair named on its decode alone, and so does what the call answers for its encoders.
