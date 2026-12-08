@@ -193,7 +193,7 @@ impl fmt::Display for GatewayRef {
 /// optional `namespace` is a lowercase RFC 1123 DNS label (1..=63 chars),
 /// optional `port` is in `1..=65535`, and no scheme or extra `:` / `/`
 /// separators appear.
-pub fn parse_endpoint_picker(raw: &str) -> ConfigResult<SelfEndpointPicker> {
+fn parse_endpoint_picker(raw: &str) -> ConfigResult<SelfEndpointPicker> {
     if raw.is_empty() {
         return Err(ConfigError::invalid_value(
             "gateway_api.endpoint_picker",
@@ -336,7 +336,7 @@ pub struct GatewayApiArgs {
     )]
     pub gateway_addresses: Vec<String>,
 
-    /// SMG's own Kubernetes Service (`[namespace/]service[:port]`) accepted as `InferencePool.spec.endpointPickerRef` (for GAIE <=v1.5 pools where the field is required)
+    /// SMG's own Kubernetes Service (`[namespace/]service[:port]`) accepted as `InferencePool.spec.endpointPickerRef` (for GAIE <=v1.5 pools where the field is required; `namespace` restricts acceptance to pools in that namespace, while omitting it accepts the name from pools in any namespace since each pool's ref resolves in its own namespace)
     #[arg(
         long = "gateway-endpoint-picker",
         value_name = "[NAMESPACE/]SERVICE[:PORT]",

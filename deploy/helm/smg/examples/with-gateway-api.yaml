@@ -74,9 +74,9 @@ router:
     # - "--gateway-address"
     # - "gw.example.com"
     # Uncomment for GAIE <=v1.5 InferencePools whose required endpointPickerRef
-    # names SMG's own router Service (<fullname>-router:<router.port>):
+    # names SMG's own router Service (<fullname>-router:<router.service.port>):
     # - "--gateway-endpoint-picker"
-    # - "smg-router:30000"
+    # - "smg-router:80"
     # Uncomment together with router.gatewayApi.allowAllSecrets: true to serve
     # HTTPS listeners or Gateway backend client certificates from Secrets:
     # - "--gateway-watch-secrets"

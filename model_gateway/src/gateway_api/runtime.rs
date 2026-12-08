@@ -227,6 +227,10 @@ impl GatewayApiRuntimeOptions {
         GatewayControllerConfig {
             compiler: CompilerConfig {
                 controller_name: self.controller_name.clone(),
+                // Accepts GAIE <=v1.5 InferencePools whose required endpointPickerRef
+                // names SMG's own Service. Until production startup wires a pool-scoped
+                // inference router, data-plane requests to accepted pools still fail
+                // closed with 503.
                 self_endpoint_picker: self.self_endpoint_picker.clone(),
                 gateway_addresses: self.gateway_addresses.clone(),
                 require_secret_objects: self.watch_secrets,
