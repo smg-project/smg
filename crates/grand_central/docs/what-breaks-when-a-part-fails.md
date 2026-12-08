@@ -15,7 +15,7 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 
 | What fails | What happens to requests | What to do |
 |---|---|---|
-| The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once. On each gateway, watch the fraction of `smg_worker_selection_total` that counts under `policy="controller"`, and alarm on the controller's `/readiness`. |
+| The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. It reads no load report, judges no worker overloaded and runs no health check. | Nothing at once. On each gateway, watch the fraction of `smg_worker_selection_total` that counts under `policy="controller"`, and alarm on the controller's `/readiness`. |
 | The controller does not answer a [held request](#a-held-request): a low-priority request that waits in a queue, a *hold*, while the workers are busy | The request keeps waiting at its gateway, which asks again while the wait lasts. For workers reached over gRPC, the request ends once its asks have taken `--queue-timeout-secs` together. | For those workers, keep the hold's longest waits (each queue's `timeout_ms`) under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
 | The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. A held request waits instead, within its own wait. | Register again each worker that a call registered; discovered ones return by themselves. Without TLS, a second controller that copies the worker list makes a restart a change of leader. |
 | The leader changes | A *standby*, a second controller, takes over. It restores what each gateway tells it: requests in flight, and the worker of each sticky session (requests kept on one worker). | Run a second controller on the same *lease*, the lock a leader holds (`--lease-file` or `--lease-name`). Without TLS, have it copy the leader's worker list: [The leader changes](#the-leader-changes) says how. |
@@ -55,6 +55,11 @@ This table says what each section of this page means for such a gateway:
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
+- A gateway under a controller polls no worker's load, so its own engine decides with no load report.
+- The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
+- Such a gateway judges no worker overloaded, and runs no health check.
+- A worker's status there is the one that the controller's list last told.
+- So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
