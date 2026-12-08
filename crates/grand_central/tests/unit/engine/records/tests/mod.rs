@@ -29,6 +29,7 @@ mod claims;
 mod conversion;
 mod counted;
 mod draws;
+mod kinds;
 mod retries;
 mod standing_rows;
 mod taken_up;
