@@ -167,6 +167,9 @@ A frame that states no tenant is of none, and one that states no band is in band
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
+It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.

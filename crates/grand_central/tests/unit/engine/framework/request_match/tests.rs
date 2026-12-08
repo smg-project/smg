@@ -1289,3 +1289,82 @@ fn aware() -> ProfileSpec {
     let mut profiles = preset.profiles.into_values();
     profiles.next().expect("its profile")
 }
+
+/// A list keeps the bindings its model's requests can take where each
+/// asks a size or a band alone: its own and the patterns', in the
+/// document's order, each with the sizes and the bands it takes. A
+/// request is found among them what the lookup of every binding finds
+/// it, at each bound of a size and of a band, and a request none takes
+/// is lent the place past the last binding. Nothing is kept of a model
+/// one of whose bindings asks a tenant, nor of one whose binding asks a
+/// band under a document that states a tenant's highest band: the band a
+/// match reads is cut there by the tenant. Nothing is kept under a
+/// document that states no request field.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
+    fn engine(bindings: &str, more: &str) -> Engine {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{
+                "first":{{"filter":["healthy"],"pick":"passthrough"}},
+                "second":{{"filter":["healthy"],"pick":"random"}},
+                "third":{{"filter":["healthy"],"pick":"random"}}}},
+                "bindings":[{bindings}]{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let engine = document.validate_in(&stating(), &[]);
+        engine.expect("the document validates")
+    }
+    const KEPT: &str = r#"
+        {"match":{"model":"chat-a","priority":{"min":5}},"profile":"first"},
+        {"match":{"model":"other"},"profile":"third"},
+        {"match":{"model":"chat-*","prompt_tokens":{"min":8,"max":64}},"profile":"second"},
+        {"match":{"model":"chat-a"},"profile":"third"}"#;
+    let kept = engine(KEPT, "");
+    let takers = kept.takers_of("chat-a", Phase::Single);
+    let takers = takers.expect("sizes and bands alone");
+    assert_eq!(takers.places(), [0, 2, 3], "its own and the pattern's");
+    for size in [0, 7, 8, 64, 65] {
+        for band in [-1, 4, 5, 9] {
+            let facts = RequestFacts {
+                model: "chat-a",
+                prompt_tokens: size,
+                priority: band,
+                ..RequestFacts::default()
+            };
+            let looked = kept.drawn_profile_of(&facts);
+            assert_eq!(takers.found(&facts), looked, "{size} tokens, band {band}");
+        }
+    }
+    // The pattern's binding alone takes `chat-b`: its short prompt finds none.
+    let pattern = kept.takers_of("chat-b", Phase::Single);
+    let pattern = pattern.expect("sizes alone");
+    assert_eq!(pattern.places(), [2]);
+    let short = RequestFacts {
+        model: "chat-b",
+        prompt_tokens: 7,
+        ..RequestFacts::default()
+    };
+    assert_eq!(pattern.found(&short), (None, Some(4)), "past the last");
+    assert_eq!(pattern.found(&short), kept.drawn_profile_of(&short));
+
+    const BY_TENANT: &str = r#"
+        {"match":{"model":"chat-a","tenant":"acme"},"profile":"first"},
+        {"match":{"model":"chat-a"},"profile":"second"},
+        {"match":{"model":"other","prompt_tokens":{"min":8}},"profile":"first"},
+        {"match":{"model":"other"},"profile":"third"}"#;
+    let by_tenant = engine(BY_TENANT, "");
+    let asked = by_tenant.takers_of("chat-a", Phase::Single);
+    assert_eq!(asked, None, "a binding asks a tenant");
+    let others = by_tenant.takers_of("other", Phase::Single);
+    assert_eq!(others.expect("sizes alone").places(), [2, 3]);
+
+    let cut = engine(KEPT, r#","tenants":{"acme":{"max_priority":4}}"#);
+    let banded = cut.takers_of("chat-a", Phase::Single);
+    assert_eq!(banded, None, "a band is read as its tenant cuts it");
+    let pattern = cut.takers_of("chat-b", Phase::Single);
+    assert_eq!(pattern.expect("sizes alone").places(), [2]);
+
+    let plain = engine(r#"{"match":{"model":"*"},"profile":"first"}"#, "");
+    assert_eq!(plain.takers_of("chat-a", Phase::Single), None);
+}
