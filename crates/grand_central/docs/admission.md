@@ -2308,7 +2308,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
    The gateway's cases hold a tenant's highest band for a `single` request: alone, where no controller answers, and under a controller that holds.
    One holds it for a pair too, with no controller.
-   None reads it for a pair under a controller or for an encode request, or over gRPC under a controller.
+   None reads it for a pair under a controller or for an encode request.
 
    Built too: a band's reserve, `reserved_share`, in that engine.
    The gateway's cases hold it under `enforce`: one with no controller, and one under a controller.
@@ -2360,7 +2360,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     Built too: the match on a `single` binding, by the same index over the controller's own list.
     No frame carries an estimate: the controller takes it where it decides a single request's frame.
     A held request's ticket keeps that count, and the ask at its turn matches by it.
-    No case of the gateway runs the match under a controller yet.
+    One case of the gateway runs the match under a controller: a generation over gRPC, on a `single` binding.
 
     A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
     So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
