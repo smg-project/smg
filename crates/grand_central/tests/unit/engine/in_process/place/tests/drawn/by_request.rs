@@ -324,8 +324,16 @@ fn held_by_its_binding(
         let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;
-        let decision =
-            loaded.decide_made(&made, Some(&made), NoAsker, &mut whole, own, now, &mut said);
+        let decision = loaded.decide_made(
+            &made,
+            Some(&made),
+            NoAsker,
+            &mut whole,
+            own,
+            now,
+            &mut said,
+            None,
+        );
         assert!(said.is_none(), "no shadow");
         let first = picked(&decision).and_then(|pick| {
             let first = pick.targets.first();

@@ -1195,6 +1195,84 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     assert!(bed.holders(&prompt(1_000, 4), NOW).is_empty());
 }
 
+/// A decision made inside a lent tree's walk is written into the room its
+/// keeper lends, which the lookup is handed beside the pass's test
+/// ([`Lending`]). The room holds the decision that a caller which lends
+/// nothing is answered, stated as that one is, with no lease and no later
+/// decode. Behind the lookup the value it was handed says that the room
+/// was taken ([`Keeps::took`]), and the value answered states no decision.
+/// A request that names no entry is decided in no tree: it is answered as
+/// a value, its room stays empty and nothing is said taken.
+#[test]
+fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
+    /// The lookup's answer for the entry `key` behind the decision
+    /// `answer`, and whether a walk took `room`.
+    fn through(
+        bed: &Bed,
+        facts: &RequestFacts<'_>,
+        key: Option<TokenKey<'_>>,
+        answer: Decision,
+        room: Option<&mut Room>,
+    ) -> (Decision, bool) {
+        let hand = Lending::new(|_, _, _| None, room);
+        let decision = decide_hashed_lent::<Never>(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut { *facts },
+            None,
+            |_| key,
+            || None,
+            |_| true,
+            || None,
+            &hand,
+            Instant::now,
+            |_, _| answer,
+        );
+        (decision, hand.took())
+    }
+    let (affinity, _tree) = lending(false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let asked = tokens(1_000, 4);
+    // The prompt is written for the worker at 1, which holds its four
+    // blocks from here on.
+    assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
+    let hashes = hashed(&asked);
+    let facts = request(&hashes, 7, NOW);
+    let entry = || Some(TokenKey::of(Cow::Borrowed(&asked[..]), 0));
+    let answer = picked(1, bed.ids[1]);
+    let (valued, took) = through(&bed, &facts, entry(), answer, None);
+    assert!(!took, "a caller that lends nothing has no room taken");
+    assert_eq!(unstated(valued), answer, "the answer handed");
+    // The tree's match names the worker at 1: sixty-four tokens of
+    // sixty-four.
+    let stated = valued.pick().map(Pick::overlap).unwrap_or_default();
+    assert_eq!(
+        stated,
+        holds(64, 64, OverlapSource::Tree),
+        "the pick's match"
+    );
+
+    let mut room = None;
+    let (handed, took) = through(&bed, &facts, entry(), answer, Some(&mut room));
+    assert!(took, "the walk took the room");
+    assert_eq!(handed, undecided(), "the value states no decision");
+    let (kept, later) = room.expect("the room holds the answer");
+    assert_eq!(kept.decision, valued, "the decision a value was answered");
+    assert!(kept.lease.is_none(), "no lease is issued by the lookup");
+    assert_eq!(kept.decode_session, Session::NONE);
+    assert!(!later, "no later decode is stated by the lookup");
+
+    // No entry: no tree decides, and the decision is a value.
+    let mut room = None;
+    let (handed, took) = through(&bed, &facts, None, answer, Some(&mut room));
+    assert_eq!(unstated(handed), answer, "the answer handed, as a value");
+    assert!(room.is_none(), "the room stays empty");
+    assert!(!took, "and no walk took it");
+}
+
 /// The tree stores a prompt for the first target of the pick its caller
 /// sends to, asked best first, and for no worker where the caller sends to
 /// none: a worker the caller passed over is named no holder.
