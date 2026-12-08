@@ -354,6 +354,8 @@ No window holds a write back, and no call publishes, wakes or waits.
 The code that keeps the objects writes one with every object it builds.
 `Objects::row_of` gives a worker's whole record back from the object and its remainder, with no read of the store's table.
 A decision reads the remainder's facts, among them the record's id, whether the worker takes images, its wire modes and from where it is reached.
+It reads a decode's word on images on one runtime alone, the one whose encoders push their output.
+A decode of any other named runtime is lent as one that takes images, as a gateway states of its own worker.
 A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too.
 A record that states no descriptor is read by what its worker object offers a partner: the pairing facts the object derives of the record's labels and engine kind, as a gateway reads them of its own worker.
 A host that keeps worker objects reads the prepared-input contract of the worker object alone.

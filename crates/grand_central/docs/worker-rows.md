@@ -68,6 +68,12 @@ A host's registration and removal steps write rows at a membership door, `worker
   A new row whose registration states none is read as a found worker is, by the registration's own `supports_vision` label.
   A registration that states none over a standing row keeps the row's bit, whatever its labels say.
 
+- A decision reads that bit of a decode on one runtime alone, as a gateway's own selection does: the runtime whose encoders push their output.
+  A decode whose runtime name the worker crate does not read keeps its bit too.
+
+- A decode of any other runtime that the worker crate names is lent as one that takes images, whatever its bit says.
+  Its row keeps the bit, and a registration's answer and a watch tell it.
+
 - A patch of a row's labels moves no word of it.
   The row keeps its bit under a label that says another, until the worker's next registration states the label's word.
 
@@ -102,7 +108,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   So under a prepared input it has no end until a registration states the block.
 
 - A patch of a row's labels moves no part of the end.
-  The row keeps it under labels that say another, until the worker's next registration.
+  The row keeps it under labels that say another: a found worker's until its next registration, and a row of the call until a registration states a block.
 
 - The steps of [Running worker jobs over a local store](#running-worker-jobs-over-a-local-store) call the door.
   A controller built with the `discovery` feature runs them for the workers its discovery finds.
