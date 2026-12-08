@@ -268,6 +268,7 @@ admissions:                        # at most 16
           reserved_share: 0        # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms: # the age at which a waiting request is tried first; unset = no ageing
           order: fifo              # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
+          can_preempt: false       # true: its request that would wait may put out one placed request of a lower band
 ```
 
 The scheduler's `mode` governs the hold alone, and each rate limit has a `mode` of its own.
@@ -276,6 +277,11 @@ A rate limit refuses or counts and holds no request, so the scheduler serves loa
 A request whose band no queue takes is never held.
 A queue that states no `priority` takes every band, so it is its scheduler's one queue.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+
+A queue may say `can_preempt: true` only where another queue's band lies under it.
+A request of its bands that would wait may then put out one placed request of a lower band, before that request's first byte.
+The word acts where the scheduler's `mode` is `enforce`, and only on a request that its host placed as one that may be put out.
+An SMG gateway and the standalone service take the word and put no request out.
 
 For one release a spec that writes a word of the old layout is refused at that word, with its new place named.
 The words are `enabled`, `mode`, `priority`, `queue_size`, `queue_timeout_ms`, `retry_after_s`, `bands`, and the `capacity` of a load limit and of a `has-room` rule.
