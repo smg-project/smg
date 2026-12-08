@@ -310,8 +310,9 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
         "inference_pool_unavailable"
     );
 
-    // 6. Simple POST (cancel_response) fans out strictly to pool-p (A + B = 2 hits) and GET
-    // (get_server_info) hits one worker in pool-p (+1 hit), never touching C or D.
+    // 6. Simple POST (cancel_response) fans out strictly to pool-p (returning on first 2xx so
+    // 1..=2 pool-p workers observe it) and GET (get_server_info) hits one worker in pool-p (+1),
+    // never touching C or D.
     let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
     let resp = router.cancel_response(None, &meta_p, "resp-123").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -323,9 +324,11 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
     info_req.extensions_mut().insert(Arc::clone(&scope_p));
     let resp = router.get_server_info(info_req).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst),
-        before_p + 3
+    let after_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
+    assert!(
+        (before_p + 2..=before_p + 3).contains(&after_p),
+        "expected 2..=3 pool-p hits (1..=2 cancel + 1 get_server_info), got {}",
+        after_p - before_p
     );
     assert_eq!(hits_c.load(Ordering::SeqCst), 10);
     assert_eq!(hits_d.load(Ordering::SeqCst), 0);
@@ -813,5 +816,68 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
     assert_eq!(
         extract_error_code_from_response(&resp_not_allowed),
         "route_not_available_for_inference_pool"
+    );
+}
+
+#[tokio::test]
+async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_worker_in_other_pool()
+{
+    use crate::routers::common::overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
+
+    let (url_p, _hits_p) = tagged_upstream("p").await;
+    let (url_q, _hits_q) = tagged_upstream("q").await;
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_p, Some("ml/pool-p")),
+            pool_worker(&url_q, Some("ml/pool-q")),
+        ],
+    );
+    let mut marked = false;
+    for worker in router.worker_registry.get_all() {
+        if worker.url() == url_p {
+            assert!(router.worker_registry.set_worker_overloaded(&worker, true));
+            marked = true;
+        }
+    }
+    assert!(marked, "expected pool-p worker in registry");
+    router.worker_registry.set_overload_shed(true);
+
+    let scope_p = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-p").unwrap(),
+        None,
+    ));
+    let meta_p = meta_with_scope(scope_p);
+
+    // Typed chat completions scoped to overloaded pool-p must shed with
+    // worker_overload_protection_shed (not plain no_available_workers).
+    let chat_resp = router
+        .route_chat(None, &meta_p, chat_request(), MODEL)
+        .await;
+    assert_eq!(chat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&chat_resp),
+        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+
+    // Multipart transcription scoped to overloaded pool-p must also shed.
+    let tx_req = TranscriptionRequest {
+        model: MODEL.to_owned(),
+        ..Default::default()
+    };
+    let audio = AudioFile {
+        bytes: Bytes::from_static(b"RIFF-clip"),
+        file_name: "clip.wav".to_owned(),
+        content_type: Some("audio/wav".to_owned()),
+    };
+    let tx_resp = router
+        .route_audio_transcriptions(None, &meta_p, &tx_req, audio, MODEL)
+        .await;
+    assert_eq!(tx_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&tx_resp),
+        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
     );
 }

@@ -428,8 +428,29 @@ pub struct InferencePoolIntegration {
     /// [`inference_pool_router`] before passing to [`GatewayApiDispatcher`].
     pub data: Router,
     /// The discovery host whose worker registry and job queue receive
-    /// `InferencePool`-projected workers.
-    pub host: Arc<dyn DiscoveryHost>,
+    /// `InferencePool`-projected workers, or `None` when local Pod discovery is
+    /// withheld (for example on a controller follower).
+    pub host: Option<Arc<dyn DiscoveryHost>>,
+}
+
+fn unpack_inference_integration(
+    inference: Option<InferencePoolIntegration>,
+) -> (Option<Router>, Option<Arc<dyn DiscoveryHost>>) {
+    match inference {
+        Some(integration) => {
+            if integration.host.is_none() {
+                info!(
+                    "Gateway API InferencePool local Pod discovery is disabled (no local \
+                     discovery host provided, e.g. controller follower mode)"
+                );
+            }
+            (
+                Some(inference_pool_router(integration.data)),
+                integration.host,
+            )
+        }
+        None => (None, None),
+    }
 }
 
 /// Exact paths reachable through Gateway API `InferencePool` backends (POST only).
@@ -575,13 +596,7 @@ impl GatewayApiRuntime {
             drain_timeout,
             extra_reserved_ports,
         )?;
-        let (inference_router, discovery_host) = match inference {
-            Some(integration) => (
-                Some(inference_pool_router(integration.data)),
-                Some(integration.host),
-            ),
-            None => (None, None),
-        };
+        let (inference_router, discovery_host) = unpack_inference_integration(inference);
         let shutdown = CancellationToken::new();
         let runtime =
             Self::start_kubernetes(inference_router, discovery_host, options, shutdown.clone())

@@ -2786,3 +2786,177 @@ async fn a_failed_components_build_leaves_no_media_connector_behind() {
     }
     assert!(ctx.media_connector.get().is_none());
 }
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
+    use smg_worker::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::no_health_check,
+    };
+
+    use crate::routers::inference_pool::{InferencePoolScope, PoolTlsContext};
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new().with_deferred_chat_ids(vec![11, 12, 13]),
+    );
+    ctx.tokenizer_registry
+        .load("m", "m", "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register tokenizer");
+    let pool_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9111")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .label(INFERENCE_POOL_LABEL, "ml/pool-a")
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+        .build();
+    ctx.worker_registry
+        .register(Arc::new(pool_worker))
+        .expect("register pool worker");
+
+    let regular_router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let pd_router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("pd router");
+
+    let meta_with = |scope: Arc<InferencePoolScope>| {
+        TenantRequestMeta::new(TenantKey::new("tenant-a")).with_extension(scope)
+    };
+    let max_tokens_zero = || -> Arc<CreateMessageRequest> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("messages request"),
+        )
+    };
+
+    let valid_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").expect("pool key"),
+        None,
+    ));
+    let empty_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-empty").expect("pool key"),
+        None,
+    ));
+    let tls_ctx = Arc::new(
+        PoolTlsContext::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![],
+            use_well_known_roots: true,
+            sni_hostname: Some("backend.internal".to_string()),
+            subject_alt_names: vec![],
+            client_identity: None,
+        })
+        .expect("pool tls context"),
+    );
+    let tls_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").expect("pool key"),
+        Some(tls_ctx),
+    ));
+
+    // Valid pool succeeds on both `/v1/messages/count_tokens` and `max_tokens: 0`.
+    let resp = regular_router
+        .route_messages_count_tokens(
+            None,
+            &meta_with(Arc::clone(&valid_scope)),
+            count_request("m"),
+            "m",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = regular_router
+        .route_messages(
+            None,
+            &meta_with(Arc::clone(&valid_scope)),
+            max_tokens_zero(),
+            "m",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Empty pool fails closed with 503 inference_pool_unavailable on both paths.
+    for resp in [
+        regular_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&empty_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        regular_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&empty_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "inference_pool_unavailable"
+        );
+    }
+
+    // BackendTLSPolicy on gRPC InferencePool fails closed with 502 backend_tls_unsupported.
+    for resp in [
+        regular_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&tls_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        regular_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&tls_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "backend_tls_unsupported"
+        );
+    }
+
+    // Disaggregated gRPC fails closed with 503 inference_pool_unsupported_mode.
+    for resp in [
+        pd_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&valid_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        pd_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&valid_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "inference_pool_unsupported_mode"
+        );
+    }
+}

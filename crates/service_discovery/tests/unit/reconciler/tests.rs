@@ -874,3 +874,58 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
         "3",
     );
 }
+
+#[tokio::test]
+async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_update() {
+    let (host, jobs) = TestHost::recording();
+
+    // 1. Brand-new InferencePool endpoint registers with CreateOnly so a racing
+    //    manual/foreign POST /workers cannot be overwritten at commit time.
+    let initial = published("http://10.0.0.10:8000", "ml/pool-a:uid-1:8000");
+    reconcile(
+        &desired_state_of(slice::from_ref(&initial)),
+        DiscoveryKind::InferencePool,
+        host.as_ref(),
+        time::Instant::now(),
+    )
+    .await;
+    {
+        let queued = jobs.queued();
+        let [Queued::Add { spec, mode, .. }] = queued.as_slice() else {
+            panic!("expected single CreateOnly add: {queued:?}");
+        };
+        assert_eq!(spec.url, "http://10.0.0.10:8000");
+        assert_eq!(*mode, WorkerRegistrationMode::CreateOnly);
+    }
+
+    // Simulate the worker now being owned by InferencePool discovery in the registry.
+    register_with_labels(
+        &host,
+        "http://10.0.0.10:8000",
+        &[
+            (DISCOVERY_PROVIDER_LABEL, "inference-pool"),
+            (DISCOVERY_ID_LABEL, "ml/pool-a:uid-1:8000"),
+            (DISCOVERY_SPEC_HASH_LABEL, &initial.fingerprint()),
+        ],
+    );
+
+    // 2. Updating an already-owned InferencePool endpoint (fingerprint changed)
+    //    uses Upsert so the reconciler updates it in place.
+    let updated = DiscoveredWorker {
+        model_id_override: Some("llama-v2".to_string()),
+        ..initial
+    };
+    reconcile(
+        &desired_state_of(slice::from_ref(&updated)),
+        DiscoveryKind::InferencePool,
+        host.as_ref(),
+        time::Instant::now(),
+    )
+    .await;
+    let queued = jobs.queued();
+    let [_, Queued::Add { spec, mode, .. }] = queued.as_slice() else {
+        panic!("expected second Upsert add for owned update: {queued:?}");
+    };
+    assert_eq!(spec.url, "http://10.0.0.10:8000");
+    assert_eq!(*mode, WorkerRegistrationMode::Upsert);
+}

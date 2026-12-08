@@ -1366,3 +1366,37 @@ async fn inference_pool_router_enforces_post_only_exact_allow_list() {
         );
     }
 }
+
+#[tokio::test]
+async fn inference_pool_integration_with_host_none_keeps_router_and_withholds_local_discovery() {
+    let inner = Router::new().route("/v1/chat/completions", post(|| async { StatusCode::OK }));
+    let (router, host) = unpack_inference_integration(Some(InferencePoolIntegration {
+        data: inner,
+        host: None,
+    }));
+    assert!(
+        host.is_none(),
+        "controller follower must withhold local InferencePool discovery host"
+    );
+    let router = router.expect("inference data-plane router stays wired when host is None");
+
+    let allowed = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(allowed).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let blocked = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.oneshot(blocked).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}

@@ -3259,7 +3259,7 @@ pub async fn startup_with(
         .flatten(),
         Some(InferencePoolIntegration {
             data: apps.data.clone(),
-            host: Arc::clone(&app_context) as Arc<dyn DiscoveryHost>,
+            host: (!under_controller).then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
         }),
     )
     .await?;

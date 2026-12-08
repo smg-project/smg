@@ -287,7 +287,7 @@ impl GatewayApiDispatcher {
     ///
     /// `inference_router` serves `InferencePool` backends. It receives a single
     /// `Arc<InferencePoolScope>` request extension (carrying the selected
-    /// [`InferencePoolKey`] and any validated [`PoolTlsContext`]) and MUST
+    /// [`InferencePoolKey`] and any validated `PoolTlsContext`) and MUST
     /// restrict worker selection to that pool and enforce that TLS policy. When
     /// `None`, `InferencePool` backends fail closed with `503 Service
     /// Unavailable`.

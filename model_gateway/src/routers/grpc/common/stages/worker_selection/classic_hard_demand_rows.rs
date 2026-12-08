@@ -663,6 +663,7 @@ impl Bed {
                         CachePartitionDemand::default(),
                         context,
                         miss,
+                        None,
                     );
                     return refused(refusal).await;
                 }

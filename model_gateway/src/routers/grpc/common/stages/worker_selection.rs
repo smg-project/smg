@@ -918,7 +918,8 @@ impl WorkerSelectionStage {
                         (WorkerSelection::Single { worker: w }, None)
                     }
                     Err(miss) => {
-                        if let Some(pool) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
+                        let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
+                        if let Some(pool) = scope {
                             let drawn = self.worker_registry.get_routing_pool(
                                 inputs.model_id,
                                 RoutingPool::GrpcPipelineRegular,
@@ -937,6 +938,7 @@ impl WorkerSelectionStage {
                             inputs.partition,
                             inputs.context_requirements,
                             miss,
+                            scope,
                         ));
                     }
                 }
@@ -1339,6 +1341,7 @@ impl WorkerSelectionStage {
                             partition,
                             context_requirements,
                             miss,
+                            scope,
                         ));
                     }
                 }
@@ -2662,6 +2665,7 @@ impl WorkerSelectionStage {
         model_id: &str,
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
     ) -> Vec<Arc<dyn Worker>> {
         placement::candidates(
             &self.worker_registry,
@@ -2671,7 +2675,9 @@ impl WorkerSelectionStage {
         )
         .as_slice()
         .iter()
-        .filter(|worker| media.accepts(worker.as_ref()))
+        .filter(|worker| {
+            scope.is_none_or(|pool| pool.accepts(worker.as_ref())) && media.accepts(worker.as_ref())
+        })
         .cloned()
         .collect()
     }
@@ -2684,6 +2690,10 @@ impl WorkerSelectionStage {
     /// context, keeps its rank ahead of what the placement said of the miss
     /// (`miss`), which is judged with the fitting workers
     /// ([`placement::miss_failure`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "propagates the same selection demand parameters plus optional InferencePoolScope without allocating a wrapper"
+    )]
     fn context_selection_failure(
         &self,
         model_id: &str,
@@ -2692,11 +2702,18 @@ impl WorkerSelectionStage {
         partition: CachePartitionDemand,
         context: ContextRequirements,
         miss: placement::SingleMiss,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
-        let mut capable = self.capable_regular(model_id, wire, media);
+        let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
-            return self.selection_failure(model_id, &[WorkerType::Regular], wire, media);
+            return self.selection_failure_scoped(
+                model_id,
+                &[WorkerType::Regular],
+                wire,
+                media,
+                scope,
+            );
         }
         capable.retain(|worker| partition.met_by(worker.as_ref()));
         if capable.is_empty() {
@@ -2748,9 +2765,20 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         media: MediaDemands,
     ) -> Response {
+        self.selection_failure_scoped(model_id, roles, wire, media, None)
+    }
+
+    fn selection_failure_scoped(
+        &self,
+        model_id: &str,
+        roles: &[WorkerType],
+        wire: Option<WireConstraint>,
+        media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
+    ) -> Response {
         let media = media.with_wire(wire);
         if media.any() {
-            return self.media_failure(model_id, roles, wire, media);
+            return self.media_failure_scoped(model_id, roles, wire, media, scope);
         }
         let mut unavailable = false;
         let mut missing: Vec<&'static str> = Vec::new();
@@ -2761,13 +2789,35 @@ impl WorkerSelectionStage {
                 // judged where the regular mode answers it
                 // (`context_selection_failure`): this verdict is of a pool
                 // nobody capable is in.
-                WorkerType::Regular => placement::single_failure(
-                    &self.worker_registry,
-                    model_id,
-                    role_pool(WorkerType::Regular),
-                    wire,
-                    placement::SingleMiss::UNSAID,
-                ),
+                WorkerType::Regular => {
+                    if let Some(pool) = scope {
+                        let drawn = placement::candidates(
+                            &self.worker_registry,
+                            model_id,
+                            role_pool(WorkerType::Regular),
+                            wire,
+                        );
+                        let scoped: Vec<Arc<dyn Worker>> = drawn
+                            .as_slice()
+                            .iter()
+                            .filter(|w| pool.accepts(w.as_ref()))
+                            .cloned()
+                            .collect();
+                        placement::failure_from(
+                            &scoped,
+                            model_id,
+                            self.worker_registry.overload_shed_enabled(),
+                        )
+                    } else {
+                        placement::single_failure(
+                            &self.worker_registry,
+                            model_id,
+                            role_pool(WorkerType::Regular),
+                            wire,
+                            placement::SingleMiss::UNSAID,
+                        )
+                    }
+                }
                 WorkerType::Prefill | WorkerType::Decode | WorkerType::Encode => {
                     self.disaggregated_role_verdict(model_id, role_pool(*role), wire)
                 }
@@ -2818,18 +2868,29 @@ impl WorkerSelectionStage {
     /// capable one is a capability verdict. The vision encoder is judged
     /// first: a pool with no worker that can take the request's pixels is
     /// the request's own 400, whichever workers process references.
-    fn media_failure(
+    fn media_failure_scoped(
         &self,
         model_id: &str,
         roles: &[WorkerType],
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let mut unavailable = false;
         for role in roles {
             let candidates =
                 placement::candidates(&self.worker_registry, model_id, role_pool(*role), wire);
-            let candidates = candidates.as_slice();
+            let scoped_candidates: Option<Vec<Arc<dyn Worker>>> = scope.map(|pool| {
+                candidates
+                    .as_slice()
+                    .iter()
+                    .filter(|w| pool.accepts(w.as_ref()))
+                    .cloned()
+                    .collect()
+            });
+            let candidates = scoped_candidates
+                .as_deref()
+                .unwrap_or_else(|| candidates.as_slice());
             if candidates.is_empty() {
                 continue;
             }

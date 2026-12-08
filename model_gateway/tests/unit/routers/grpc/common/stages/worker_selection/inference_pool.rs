@@ -154,3 +154,48 @@ async fn grpc_regular_selection_rejects_backend_tls_scope_with_502() {
         "backend_tls_unsupported"
     );
 }
+
+#[tokio::test]
+async fn grpc_scoped_context_length_exceeded_returns_400_despite_larger_worker_in_other_pool() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let small_a = BasicWorkerBuilder::new("grpc://127.0.0.1:9201")
+        .model(ModelCard::new(MODEL).with_context_length(16))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .label(INFERENCE_POOL_LABEL, "ml/pool-a")
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+        .build();
+    let large_b = BasicWorkerBuilder::new("grpc://127.0.0.1:9202")
+        .model(ModelCard::new(MODEL).with_context_length(64))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .label(INFERENCE_POOL_LABEL, "ml/pool-b")
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+        .build();
+    registry.register(Arc::new(small_a)).unwrap();
+    registry.register(Arc::new(large_b)).unwrap();
+
+    let stage = regular_stage(Arc::clone(&registry));
+    let scope_a = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").unwrap(),
+        None,
+    ));
+
+    let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![1; 24],
+    });
+    ctx.input.tenant_request_meta = Some(scoped_meta(scope_a));
+
+    let err = stage.execute(&mut ctx).await.unwrap_err();
+    assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        extract_error_code_from_response(&err),
+        "context_length_exceeded"
+    );
+}

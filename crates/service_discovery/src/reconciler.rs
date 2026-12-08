@@ -479,6 +479,11 @@ pub(super) async fn reconcile(
     // A worker listed again is added under the hold of the removal that
     // drains it: a scheme-less address is published in the form its removal
     // was asked under. A registration's hold is the queue's to refuse.
+    #[cfg(any(test, feature = "kubernetes"))]
+    let registered_keys: HashSet<EndpointKey> = registered
+        .iter()
+        .map(|worker| worker.endpoint.key())
+        .collect();
     let draining: HashSet<EndpointKey> = registered
         .iter()
         .filter(|worker| worker.drain == Drain::Reclaimable)
@@ -541,16 +546,26 @@ pub(super) async fn reconcile(
             worker.endpoint, worker.worker_type, worker.discovery_id
         );
         let spec = build_worker_spec(worker, kind, host);
+        // Brand-new `InferencePool` endpoints register with `CreateOnly` so a
+        // concurrent manual/foreign `POST /workers` that lands after
+        // `drop_foreign_addresses` cannot be overwritten at commit time; updates
+        // and draining reclaims of already-owned endpoints keep `Upsert`.
+        #[cfg(any(test, feature = "kubernetes"))]
+        let registration_mode = if kind == DiscoveryKind::InferencePool
+            && !registered_keys.contains(&worker.endpoint.key())
+        {
+            WorkerRegistrationMode::CreateOnly
+        } else {
+            WorkerRegistrationMode::Upsert
+        };
+        #[cfg(not(any(test, feature = "kubernetes")))]
+        let registration_mode = WorkerRegistrationMode::Upsert;
         // The status read above and this submission are two steps, and the
         // pass can wait for a queue slot between them: the claim is taken
         // with the check, so a registration that took the URL since (a
         // `POST`'s) keeps it, and the next pass adds what is still missing.
         match jobs
-            .add_worker(
-                spec,
-                WorkerRegistrationMode::Upsert,
-                WorkerJobAsker::Discovery,
-            )
+            .add_worker(spec, registration_mode, WorkerJobAsker::Discovery)
             .await
         {
             Ok(true) => {

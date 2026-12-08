@@ -1309,20 +1309,30 @@ impl Router {
                 let registry = &self.worker_registry;
                 let pool = RoutingPool::HttpRegular;
                 let drawn = placement::candidates(registry, drew_from, pool, None);
-                if let Some(scope) = scope {
-                    if !drawn.as_slice().iter().any(|w| scope.accepts(w.as_ref())) {
+                let scoped_drawn: Option<Vec<Arc<dyn Worker>>> = if let Some(scope) = scope {
+                    let filtered: Vec<Arc<dyn Worker>> = drawn
+                        .as_slice()
+                        .iter()
+                        .filter(|w| scope.accepts(w.as_ref()))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
                         let refusal = pool_unavailable(format!(
                             "No eligible workers in InferencePool {scope} for model '{model_id}'"
                         ));
                         return Err(self.report_refusal(function, model_id, refusal));
                     }
-                }
+                    Some(filtered)
+                } else {
+                    None
+                };
+                let candidates = scoped_drawn.as_deref().unwrap_or_else(|| drawn.as_slice());
                 let shedding = registry.overload_shed_enabled();
                 // A model no plan binds is a verdict on the spec, which was
                 // searched under the model the placement drew from.
                 let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
                 let named = if miss == unbound { drew_from } else { model_id };
-                let failure = placement::miss_failure(miss, drawn.as_slice(), named, shedding);
+                let failure = placement::miss_failure(miss, candidates, named, shedding);
                 let refusal = match failure {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
                     PlacementFailure::AllOverloaded(refusal)
@@ -2223,8 +2233,13 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
-        if let Some(pool) = scope {
-            if !all_workers.iter().any(|w| pool.accepts(w.as_ref())) {
+        let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
+            let filtered: Vec<Arc<dyn Worker>> = all_workers
+                .iter()
+                .filter(|w| pool.accepts(w.as_ref()))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
                 return self.report_refusal(
                     "Router::route_multipart_transcription",
                     model_id,
@@ -2233,14 +2248,15 @@ impl Router {
                     )),
                 );
             }
-        }
+            Some(filtered)
+        } else {
+            None
+        };
+        let candidates = scoped_workers.as_deref().unwrap_or(all_workers);
         // The verdict cannot tell a policy miss from a drained pool; the
         // pool can.
         let unavailable = || {
-            if all_workers
-                .iter()
-                .any(|w| w.is_available() && scope.is_none_or(|pool| pool.accepts(w.as_ref())))
-            {
+            if candidates.iter().any(|w| w.is_available()) {
                 "Policy returned no eligible worker"
             } else {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
@@ -2252,7 +2268,7 @@ impl Router {
         // Retry-After, retryability and metric.
         let resp = match placement::miss_failure(
             miss,
-            all_workers,
+            candidates,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
